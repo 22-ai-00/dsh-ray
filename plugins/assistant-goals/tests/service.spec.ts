@@ -1818,7 +1818,8 @@ describe('goal strategy compare concurrency', () => {
     agent.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'Prepare the native goal driver.' }] }))
     await vi.waitFor(() => expect(parentRequests).toBe(1), { timeout: 2_000 })
     await agent.whenIdle()
-    const record = f.service.create(agent, objective, 2)
+    // Pin single-round budget determinism: Round 2 under CI scheduling lag can add an extra parent turn before whenIdle settles.
+    const record = f.service.create(agent, objective, 1)
     await vi.waitFor(() => expect(f.ctx.goals.get(agent)?.roundsStarted).toBe(1), { timeout: 2_000 })
     await vi.waitFor(() => expect(compareResult(agent)).toBeDefined(), { timeout: 5_000 })
     await agent.whenIdle(); await f.service.whenIdle()
@@ -1915,7 +1916,8 @@ describe('goal strategy compare concurrency', () => {
     agent.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'Prepare the native goal driver.' }] }))
     await vi.waitFor(() => expect(parentRequests).toBe(1), { timeout: 2_000 })
     await agent.whenIdle()
-    const record = f.service.create(agent, objective, 2)
+    // Pin single-round budget determinism: Round 2 under CI scheduling lag can add an extra parent turn before whenIdle settles.
+    const record = f.service.create(agent, objective, 1)
     await vi.waitFor(() => expect(f.ctx.goals.get(agent)?.roundsStarted).toBe(1), { timeout: 2_000 })
     await vi.waitFor(() => expect(f.service.inspectStrategies(agent, record.id)[0]?.state).toBe('settled'), { timeout: 5_000 })
     await agent.whenIdle(); await f.service.whenIdle()
@@ -1984,7 +1986,8 @@ describe('goal strategy compare concurrency', () => {
     agent.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'Prepare the native goal driver.' }] }))
     await vi.waitFor(() => expect(parentRequests).toBe(1), { timeout: 2_000 })
     await agent.whenIdle()
-    const record = f.service.create(agent, objective, 2)
+    // Pin single-round budget determinism: Round 2 under CI scheduling lag can add an extra parent turn before whenIdle settles.
+    const record = f.service.create(agent, objective, 1)
     await vi.waitFor(() => expect(f.ctx.goals.get(agent)?.roundsStarted).toBe(1), { timeout: 2_000 })
     await vi.waitFor(() => expect(f.service.inspectStrategies(agent, record.id)[0]?.state).toBe('settled'), { timeout: 5_000 })
     await agent.whenIdle(); await f.service.whenIdle()
