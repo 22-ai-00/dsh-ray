@@ -47,11 +47,11 @@ HTTP 外层使用 `cot_id`、`message_id`、`event_type` 等 snake_case 字段�
 强类型 update 映射如下：
 
 - started：`RUN_STARTED` 加“正在分析请求并制定执行步骤…”；
-- step：独立文本 message id，追加中性阶段说明；
-- tool-started：工具名和开始/结束事件；只在允许详情的授权私聊附加 `TOOL_CALL_ARGS`；
-- tool-finished：私聊详情显示有界结果和短错误码；其他情况只显示“已完成”或“执行失败”，错误码固定为 `TOOL_FAILED`；
+- step：独立文本 message id，追加中性阶段说明（会自动折叠紧跟在开场文案后的重复占位文案“正在处理请求…”），并将工具审批等待文案中的内部工具名转为可读中文；
+- tool-started：使用本地化中文动作标题和开始/结束事件；只在允许详情的授权私聊附加经格式化和脱敏后的 `TOOL_CALL_ARGS`（并在标题附加简短参数提示）；群聊与 `off` 模式不读取参数且仅展示通用中文工具标题；
+- tool-finished：私聊详情展示有界、脱敏且经中文摘要格式化的结构化结果（时间戳统一为可读 UTC 格式，支持常见不完整 JSON 截断预览）和短错误码；其他情况只显示“已完成”或“执行失败”，错误码固定为 `TOOL_FAILED`；
 - todos：最多 20 项，每项最多 240 字符，显示 pending / in-progress / completed 状态；
-- completed / failed：明确终态。失败会在正文写“任务未完成”并仅附短错误码，再发送 `RUN_ERROR`。
+- completed / failed：明确终态。失败会在正文写“任务未完成”并仅附短错误码，再发送 `RUN_ERROR`。若最终回复本身因飞书内容安全/合规拦截（`230028`）或格式校验（`format_error`）彻底发送失败，adapter 会向当前会话发送不含原始正文的简要失败提示，同时向 Delivery Outbox 诚实上报不可重试失败码。
 
 同一运行的步骤与待办各自使用独立 `messageId`，避免新内容覆盖旧气泡。单个编码事件限制为 4,096 字符；JSON 转义后仍超限时会继续缩短可见文本，并保留 tool/result identity 与 truncated 标记。
 

@@ -264,6 +264,7 @@ export interface LarkInboundImage {
 }
 
 export type LarkTransportErrorCode =
+  | 'content_blocked'
   | 'format_error'
   | 'not_connected'
   | 'permission_denied'
@@ -279,6 +280,7 @@ export class LarkTransportError extends Error {
     readonly code: LarkTransportErrorCode,
     message: string,
     readonly retryAfterMs?: number,
+    readonly providerCode?: number,
   ) {
     super(message)
     this.name = 'LarkTransportError'

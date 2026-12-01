@@ -38,8 +38,8 @@ const host = z.object({
 /** `absent`: no larkChannel service; `unknown`: it exists but gave no valid health. */
 export const LARK_CONNECTIONS = ['absent', 'unknown', 'connected', 'connected-with-gap', 'connecting',
   'disabled', 'disconnected', 'reconnecting'] as const
-export const LARK_ERROR_CODES = ['format_error', 'not_connected', 'permission_denied', 'rate_limited',
-  'send_timeout', 'ssrf_blocked', 'target_revoked', 'unknown', 'upload_failed'] as const
+export const LARK_ERROR_CODES = ['content_blocked', 'format_error', 'not_connected', 'permission_denied',
+  'rate_limited', 'send_timeout', 'ssrf_blocked', 'target_revoked', 'unknown', 'upload_failed'] as const
 /**
  * Scope-free availability of the intake agreement read. `absent`: no Evaluation service;
  * `unknown`: it exists but the read or its switch cannot be determined; `disabled`:

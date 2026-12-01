@@ -185,6 +185,7 @@ const larkProviderMessageIdentifier = /^[A-Za-z0-9][A-Za-z0-9._@/-]{0,255}$/u
 const larkResourceIdentifier = /^[A-Za-z0-9][A-Za-z0-9._@-]{0,255}$/u
 const larkTextAttachmentName = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/u
 const LARK_PENDING_ATTACHMENT_SEND_LIMIT = 256
+const LARK_REPLY_TARGET_ERROR_CODES = new Set([230011, 230002, 230013, 230031])
 
 function hasUsableApprovalSecret(secret: string | undefined): secret is string {
   return secret !== undefined && Buffer.byteLength(secret, 'utf8') >= 16
@@ -342,9 +343,16 @@ function sendFailure(error: unknown): Exclude<AdapterSendResult, { outcome: 'acc
     return { outcome: 'unknown', failureCode: failureCode(error.code) }
   }
   const retryable = error.code === 'rate_limited' || error.code === 'not_connected'
+  const baseCode = failureCode(error.code)
+  const detailedCode = (error.code === 'format_error' || error.code === 'content_blocked')
+    && error.providerCode !== undefined
+    && Number.isSafeInteger(error.providerCode)
+    && error.providerCode > 0
+    ? `${baseCode}-${error.providerCode}`
+    : baseCode
   return {
     outcome: 'not-sent',
-    failureCode: failureCode(error.code),
+    failureCode: detailedCode,
     retryable,
     ...(error.retryAfterMs === undefined ? {} : { retryAfterMs: error.retryAfterMs }),
   }
@@ -391,6 +399,7 @@ function uploadFailure(error: unknown): Extract<AdapterSendResult, { outcome: 'n
     return { outcome: 'not-sent', failureCode: 'lark-upload-failed', retryable: true }
   }
   const retryable = error.code !== 'format_error'
+    && error.code !== 'content_blocked'
     && error.code !== 'permission_denied'
     && error.code !== 'target_revoked'
     && error.code !== 'ssrf_blocked'
@@ -1127,7 +1136,10 @@ export class LarkDeliveryAdapter implements DeliveryAdapter {
         return { outcome: 'not-downloaded', failureCode: 'lark-image-aborted', retryable: true }
       }
       const code = error instanceof LarkTransportError ? error.code : 'unknown'
-      const retryable = code !== 'format_error' && code !== 'permission_denied' && code !== 'target_revoked'
+      const retryable = code !== 'format_error'
+        && code !== 'content_blocked'
+        && code !== 'permission_denied'
+        && code !== 'target_revoked'
       return {
         outcome: 'not-downloaded',
         failureCode: `lark-image-${code.replaceAll('_', '-')}`,
@@ -1252,40 +1264,120 @@ export class LarkDeliveryAdapter implements DeliveryAdapter {
       requestKey: intent.idempotencyKey,
       ...baseOptions,
     }
-    let result: Awaited<ReturnType<LarkTransport['send']>>
-    try {
-      result = await this.transport.send(conversation.chat, input, options)
-    } catch (error) {
-      if (!(error instanceof LarkTransportError) || error.code !== 'format_error') {
-        return sendFailure(error)
-      }
-      // Agent-authored Markdown can be valid for DSH yet contain a construct the current Lark
-      // card parser rejects. The answer is already durable at this boundary, so preserve it with
-      // a text message instead of dead-lettering the only user-visible result.
-      const fallback = useMarkdownCard
-        ? { text: intent.text, suffix: 'markdown-fallback' }
-        : 'commandCard' in input
-          ? { text: intent.text, suffix: 'command-card-fallback' }
-          : intent.format === 'permission-picker' && intent.permissionPicker !== undefined
-            ? { text: intent.text, suffix: 'permission-picker-fallback' }
-            : intent.format === 'model-picker' && intent.modelPicker !== undefined
-              ? { text: modelPickerFallbackText(intent), suffix: 'model-picker-fallback' }
-              : undefined
-      if (fallback === undefined) return sendFailure(error)
-      try {
-        result = await this.transport.send(conversation.chat, { text: fallback.text }, {
-          ...options,
-          requestKey: `${intent.idempotencyKey}:${fallback.suffix}`,
-        })
-      } catch (fallbackError) {
-        return sendFailure(fallbackError)
-      }
+    const formatFallback = useMarkdownCard
+      ? { text: intent.text, suffix: 'markdown-fallback' }
+      : 'commandCard' in input
+        ? { text: intent.text, suffix: 'command-card-fallback' }
+        : intent.format === 'permission-picker' && intent.permissionPicker !== undefined
+          ? { text: intent.text, suffix: 'permission-picker-fallback' }
+          : intent.format === 'model-picker' && intent.modelPicker !== undefined
+            ? { text: modelPickerFallbackText(intent), suffix: 'model-picker-fallback' }
+            : undefined
+
+    const sendOutcome = await this.sendWithFallbacks(
+      conversation.chat,
+      conversation.kind,
+      intent.idempotencyKey,
+      input,
+      options,
+      formatFallback,
+    )
+    if (!sendOutcome.ok) {
+      await this.notifyDeliveryFailure(conversation.chat, intent, sendOutcome.error)
+      return sendFailure(sendOutcome.error)
     }
+    const { result } = sendOutcome
     if (!larkProviderMessageIdentifier.test(result.messageId)) {
       return { outcome: 'unknown', failureCode: 'invalid-provider-result' }
     }
     this.markSentReaction(intent)
     return { outcome: 'accepted', providerMessageId: result.messageId }
+  }
+
+  private async sendWithFallbacks(
+    chatId: string,
+    conversationKind: OutboundIntent['target']['conversation']['kind'],
+    idempotencyKey: string,
+    input: import('./types.js').LarkSendInput,
+    options: LarkSendOptions,
+    formatFallback: { text: string; suffix: string } | undefined,
+  ): Promise<{ ok: true; result: Awaited<ReturnType<LarkTransport['send']>> } | { ok: false; error: unknown }> {
+    try {
+      return { ok: true, result: await this.transport.send(chatId, input, options) }
+    } catch (error) {
+      if (options.replyTo !== undefined
+        && conversationKind === 'dm'
+        && error instanceof LarkTransportError
+        && error.providerCode !== undefined
+        && LARK_REPLY_TARGET_ERROR_CODES.has(error.providerCode)) {
+        try {
+          return {
+            ok: true,
+            result: await this.transport.send(chatId, input, {
+              requestKey: `${idempotencyKey}:direct-fallback`,
+            }),
+          }
+        } catch (directError) {
+          if (directError instanceof LarkTransportError
+            && directError.code === 'format_error'
+            && formatFallback !== undefined) {
+            try {
+              return {
+                ok: true,
+                result: await this.transport.send(chatId, { text: formatFallback.text }, {
+                  requestKey: `${idempotencyKey}:${formatFallback.suffix}`,
+                }),
+              }
+            } catch (fallbackError) {
+              return { ok: false, error: fallbackError }
+            }
+          }
+          return { ok: false, error: directError }
+        }
+      }
+      if (!(error instanceof LarkTransportError) || error.code !== 'format_error' || formatFallback === undefined) {
+        return { ok: false, error }
+      }
+      // Agent-authored Markdown can be valid for DSH yet contain a construct the current Lark
+      // card parser rejects. The answer is already durable at this boundary, so preserve it with
+      // a text message instead of dead-lettering the only user-visible result. Content-blocked
+      // rejections intentionally skip identical plain-text retries.
+      try {
+        return {
+          ok: true,
+          result: await this.transport.send(chatId, { text: formatFallback.text }, {
+            ...options,
+            requestKey: `${idempotencyKey}:${formatFallback.suffix}`,
+          }),
+        }
+      } catch (fallbackError) {
+        return { ok: false, error: fallbackError }
+      }
+    }
+  }
+
+  private async notifyDeliveryFailure(
+    chatId: string,
+    intent: Readonly<OutboundIntent>,
+    error: unknown,
+  ): Promise<void> {
+    if (intent.format !== 'markdown' && intent.format !== 'plain' && intent.format !== undefined) {
+      return
+    }
+    if (!(error instanceof LarkTransportError)
+      || (error.code !== 'content_blocked' && error.code !== 'format_error')) {
+      return
+    }
+    const text = error.code === 'content_blocked'
+      ? `⚠️ 任务已完成，但飞书拦截了本次回复内容（错误码：${error.providerCode ?? 'content_blocked'}，可能触发了敏感信息或合规审核策略），原始答复未能发出。你可以让我改用脱敏摘要重新回复，或直接查看本地结果。`
+      : `⚠️ 任务已完成，但本次回复未通过飞书发送校验（错误码：${error.providerCode ?? 'format_error'}），原始答复未能发出。你可以让我精简或分段后重新发送。`
+    try {
+      await this.transport.send(chatId, { text }, {
+        requestKey: `${intent.idempotencyKey}:delivery-failure-notice`,
+      })
+    } catch (noticeError) {
+      this.recordPresentationFailure(noticeError)
+    }
   }
 
   private rememberAttachmentFileMessage(key: string, messageId: string): void {

@@ -18,7 +18,7 @@ import {
   toSafeLarkMessage,
   writeLarkProgressRequest,
 } from '../src/sdk.ts'
-import type { LarkModelSelectionResultCard } from '../src/types.ts'
+import { LarkTransportError, type LarkModelSelectionResultCard } from '../src/types.ts'
 
 /** Walk every Card 2.0 container so readonly assertions cannot miss nested controls. */
 function cardElements(value: unknown): Array<Record<string, unknown>> {
@@ -1639,8 +1639,38 @@ describe('Lark SDK boundary', () => {
     expect(classifyLarkSdkFailure({ code: 99991400 })).toMatchObject({ code: 'rate_limited' })
     expect(classifyLarkSdkFailure({ code: 99991672 })).toMatchObject({ code: 'permission_denied' })
     expect(classifyLarkSdkFailure({ code: 'ETIMEDOUT' })).toMatchObject({ code: 'send_timeout' })
-    expect(classifyLarkSdkFailure({ code: 200530 })).toMatchObject({ code: 'format_error' })
+    expect(classifyLarkSdkFailure({ code: 200530 })).toMatchObject({ code: 'format_error', providerCode: 200530 })
+    expect(classifyLarkSdkFailure({
+      response: { status: 400, data: { code: 230028, msg: 'The message contains sensitive content' } },
+    })).toEqual({ code: 'content_blocked', providerCode: 230028 })
+    expect(classifyLarkSdkFailure({
+      response: { status: 400, data: { code: 230099, msg: 'bad card' } },
+    })).toEqual({ code: 'format_error', providerCode: 230099 })
     expect(classifyLarkSdkFailure(new Error('provider details'))).toMatchObject({ code: 'unknown' })
+  })
+
+  test('maps OfficialLarkTransport.send code 230028 to content_blocked with numeric providerCode without leaking text to stderr', async () => {
+    const request = vi.spyOn(Client.prototype, 'request').mockRejectedValueOnce({
+      response: { status: 400, data: { code: 230028, msg: 'The message contains sensitive content' } },
+    })
+    const errorLog = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const transport = new OfficialLarkTransport({
+      appId: 'cli_0123456789abcdef', appSecret: 'secret', domain: 'feishu',
+      handshakeTimeoutMs: 1_000, imageDownloadTimeoutMs: 1_000,
+    })
+    const secretBody = 'TOP-SECRET-CANDIDATE-RESUME-BODY'
+    try {
+      const thrown = await transport.send('oc_chat', { text: secretBody })
+        .then(() => undefined, (error: unknown) => error)
+      expect(thrown).toBeInstanceOf(LarkTransportError)
+      expect(thrown).toMatchObject({ code: 'content_blocked', providerCode: 230028 })
+      expect(errorLog).toHaveBeenCalledWith('lark-channel: Lark SDK request failed code=content_blocked providerCode=230028')
+      expect(JSON.stringify(errorLog.mock.calls)).not.toContain(secretBody)
+    } finally {
+      await transport.disconnect()
+      request.mockRestore()
+      errorLog.mockRestore()
+    }
   })
 
   test('classifies bounded streamed Lark error envelopes without exposing their body', async () => {

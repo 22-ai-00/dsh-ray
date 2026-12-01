@@ -426,7 +426,12 @@ interface ErrorShape {
   response?: { status?: unknown; headers?: LarkResponseHeaders; data?: unknown }
 }
 
+function safeProviderCode(code: unknown): number | undefined {
+  return typeof code === 'number' && Number.isSafeInteger(code) && code > 0 ? code : undefined
+}
+
 function providerFailureCode(code: unknown): LarkTransportErrorCode | undefined {
+  if (code === 230028) return 'content_blocked'
   if (code === 99991400 || code === 230020) return 'rate_limited'
   if (code === 230027 || code === 234009 || code === 99991663
     || code === 99991672 || code === 99991676 || code === 99991679) return 'permission_denied'
@@ -458,24 +463,37 @@ function retryAfter(headers: LarkResponseHeaders | undefined): number | undefine
     : undefined
 }
 
-export function classifyLarkSdkFailure(error: unknown): { code: LarkTransportErrorCode; retryAfterMs?: number } {
+export function classifyLarkSdkFailure(error: unknown): {
+  code: LarkTransportErrorCode
+  retryAfterMs?: number
+  providerCode?: number
+} {
   const shape = error !== null && typeof error === 'object' ? error as ErrorShape : {}
   const status = typeof shape.response?.status === 'number' ? shape.response.status : undefined
+  const responseData = shape.response?.data
+  const responseRecord = responseData !== null && typeof responseData === 'object' && !Array.isArray(responseData)
+    ? responseData as { code?: unknown; msg?: unknown }
+    : undefined
+  const responseCode = responseRecord?.code
+  const responseMsg = typeof responseRecord?.msg === 'string' ? responseRecord.msg : undefined
+  const numericCode = safeProviderCode(responseCode) ?? safeProviderCode(shape.code)
+  const withCode = numericCode === undefined ? {} : { providerCode: numericCode }
   if (status === 429) {
     const delay = retryAfter(shape.response?.headers)
-    return { code: 'rate_limited', ...(delay === undefined ? {} : { retryAfterMs: delay }) }
+    return { code: 'rate_limited', ...(delay === undefined ? {} : { retryAfterMs: delay }), ...withCode }
   }
-  const responseData = shape.response?.data
-  const responseCode = responseData !== null && typeof responseData === 'object' && !Array.isArray(responseData)
-    ? (responseData as { code?: unknown }).code
-    : undefined
   const providerCode = providerFailureCode(responseCode) ?? providerFailureCode(shape.code)
   if (providerCode !== undefined) {
     const delay = providerCode === 'rate_limited' ? retryAfter(shape.response?.headers) : undefined
-    return { code: providerCode, ...(delay === undefined ? {} : { retryAfterMs: delay }) }
+    return { code: providerCode, ...(delay === undefined ? {} : { retryAfterMs: delay }), ...withCode }
   }
-  if (status === 401 || status === 403) return { code: 'permission_denied' }
-  if (status !== undefined && status >= 400 && status < 500) return { code: 'format_error' }
+  if (status === 401 || status === 403) return { code: 'permission_denied', ...withCode }
+  if (status !== undefined && status >= 400 && status < 500) {
+    const code = responseMsg !== undefined && /sensitive|dlp|compliance|security audit|blocked|violation/iu.test(responseMsg)
+      ? 'content_blocked'
+      : 'format_error'
+    return { code, ...withCode }
+  }
   if (shape.code === 'ETIMEDOUT' || shape.code === 'ECONNABORTED') return { code: 'send_timeout' }
   return { code: 'unknown' }
 }
@@ -1647,26 +1665,54 @@ function providerError(
   result: { code: number | undefined; msg: string | undefined },
   kind: 'message' | 'upload' = 'message',
 ): LarkTransportError {
+  const numericCode = safeProviderCode(result.code)
   const classified = providerFailureCode(result.code)
   if (classified === 'permission_denied') {
-    return new LarkTransportError('permission_denied', 'Lark rejected the application credential or permission')
+    return new LarkTransportError(
+      'permission_denied',
+      'Lark rejected the application credential or permission',
+      undefined,
+      numericCode,
+    )
   }
   if (classified === 'rate_limited' || /rate|frequency|too many/iu.test(result.msg ?? '')) {
     return new LarkTransportError(
       'rate_limited',
       kind === 'upload' ? 'Lark rate limited the file upload' : 'Lark rate limited the message',
+      undefined,
+      numericCode,
+    )
+  }
+  if (classified === 'content_blocked') {
+    return new LarkTransportError(
+      'content_blocked',
+      'Lark blocked the message content',
+      undefined,
+      numericCode,
     )
   }
   if (classified === 'format_error') {
     return new LarkTransportError(
       'format_error',
       kind === 'upload' ? 'Lark rejected the file upload format' : 'Lark rejected the message card format',
+      undefined,
+      numericCode,
     )
   }
   if (kind === 'upload') {
-    return new LarkTransportError('upload_failed', `Lark rejected the file upload with code ${String(result.code ?? 'missing')}`)
+    return new LarkTransportError(
+      'upload_failed',
+      `Lark rejected the file upload with code ${String(result.code ?? 'missing')}`,
+      undefined,
+      numericCode,
+    )
   }
-  return new LarkTransportError('unknown', `Lark rejected the message with code ${String(result.code ?? 'missing')}`)
+  return new LarkTransportError(
+    'unknown',
+    `Lark rejected the message with code ${String(result.code ?? 'missing')}`,
+    undefined,
+    numericCode,
+  )
 }
 
 export class OfficialLarkTransport implements LarkTransport {
@@ -1826,20 +1872,34 @@ export class OfficialLarkTransport implements LarkTransport {
         return request(deadline.signal)
       })
     } catch (error) {
+      let resolvedError: LarkTransportError
       if (deadline.timeoutSignal.aborted) {
         // A timeout can happen after the provider has accepted the request.
         // The Delivery adapter deliberately maps send_timeout to unknown_after_send.
-        throw new LarkTransportError('send_timeout', `${failureMessage} timed out`)
-      }
-      if (callerSignal?.aborted || this.lifecycleController.signal.aborted) {
+        resolvedError = new LarkTransportError('send_timeout', `${failureMessage} timed out`)
+      } else if (callerSignal?.aborted || this.lifecycleController.signal.aborted) {
         if (started) {
-          throw new LarkTransportError('unknown', `${failureMessage} outcome is unknown after cancellation`)
+          resolvedError = new LarkTransportError('unknown', `${failureMessage} outcome is unknown after cancellation`)
+        } else {
+          resolvedError = new LarkTransportError('not_connected', `${failureMessage} was cancelled`)
         }
-        throw new LarkTransportError('not_connected', `${failureMessage} was cancelled`)
+      } else if (error instanceof LarkTransportError) {
+        resolvedError = error
+      } else {
+        const classified = classifyLarkSdkFailure(error)
+        resolvedError = new LarkTransportError(
+          classified.code,
+          `${failureMessage} failed`,
+          classified.retryAfterMs,
+          classified.providerCode,
+        )
       }
-      if (error instanceof LarkTransportError) throw error
-      const classified = classifyLarkSdkFailure(error)
-      throw new LarkTransportError(classified.code, `${failureMessage} failed`, classified.retryAfterMs)
+      if (failureMessage === 'Lark SDK request' || failureMessage === 'Lark file upload') {
+        console.error(
+          `lark-channel: ${failureMessage} failed code=${resolvedError.code} providerCode=${resolvedError.providerCode ?? 'none'}`,
+        )
+      }
+      throw resolvedError
     } finally {
       deadline.dispose()
     }

@@ -503,14 +503,18 @@ describe('Tier 2 — F19–F23: Upgrade Migration, Setup, Controls, Release Gate
         'collectLiveDoctorReport',
       )
 
-      const emptyReport = await collectDoctor({
-        dshHome: ws.dshHome,
-        home: ws.root,
-        platform: 'linux',
+      const offlineDoctorDeps = {
         env: { PATH: '', HOME: ws.root },
         findExecutable: () => undefined,
         fileExists: () => false,
         runner: () => ({ status: 1, stdout: '', stderr: 'unavailable' }),
+      }
+
+      const emptyReport = await collectDoctor({
+        dshHome: ws.dshHome,
+        home: ws.root,
+        platform: 'linux',
+        ...offlineDoctorDeps,
       })
       expect(emptyReport.ok).toBe(false)
       expect(emptyReport.boundHost.status).toBe('missing')
@@ -518,12 +522,23 @@ describe('Tier 2 — F19–F23: Upgrade Migration, Setup, Controls, Release Gate
       expect(emptyReport.checks.find(c => c.id === 'host.bound')?.status).toBe('fail')
       expect(emptyReport.checks.some(c => c.status === 'warn' || c.status === 'fail')).toBe(true)
 
-      const missingProfileReport = await collectDoctor({ dshHome: ws.dshHome, profile: 'nonexistent', home: ws.root, platform: 'linux' })
+      const missingProfileReport = await collectDoctor({
+        dshHome: ws.dshHome,
+        profile: 'nonexistent',
+        home: ws.root,
+        platform: 'linux',
+        ...offlineDoctorDeps,
+      })
       expect(missingProfileReport.ok).toBe(false)
       expect(missingProfileReport.checks.some(c => c.status === 'fail')).toBe(true)
 
       await writeFile(join(ws.dshHome, '.dsh-ray-host.json'), '{broken json', { mode: 0o600 })
-      const corruptReport = await collectDoctor({ dshHome: ws.dshHome, home: ws.root, platform: 'linux' })
+      const corruptReport = await collectDoctor({
+        dshHome: ws.dshHome,
+        home: ws.root,
+        platform: 'linux',
+        ...offlineDoctorDeps,
+      })
       expect(corruptReport.ok).toBe(false)
       expect(corruptReport.boundHost.status).toBe('invalid')
     }, 15_000)

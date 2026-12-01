@@ -547,10 +547,10 @@ describe('Lark delivery adapter', () => {
     // into their outer-envelope spelling and become literal JSON in Feishu.
     expect(eventContent('RUN_STARTED')).toEqual({ threadId: 'oc_dm', runId: 'delivery-1' })
     expect(eventContent('TOOL_CALL_START')).toMatchObject({
-      toolCallId: 'call-1', toolCallName: 'web.search',
+      toolCallId: 'call-1', toolCallName: 'web.search', title: '联网搜索：release notes',
     })
     expect(eventContent('TOOL_CALL_ARGS')).toEqual({
-      toolCallId: 'call-1', delta: '{\n  "query": "release notes"\n}',
+      toolCallId: 'call-1', delta: '搜索词：release notes',
     })
     expect(eventContent('TOOL_CALL_END')).toEqual({ toolCallId: 'call-1' })
     expect(eventContent('TOOL_CALL_RESULT')).toMatchObject({
@@ -1953,5 +1953,82 @@ describe('Lark delivery adapter', () => {
     expect(edges).toEqual(['connected', 'disconnected'])
     await dispose()
     expect(edges).toEqual(['connected', 'disconnected'])
+  })
+
+  test('skips plain-text retry on content_blocked (230028), sends a content-free failure notice, and omits DONE', async () => {
+    const f = fixture()
+    await f.adapter.start(f.context)
+    f.transport.send
+      .mockRejectedValueOnce(new LarkTransportError('content_blocked', 'blocked by DLP', undefined, 230028))
+      .mockResolvedValueOnce({ messageId: 'om_notice' })
+
+    const blockedText = '敏感内容正文-SECRET-SHOULD-NOT-RESEND'
+    await expect(f.adapter.send(intent({ format: 'markdown', text: blockedText }),
+      new AbortController().signal)).resolves.toEqual({
+      outcome: 'not-sent',
+      failureCode: 'lark-content-blocked-230028',
+      retryable: false,
+    })
+
+    expect(f.transport.send).toHaveBeenCalledTimes(2)
+    expect(f.transport.send).toHaveBeenNthCalledWith(1, 'oc_dm', { markdown: blockedText }, {
+      replyTo: 'om_in', requestKey: 'reply-1',
+    })
+    expect(f.transport.send).toHaveBeenNthCalledWith(2, 'oc_dm', {
+      text: expect.stringContaining('230028'),
+    }, {
+      requestKey: 'reply-1:delivery-failure-notice',
+    })
+    expect((f.transport.send.mock.calls[1]![1] as { text: string }).text).not.toContain('SECRET-SHOULD-NOT-RESEND')
+    expect(f.transport.addReaction).not.toHaveBeenCalledWith('om_in', 'DONE')
+  })
+
+  test('sends a content-free failure notice when both Markdown card and plain-text fallback fail with format_error (230099)', async () => {
+    const f = fixture()
+    await f.adapter.start(f.context)
+    f.transport.send
+      .mockRejectedValueOnce(new LarkTransportError('format_error', 'bad card', undefined, 230099))
+      .mockRejectedValueOnce(new LarkTransportError('format_error', 'bad text', undefined, 230099))
+      .mockResolvedValueOnce({ messageId: 'om_notice' })
+
+    const answer = '**回答正文**\n\n- 原始信息不应出现在失败通知里'
+    await expect(f.adapter.send(intent({ format: 'markdown', text: answer }),
+      new AbortController().signal)).resolves.toEqual({
+      outcome: 'not-sent',
+      failureCode: 'lark-format-error-230099',
+      retryable: false,
+    })
+
+    expect(f.transport.send).toHaveBeenCalledTimes(3)
+    expect(f.transport.send).toHaveBeenNthCalledWith(2, 'oc_dm', { text: answer }, {
+      replyTo: 'om_in', requestKey: 'reply-1:markdown-fallback',
+    })
+    expect(f.transport.send).toHaveBeenNthCalledWith(3, 'oc_dm', {
+      text: expect.stringContaining('230099'),
+    }, {
+      requestKey: 'reply-1:delivery-failure-notice',
+    })
+    expect((f.transport.send.mock.calls[2]![1] as { text: string }).text).not.toContain('原始信息不应出现在失败通知里')
+    expect(f.transport.addReaction).not.toHaveBeenCalledWith('om_in', 'DONE')
+  })
+
+  test('falls back to a direct DM send without replyTo when Lark rejects the reply target (230011)', async () => {
+    const f = fixture()
+    await f.adapter.start(f.context)
+    f.transport.send
+      .mockRejectedValueOnce(new LarkTransportError('format_error', 'reply message withdrawn', undefined, 230011))
+      .mockResolvedValueOnce({ messageId: 'om_direct_ok' })
+
+    await expect(f.adapter.send(intent({ format: 'markdown', text: '直接发送补救测试' }),
+      new AbortController().signal)).resolves.toEqual({
+      outcome: 'accepted',
+      providerMessageId: 'om_direct_ok',
+    })
+
+    expect(f.transport.send).toHaveBeenCalledTimes(2)
+    expect(f.transport.send).toHaveBeenNthCalledWith(2, 'oc_dm', { markdown: '直接发送补救测试' }, {
+      requestKey: 'reply-1:direct-fallback',
+    })
+    expect(f.transport.addReaction).toHaveBeenCalledWith('om_in', 'DONE')
   })
 })

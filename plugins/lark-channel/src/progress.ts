@@ -6,10 +6,17 @@ import {
   type DeliveryProgressRecord,
   type DeliveryProgressUpdate,
 } from '@dsh-ray/assistant-delivery'
+import {
+  formatProgressStepText,
+  formatProgressToolArguments,
+  formatProgressToolResult,
+  formatProgressToolTitle,
+} from './progress-format.js'
 import type { LarkProgressEvent, LarkProgressHandle, LarkTransport } from './types.js'
 
 const MAX_EVENT_CONTENT_CHARS = 4_096
 const MAX_VISIBLE_TEXT_CHARS = 1_500
+const MAX_TRACKED_TOOL_CALLS = 200
 let lastTimestamp = 0
 
 function bounded(value: string, limit = MAX_VISIBLE_TEXT_CHARS): string {
@@ -117,12 +124,18 @@ const ACP_PROVIDER_ERROR_CODES = new Set([
   'UNSUPPORTED_REASONING_EFFORT',
 ])
 
+interface ProgressRenderContext {
+  readonly hasProgressContent: boolean
+  readonly toolName?: string
+}
+
 function updateEvents(
   update: DeliveryProgressUpdate,
   chatId: string,
   sequence: number,
   step: number,
   showDetails: boolean,
+  context: ProgressRenderContext,
 ): LarkProgressEvent[] {
   if (update.kind === 'started') return [
     progressEvent('RUN_STARTED', { threadId: chatId, runId: `delivery-${sequence}` }),
@@ -132,22 +145,27 @@ function updateEvents(
     // A turn may produce no tool or todo event, so its neutral phase can be the only panel content.
     // Each step needs its own messageId: reusing one id would make every later step overwrite the
     // previous bubble instead of appending a new one.
-    return update.text === '' ? [] : textEvents(`step-${sequence}-${step}`, redactOwnerVisibleDiagnostic(update.text))
+    const formatted = formatProgressStepText(update.text, context.hasProgressContent)
+    return formatted === undefined ? [] : textEvents(`step-${sequence}-${step}`, formatted)
   }
   if (update.kind === 'tool-started') {
     const callId = progressIdentity(update.callId)
     const toolName = boundedLabel(update.toolName, 240)
+    const title = boundedLabel(
+      formatProgressToolTitle(update.toolName, showDetails ? update.argumentsPreview : undefined, showDetails),
+      120,
+    )
     return [
       progressEvent('TOOL_CALL_START', {
         toolCallId: callId,
         icon: 'default',
-        title: `正在使用 ${toolName}`,
+        title,
         toolCallName: toolName,
       }),
       ...(showDetails && update.argumentsPreview !== undefined
         ? [progressEvent('TOOL_CALL_ARGS', {
             toolCallId: callId,
-            delta: bounded(redactOwnerVisibleDiagnostic(update.argumentsPreview)),
+            delta: bounded(formatProgressToolArguments(update.toolName, update.argumentsPreview)),
           })]
         : []),
       progressEvent('TOOL_CALL_END', { toolCallId: callId }),
@@ -162,7 +180,7 @@ function updateEvents(
       content: {
         type: 'code',
         code: showDetails && update.resultPreview !== undefined
-          ? bounded(redactOwnerVisibleDiagnostic(update.resultPreview))
+          ? bounded(formatProgressToolResult(context.toolName, update.resultPreview, update.failed))
           : (update.failed ? '执行失败' : '已完成'),
       },
       ...(update.failed ? { error: showDetails
@@ -275,6 +293,23 @@ interface LiveProgress {
   /** Detail authority is fixed when the provider handle is created; later intents cannot widen it. */
   showDetails: boolean
   targetKey: string
+  hasProgressContent: boolean
+  readonly toolNames: Map<string, string>
+}
+
+function trackToolCall(run: LiveProgress, callId: string, toolName: string): void {
+  if (!run.toolNames.has(callId) && run.toolNames.size >= MAX_TRACKED_TOOL_CALLS) {
+    const oldest = run.toolNames.keys().next().value
+    if (oldest !== undefined) run.toolNames.delete(oldest)
+  }
+  run.toolNames.set(callId, toolName)
+}
+
+function consumeToolName(run: LiveProgress, update: DeliveryProgressUpdate): string | undefined {
+  if (update.kind !== 'tool-finished') return undefined
+  const toolName = run.toolNames.get(update.callId)
+  run.toolNames.delete(update.callId)
+  return toolName
 }
 
 /** Serial, best-effort renderer for Feishu's native agent progress message. */
@@ -319,6 +354,8 @@ export class LarkProgressPresenter {
       handle, chatId: record.target.conversation.chat, sequence: record.sequence,
       step: record.step, showDetails: record.showDetails && record.target.conversation.kind === 'dm',
       targetKey: JSON.stringify(record.target),
+      hasProgressContent: true,
+      toolNames: new Map(),
     }
     this.sequence = Math.max(this.sequence, run.sequence)
     this.runs.set(key, run)
@@ -387,13 +424,15 @@ export class LarkProgressPresenter {
       const recorded = journal !== undefined && fingerprint !== undefined
         ? await journal.created(intent, fingerprint, JSON.stringify(handle)) : undefined
       if (journal !== undefined && fingerprint !== undefined && recorded === undefined) return
-      const run = {
+      const run: LiveProgress = {
         handle,
         chatId: intent.target.conversation.chat,
         sequence: recorded?.sequence ?? ++this.sequence,
         step: 0,
         showDetails: this.showDetails(intent),
         targetKey: JSON.stringify(intent.target),
+        hasProgressContent: false,
+        toolNames: new Map(),
       }
       this.runs.set(key, run)
       await this.transport.writeProgress(handle, updateEvents(
@@ -402,6 +441,7 @@ export class LarkProgressPresenter {
         run.sequence,
         run.step,
         run.showDetails,
+        { hasProgressContent: run.hasProgressContent },
       ))
       return
     }
@@ -419,23 +459,36 @@ export class LarkProgressPresenter {
       if (record === undefined || record.state === 'delivered' || record.state === 'creating') return
       run.step = record.step
       if (terminal && record.terminal === undefined) return
+      const effectiveUpdate = terminal ? record.terminal! : intent.update
+      if (effectiveUpdate.kind === 'tool-started') trackToolCall(run, effectiveUpdate.callId, effectiveUpdate.toolName)
+      const toolName = consumeToolName(run, effectiveUpdate)
       const events = updateEvents(
-        terminal ? record.terminal! : intent.update,
+        effectiveUpdate,
         run.chatId,
         run.sequence,
         run.step,
         run.showDetails && run.targetKey === JSON.stringify(intent.target),
+        { hasProgressContent: run.hasProgressContent, ...(toolName === undefined ? {} : { toolName }) },
       )
-      if (events.length > 0) await this.transport.writeProgress(run.handle, events)
+      if (events.length > 0) {
+        run.hasProgressContent = true
+        await this.transport.writeProgress(run.handle, events)
+      }
       if (terminal) {
         await journal.delivered(intent, fingerprint)
         this.runs.delete(key)
       }
       return
     }
+    if (intent.update.kind === 'tool-started') trackToolCall(run, intent.update.callId, intent.update.toolName)
+    const toolName = consumeToolName(run, intent.update)
     const events = updateEvents(intent.update, run.chatId, run.sequence, ++run.step,
-      run.showDetails && run.targetKey === JSON.stringify(intent.target))
-    if (events.length > 0) await this.transport.writeProgress(run.handle, events)
+      run.showDetails && run.targetKey === JSON.stringify(intent.target),
+      { hasProgressContent: run.hasProgressContent, ...(toolName === undefined ? {} : { toolName }) })
+    if (events.length > 0) {
+      run.hasProgressContent = true
+      await this.transport.writeProgress(run.handle, events)
+    }
     if (terminal) this.runs.delete(key)
   }
 }
