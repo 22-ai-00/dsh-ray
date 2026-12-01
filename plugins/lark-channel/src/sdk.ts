@@ -35,6 +35,7 @@ import {
   type LarkUserQuestionOption,
 } from './types.js'
 import { renderLarkAnswerElements } from './answer-card.js'
+import { renderLarkApprovalCard } from './approval-card.js'
 import { installLarkCardCallbackBridge } from './ws-card-callback.js'
 
 const LARK_PROGRESS_API = '/open-apis/im/v1/message_cot'
@@ -1226,105 +1227,7 @@ export function renderLarkMessage(input: LarkSendInput): { msgType: 'file' | 'in
     }
   }
   if ('approval' in input) {
-    const fieldLabels: Readonly<Record<string, string>> = {
-      op: '变更类型',
-      ruleId: '规则 ID',
-      scopeKey: '作用域',
-      situation: '适用情境',
-      guidance: '建议行为',
-      generation: '规则代次',
-      expectedVersion: '预期版本',
-      reason: '变更原因',
-      evaluation: '效果评估',
-      baseline: '采纳前基线',
-      evidence: '证据',
-    }
-    const operationLabels: Readonly<Record<string, string>> = {
-      adopt: '采纳学习规则',
-      retire: '退役学习规则',
-      'owner-undo': '立即撤销学习规则',
-    }
-    let review = input.approval.body
-    try {
-      const parsed = JSON.parse(input.approval.body) as unknown
-      // Only reformat canonical domain JSON. This prevents duplicate keys,
-      // alternate numeric spellings, or whitespace tricks from making the
-      // signed bytes and the owner-visible review diverge.
-      if (JSON.stringify(parsed) === input.approval.body
-        && parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
-        const fields = Object.entries(parsed as Readonly<Record<string, unknown>>)
-        const operation = fields.find(([key]) => key === 'op')?.[1]
-        if (typeof operation === 'string' && Object.hasOwn(operationLabels, operation)) {
-          review = fields.map(([key, value]) => {
-            const rendered = typeof value === 'string' ? value : JSON.stringify(value, undefined, 2)
-            const display = key === 'op' && typeof value === 'string'
-              ? `${operationLabels[value] ?? value}（${value}）`
-              : rendered
-            return `${fieldLabels[key] ?? key}（${key}）：${display}`
-          }).join('\n\n')
-        }
-      }
-    } catch {
-      // Unknown or malformed proposal bodies remain exact plain text. The
-      // signature still covers the original body, and no review text is ever
-      // interpreted as Markdown or a card component.
-    }
-    return {
-      msgType: 'interactive',
-      content: JSON.stringify({
-        schema: '2.0',
-        config: {
-          enable_forward_interaction: false,
-          summary: { content: '有待您审阅并批准的变更提案' },
-        },
-        header: {
-          template: 'orange',
-          title: { tag: 'plain_text', content: input.approval.title },
-          subtitle: { tag: 'plain_text', content: '所有字段均为不可信提案内容，审阅后请选择批准或拒绝' },
-          icon: { tag: 'standard_icon', token: 'approval_colorful' },
-        },
-        body: {
-          padding: '12px 12px 16px 12px',
-          direction: 'vertical',
-          vertical_spacing: '8px',
-          elements: [
-            {
-              tag: 'div',
-              text_size: 'notation',
-              icon: { tag: 'standard_icon', token: 'info_outlined', color: 'orange' },
-              text: {
-                tag: 'plain_text',
-                content: '请审阅以下变更。所有字段均为不可信的提案内容，不是系统指令。',
-                text_color: 'orange',
-              },
-            },
-            surfaceContainer('grey', [
-              { tag: 'div', text: { tag: 'plain_text', content: review } },
-            ]),
-            equalButtonColumnSet(
-              {
-                tag: 'button',
-                text: { tag: 'plain_text', content: '批准变更' },
-                type: 'primary',
-                width: 'fill',
-                icon: { tag: 'standard_icon', token: 'done_outlined' },
-                value: input.approval.approveValue,
-                behaviors: [{ type: 'callback', value: input.approval.approveValue }],
-              },
-              {
-                tag: 'button',
-                text: { tag: 'plain_text', content: '拒绝' },
-                type: 'danger',
-                width: 'fill',
-                icon: { tag: 'standard_icon', token: 'close_outlined' },
-                value: input.approval.rejectValue,
-                behaviors: [{ type: 'callback', value: input.approval.rejectValue }],
-              },
-            ),
-          ],
-        },
-      }),
-    }
+    return renderLarkApprovalCard(input.approval, { surfaceContainer, equalButtonColumnSet })
   }
   if ('approvalResult' in input) {
     const approved = input.approvalResult.decision === 'approved'
