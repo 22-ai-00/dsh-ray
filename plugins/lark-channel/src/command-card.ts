@@ -173,30 +173,142 @@ function tryBuildVersionCard(text: string): LarkCommandCard | undefined {
   }
 }
 
+interface UpgradeSingleSectionCardSpec {
+  readonly prefixes: readonly string[]
+  readonly summary: string
+  readonly template: 'green' | 'blue' | 'orange'
+  readonly title: string
+  readonly subtitle: string
+  readonly iconToken: string
+  readonly heading: string
+  readonly footer?: string
+}
+
+const UPGRADE_SINGLE_SECTION_CARDS: readonly UpgradeSingleSectionCardSpec[] = [
+  {
+    prefixes: ['🔄 已启动后台自动升级与服务恢复'],
+    summary: '后台自动升级已启动，完成后将自动重启并通知',
+    template: 'green',
+    title: '助手升级已启动',
+    subtitle: '后台自动升级与重启中，完成后会自动推送结果',
+    iconToken: 'done_outlined',
+    heading: '升级进度',
+  },
+  {
+    prefixes: ['🔄 后台自动升级与服务恢复正在进行中'],
+    summary: '后台自动升级正在进行中，请稍候',
+    template: 'blue',
+    title: '助手升级进行中',
+    subtitle: '已有升级任务在后台运行，完成后将自动通知',
+    iconToken: 'info_outlined',
+    heading: '当前状态',
+  },
+  {
+    prefixes: ['✅ 自动升级完成', '已完成整体助手升级', '升级完成并已恢复', '已完成 profile '],
+    summary: '助手已完成自动升级并恢复运行',
+    template: 'green',
+    title: '助手升级完成',
+    subtitle: '新版本已生效，服务已自动恢复运行',
+    iconToken: 'done_outlined',
+    heading: '升级结果',
+  },
+  {
+    prefixes: ['当前已是最新版本 '],
+    summary: '当前助手已是最新版本，无需升级',
+    template: 'green',
+    title: '助手已是最新版本',
+    subtitle: '当前无需升级',
+    iconToken: 'done_outlined',
+    heading: '版本检查',
+  },
+  {
+    prefixes: ['⚠️ 自动升级失败并已回滚保护'],
+    summary: '助手自动升级失败，已自动回滚到原版本',
+    template: 'orange',
+    title: '助手升级失败（已自动回滚）',
+    subtitle: '原版本已自动保护恢复，请查看原因与操作建议',
+    iconToken: 'warning_outlined',
+    heading: '失败原因与恢复状态',
+    footer: '可在主机终端执行 dsh-ray doctor 查看详细诊断，或运行 dsh-ray update --all --yes 重试。',
+  },
+  {
+    prefixes: ['用法：/update 或 /upgrade'],
+    summary: '查看 /update 助手升级命令的正确用法',
+    template: 'orange',
+    title: '助手升级命令用法',
+    subtitle: '仅限 owner 直接发送，无需附加参数',
+    iconToken: 'warning_outlined',
+    heading: '使用方式',
+  },
+]
+
+function tryBuildUpgradeCard(text: string): LarkCommandCard | undefined {
+  if (text.startsWith('升级整体助手未完成')) {
+    const lines = text.split('\n').map(line => line.trim()).filter(line => line.length > 0)
+    const markerIdx = lines.indexOf('请按以下方式操作：')
+    const causeLines = markerIdx >= 0 ? lines.slice(0, markerIdx) : lines
+    const actionLines = markerIdx >= 0 ? lines.slice(markerIdx + 1).map(stripBullet) : []
+    const sections: LarkCommandCardSection[] = [
+      {
+        heading: '原因说明',
+        tone: 'orange',
+        items: plainLines(causeLines),
+      },
+      ...(actionLines.length > 0
+        ? [{
+            heading: '操作指引',
+            tone: 'blue' as const,
+            items: plainLines(actionLines),
+          }]
+        : []),
+    ]
+    return {
+      summary: '助手升级未完成，请按指引排查或手动升级',
+      template: 'orange',
+      title: '助手升级未完成',
+      subtitle: '当前服务未变更，请查看原因并按指引操作',
+      iconToken: 'warning_outlined',
+      sections,
+      footer: '升级完成后，后续可直接在飞书私聊发送 /update 一键自动升级。',
+    }
+  }
+
+  for (const spec of UPGRADE_SINGLE_SECTION_CARDS) {
+    if (!spec.prefixes.some(prefix => text.startsWith(prefix))) continue
+    return {
+      summary: spec.summary,
+      template: spec.template,
+      title: spec.title,
+      subtitle: spec.subtitle,
+      iconToken: spec.iconToken,
+      sections: [
+        {
+          heading: spec.heading,
+          tone: spec.template,
+          items: plainLines(text.split('\n')),
+        },
+      ],
+      ...(spec.footer === undefined ? {} : { footer: spec.footer }),
+    }
+  }
+
+  return undefined
+}
+
 const AUTONOMY_SUCCESS_PREFIXES = [
   '已开启 profile ',
   '已开启当前助手自迭代能力',
   '已关闭 profile ',
   '已关闭当前助手自迭代能力',
-  '已完成 profile ',
-  '已完成整体助手升级',
-  '升级完成并已恢复',
-  '🔄 已启动后台自动升级与服务恢复',
-  '🔄 后台自动升级与服务恢复正在进行中',
-  '当前已是最新版本 ',
-  '✅ 自动升级完成',
 ] as const
 
 const AUTONOMY_WARNING_PREFIXES = [
   '开启自迭代未完成',
   '关闭自迭代未完成',
-  '升级整体助手未完成',
   '自迭代控制服务尚未启用',
   'owner 或会话绑定已变化；本次自迭代控制未执行',
   '当前身份不是此会话的 owner；本次自迭代控制未执行',
   '自迭代控制命令不接受文件、图片或其他附件',
-  '用法：/update 或 /upgrade',
-  '⚠️ 自动升级失败并已回滚保护',
 ] as const
 
 function tryBuildAutonomyCard(text: string): LarkCommandCard | undefined {
@@ -221,6 +333,9 @@ function tryBuildAutonomyCard(text: string): LarkCommandCard | undefined {
       ],
     }
   }
+
+  const upgradeCard = tryBuildUpgradeCard(text)
+  if (upgradeCard !== undefined) return upgradeCard
 
   if (AUTONOMY_SUCCESS_PREFIXES.some(prefix => text.startsWith(prefix))) {
     return {

@@ -1251,4 +1251,226 @@ describe('Lark self-iteration NL & slash controls', () => {
     await startServiceWithMarker()
     expect(inspectCalls).toBe(2)
   })
+
+  async function runDmUpdateScenario(setup: {
+    prefix: string
+    env: Readonly<Record<string, string | undefined>>
+    provideServices?: (ctx: Context, home: string) => void
+    loadAutoUpdateCli?: () => Promise<{
+      launchUnattendedAutoUpgrade: (opts: { dshHome: string; profile?: string; notify?: Record<string, unknown> }) => Promise<{
+        ok: boolean
+        state: 'upgraded'
+        started: boolean
+        message: string
+      }>
+      inspectPendingAutoUpdateNotification: () => Promise<undefined>
+      clearAutoUpdateNotifyMarker: () => Promise<boolean>
+    }>
+  }) {
+    const root = await mkdtemp(join(tmpdir(), setup.prefix))
+    roots.push(root)
+    const home = join(root, 'dsh-home')
+    const workspace = join(root, 'workspace')
+    await mkdir(join(home, 'profiles', 'web', '.dsh'), { recursive: true })
+    await mkdir(workspace, { recursive: true })
+
+    const ctx = new Context()
+    setup.provideServices?.(ctx, home)
+
+    await ctx.plugin(AssistantPolicyService, {
+      databasePath: join(root, 'policy.sqlite'),
+      rules: [
+        { id: 'pair', effect: 'allow', subject: { kind: 'external', id: 'local:owner' }, actions: ['pair.issue'],
+          resource: { kind: 'message', id: 'pairing' }, context: { initiators: ['foreground'] } },
+        { id: 'owner', effect: 'allow', subject: { kind: 'external', id: 'lark/primary-bot/tenant-1/ou_owner' },
+          actions: ['pair.confirm', 'ingest'], resource: { kind: 'message', id: '*' }, context: { initiators: ['external'] } },
+        { id: 'reply-owner', effect: 'allow', subject: { kind: 'agent', id: 'primary', workspace, principal: 'lark/primary-bot/tenant-1/ou_owner' },
+          actions: ['history', 'reply'], resource: { kind: 'message', id: '*' }, context: { initiators: ['foreground', 'external'] } },
+      ],
+    })
+    ctx.provide('agents' as never, {
+      create: async (opts: { sessionId: string; meta?: { cwd?: string; agentPreset?: string }; setup?: (agentCtx: Context, agent?: unknown) => Promise<unknown> }) => {
+        const id = opts.sessionId
+        const session = {
+          id,
+          header: { id, cwd: opts.meta?.cwd ?? workspace, agentPreset: opts.meta?.agentPreset ?? 'primary' },
+          append: () => {},
+          snapshotEvents: () => [],
+          deriveMessages: () => [],
+        }
+        const agent = {
+          id, ctx, session,
+          model: { select: () => {}, current: () => ({ provider: 'fixture', model: 'fixture' }) },
+          status: 'idle', whenIdle: async () => {},
+          runMaintenance: (fn: (signal: AbortSignal) => unknown) => fn(new AbortController().signal),
+          cancel: () => {},
+        }
+        await opts.setup?.(ctx, agent)
+        return { agent, dispose: async () => {} }
+      },
+      resume: vi.fn(async () => { throw new Error('LLM should not wake') }),
+    } as never)
+    ctx.provide('sessions' as never, { list: async () => [], flush: async () => true } as never)
+    ctx.provide('llm' as never, { get: () => undefined, stream: async function* () {} } as never)
+    await ctx.plugin(AssistantDeliveryService, {
+      databasePath: join(root, 'delivery.sqlite'),
+      spoolPath: join(root, 'spool'),
+      defaultWorkspace: workspace,
+      defaultAgentPreset: 'primary',
+      schedulerEnabled: false,
+    })
+    const delivery = ctx.get('assistantDelivery') as AssistantDeliveryService
+    const principal = { channel: 'lark', account: 'primary-bot', tenant: 'tenant-1', user: 'ou_owner' }
+    const pairing = delivery.issuePairing('owner', principal)
+    delivery.confirmPairing({ challengeId: pairing.challenge.id, principal, code: pairing.code })
+
+    const sends: Array<{ chatId: string; input: LarkSendInput }> = []
+    const transport: LarkTransport = {
+      subscribe: () => () => {},
+      connect: async () => {},
+      disconnect: async () => {},
+      addReaction: async () => 'r1',
+      createProgress: async () => ({ cotId: 'cot1', messageId: 'om_cot1' }),
+      writeProgress: async () => {},
+      send: async (chatId, input) => {
+        sends.push({ chatId, input })
+        return { messageId: `om_s_${sends.length}` }
+      },
+    }
+    const service = new LarkChannelService(ctx, {
+      enabled: true,
+      account: 'primary-bot',
+      tenant: 'tenant-1',
+      appId: 'cli_0123456789abcdef',
+      appSecretEnv: 'LARK_APP_SECRET',
+      domain: 'feishu',
+      requireMentionInGroups: true,
+      groupTopicThreads: false,
+      maxTextBytes: 16_384,
+      staleAfterMs: 60_000,
+    }, {
+      env: setup.env,
+      createTransport: () => transport,
+      writeLifecycleMarker: () => {},
+      ...(setup.loadAutoUpdateCli ? { loadAutoUpdateCli: setup.loadAutoUpdateCli } : {}),
+    })
+    await service.whenReady()
+
+    const now = 3_000_000
+    const normalized = normalizeLarkMessage({
+      account: 'primary-bot',
+      tenant: 'tenant-1',
+      requireMentionInGroups: true,
+      maxTextBytes: 16_384,
+      staleAfterMs: 60_000,
+    }, {
+      messageId: 'om_dm_update',
+      chatId: 'oc_dm_ou_owner',
+      chatType: 'p2p',
+      senderId: 'ou_owner',
+      content: '/update',
+      rawContentType: 'text',
+      resources: [],
+      mentionAll: false,
+      mentionedBot: false,
+      createTime: now,
+    }, now)
+    expect(normalized.outcome).toBe('accept')
+    if (normalized.outcome === 'accept') await delivery.acceptInbound(normalized.envelope)
+    await delivery.tick()
+    await delivery.whenIdle()
+    await delivery.tick()
+    await delivery.whenIdle()
+    await ctx.fiber.restart()
+    return { sends, home }
+  }
+
+  test('LarkChannelService resolves DSH target from Cordis profileContext and settings when DSH_PROFILE is unset', async () => {
+    const makeMockLoader = (calls: Array<{ dshHome: string; profile?: string }>) => async () => ({
+      launchUnattendedAutoUpgrade: async (opts: { dshHome: string; profile?: string }) => {
+        calls.push({ dshHome: opts.dshHome, ...(opts.profile === undefined ? {} : { profile: opts.profile }) })
+        return {
+          ok: true,
+          state: 'upgraded' as const,
+          started: true,
+          message: '🔄 已启动后台自动升级与服务恢复（v0.3.0 -> v0.3.1），完成后服务将自动重启恢复并通知结果，全程无需人工干预。',
+        }
+      },
+      inspectPendingAutoUpdateNotification: async () => undefined,
+      clearAutoUpdateNotifyMarker: async () => false,
+    })
+
+    const launchedByProfileCtx: Array<{ dshHome: string; profile?: string }> = []
+    const byProfileCtx = await runDmUpdateScenario({
+      prefix: 'lark-update-profile-ctx-',
+      env: { LARK_APP_SECRET: 'secret-1' },
+      provideServices: (ctx, home) => {
+        ctx.provide('profileContext' as never, {
+          home,
+          name: 'web',
+          dir: join(home, 'profiles', 'web'),
+        } as never)
+      },
+      loadAutoUpdateCli: makeMockLoader(launchedByProfileCtx),
+    })
+    expect(launchedByProfileCtx).toEqual([{ dshHome: byProfileCtx.home, profile: 'web' }])
+    expect(JSON.stringify(byProfileCtx.sends.at(-1)?.input)).toContain('助手升级已启动')
+
+    const launchedBySettings: Array<{ dshHome: string; profile?: string }> = []
+    const bySettings = await runDmUpdateScenario({
+      prefix: 'lark-update-settings-doc-',
+      env: { LARK_APP_SECRET: 'secret-1' },
+      provideServices: (ctx, home) => {
+        ctx.provide('settings' as never, {
+          documentPath: join(home, 'profiles', 'web', 'cordis.patch.yml'),
+        } as never)
+      },
+      loadAutoUpdateCli: makeMockLoader(launchedBySettings),
+    })
+    expect(launchedBySettings).toEqual([{ dshHome: bySettings.home, profile: 'web' }])
+    expect(JSON.stringify(bySettings.sends.at(-1)?.input)).toContain('助手升级已启动')
+  })
+
+  test('LarkChannelService delegates /update to ownerConsole.handleControlAction with notify and renders actionable unconfigured card', async () => {
+    const controlCalls: Array<Record<string, unknown>> = []
+    const delegated = await runDmUpdateScenario({
+      prefix: 'lark-update-owner-console-action-',
+      env: { LARK_APP_SECRET: 'secret-1' },
+      provideServices: ctx => {
+        ctx.provide('ownerConsole' as never, {
+          handleControlAction: async (req: Record<string, unknown>) => {
+            controlCalls.push(req)
+            return {
+              ok: true,
+              state: 'upgraded',
+              note: '🔄 已启动后台自动升级与服务恢复（v0.3.0 -> v0.3.1），完成后服务将自动重启恢复并通知结果，全程无需人工干预。',
+            }
+          },
+        } as never)
+      },
+    })
+    expect(controlCalls).toHaveLength(1)
+    expect(controlCalls[0]).toMatchObject({
+      ownerAuthorized: true,
+      action: 'upgradeAssistantAndRecover',
+      notify: {
+        channel: 'lark',
+        account: 'primary-bot',
+        chatId: 'oc_dm_ou_owner',
+      },
+    })
+    expect(JSON.stringify(delegated.sends.at(-1)?.input)).toContain('助手升级已启动')
+
+    const unconfigured = await runDmUpdateScenario({
+      prefix: 'lark-update-unconfigured-',
+      env: { LARK_APP_SECRET: 'secret-1' },
+    })
+    const cardInput = unconfigured.sends.at(-1)?.input
+    expect(cardInput && 'commandCard' in cardInput).toBe(true)
+    const cardPayload = JSON.stringify(cardInput)
+    expect(cardPayload).toContain('助手升级未完成')
+    expect(cardPayload).toContain('操作指引')
+    expect(cardPayload).toContain('dsh-ray update --all --yes')
+    expect(cardPayload).not.toContain('自迭代控制提示')
+  })
 })

@@ -299,6 +299,93 @@ describe('LarkDeliveryAdapter command card routing & fallback', () => {
     expect(failedCard).toMatchObject({ template: 'orange' })
   })
 
+  test('renders dedicated upgrade lifecycle & actionable error cards safely with plain_text payloads', () => {
+    const hostilePayload = '**evil** [link](https://evil.invalid)'
+    const cases: Array<{
+      text: string
+      expectedTitle: string
+      expectedTemplate: 'green' | 'blue' | 'orange'
+      expectedSectionHeadings: string[]
+      expectFooter?: boolean
+    }> = [
+      {
+        text: `🔄 已启动后台自动升级与服务恢复（v0.3.0 -> v0.3.1），${hostilePayload}`,
+        expectedTitle: '助手升级已启动',
+        expectedTemplate: 'green',
+        expectedSectionHeadings: ['升级进度'],
+      },
+      {
+        text: `🔄 后台自动升级与服务恢复正在进行中，${hostilePayload}`,
+        expectedTitle: '助手升级进行中',
+        expectedTemplate: 'blue',
+        expectedSectionHeadings: ['当前状态'],
+      },
+      {
+        text: `✅ 自动升级完成：当前版本 v0.3.2，${hostilePayload}`,
+        expectedTitle: '助手升级完成',
+        expectedTemplate: 'green',
+        expectedSectionHeadings: ['升级结果'],
+      },
+      {
+        text: `当前已是最新版本 v0.3.2，${hostilePayload}`,
+        expectedTitle: '助手已是最新版本',
+        expectedTemplate: 'green',
+        expectedSectionHeadings: ['版本检查'],
+      },
+      {
+        text: `⚠️ 自动升级失败并已回滚保护：${hostilePayload}`,
+        expectedTitle: '助手升级失败（已自动回滚）',
+        expectedTemplate: 'orange',
+        expectedSectionHeadings: ['失败原因与恢复状态'],
+        expectFooter: true,
+      },
+      {
+        text: [
+          `升级整体助手未完成：${hostilePayload}`,
+          '请按以下方式操作：',
+          '- 一键升级 CLI 与全部 Profile：在助手主机终端执行 dsh-ray update --all --yes',
+          '- 仅升级单个 Profile：在主机终端执行 dsh-ray upgrade --profile web --yes',
+        ].join('\n'),
+        expectedTitle: '助手升级未完成',
+        expectedTemplate: 'orange',
+        expectedSectionHeadings: ['原因说明', '操作指引'],
+        expectFooter: true,
+      },
+      {
+        text: '用法：/update 或 /upgrade（不接受额外参数）；如需升级并恢复整体助手，请直接发送 /update。',
+        expectedTitle: '助手升级命令用法',
+        expectedTemplate: 'orange',
+        expectedSectionHeadings: ['使用方式'],
+      },
+    ]
+
+    for (const c of cases) {
+      const commandCard = tryBuildLarkCommandCard(c.text)
+      expect(commandCard).toBeDefined()
+      expect(commandCard?.title).toBe(c.expectedTitle)
+      expect(commandCard?.template).toBe(c.expectedTemplate)
+      expect(commandCard?.sections.map(s => s.heading)).toEqual(c.expectedSectionHeadings)
+      if (c.expectFooter) expect(commandCard?.footer).toBeTruthy()
+
+      const card = JSON.parse(renderLarkMessage({ commandCard: commandCard! }).content) as {
+        schema: string
+        config: { summary: { content: string } }
+        body: { elements: Array<Record<string, unknown>> }
+      }
+      expect(card.schema).toBe('2.0')
+      expect(card.config.summary.content.length).toBeGreaterThanOrEqual(8)
+      expect(card.config.summary.content.length).toBeLessThanOrEqual(60)
+      const elements = cardElements(card.body.elements)
+      expect(elements.some(el => el.tag === 'note' || el.tag === 'action' || el.tag === 'form')).toBe(false)
+      const markdownText = elements
+        .filter(el => el.tag === 'markdown')
+        .map(el => String(el.content ?? ''))
+        .join('\n')
+      expect(markdownText).not.toContain('**evil**')
+      expect(markdownText).not.toContain('https://evil.invalid')
+    }
+  })
+
   test('renders optional Ray Self Model section inside /status card without changing legacy /status cards', () => {
     const rayStatusText = [
       '当前会话',

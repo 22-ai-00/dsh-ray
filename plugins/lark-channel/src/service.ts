@@ -470,7 +470,7 @@ export class LarkChannelService extends Service {
       return
     }
     const env = this.optionsRef.env ?? process.env
-    const { dshHome } = resolveDshTarget(this.deliveryRef, this.optionsRef, env)
+    const { dshHome } = resolveDshTarget(ctx, this.deliveryRef, this.optionsRef, env)
     if (!dshHome || !isAbsolute(dshHome)) return
 
     const cli = await (this.optionsRef.loadAutoUpdateCli
@@ -544,25 +544,20 @@ export class LarkChannelService extends Service {
       handleControlAction?: (req: Readonly<Record<string, unknown>>) => Promise<OwnerSelfIterationControlResult>
     }> | undefined
     const env = options.env ?? process.env
-    const { dshHome, profile } = resolveDshTarget(delivery, options, env)
+    const resolvedTarget = resolveDshTarget(ctx, delivery, options, env)
+    const { dshHome } = resolvedTarget
+    const controlTarget = validDshControlTarget(resolvedTarget)
 
     if (request.action === 'enableSelfIteration' || request.action === 'disableSelfIteration') {
       if (typeof ownerConsole?.controlSelfIteration === 'function') {
         const result = await ownerConsole.controlSelfIteration(request.action, true)
-        const message = result.note ?? result.message
-        return {
-          ok: result.ok,
-          ...(result.state === undefined ? {} : { state: result.state }),
-          ...(result.error === undefined ? {} : { error: result.error }),
-          ...(result.reason === undefined ? {} : { reason: result.reason }),
-          ...(message === undefined ? {} : { message }),
-        }
+        return toOwnerSelfIterationResult(result)
       }
       if (typeof ownerConsole?.handleControlAction === 'function') {
-        return await ownerConsole.handleControlAction(Object.freeze({
+        return toOwnerSelfIterationResult(await ownerConsole.handleControlAction(Object.freeze({
           ownerAuthorized: true,
           action: request.action,
-        }))
+        })))
       }
     }
 
@@ -576,22 +571,22 @@ export class LarkChannelService extends Service {
     }
 
     if (request.action === 'upgradeAssistantAndRecover' && typeof options.runUpgrade === 'function') {
-      if (!dshHome || !isAbsolute(dshHome) || !profile || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/u.test(profile)) {
+      if (controlTarget === undefined) {
         return {
           ok: false,
-          error: '未配置有效的 DSH_HOME 或 profile，且当前未加载 ownerConsole；本次自迭代控制未执行。',
+          error: CONTROL_TARGET_UNCONFIGURED_MESSAGE,
           reason: 'control-target-unconfigured',
         }
       }
-      return await options.runUpgrade({ dshHome, profile })
+      return await options.runUpgrade(controlTarget)
     }
 
     if (request.action === 'upgradeAssistantAndRecover' && typeof ownerConsole?.handleControlAction === 'function') {
-      const result = await ownerConsole.handleControlAction(Object.freeze({
+      const result = toOwnerSelfIterationResult(await ownerConsole.handleControlAction(Object.freeze({
         ownerAuthorized: true,
         action: request.action,
         notify,
-      }))
+      })))
       if (result.ok && this.transport !== undefined) {
         this.autoUpdatePollCount = 0
         void this.reconcileAutoUpdateStatus(ctx)
@@ -599,28 +594,39 @@ export class LarkChannelService extends Service {
       return result
     }
 
-    if (!dshHome || !isAbsolute(dshHome) || !profile || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/u.test(profile)) {
+    if (request.action === 'upgradeAssistantAndRecover' && typeof ownerConsole?.controlSelfIteration === 'function') {
+      const result = toOwnerSelfIterationResult(
+        await ownerConsole.controlSelfIteration('upgradeAssistantAndRecover', true),
+      )
+      if (result.ok && this.transport !== undefined) {
+        this.autoUpdatePollCount = 0
+        void this.reconcileAutoUpdateStatus(ctx)
+      }
+      return result
+    }
+
+    if (controlTarget === undefined) {
       return {
         ok: false,
-        error: '未配置有效的 DSH_HOME 或 profile，且当前未加载 ownerConsole；本次自迭代控制未执行。',
+        error: CONTROL_TARGET_UNCONFIGURED_MESSAGE,
         reason: 'control-target-unconfigured',
       }
     }
     if (request.action === 'enableSelfIteration' || request.action === 'disableSelfIteration') {
       return await applySelfIterationProfileToggle({
-        dshHome,
-        profile,
+        dshHome: controlTarget.dshHome,
+        profile: controlTarget.profile,
         enable: request.action === 'enableSelfIteration',
       })
     }
     const result = await runDefaultAssistantUpgrade({
-      dshHome,
-      profile,
+      dshHome: controlTarget.dshHome,
+      profile: controlTarget.profile,
       env,
       notify,
       ...(options.loadAutoUpdateCli ? { loadAutoUpdateCli: options.loadAutoUpdateCli } : {}),
     })
-    if (result.ok && this.transport !== undefined) {
+    if (result.ok && this.transport !== undefined && dshHome !== undefined) {
       this.autoUpdatePollCount = 0
       void this.reconcileAutoUpdateStatus(ctx)
     }
@@ -628,19 +634,113 @@ export class LarkChannelService extends Service {
   }
 }
 
+const CONTROL_TARGET_UNCONFIGURED_MESSAGE = [
+  '当前运行环境未检测到有效的 DSH 目录（DSH_HOME）或 Profile 名称，无法定位要升级的助手实例。',
+  '请按以下方式操作：',
+  '- 一键升级 CLI 与全部 Profile：在助手主机终端执行 dsh-ray update --all --yes',
+  '- 仅升级单个 Profile：在主机终端执行 dsh-ray upgrade --profile <名称> --yes',
+  '（如已通过 systemd/launchd 托管，请确认服务配置中包含 DSH_HOME 与 --profile 参数后再在飞书发送 /update。）',
+].join('\n')
+
+function nonEmptyString(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined
+  const trimmed = value.trim()
+  return trimmed.length > 0 ? trimmed : undefined
+}
+
+function validDshControlTarget(
+  target: Readonly<{ dshHome?: string; profile?: string }>,
+): { dshHome: string; profile: string } | undefined {
+  const { dshHome, profile } = target
+  if (!dshHome || !isAbsolute(dshHome) || !profile || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/u.test(profile)) {
+    return undefined
+  }
+  return { dshHome, profile }
+}
+
+function toOwnerSelfIterationResult(result: Readonly<{
+  ok: boolean
+  state?: 'enabled' | 'disabled' | 'upgraded'
+  error?: string
+  reason?: string
+  note?: string
+  message?: string
+}>): OwnerSelfIterationControlResult {
+  const message = result.note ?? result.message
+  return {
+    ok: result.ok,
+    ...(result.state === undefined ? {} : { state: result.state }),
+    ...(result.error === undefined ? {} : { error: result.error }),
+    ...(result.reason === undefined ? {} : { reason: result.reason }),
+    ...(message === undefined ? {} : { message }),
+  }
+}
+
+function inferDshTargetFromProfileDir(profileDir: string | undefined): { dshHome: string; profile: string } | undefined {
+  if (!profileDir || !isAbsolute(profileDir)) return undefined
+  const normalized = resolve(profileDir)
+  if (basename(dirname(normalized)) !== 'profiles') return undefined
+  return {
+    dshHome: dirname(dirname(normalized)),
+    profile: basename(normalized),
+  }
+}
+
+function extractProfileCliArg(argv: readonly string[]): string | undefined {
+  for (let i = 0; i < argv.length; i += 1) {
+    const token = argv[i]
+    if (token === '--profile') {
+      const candidate = nonEmptyString(argv[i + 1])
+      if (candidate !== undefined && !candidate.startsWith('-')) return candidate
+    } else if (typeof token === 'string' && token.startsWith('--profile=')) {
+      const candidate = nonEmptyString(token.slice('--profile='.length))
+      if (candidate !== undefined) return candidate
+    }
+  }
+  return undefined
+}
+
 function resolveDshTarget(
+  ctx: Context,
   delivery: AssistantDeliveryService,
   options: LarkChannelServiceOptions,
   env: Readonly<Record<string, string | undefined>>,
 ): { dshHome?: string; profile?: string } {
+  const profileContext = ctx.get('profileContext' as never) as Readonly<{
+    home?: unknown
+    name?: unknown
+    dir?: unknown
+  }> | undefined
+  const settings = ctx.get('settings' as never) as Readonly<{ documentPath?: unknown }> | undefined
+  const settingsDocPath = nonEmptyString(settings?.documentPath)
+  const settingsProfileDir = settingsDocPath !== undefined && isAbsolute(settingsDocPath)
+    ? dirname(settingsDocPath)
+    : undefined
   const reloadProfilePath = (delivery as unknown as { config?: { inProcessReload?: { profilePath?: string } } })
     .config?.inProcessReload?.profilePath
-  const inferred = typeof reloadProfilePath === 'string' && isAbsolute(reloadProfilePath)
-    && basename(dirname(reloadProfilePath)) === 'profiles'
-    ? { dshHome: dirname(dirname(reloadProfilePath)), profile: basename(reloadProfilePath) }
-    : undefined
-  const dshHome = options.dshHome ?? env.DSH_HOME ?? inferred?.dshHome
-  const profile = options.profile ?? env.DSH_PROFILE ?? inferred?.profile
+
+  const inferredCtx = inferDshTargetFromProfileDir(nonEmptyString(profileContext?.dir))
+  const inferredSettings = inferDshTargetFromProfileDir(settingsProfileDir)
+  const inferredReload = inferDshTargetFromProfileDir(nonEmptyString(reloadProfilePath))
+  const isLiveProcessEnv = options.env === undefined
+  const argvProfile = isLiveProcessEnv ? extractProfileCliArg(process.argv) : undefined
+  const inferredCwd = isLiveProcessEnv ? inferDshTargetFromProfileDir(process.cwd()) : undefined
+
+  const dshHome = nonEmptyString(options.dshHome)
+    ?? nonEmptyString(env.DSH_HOME)
+    ?? nonEmptyString(profileContext?.home)
+    ?? inferredCtx?.dshHome
+    ?? inferredSettings?.dshHome
+    ?? inferredReload?.dshHome
+    ?? inferredCwd?.dshHome
+  const profile = nonEmptyString(options.profile)
+    ?? nonEmptyString(env.DSH_PROFILE)
+    ?? nonEmptyString(profileContext?.name)
+    ?? inferredCtx?.profile
+    ?? inferredSettings?.profile
+    ?? inferredReload?.profile
+    ?? argvProfile
+    ?? inferredCwd?.profile
   return {
     ...(dshHome === undefined ? {} : { dshHome }),
     ...(profile === undefined ? {} : { profile }),

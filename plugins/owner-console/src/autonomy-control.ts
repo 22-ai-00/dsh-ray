@@ -645,13 +645,13 @@ export async function handleOwnerConsoleControlAction(
     }
     if (frozen) {
       return failControl(
-        'frozen-linux-systemd profile requires @dsh-ray/cli unattended auto-update support; install @dsh-ray/cli@latest or run dsh-ray update --all --yes --to-npm out-of-band',
+        '当前为冻结托管实例（frozen-linux-systemd），缺少 @dsh-ray/cli 自动升级组件；请在主机终端执行一键升级命令：dsh-ray update --all --yes --to-npm',
         action,
       )
     }
   } else if (frozen) {
     return failControl(
-      'frozen-linux-systemd profile forbids in-process upgrade; run dsh-ray upgrade out-of-band after stopping the service',
+      '当前为冻结托管实例（frozen-linux-systemd），不支持进程内升级；请在主机终端执行一键升级命令：dsh-ray update --all --yes --to-npm（或停服后运行 dsh-ray upgrade --yes）',
       action,
     )
   }

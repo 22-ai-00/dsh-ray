@@ -5,6 +5,7 @@ import { TypertRemoteService } from '@deepseek-ai/dsh-typert-protocol'
 import { isMap, isSeq, type YAMLMap } from 'yaml'
 import type { OwnerConsoleConfig } from './index.js'
 import { handleOwnerConsoleControlAction } from './autonomy-control.js'
+import type { CliAutoUpdateNotifyTarget } from './auto-update-bridge.js'
 import { formatOwnerConsoleVersionSummary, type OwnerSelfIterationAction } from './nl-control.js'
 import {
   boundedConfig, configFacts, findEntry, hasControlChars, isAppId, isEntryId, isEnvName, isProjectBundle,
@@ -64,6 +65,38 @@ export interface OwnerConsoleServiceDeps {
 }
 
 export { reconcileProfilePnpmStore, type ReconcileProfilePnpmStoreOptions } from './pnpm-store.js'
+
+function parseControlNotifyTarget(value: unknown): CliAutoUpdateNotifyTarget | undefined {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return undefined
+  const rec = value as Record<string, unknown>
+  if (typeof rec.channel !== 'string' || rec.channel.trim() === ''
+    || typeof rec.account !== 'string' || rec.account.trim() === '') {
+    return undefined
+  }
+  const convRaw = rec.conversation
+  const convRec = convRaw !== null && typeof convRaw === 'object' && !Array.isArray(convRaw)
+    ? convRaw as Record<string, unknown>
+    : undefined
+  const conversation = convRec !== undefined && typeof convRec.chat === 'string'
+    ? {
+        ...(typeof convRec.kind === 'string' ? { kind: convRec.kind } : {}),
+        chat: convRec.chat,
+      }
+    : undefined
+  const principalRaw = rec.principal
+  const principal = typeof principalRaw === 'string'
+    || (principalRaw !== null && typeof principalRaw === 'object' && !Array.isArray(principalRaw))
+    ? principalRaw as Readonly<Record<string, unknown>> | string
+    : undefined
+  return {
+    channel: rec.channel,
+    account: rec.account,
+    ...(typeof rec.chatId === 'string' ? { chatId: rec.chatId } : {}),
+    ...(conversation === undefined ? {} : { conversation }),
+    ...(principal === undefined ? {} : { principal }),
+    ...(typeof rec.ownerPrincipal === 'string' ? { ownerPrincipal: rec.ownerPrincipal } : {}),
+  }
+}
 
 /** Read-only status plus owner-clicked, one-step writes through the Host settings service.
  * Only `.volatile()` config fields are editable by that service; every write addresses one
@@ -1470,9 +1503,50 @@ export class OwnerConsoleService extends TypertRemoteService {
         reason: 'confirmation required',
       })
     }
+    return await this.runAuthorizedControlAction({ action }, false)
+  }
+
+  /**
+   * In-process owner-authorized control action entry point for sibling Cordis services
+   * (such as `lark-channel` and `assistant-delivery`) that attach a callback notification target.
+   * Intentionally excluded from WebSocket TYPERT RPC (which uses typed `controlSelfIteration`).
+   */
+  handleControlAction(
+    request: Readonly<Record<string, unknown>>,
+  ): Promise<OwnerConsoleControlActionResult & { readonly message?: string }> {
+    return this.runInProcessControlAction(request)
+  }
+
+  private async runInProcessControlAction(
+    request: Readonly<Record<string, unknown>>,
+  ): Promise<OwnerConsoleControlActionResult & { readonly message?: string }> {
+    if (request === null || typeof request !== 'object' || Array.isArray(request) || request.ownerAuthorized !== true) {
+      return Object.freeze({
+        ok: false,
+        error: 'owner authorization required',
+        reason: 'owner authorization required',
+      })
+    }
+    const action = typeof request.action === 'string' ? request.action : ''
+    const notify = parseControlNotifyTarget(request.notify)
+    return await this.runAuthorizedControlAction({
+      action,
+      ...(notify === undefined ? {} : { notify }),
+      ...(request.confirmDshHomeStopped === true ? { confirmDshHomeStopped: true } : {}),
+    }, true)
+  }
+
+  private async runAuthorizedControlAction(
+    input: Readonly<{
+      action: string
+      notify?: CliAutoUpdateNotifyTarget
+      confirmDshHomeStopped?: boolean
+    }>,
+    includeMessage: boolean,
+  ): Promise<OwnerConsoleControlActionResult & { readonly message?: string }> {
     const result = await handleOwnerConsoleControlAction(this.host, {
       ownerAuthorized: true,
-      action,
+      ...input,
     })
     if (result.ok) this.catalogReader.invalidate()
     return Object.freeze({
@@ -1482,7 +1556,9 @@ export class OwnerConsoleService extends TypertRemoteService {
       ...(result.healthy === undefined ? {} : { healthy: result.healthy }),
       ...(result.error === undefined ? {} : { error: result.error }),
       ...(result.reason === undefined ? {} : { reason: result.reason }),
-      ...(result.note === undefined ? {} : { note: result.note }),
+      ...(result.note === undefined ? {} : includeMessage
+        ? { note: result.note, message: result.note }
+        : { note: result.note }),
     })
   }
 

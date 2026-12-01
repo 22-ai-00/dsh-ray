@@ -772,4 +772,59 @@ describe('OwnerConsoleService RPC and Host tool wiring', () => {
       await ctx.fiber.dispose()
     }
   })
+
+  it('exposes in-process handleControlAction failing closed without ownerAuthorized and propagating note & message', async () => {
+    const { dshHome, profileDir, patchPath } = makeTempHome()
+    mkdirSync(profileDir, { recursive: true, mode: 0o700 })
+    const initialPatch = '- id: dsh-ray-assistant-work-items\n  name: "@dsh-ray/assistant-work-items"\n  config:\n    enabled: true\n'
+    writeFileSync(patchPath, initialPatch, 'utf8')
+
+    const ctx = new Context()
+    await ctx.plugin(TypertRegistry)
+    ctx.provide('profileContext' as never, { home: dshHome, dir: profileDir, name: 'web' } as never)
+    apply(ctx, { feishuAppId: '' })
+    const svc = ctx.get('ownerConsole' as never) as unknown as OwnerConsoleService
+
+    try {
+      const denied = await svc.handleControlAction({
+        ownerAuthorized: false,
+        action: 'disableSelfIteration',
+      })
+      expect(denied.ok).toBe(false)
+      expect(readFileSync(patchPath, 'utf8')).toBe(initialPatch)
+
+      const disabled = await svc.handleControlAction({
+        ownerAuthorized: true,
+        action: 'disableSelfIteration',
+      })
+      expect(disabled.ok).toBe(true)
+      expect(disabled.state).toBe('disabled')
+      expect(disabled.note).toBeTruthy()
+      expect(disabled.message).toBe(disabled.note)
+
+      const enabled = await svc.handleControlAction({
+        ownerAuthorized: true,
+        action: 'enableSelfIteration',
+      })
+      expect(enabled.ok).toBe(true)
+      expect(enabled.state).toBe('enabled')
+      expect(enabled.message).toBe(enabled.note)
+
+      const upgraded = await svc.handleControlAction({
+        ownerAuthorized: true,
+        action: 'upgradeAssistantAndRecover',
+        notify: {
+          channel: 'lark',
+          account: 'primary-bot',
+          chatId: 'oc_dm',
+        },
+      })
+      expect(upgraded.ok).toBe(true)
+      expect(upgraded.state).toBe('upgraded')
+      expect(upgraded.healthy).toBe(true)
+      expect(upgraded.message).toBe(upgraded.note)
+    } finally {
+      await ctx.fiber.dispose()
+    }
+  })
 })
