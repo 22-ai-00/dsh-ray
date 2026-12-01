@@ -40,16 +40,33 @@ function findEnclosingPackageRoots(): string[] {
   } catch {
     // Cordis resolution failure will surface fail-closed inside child trial.
   }
-  const execDir = dirname(process.execPath)
-  try {
-    roots.add(realpathSync(execDir))
-  } catch {
-    roots.add(execDir)
+  const realExecPath = (() => {
+    try {
+      return realpathSync(process.execPath)
+    } catch {
+      return process.execPath
+    }
+  })()
+  const addExecRoots = (execPathCandidate: string): void => {
+    const dir = dirname(execPathCandidate)
+    roots.add(dir)
+    try {
+      roots.add(realpathSync(dir))
+    } catch {
+      // ignore non-resolvable parent
+    }
+    const parent = dirname(dir)
+    if (posix.basename(dir) === 'bin' && existsSync(parent)) {
+      roots.add(parent)
+      try {
+        roots.add(realpathSync(parent))
+      } catch {
+        // ignore non-resolvable parent
+      }
+    }
   }
-  const execParent = dirname(execDir)
-  if (posix.basename(execDir) === 'bin' && existsSync(execParent)) {
-    roots.add(execParent)
-  }
+  addExecRoots(process.execPath)
+  addExecRoots(realExecPath)
   return [...roots].sort((a, b) => a.length - b.length || a.localeCompare(b))
 }
 
@@ -85,6 +102,41 @@ function buildMacosTrialProfile(input: {
   readonly denyPaths: readonly string[]
 }): string {
   const quote = (value: string): string => JSON.stringify(value)
+  const ancestors = new Set<string>(['/private', '/private/var', '/var', '/tmp', '/private/tmp'])
+  const addAncestors = (targetPath: string): void => {
+    if (!targetPath.startsWith('/')) return
+    let cur = posix.dirname(targetPath)
+    for (;;) {
+      ancestors.add(cur)
+      if (cur === '/') break
+      const next = posix.dirname(cur)
+      if (next === cur) break
+      cur = next
+    }
+  }
+  const realExecPath = (() => {
+    try {
+      return realpathSync(process.execPath)
+    } catch {
+      return process.execPath
+    }
+  })()
+  for (const p of [
+    process.execPath,
+    realExecPath,
+    ...input.roRoots,
+    input.trialDir,
+    '/usr/lib',
+    '/System/Library',
+    '/private/var/db/dyld',
+  ]) {
+    addAncestors(p)
+  }
+  const metadataClauses = [...ancestors]
+    .filter(p => p.startsWith('/'))
+    .sort()
+    .map(p => `(literal ${quote(p)})`)
+    .join(' ')
   const roClauses = input.roRoots
     .map(p => `(subpath ${quote(p)}) (literal ${quote(p)})`)
     .join(' ')
@@ -96,8 +148,11 @@ function buildMacosTrialProfile(input: {
     '(deny default)',
     '(allow process-fork)',
     '(allow process-exec)',
-    '(allow signal (target self))',
+    '(allow signal (target same-sandbox))',
+    '(allow process-info* (target same-sandbox))',
     '(allow sysctl-read)',
+    metadataClauses ? `(allow file-read-metadata ${metadataClauses})` : '',
+    '(allow file-read-data (literal "/"))',
     '(allow file-read* (subpath "/usr") (subpath "/bin") (subpath "/sbin") (subpath "/System") (subpath "/Library") (subpath "/private/var/db") (literal "/dev/null") (literal "/dev/urandom") (literal "/dev/random"))',
     roClauses ? `(allow file-read* ${roClauses})` : '',
     `(allow file-read* file-write* (subpath ${quote(input.trialDir)}) (literal ${quote(input.trialDir)}))`,
@@ -352,7 +407,7 @@ export async function runOsIsolatedTeachingPluginTrial(input: {
       child.on('error', err => {
         finish({ ok: false, reason: `taught plugin ${input.slug} OS-isolated trial spawn error: ${err.message}` })
       })
-      child.on('close', code => {
+      child.on('close', (code, signal) => {
         const lastLine = stdout.trim().split('\n').filter(Boolean).pop()
         if (lastLine) {
           try {
@@ -369,9 +424,13 @@ export async function runOsIsolatedTeachingPluginTrial(input: {
             // Fall through to fail closed.
           }
         }
+        const exitDetail = [
+          `exit=${code ?? 'null'}`,
+          signal ? `signal=${signal}` : '',
+        ].filter(Boolean).join(' ')
         finish({
           ok: false,
-          reason: `taught plugin ${input.slug} failed OS-isolated trial (exit=${code ?? 'null'})${stderr ? `: ${stderr.trim()}` : ''}`,
+          reason: `taught plugin ${input.slug} failed OS-isolated trial (${exitDetail})${stderr ? `: ${stderr.trim()}` : ''}`,
         })
       })
       child.stdin?.on('error', () => {})

@@ -45,6 +45,20 @@ async function assertNearestAncestorNotTmp(target: string, hasData00: boolean): 
   assertNotTmpOnData00Host(ancestorReal, hasData00)
 }
 
+function privateTmpSubdirName(): string {
+  const tag = (typeof process.getuid === 'function' ? String(process.getuid()) : userInfo().username)
+    .replaceAll(/[^a-zA-Z0-9._-]/g, '_')
+  return `dsh-ray-e2e-${tag}`
+}
+
+async function ensurePrivateSubdirFallback(parentDir: string): Promise<string> {
+  const fallback = join(parentDir, privateTmpSubdirName())
+  await mkdir(fallback, { recursive: true, mode: 0o700 })
+  const real = await realpath(fallback)
+  await chmod(real, 0o700)
+  return real
+}
+
 export async function resolveRayTmpBase(): Promise<string> {
   const hasData00 = existsSync('/data00')
   const configured = process.env['TMPDIR']
@@ -55,8 +69,15 @@ export async function resolveRayTmpBase(): Promise<string> {
     await mkdir(resolved, { recursive: true, mode: 0o700 })
     const real = await realpath(resolved)
     assertNotTmpOnData00Host(real, hasData00)
-    await chmod(real, 0o700)
-    return real
+    try {
+      await chmod(real, 0o700)
+      return real
+    } catch (err) {
+      if (!hasData00 && (err as NodeJS.ErrnoException)?.code === 'EPERM') {
+        return ensurePrivateSubdirFallback(real)
+      }
+      throw err
+    }
   }
   if (hasData00) {
     const userHomeOnData00 = join('/data00/home', userInfo().username)
@@ -69,11 +90,7 @@ export async function resolveRayTmpBase(): Promise<string> {
     }
     throw new Error('resolveRayTmpBase: TMPDIR is required when /data00 exists')
   }
-  const fallback = tmpdir()
-  await mkdir(fallback, { recursive: true, mode: 0o700 })
-  const real = await realpath(fallback)
-  await chmod(real, 0o700)
-  return real
+  return ensurePrivateSubdirFallback(tmpdir())
 }
 
 export function createRayWorkspaceTracker(): RayWorkspaceTracker {

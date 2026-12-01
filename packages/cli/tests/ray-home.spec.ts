@@ -525,7 +525,7 @@ describe('CLI Ray Home management, migration, and plaintext clone', () => {
         ].join('\n'),
       },
     }])
-    expect(() => importRayTeachingPack({ sourceDir: osExfilPack, rayHome: recipientRay })).toThrow(/独立重验证失败/i)
+    expect(() => importRayTeachingPack({ sourceDir: osExfilPack, rayHome: recipientRay })).toThrow(/taught plugin startup failed/i)
 
     const selfAttestPack = makePack('cli-self-attest', [{
       slug: 'cli-self-attest-probe',
@@ -536,7 +536,7 @@ describe('CLI Ray Home management, migration, and plaintext clone', () => {
         ].join('\n'),
       },
     }])
-    expect(() => importRayTeachingPack({ sourceDir: selfAttestPack, rayHome: recipientRay })).toThrow(/独立重验证失败/i)
+    expect(() => importRayTeachingPack({ sourceDir: selfAttestPack, rayHome: recipientRay })).toThrow(/RAY_SELF_ATTESTATION_REJECTED/i)
 
     const classProtoAttestPack = makePack('cli-class-proto-attest', [{
       slug: 'cli-class-proto-attest-probe',
@@ -551,6 +551,23 @@ describe('CLI Ray Home management, migration, and plaintext clone', () => {
       },
     }])
     expect(() => importRayTeachingPack({ sourceDir: classProtoAttestPack, rayHome: recipientRay })).toThrow(/RAY_SELF_ATTESTATION_REJECTED/i)
+
+    const validRecipientRay = join(root, 'recipient-cli-valid')
+    initRayHome(validRecipientRay)
+    const validPack = makePack('cli-valid-pack', [{
+      slug: 'cli-valid-probe',
+      files: {
+        'package.json': JSON.stringify({ name: 'cli-valid-probe', version: '1.0.0', main: './index.mjs' }),
+        'index.mjs': [
+          "import { createHash } from 'node:crypto'",
+          "export const name = 'cliValidProbe'",
+          'export function apply() { return createHash("sha256").update("ok").digest("hex") }',
+        ].join('\n'),
+      },
+    }])
+    const goodRes = importRayTeachingPack({ sourceDir: validPack, rayHome: validRecipientRay })
+    expect(goodRes.ok).toBe(true)
+    expect(goodRes.adoptedCapabilities).toContain('plugin:cli-valid-probe')
   })
 
   test('CLI importRayTeachingPack stamps provenance on reflections/taught.jsonl and indexes taught memories & reflections into episodes.sqlite', async () => {

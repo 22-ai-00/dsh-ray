@@ -1712,10 +1712,21 @@ function verifyTaughtPluginIsolatedSubprocess(
   const entryUrl = pathToFileURL(realEntryPath).href
   const markerNonce = randomUUID()
   const resolveRoots = new Set<string>()
-  const execDir = dirname(process.execPath)
-  try { resolveRoots.add(realpathSync(execDir)) } catch { resolveRoots.add(execDir) }
-  const execParent = dirname(execDir)
-  if (posix.basename(execDir) === 'bin' && existsSync(execParent)) resolveRoots.add(execParent)
+  const realExecPath = (() => {
+    try { return realpathSync(process.execPath) } catch { return process.execPath }
+  })()
+  const addExecRoots = (execPathCandidate: string): void => {
+    const dir = dirname(execPathCandidate)
+    resolveRoots.add(dir)
+    try { resolveRoots.add(realpathSync(dir)) } catch { /* ignore */ }
+    const parent = dirname(dir)
+    if (posix.basename(dir) === 'bin' && existsSync(parent)) {
+      resolveRoots.add(parent)
+      try { resolveRoots.add(realpathSync(parent)) } catch { /* ignore */ }
+    }
+  }
+  addExecRoots(process.execPath)
+  addExecRoots(realExecPath)
   try {
     const cliRequire = createRequire(import.meta.url)
     const cordisPkg = realpathSync(cliRequire.resolve('@deepseek-ai/cordis/package.json'))
@@ -1951,6 +1962,35 @@ function verifyTaughtPluginIsolatedSubprocess(
       } catch {
         return { ok: false, reason: `OS sandbox unavailable (${sandboxExec}); failing closed` }
       }
+      const ancestors = new Set<string>(['/private', '/private/var', '/var', '/tmp', '/private/tmp'])
+      const addAncestors = (targetPath: string): void => {
+        if (!targetPath.startsWith('/')) return
+        let cur = posix.dirname(targetPath)
+        for (;;) {
+          ancestors.add(cur)
+          if (cur === '/') break
+          const next = posix.dirname(cur)
+          if (next === cur) break
+          cur = next
+        }
+      }
+      for (const p of [
+        process.execPath,
+        realExecPath,
+        ...resolveRoots,
+        realPluginDir,
+        workRoot,
+        '/usr/lib',
+        '/System/Library',
+        '/private/var/db/dyld',
+      ]) {
+        addAncestors(p)
+      }
+      const metadataClauses = [...ancestors]
+        .filter(p => p.startsWith('/'))
+        .sort()
+        .map(p => `(literal ${JSON.stringify(p)})`)
+        .join(' ')
       const roClauses = [...resolveRoots, realPluginDir, workRoot]
         .map(p => `(subpath ${JSON.stringify(p)}) (literal ${JSON.stringify(p)})`)
         .join(' ')
@@ -1962,8 +2002,11 @@ function verifyTaughtPluginIsolatedSubprocess(
         '(deny default)',
         '(allow process-fork)',
         '(allow process-exec)',
-        '(allow signal (target self))',
+        '(allow signal (target same-sandbox))',
+        '(allow process-info* (target same-sandbox))',
         '(allow sysctl-read)',
+        metadataClauses ? `(allow file-read-metadata ${metadataClauses})` : '',
+        '(allow file-read-data (literal "/"))',
         '(allow file-read* (subpath "/usr") (subpath "/bin") (subpath "/sbin") (subpath "/System") (subpath "/Library") (subpath "/private/var/db") (literal "/dev/null") (literal "/dev/urandom") (literal "/dev/random"))',
         roClauses ? `(allow file-read* ${roClauses})` : '',
         denyClauses ? `(deny file-read* file-write* ${denyClauses})` : '',
@@ -1985,7 +2028,13 @@ function verifyTaughtPluginIsolatedSubprocess(
       timeout: 15_000,
     })
     if (run.status !== 0) {
-      return { ok: false, reason: (run.stderr || run.stdout || `exit ${run.status ?? 'null'}`).trim() }
+      const detail = [
+        run.stderr?.trim(),
+        run.stdout?.trim(),
+        run.error ? `error=${run.error.message}` : '',
+        run.signal ? `signal=${run.signal}` : '',
+      ].filter(Boolean).join('; ')
+      return { ok: false, reason: detail || `exit ${run.status ?? 'null'}` }
     }
     try {
       const lastLine = run.stdout.trim().split('\n').filter(Boolean).pop() ?? ''

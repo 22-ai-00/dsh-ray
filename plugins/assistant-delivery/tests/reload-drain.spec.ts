@@ -1143,7 +1143,10 @@ describe('Cordis hot-reload graceful drain & settlement', () => {
       roots.push(root)
       const saved = new Map<string, SavedSession>()
       const webPrincipal: ExternalPrincipalKey = { channel: 'web', account: 'browser', tenant: 'local', user: 'owner' }
+      const webEntered = Promise.withResolvers<void>()
+      const finishWeb = Promise.withResolvers<void>()
       const webCompleted = Promise.withResolvers<void>()
+      const larkStarted = Promise.withResolvers<void>()
       const larkEntered = Promise.withResolvers<void>()
       let streamCount = 0
 
@@ -1158,6 +1161,8 @@ describe('Cordis hot-reload graceful drain & settlement', () => {
           return
         }
         if (streamCount === 2) {
+          webEntered.resolve()
+          await finishWeb.promise
           yield { type: 'block-start', index: 0, blockType: 'text' }
           yield { type: 'text-delta', index: 0, text: 'Web热更新前已完成' }
           yield { type: 'block-end', index: 0, block: { type: 'text', text: 'Web热更新前已完成' } }
@@ -1170,7 +1175,14 @@ describe('Cordis hot-reload graceful drain & settlement', () => {
           else options.signal?.addEventListener('abort', () => resolve(), { once: true })
         })
         throw new Error('lark aborted by reload')
-      }, { shutdownGraceMs: 40 })
+      }, {
+        shutdownGraceMs: 40,
+        onProgress: intent => {
+          if (intent.eventId === 'evt-1e-lark' && intent.update.kind === 'started') {
+            larkStarted.resolve()
+          }
+        },
+      })
 
       const larkPair = h.service.issuePairing('test', principal)
       h.service.confirmPairing({ challengeId: larkPair.challenge.id, principal, code: larkPair.code })
@@ -1215,12 +1227,14 @@ describe('Cordis hot-reload graceful drain & settlement', () => {
         return { accepted: true }
       }, new AbortController().signal)
 
-      // Start Lark co-holder immediately so shared Agent stays non-idle across Web turn/end
+      // Start Lark co-holder before Web finishes so shared Agent stays non-idle across Web turn/end
       const larkAccepted = await h.service.acceptInbound(inbound('evt-1e-lark', 'lark keeps agent busy'))
       const larkRunning = h.service.tick().then(() => h.service.whenIdle())
+      await Promise.all([webEntered.promise, larkStarted.promise])
+      finishWeb.resolve()
       await Promise.all([webCompleted.promise, larkEntered.promise])
       // Prove NativeWebOwner entry stayed open due to active Lark co-holder
-      expect(access!.get(canonical.sessionId)).toBe(webHandle.agent)
+      expect(access!.get(canonical.sessionId) === webHandle.agent).toBe(true)
 
       if (mode === 'service-reload') {
         await h.deliveryFiber.dispose()
