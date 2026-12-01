@@ -12,7 +12,7 @@ import {
   type AutonomySetupStatus, type CodingToolProbe, type FeishuQrOnboardingSnapshot, type FeishuQrOwnerBinding,
   type GrowthDataState, type IntakeAgreementAvailability,
   type OwnerConsoleAssistantOverview, type OwnerConsoleControlActionResult, type OwnerConsoleGrowthReport, type OwnerConsoleIntakeAgreement,
-  type OwnerConsoleIntakeAgreementHistory, type OwnerConsoleModelCatalog, type OwnerConsoleRayGrowthReport, type OwnerConsoleRaySelfState, type OwnerConsoleRayWorkerTickets, type OwnerConsoleStatus,
+  type OwnerConsoleIntakeAgreementHistory, type OwnerConsoleModelCatalog, type OwnerConsolePendingApprovals, type OwnerConsoleRayGrowthReport, type OwnerConsoleRaySelfState, type OwnerConsoleRayWorkerTickets, type OwnerConsoleStatus,
   type OwnerConsoleTrendSnapshotItem, type OwnerConsoleTrendSnapshots, type OwnerConsoleWriteResult,
   type SelfUpgradePreview, type SelfUpgradeStatus, type SetupDoctorIssue, type SetupDoctorReport,
 } from './typert.js'
@@ -308,6 +308,13 @@ export type ConsoleRemote = Readonly<{
   importRayHome?(sourceDir: string): Promise<RemoteResult<OwnerConsoleWriteResult>>
   rayWorkerTickets?(): Promise<RemoteResult<OwnerConsoleRayWorkerTickets>>
   rayGrowthReport?(): Promise<RemoteResult<OwnerConsoleRayGrowthReport>>
+  pendingApprovals?(): Promise<RemoteResult<OwnerConsolePendingApprovals>>
+  decideApproval?(
+    source: 'policy' | 'ray-kernel',
+    proposalId: string,
+    decision: 'approved' | 'rejected',
+    reason: string,
+  ): Promise<RemoteResult<OwnerConsoleWriteResult>>
 }>
 
 export type OwnerConsoleNavigation = Readonly<{ openConversation(): void; openPlugins(): void }>

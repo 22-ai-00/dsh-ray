@@ -72,7 +72,7 @@ describe('dsh-ray-owner-console', () => {
     const source = readFileSync(new URL('../src/service.ts', import.meta.url), 'utf8')
     const asyncMethods = [...source.matchAll(/^  async ([A-Za-z][A-Za-z0-9]*)\(/gmu)]
       .map(match => match[1]!).sort()
-    expect(asyncMethods).toHaveLength(43)
+    expect(asyncMethods).toHaveLength(45)
     expect(TYPERT.invocations.map(invocation => invocation.method).sort()).toEqual(asyncMethods)
   })
 
@@ -125,6 +125,8 @@ describe('dsh-ray-owner-console', () => {
     expect(wires('@dsh-ray/owner-console#ownerConsole/restartProfile')).toEqual(['confirmed'])
     expect(wires('@dsh-ray/owner-console#ownerConsole/controlSelfIteration')).toEqual(['action', 'confirmed'])
     expect(wires('@dsh-ray/owner-console#ownerConsole/versionInfo')).toEqual([])
+    expect(wires('@dsh-ray/owner-console#ownerConsole/pendingApprovals')).toEqual([])
+    expect(wires('@dsh-ray/owner-console#ownerConsole/decideApproval')).toEqual(['source', 'proposalId', 'decision', 'reason'])
   })
 
   it('reports absent entries, strict providers and no fabricated connection', async () => {

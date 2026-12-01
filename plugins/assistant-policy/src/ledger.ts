@@ -185,6 +185,12 @@ export interface ApprovalProposalSnapshot {
   decisionReason: string | undefined
 }
 
+/** Pending proposal snapshot surfaced to Host owner-approval consoles with optional inline diff preview. */
+export interface PendingApprovalProposalSnapshot extends ApprovalProposalSnapshot {
+  createdAt: number
+  diffText?: string
+}
+
 /**
  * Exact, authority-scoped identity used by a domain to recover a proposal whose
  * Policy commit may have succeeded before the domain persisted its proposal ID.
@@ -1362,21 +1368,7 @@ export class PolicyLedger {
              decision_reason, version
       FROM approval_proposals WHERE id = ?
     `).get(proposalId) as unknown as ProposalRow | undefined
-    if (row === undefined) return undefined
-    return Object.freeze({
-      proposalId: row.id,
-      requester: row.requester,
-      principal: row.principal,
-      action: row.action,
-      resource: Object.freeze({ kind: row.resource_kind, id: row.resource_id }),
-      summary: row.summary,
-      status: row.status,
-      diffHash: row.diff_hash,
-      expiresAt: row.expires_at,
-      version: row.version,
-      decidedBy: row.decided_by ?? undefined,
-      decisionReason: row.decision_reason ?? undefined,
-    })
+    return row === undefined ? undefined : this.#proposalSnapshot(row)
   }
 
   /**
@@ -1406,7 +1398,32 @@ export class PolicyLedger {
       input.resource.kind,
       input.resource.id,
     ) as unknown as ProposalRow | undefined
-    if (row === undefined) return undefined
+    return row === undefined ? undefined : this.#proposalSnapshot(row)
+  }
+
+  /** List non-expired pending proposals newest-first for the Desktop Owner Console approval surface. */
+  listPendingProposals(limit = 30): readonly PendingApprovalProposalSnapshot[] {
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100) {
+      throw new PolicyLedgerError('invalid-input', 'pending proposal limit must be between 1 and 100')
+    }
+    const now = this.#now()
+    const rows = this.#database.prepare(`
+      SELECT id, idempotency_key, requester, principal, action, resource_kind,
+             resource_id, diff_hash, diff_text, summary, status, created_at, expires_at, decided_by,
+             decision_reason, version
+      FROM approval_proposals
+      WHERE status = 'pending' AND expires_at > ?
+      ORDER BY created_at DESC, id DESC
+      LIMIT ?
+    `).all(now, limit) as unknown as ProposalRow[]
+    return Object.freeze(rows.map(row => Object.freeze({
+      ...this.#proposalSnapshot(row),
+      createdAt: row.created_at,
+      ...(row.diff_text !== null ? { diffText: row.diff_text } : {}),
+    })))
+  }
+
+  #proposalSnapshot(row: ProposalRow): ApprovalProposalSnapshot {
     return Object.freeze({
       proposalId: row.id,
       requester: row.requester,

@@ -3448,15 +3448,24 @@ export class AssistantDeliveryService extends Service {
     this.nativeWebBound = true
     const noticeAdapter: DeliveryAdapter = {
       channel: 'web', account: config.principal.account,
-      capabilities: Object.freeze({ reconcileUnknownSend: true, receipts: [], formats: ['plain'] as const, textAttachments: true }),
+      capabilities: Object.freeze({ reconcileUnknownSend: true, receipts: [], formats: ['plain', 'approval'] as const, textAttachments: true }),
       async start() {},
       send: async (intent) => {
+        if (intent.format === 'approval') {
+          const refused = this.#webApprovalGuard(intent)
+          if (refused !== undefined) return refused
+          return { outcome: 'accepted', providerMessageId: this.#webApprovalProviderId(intent) }
+        }
         // Pass the guard verdict through: a withdrawal-unavailable hold must stay retryable.
         const refused = this.#nativeNoticeGuard(intent)
         if (refused !== undefined) return refused
         return { outcome: 'accepted', providerMessageId: this.#notificationProviderId(intent) }
       },
       reconcileUnknownSend: async (record) => {
+        if (record.intent.format === 'approval') {
+          return this.#webApprovalGuard(record.intent)
+            ?? { outcome: 'accepted', providerMessageId: this.#webApprovalProviderId(record.intent) }
+        }
         if (record.intent.metadata?.['dsh.native-notice'] !== 'v1') return { outcome: 'not-sent', failureCode: 'native-notice-invalid', retryable: false }
         return this.#notificationGuard(record) ?? { outcome: 'accepted', providerMessageId: this.#notificationProviderId(record.intent) }
       },
@@ -7243,6 +7252,37 @@ export class AssistantDeliveryService extends Service {
   }
   #notificationProviderId(intent: Readonly<OutboundIntent>): string { return `native-notice:${createHash('sha256').update(intent.idempotencyKey).update('\u0000').update(intent.bindingId).update('\u0000').update(intent.text).digest('hex')}` }
 
+  #webApprovalGuard(intent: Readonly<OutboundIntent>): Extract<import('./types.js').AdapterSendResult, { outcome: 'not-sent' }> | undefined {
+    const approval = intent.approval
+    if (intent.format !== 'approval' || approval === undefined) {
+      return { outcome: 'not-sent', failureCode: 'approval-authority-expired', retryable: false }
+    }
+    if (Date.now() >= approval.expiresAt) {
+      return { outcome: 'not-sent', failureCode: 'approval-authority-expired', retryable: false }
+    }
+    if (createHash('sha256').update(intent.text).digest('hex') !== approval.diffHash) {
+      return { outcome: 'not-sent', failureCode: 'approval-authority-expired', retryable: false }
+    }
+    const binding = this.deliveryStore.getBinding(intent.bindingId)
+    if (binding === undefined || binding.status !== 'active' || this.ownerLineageForBinding(binding) === undefined) {
+      return { outcome: 'not-sent', failureCode: 'approval-authority-expired', retryable: false }
+    }
+    const proposal = this.policy.getProposal(approval.proposalId)
+    if (proposal === undefined
+      || proposal.status !== 'pending'
+      || Date.now() >= proposal.expiresAt
+      || proposal.version !== approval.expectedVersion
+      || proposal.diffHash !== approval.diffHash
+      || proposal.summary !== approval.title) {
+      return { outcome: 'not-sent', failureCode: 'approval-authority-expired', retryable: false }
+    }
+    return undefined
+  }
+
+  #webApprovalProviderId(intent: Readonly<OutboundIntent>): string {
+    return `web-approval:${createHash('sha256').update(intent.idempotencyKey).update('\u0000').update(intent.bindingId).update('\u0000').update(intent.approval?.operationId ?? '').digest('hex')}`
+  }
+
   /** Queue a typed owner notice. Accepted means queued; it never asserts user read. */
   enqueueOwnerNotification(input: { sourceId: string; ownerRouteId: string; scope: { principalId: string; principalRecordId: string; principalVersion: number; workspace: string; preset: string }; sessionId: string; idempotencyKey: string; text: string; expiresAt: number; attention?: AttentionEnvelope; withdrawable?: boolean; withdrawalHandle?: string }): OutboxRecord {
     this.assertActive()
@@ -8832,6 +8872,61 @@ export class AssistantDeliveryService extends Service {
       memory: this.policy.listProposalStatesForRoute(memoryRoute, 5),
       wiki: this.policy.listProposalStatesForRoute(wikiRoute, 5),
     }
+  }
+
+  /**
+   * Bind an active owner approval route onto an unbound Desktop/Web agent session.
+   * Preserves existing direct bindings (including linked/revoked principals) and
+   * never overwrites an explicit worker approval delegation.
+   */
+  bindDesktopOwnerApprovalRoute(agent: Agent | undefined): (() => void) | undefined {
+    if (!this.active || agent === undefined) return undefined
+    const sessionId = String(agent.session.id)
+    if (this.deliveryStore.getBindingBySession(sessionId) !== undefined) return undefined
+    if (this.agentApprovalBindings.has(agent)) return undefined
+    const candidates = this.deliveryStore.listActiveBindings().filter(binding =>
+      this.ownerLineageForBinding(binding) !== undefined
+      && binding.workspace === agent.session.header.cwd
+      && (agent.session.header.agentPreset === undefined || binding.agentPreset === agent.session.header.agentPreset))
+    if (candidates.length === 0) return undefined
+    const inboundAt = this.deliveryStore.latestInboundAtByBinding(candidates.map(binding => binding.id))
+    const sorted = [...candidates].sort((left, right) => {
+      const leftRegistered = this.registry.get(left.conversation.channel, left.conversation.account) !== undefined ? 1 : 0
+      const rightRegistered = this.registry.get(right.conversation.channel, right.conversation.account) !== undefined ? 1 : 0
+      if (leftRegistered !== rightRegistered) return rightRegistered - leftRegistered
+      const leftWeb = left.conversation.channel === 'web' ? 1 : 0
+      const rightWeb = right.conversation.channel === 'web' ? 1 : 0
+      if (leftWeb !== rightWeb) return rightWeb - leftWeb
+      const inboundDiff = (inboundAt.get(right.id) ?? 0) - (inboundAt.get(left.id) ?? 0)
+      if (inboundDiff !== 0) return inboundDiff
+      return right.createdAt - left.createdAt || right.id.localeCompare(left.id)
+    })
+    return this.bindAgentApprovalRoute(agent, { bindingId: sorted[0]!.id })
+  }
+
+  /** Read-only Host lookup of persisted approval intent metadata for Desktop settlement. */
+  inspectPendingApprovalIntent(proposalId: string): {
+    readonly operationId: string
+    readonly bindingId: string
+    readonly callbackChatId: string
+    readonly principal: ExternalPrincipalKey
+    readonly text: string
+    readonly approval: NonNullable<OutboundIntent['approval']>
+  } | undefined {
+    this.assertActive()
+    const record = this.deliveryStore.findApprovalOutboxByProposal(proposalId)
+    const approval = record?.intent.approval
+    if (record === undefined || record.intent.format !== 'approval' || approval === undefined) {
+      return undefined
+    }
+    return Object.freeze({
+      operationId: approval.operationId,
+      bindingId: record.intent.bindingId,
+      callbackChatId: record.intent.target.conversation.chat,
+      principal: record.intent.target.principal,
+      text: record.intent.text,
+      approval,
+    })
   }
 
   private restartCapabilityDigest(): string {

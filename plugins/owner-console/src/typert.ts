@@ -1014,6 +1014,27 @@ export const OwnerConsoleIntakeAgreementHistorySchema = z.object({
 }).strict().readonly()
 export type OwnerConsoleIntakeAgreementHistory = Readonly<z.infer<typeof OwnerConsoleIntakeAgreementHistorySchema>>
 
+export const OwnerConsoleApprovalItemSchema = z.object({
+  id: z.string().min(1).max(200),
+  source: z.enum(['policy', 'ray-kernel']),
+  category: z.string().min(1).max(80),
+  title: z.string().min(1).max(200),
+  summary: z.string().max(600),
+  detail: z.string().max(4_000),
+  createdAt: z.number().int().nonnegative(),
+  expiresAt: z.number().int().nonnegative().nullable(),
+  version: z.number().int().nonnegative().optional(),
+  action: z.string().max(200).optional(),
+  resource: z.string().max(400).optional(),
+}).readonly()
+export type OwnerConsoleApprovalItem = Readonly<z.infer<typeof OwnerConsoleApprovalItemSchema>>
+
+export const OwnerConsolePendingApprovalsSchema = z.object({
+  items: z.array(OwnerConsoleApprovalItemSchema).max(60).readonly(),
+  updatedAt: z.number().int().nonnegative(),
+}).readonly()
+export type OwnerConsolePendingApprovals = Readonly<z.infer<typeof OwnerConsolePendingApprovalsSchema>>
+
 /** Strict Host and client descriptors: three reads plus owner-clicked one-step writes. */
 export const TYPERT = {
   package: '@dsh-ray/owner-console',
@@ -1493,6 +1514,27 @@ export const TYPERT = {
       parameters: [],
       result: codec('@dsh-ray/owner-console#OwnerConsoleRayGrowthReport', () => OwnerConsoleRayGrowthReportSchema),
       sourceLocation: { file: 'plugins/owner-console/src/typert.ts', line: 1360, column: 3 },
+    },
+    {
+      id: '@dsh-ray/owner-console#ownerConsole/pendingApprovals',
+      service: 'ownerConsole', namespace: 'ownerConsole', method: 'pendingApprovals',
+      invocation: { kind: 'direct' },
+      parameters: [],
+      result: codec('@dsh-ray/owner-console#OwnerConsolePendingApprovals', () => OwnerConsolePendingApprovalsSchema),
+      sourceLocation: { file: 'plugins/owner-console/src/typert.ts', line: 1520, column: 3 },
+    },
+    {
+      id: '@dsh-ray/owner-console#ownerConsole/decideApproval',
+      service: 'ownerConsole', namespace: 'ownerConsole', method: 'decideApproval',
+      invocation: { kind: 'direct' },
+      parameters: [
+        { name: 'source', wire: 'source', source: 'json', codec: codec('owner-console#approvalSource', () => z.enum(['policy', 'ray-kernel'])) },
+        { name: 'proposalId', wire: 'proposalId', source: 'json', codec: codec('owner-console#approvalProposalId', () => z.string().min(1).max(200)) },
+        { name: 'decision', wire: 'decision', source: 'json', codec: codec('owner-console#approvalDecision', () => z.enum(['approved', 'rejected'])) },
+        { name: 'reason', wire: 'reason', source: 'json', codec: codec('owner-console#approvalReason', () => z.string().max(600)) },
+      ],
+      result: codec('@dsh-ray/owner-console#write', () => WRITE_RESULT),
+      sourceLocation: { file: 'plugins/owner-console/src/typert.ts', line: 1530, column: 3 },
     },
   ],
   model: { services: [], events: [], objects: [] },

@@ -87,6 +87,7 @@ export type {
   ApprovalProposalSnapshot,
   EmergencyStopState,
   LeaseState,
+  PendingApprovalProposalSnapshot,
   PreDispatchRollbackInput,
 } from './ledger.js'
 export {

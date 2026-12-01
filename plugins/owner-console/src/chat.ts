@@ -11,7 +11,8 @@
 
 import type { OwnerSelfIterationAction } from './nl-control.js'
 import type {
-  AssistantChatContext, AssistantVersionReport, OwnerConsoleControlActionResult, OwnerConsoleModelCatalog, OwnerConsoleWriteResult,
+  AssistantChatContext, AssistantVersionReport, OwnerConsoleControlActionResult, OwnerConsoleModelCatalog,
+  OwnerConsolePendingApprovals, OwnerConsoleWriteResult,
 } from './typert.js'
 
 /** One Host snapshot/read face (`getSnapshot` + `subscribe`). */
@@ -90,7 +91,9 @@ export type ChatEntry =
 export type ChatContentBlock = Readonly<{
   type?: string
   text?: string
-  attachment?: Readonly<{ name?: string }>
+  mediaType?: string
+  mimeType?: string
+  attachment?: Readonly<{ name?: string; bytes?: number }>
 }>
 
 export type ChatMessagePayload = Readonly<{
@@ -156,6 +159,54 @@ export type ChatEventWindow = Readonly<{
 }>
 
 /** One rendered transcript row; tool rows stay compact and text-only. */
+export type ChatUserAttachment = Readonly<{
+  kind: 'image' | 'file'
+  name: string
+  mediaType?: string
+  size?: number
+}>
+
+export type ChatPendingToolApproval = Readonly<{
+  kind: 'approval'
+  key: string
+  toolName: string
+  callId?: string
+  reason: string
+  answerable: boolean
+  answer(outcome: 'allowed-once' | 'rejected'): Promise<void>
+  delegate?(): void
+}>
+
+export type ChatQuestionOption = Readonly<{
+  label: string
+  description?: string
+}>
+
+export type ChatQuestionItem = Readonly<{
+  id: string
+  question: string
+  header?: string
+  options?: readonly ChatQuestionOption[]
+  multiSelect?: boolean
+}>
+
+export type ChatQuestionAnswer = Readonly<{
+  id: string
+  selected: readonly string[]
+  custom?: string
+}>
+
+export type ChatPendingQuestion = Readonly<{
+  kind: 'question' | 'plan-review'
+  key: string
+  questions: readonly ChatQuestionItem[]
+  review?: Readonly<{ title?: string; summary?: string; content?: string }>
+  answer(input: Readonly<{ answers: readonly ChatQuestionAnswer[] }>): Promise<void>
+  dismiss(): Promise<void>
+}>
+
+export type ChatPendingInteraction = ChatPendingToolApproval | ChatPendingQuestion
+
 export type ChatMessage =
   | Readonly<{ kind: 'user'; key: string; seq: number; text: string }>
   | Readonly<{ kind: 'assistant'; key: string; seq: number; text: string }>
@@ -279,6 +330,15 @@ export type ChatRuntime = Readonly<{
   controlSelfIteration?(action: OwnerSelfIterationAction, confirmed: boolean): Promise<RemoteResult<OwnerConsoleControlActionResult>>
   versionInfo?(): Promise<RemoteResult<AssistantVersionReport>>
   vetoRaySelf?(targetEntryId: string, targetCapabilityId: string, reason: string): Promise<RemoteResult<OwnerConsoleWriteResult>>
+  pendingInteraction?(sessionId: string): ChatPendingInteraction | undefined
+  subscribePendingInteraction?(sessionId: string, listener: () => void): () => void
+  pendingApprovals?(): Promise<RemoteResult<OwnerConsolePendingApprovals>>
+  decideApproval?(
+    source: 'policy' | 'ray-kernel',
+    proposalId: string,
+    decision: 'approved' | 'rejected',
+    reason: string,
+  ): Promise<RemoteResult<OwnerConsoleWriteResult>>
 }>
 
 /** localStorage key for the panel's dedicated chat Session (browser-local only). */
@@ -312,6 +372,35 @@ export function messageText(message: Readonly<{ content?: readonly ChatContentBl
     }
   }
   return parts.join('\n').trim()
+}
+
+function messageAttachments(message: Readonly<{ content?: readonly ChatContentBlock[] }> | undefined): readonly ChatUserAttachment[] {
+  if (message?.content === undefined) return []
+  const attachments: ChatUserAttachment[] = []
+  for (const block of message.content) {
+    if (block.type === 'image') {
+      const name = typeof block.attachment?.name === 'string' && block.attachment.name.trim() !== ''
+        ? block.attachment.name.trim()
+        : '图片'
+      const mediaType = normalizeImageMediaType(block.mediaType ?? block.mimeType)
+      attachments.push({
+        kind: 'image',
+        name,
+        ...(mediaType === undefined ? {} : { mediaType }),
+        ...(typeof block.attachment?.bytes === 'number' ? { size: block.attachment.bytes } : {}),
+      })
+    } else if (block.type === 'file') {
+      const name = typeof block.attachment?.name === 'string' && block.attachment.name.trim() !== ''
+        ? block.attachment.name.trim()
+        : '文件'
+      attachments.push({
+        kind: 'file',
+        name,
+        ...(typeof block.attachment?.bytes === 'number' ? { size: block.attachment.bytes } : {}),
+      })
+    }
+  }
+  return attachments
 }
 
 const failureText = (error: RemoteFailure | undefined): string => {
@@ -472,6 +561,24 @@ function pendingSubmissionText(submission: ChatPendingSubmission): string {
     }
   }
   return parts.join('\n').trim()
+}
+
+function pendingSubmissionAttachments(submission: ChatPendingSubmission): readonly ChatUserAttachment[] {
+  const attachments: ChatUserAttachment[] = []
+  for (const attachment of submission.attachments ?? []) {
+    if (attachment.type === 'image') {
+      const name = attachment.value.name?.trim()
+      attachments.push({ kind: 'image', name: name !== undefined && name !== '' ? name : '图片' })
+    } else if (attachment.type === 'file') {
+      const name = attachment.value.name.trim()
+      attachments.push({
+        kind: 'file',
+        name: name !== '' ? name : '文件',
+        ...(typeof attachment.value.bytes === 'number' ? { size: attachment.value.bytes } : {}),
+      })
+    }
+  }
+  return attachments
 }
 
 type InboxTarget = 'next-turn' | 'next-step'
@@ -691,6 +798,54 @@ export function pendingUserMessages(
   return { transcript, queued }
 }
 
+/** Side-table lookup of image/file attachments per transcript/pending message key without altering `ChatMessage` shapes. */
+export function chatUserAttachmentsByKey(
+  entries: readonly ChatEntry[] | undefined,
+  pendingSubmissions: readonly ChatPendingSubmission[] | undefined,
+  inboxSnapshot: unknown,
+): ReadonlyMap<string, readonly ChatUserAttachment[]> {
+  const map = new Map<string, readonly ChatUserAttachment[]>()
+  for (const entry of entries ?? []) {
+    if (entry.type !== 'event') continue
+    const { event } = entry
+    const seq = typeof event.seq === 'number' ? event.seq : 0
+    if (event.type === 'user/message' && isAppendOrigin(event) && event.data?.source?.kind === 'user') {
+      const attachments = messageAttachments(event.data)
+      if (attachments.length > 0) map.set(`user:${seq}`, attachments)
+    } else if (event.type === 'agent/inbox/spliced' && event.data?.message?.source?.kind === 'user') {
+      const id = nonEmptyId(event.data.message.id)
+      const rpcId = nonEmptyId(event.data.message.source.rpcId)
+      const attachments = messageAttachments(event.data.message)
+      if (attachments.length > 0) map.set(`claimed:${id ?? rpcId ?? seq}`, attachments)
+    }
+  }
+  for (const submission of pendingSubmissions ?? []) {
+    const requestId = nonEmptyId(submission.requestId)
+    if (requestId === undefined) continue
+    const attachments = pendingSubmissionAttachments(submission)
+    if (attachments.length > 0) map.set(`pending:${requestId}`, attachments)
+  }
+  if (inboxSnapshot !== null && typeof inboxSnapshot === 'object') {
+    const record = inboxSnapshot as Record<string, unknown>
+    for (const bucket of ['next-step', 'next-turn'] as const) {
+      const items = record[bucket]
+      if (!Array.isArray(items)) continue
+      for (const [index, raw] of items.entries()) {
+        if (raw === null || typeof raw !== 'object') continue
+        const message = raw as ChatMessagePayload
+        if (message.source?.kind !== 'user') continue
+        const attachments = messageAttachments(message)
+        if (attachments.length === 0) continue
+        const id = nonEmptyId(message.id)
+        const rpcId = nonEmptyId(message.source.rpcId)
+        const key = id !== undefined ? `inbox:${id}` : rpcId !== undefined ? `inbox:${rpcId}` : `inbox:${bucket}:${index}`
+        map.set(key, attachments)
+      }
+    }
+  }
+  return map
+}
+
 /** Text streamed by the open Assistant attempt, before its durable message settles. */
 export function streamingAssistantText(entries: readonly ChatEntry[] | undefined): string {
   if (entries === undefined) return ''
@@ -851,6 +1006,89 @@ export async function openDedicatedChatSession(
 
 /** Supported prompt-image media types; other blobs travel as ordinary files. */
 const PROMPT_IMAGE_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif'])
+const CLIPBOARD_IMAGE_EXT: Readonly<Record<string, string>> = {
+  'image/png': 'png',
+  'image/jpeg': 'jpg',
+  'image/webp': 'webp',
+  'image/gif': 'gif',
+}
+
+export function normalizeImageMediaType(type: string | undefined): string | undefined {
+  if (typeof type !== 'string') return undefined
+  const lower = type.trim().toLowerCase().split(';', 1)[0]?.trim() ?? ''
+  if (lower === '') return undefined
+  return lower === 'image/jpg' ? 'image/jpeg' : lower
+}
+
+export function isImageBlob(blob: Blob): boolean {
+  const mediaType = normalizeImageMediaType((blob as Blob & { type?: unknown }).type as string | undefined)
+  return mediaType !== undefined && PROMPT_IMAGE_TYPES.has(mediaType)
+}
+
+export function formatFileSize(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes < 0) return '0 B'
+  if (bytes < 1024) return `${Math.round(bytes)} B`
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1).replace(/\.0$/u, '')} KB`
+  return `${(bytes / (1024 * 1024)).toFixed(1).replace(/\.0$/u, '')} MB`
+}
+
+function formatClipboardTimestamp(now: number): string {
+  const date = new Date(now)
+  const pad = (value: number) => String(value).padStart(2, '0')
+  return `${date.getFullYear()}${pad(date.getMonth() + 1)}${pad(date.getDate())}-${pad(date.getHours())}${pad(date.getMinutes())}${pad(date.getSeconds())}`
+}
+
+function namedClipboardBlob(blob: Blob, stamp: string, index: number): Blob {
+  const normalizedType = normalizeImageMediaType((blob as Blob & { type?: unknown }).type as string | undefined)
+  const rawName = (blob as Blob & { name?: unknown }).name
+  if (typeof rawName === 'string' && rawName.trim() !== '') {
+    if (normalizedType === undefined || normalizedType === blob.type) return blob
+    if (typeof File === 'function') return new File([blob], rawName.trim(), { type: normalizedType })
+    return Object.assign(blob.slice(0, blob.size, normalizedType), { name: rawName.trim() })
+  }
+  const imageExt = normalizedType === undefined ? undefined : CLIPBOARD_IMAGE_EXT[normalizedType]
+  const suffix = index > 0 ? `-${index + 1}` : ''
+  const generatedName = imageExt !== undefined
+    ? `screenshot-${stamp}${suffix}.${imageExt}`
+    : `pasted-file-${stamp}${suffix}.bin`
+  if (typeof File === 'function') {
+    return new File([blob], generatedName, normalizedType === undefined ? undefined : { type: normalizedType })
+  }
+  const cloned = blob.slice(0, blob.size, normalizedType ?? blob.type)
+  return Object.assign(cloned, { name: generatedName })
+}
+
+export function extractClipboardFiles(clipboardData: unknown, now = Date.now()): readonly Blob[] {
+  if (clipboardData === null || typeof clipboardData !== 'object') return []
+  const data = clipboardData as {
+    items?: ArrayLike<{ kind?: unknown; getAsFile?: () => Blob | null }>
+    files?: ArrayLike<Blob | null>
+  }
+  const rawFiles: Blob[] = []
+  const seen = new Set<Blob>()
+  const pushBlob = (candidate: Blob | null | undefined) => {
+    if (candidate === null || candidate === undefined || typeof candidate !== 'object' || seen.has(candidate)) return
+    seen.add(candidate)
+    rawFiles.push(candidate)
+  }
+  const items = data.items
+  if (items !== undefined && typeof items.length === 'number') {
+    for (let index = 0; index < items.length; index += 1) {
+      const item = items[index]
+      if (item?.kind === 'file' && typeof item.getAsFile === 'function') {
+        pushBlob(item.getAsFile())
+      }
+    }
+  }
+  if (rawFiles.length === 0 && data.files !== undefined && typeof data.files.length === 'number') {
+    for (let index = 0; index < data.files.length; index += 1) {
+      pushBlob(data.files[index])
+    }
+  }
+  if (rawFiles.length === 0) return []
+  const stamp = formatClipboardTimestamp(now)
+  return rawFiles.map((blob, index) => namedClipboardBlob(blob, stamp, index))
+}
 
 const nameOf = (file: Blob): string | undefined => {
   const name = (file as Blob & { name?: unknown }).name
@@ -859,7 +1097,7 @@ const nameOf = (file: Blob): string | undefined => {
 
 const mediaTypeOf = (file: Blob): string | undefined => {
   const mediaType = (file as Blob & { type?: unknown }).type
-  return typeof mediaType === 'string' ? mediaType : undefined
+  return normalizeImageMediaType(typeof mediaType === 'string' ? mediaType : undefined)
 }
 
 /** Upload a file/image and turn it into the native prompt part that cites its staged receipt. */

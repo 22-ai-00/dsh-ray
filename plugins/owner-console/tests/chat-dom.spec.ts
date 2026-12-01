@@ -1435,4 +1435,228 @@ describe('文鳐 dedicated assistant dialog & slot compatibility', () => {
     expect(fake.prompt).not.toHaveBeenCalled()
     expect(container.textContent).toContain('已立即生效否决')
   })
+
+  it('renders live tool approval popups and submits allowed-once or rejected answers', async () => {
+    let currentInteraction: import('../src/chat.ts').ChatPendingInteraction | undefined
+    const listeners = new Set<() => void>()
+    const answerApproval = vi.fn(async () => {
+      currentInteraction = undefined
+      for (const listener of listeners) listener()
+    })
+    currentInteraction = {
+      kind: 'approval',
+      key: 'appr-1',
+      toolName: 'bash_exec',
+      callId: 'call-42',
+      reason: '需要执行本地构建命令以验证修复效果',
+      answerable: true,
+      answer: answerApproval,
+    }
+    const fake = harness({
+      pendingInteraction: () => currentInteraction,
+      subscribePendingInteraction: (_sessionId, listener) => {
+        listeners.add(listener)
+        return () => { listeners.delete(listener) }
+      },
+    }, [])
+    await render(createElement(OwnerConsoleChat, { runtime: fake.runtime, onOpenSettings: vi.fn() }))
+
+    const dialog = container.querySelector('[data-owner-console-tool-approval="appr-1"]')
+    expect(dialog).not.toBeNull()
+    expect(dialog!.textContent).toContain('bash_exec')
+    expect(dialog!.textContent).toContain('需要执行本地构建命令以验证修复效果')
+
+    const allowBtn = Array.from(dialog!.querySelectorAll('button')).find(btn => btn.textContent === '允许一次') ?? null
+    await click(allowBtn)
+    expect(answerApproval).toHaveBeenCalledExactlyOnceWith('allowed-once')
+    expect(container.querySelector('[data-owner-console-tool-approval]')).toBeNull()
+
+    // Second approval -> click 拒绝
+    const rejectFn = vi.fn(async () => {})
+    currentInteraction = {
+      kind: 'approval',
+      key: 'appr-2',
+      toolName: 'write_file',
+      reason: '覆盖配置文件',
+      answerable: true,
+      answer: rejectFn,
+    }
+    await act(async () => { for (const listener of listeners) listener() })
+    await settle()
+    const rejectBtn = Array.from(container.querySelector('[data-owner-console-tool-approval="appr-2"]')!.querySelectorAll('button'))
+      .find(btn => btn.textContent === '拒绝') ?? null
+    await click(rejectBtn)
+    expect(rejectFn).toHaveBeenCalledExactlyOnceWith('rejected')
+  })
+
+  it('renders live user question popups and submits selected option and custom answer', async () => {
+    const answerQuestion = vi.fn(async () => {})
+    const dismissQuestion = vi.fn(async () => {})
+    const fake = harness({
+      pendingInteraction: () => ({
+        kind: 'question',
+        key: 'q-1',
+        questions: [{
+          id: 'target',
+          header: '发布范围',
+          question: '是否同步升级本机服务？',
+          options: [
+            { label: '立即升级', description: '发布后执行 dsh-ray update' },
+            { label: '暂不升级', description: '仅发布到 npm' },
+          ],
+        }],
+        answer: answerQuestion,
+        dismiss: dismissQuestion,
+      }),
+    }, [])
+    await render(createElement(OwnerConsoleChat, { runtime: fake.runtime, onOpenSettings: vi.fn() }))
+
+    const dialog = container.querySelector('[data-owner-console-question="q-1"]')
+    expect(dialog).not.toBeNull()
+    expect(dialog!.textContent).toContain('是否同步升级本机服务？')
+
+    const optionBtn = Array.from(dialog!.querySelectorAll('button')).find(btn => btn.textContent === '立即升级') ?? null
+    await click(optionBtn)
+    const customInput = dialog!.querySelector('input[type="text"]') as HTMLInputElement
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set
+    setter?.call(customInput, '同时跑一遍 doctor')
+    await act(async () => { customInput.dispatchEvent(new Event('input', { bubbles: true })) })
+
+    const submitBtn = Array.from(dialog!.querySelectorAll('button')).find(btn => btn.textContent === '提交回答') ?? null
+    await click(submitBtn)
+    expect(answerQuestion).toHaveBeenCalledExactlyOnceWith({
+      answers: [{ id: 'target', selected: ['立即升级'], custom: '同时跑一遍 doctor' }],
+    })
+
+    const dismissBtn = Array.from(dialog!.querySelectorAll('button')).find(btn => btn.textContent === '跳过') ?? null
+    await click(dismissBtn)
+    expect(dismissQuestion).toHaveBeenCalledOnce()
+  })
+
+  it('renders durable Policy approval cards and settles via decideApproval', async () => {
+    let items: import('../src/typert.ts').OwnerConsoleApprovalItem[] = [{
+      id: 'prop-mem-99',
+      source: 'policy',
+      category: '个人记忆',
+      title: '记录研发团队成员与项目职责',
+      summary: '来自桌面端对话的记忆写入请求',
+      detail: '动作：memory.remember\n资源：memory:team\n变更内容：\n+ team_member: Alice',
+      createdAt: Date.now(),
+      expiresAt: Date.now() + 60_000,
+      version: 1,
+    }]
+    const decideApproval = vi.fn(async () => {
+      items = []
+      return { ok: true as const, value: { applied: true, entry: 'approval', note: '已批准该请求。' } }
+    })
+    const fake = harness({
+      pendingApprovals: async () => ({ ok: true as const, value: { items, updatedAt: Date.now() } }),
+      decideApproval,
+    }, [])
+    await render(createElement(OwnerConsoleChat, { runtime: fake.runtime, onOpenSettings: vi.fn() }))
+
+    const card = container.querySelector('[data-policy-approval-id="prop-mem-99"]')
+    expect(card).not.toBeNull()
+    expect(card!.textContent).toContain('个人记忆')
+    expect(card!.textContent).toContain('记录研发团队成员与项目职责')
+    expect(card!.textContent).toContain('+ team_member: Alice')
+
+    const approveBtn = Array.from(card!.querySelectorAll('button')).find(btn => btn.textContent === '批准') ?? null
+    await click(approveBtn)
+    expect(decideApproval).toHaveBeenCalledExactlyOnceWith('policy', 'prop-mem-99', 'approved', '')
+    expect(container.textContent).toContain('已批准该请求。')
+    expect(container.querySelector('[data-policy-approval-id="prop-mem-99"]')).toBeNull()
+  })
+
+  it('supports clipboard screenshot paste, drag-and-drop, image thumbnails with revokeObjectURL cleanup, and user attachment chips', async () => {
+    const createObjectURL = vi.fn(() => 'blob:mock-preview-1')
+    const revokeObjectURL = vi.fn()
+    const origCreateDesc = Object.getOwnPropertyDescriptor(URL, 'createObjectURL')
+    const origRevokeDesc = Object.getOwnPropertyDescriptor(URL, 'revokeObjectURL')
+    Object.defineProperty(URL, 'createObjectURL', { configurable: true, writable: true, value: createObjectURL })
+    Object.defineProperty(URL, 'revokeObjectURL', { configurable: true, writable: true, value: revokeObjectURL })
+    try {
+      const fake = harness({}, [{
+        type: 'event',
+        event: {
+          type: 'user/message',
+          seq: 1,
+          surfaceOp: 'append',
+          data: {
+            id: 'msg-user-1',
+            role: 'user',
+            source: { kind: 'user' },
+            content: [
+              { type: 'text', text: '看看这张截图' },
+              { type: 'image', mediaType: 'image/png', attachment: { name: 'history.png' } },
+            ],
+          },
+        },
+      }])
+      await render(createElement(OwnerConsoleChat, { runtime: fake.runtime, onOpenSettings: vi.fn() }))
+
+      // Persisted user message attachment chip
+      expect(container.querySelector('[data-owner-console-user-attachments]')?.textContent).toContain('history.png')
+
+      // 1. Image-only paste calls preventDefault, stages screenshot with generated name + thumbnail
+      const textarea = container.querySelector('textarea[aria-label="给文鳐的消息"]') as HTMLTextAreaElement
+      const pngBlob = new Blob([new Uint8Array([137, 80, 78, 71])], { type: 'image/png' })
+      const pasteOnlyImage = new Event('paste', { bubbles: true, cancelable: true })
+      Object.defineProperty(pasteOnlyImage, 'clipboardData', {
+        value: {
+          getData: () => '',
+          items: [{ kind: 'file', getAsFile: () => pngBlob }],
+          files: [],
+        },
+      })
+      await act(async () => { textarea.dispatchEvent(pasteOnlyImage) })
+      await settle()
+      expect(pasteOnlyImage.defaultPrevented).toBe(true)
+      expect(createObjectURL).toHaveBeenCalled()
+      expect(container.querySelector('[data-owner-console-attachment-preview]')?.getAttribute('src')).toBe('blob:mock-preview-1')
+      expect(container.textContent).toMatch(/screenshot-\d{8}-\d{6}\.png/)
+
+      // 2. Drag-and-drop jpg file (`image/jpg` normalized on upload) without calling preventDefault on text+image paste
+      const jpgFile = new File([new Uint8Array([255, 216, 255])], 'photo.jpg', { type: 'image/jpg' })
+      const chatRoot = container.querySelector('[data-owner-console-chat]') as HTMLElement
+      const dragOver = new Event('dragover', { bubbles: true, cancelable: true })
+      Object.defineProperty(dragOver, 'dataTransfer', { value: { types: ['Files'], files: [jpgFile] } })
+      await act(async () => { chatRoot.dispatchEvent(dragOver) })
+      expect(container.querySelector('[data-owner-console-drop-banner]')?.textContent).toContain('松开鼠标即可添加图片或文件')
+
+      const dropEv = new Event('drop', { bubbles: true, cancelable: true })
+      Object.defineProperty(dropEv, 'dataTransfer', { value: { types: ['Files'], files: [jpgFile] } })
+      await act(async () => { chatRoot.dispatchEvent(dropEv) })
+      await settle()
+      expect(container.querySelector('[data-owner-console-drop-banner]')).toBeNull()
+      expect(container.textContent).toContain('photo.jpg')
+
+      // 3. Text+image paste preserves default textarea paste while still staging attachment
+      const txtBlob = new File(['abc'], 'extra.txt', { type: 'text/plain' })
+      const pasteMixed = new Event('paste', { bubbles: true, cancelable: true })
+      Object.defineProperty(pasteMixed, 'clipboardData', {
+        value: {
+          getData: (kind: string) => kind === 'text/plain' ? '附带文字说明' : '',
+          items: [{ kind: 'file', getAsFile: () => txtBlob }],
+          files: [],
+        },
+      })
+      await act(async () => { textarea.dispatchEvent(pasteMixed) })
+      expect(pasteMixed.defaultPrevented).toBe(false)
+      expect(container.textContent).toContain('extra.txt')
+
+      // Send verifies normalized image/jpeg on uploadImage
+      await fillMessage('请查看图片与文件')
+      await click(byLabel('发送消息'))
+      expect(fake.uploadImage).toHaveBeenCalledWith('s1', expect.any(Blob), 'image/png', expect.stringMatching(/^screenshot-/))
+      expect(fake.uploadImage).toHaveBeenCalledWith('s1', jpgFile, 'image/jpeg', 'photo.jpg')
+      expect(fake.upload).toHaveBeenCalledWith('s1', txtBlob, 'extra.txt')
+      expect(revokeObjectURL).toHaveBeenCalledWith('blob:mock-preview-1')
+    } finally {
+      if (origCreateDesc !== undefined) Object.defineProperty(URL, 'createObjectURL', origCreateDesc)
+      else delete (URL as unknown as Record<string, unknown>)['createObjectURL']
+      if (origRevokeDesc !== undefined) Object.defineProperty(URL, 'revokeObjectURL', origRevokeDesc)
+      else delete (URL as unknown as Record<string, unknown>)['revokeObjectURL']
+    }
+  })
 })

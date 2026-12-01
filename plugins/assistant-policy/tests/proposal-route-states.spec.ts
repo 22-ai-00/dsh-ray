@@ -135,3 +135,36 @@ test('Host service forwards the bounded facts and rejects reads after disposal',
   expect(() => service.listProposalStatesForRoute(route)).toThrow('disposed')
   await ctx.fiber.restart()
 })
+
+test('listPendingProposals returns non-expired pending proposals newest-first and preserves diffText', async () => {
+  const { path, ledger, route, propose, setNow } = await fixture()
+  const first = propose({}, 2_000)
+  const decided = propose({}, 2_000)
+  ledger.decideProposal({
+    proposalId: decided.proposalId,
+    principal: route.principal,
+    expectedVersion: 1,
+    decision: 'approved',
+    reason: 'done',
+  })
+  propose({}, 10)
+  const newest = propose({}, 2_000)
+  const db = new DatabaseSync(path)
+  db.prepare('UPDATE approval_proposals SET created_at = 2_000 WHERE id = ?').run(newest.proposalId)
+  db.close()
+
+  setNow(1_020)
+  const list = ledger.listPendingProposals(10)
+  expect(list.map(item => item.proposalId)).toEqual([newest.proposalId, first.proposalId])
+  expect(list[0]).toMatchObject({
+    proposalId: newest.proposalId,
+    status: 'pending',
+    createdAt: 2_000,
+    diffText: expect.stringContaining('+ fact-'),
+  })
+  for (const invalidLimit of [0, 101, 1.5, Number.NaN]) {
+    expect(() => ledger.listPendingProposals(invalidLimit))
+      .toThrowError(expect.objectContaining<Partial<PolicyLedgerError>>({ code: 'invalid-input' }))
+  }
+  ledger.close()
+})

@@ -10,7 +10,8 @@ import type { OwnerConsoleStatus } from './typert.js'
 import { OwnerConsoleChat, OwnerConsoleConversation, type OwnerConsoleRendererSeat } from './chat-view.js'
 import {
   browserLang, browserSpeechRecognition, browserSpeechSynthesisAvailable, browserStorage, speakInBrowser,
-  type ChatRuntime, type ChatSessions, type ChatUploads, type PermissionCatalog, type RemoteResult,
+  type ChatPendingInteraction, type ChatPendingToolApproval, type ChatQuestionAnswer, type ChatQuestionItem,
+  type ChatRuntime, type ChatSessions, type ChatUploads, type Observable, type PermissionCatalog, type RemoteResult,
 } from './chat.js'
 import {
   actionsStyle, backdropImageStyle, backdropStyle, border, buttonStyle, caption, el, hairline,
@@ -68,9 +69,115 @@ type SlotRuntime = {
 }
 type PermissionPresetsRemote = Readonly<{ catalog(): Promise<import('./settings-cards.js').RemoteResult<PermissionCatalog>> }>
 type ClientContext = {
-  readonly remote: { readonly $mount: (value: unknown) => Promise<() => Promise<void>> }
+  readonly remote: {
+    readonly $mount: (value: unknown) => Promise<() => Promise<void>>
+    readonly $on?: (event: string, handler: (payload: unknown) => unknown) => () => void
+  }
   readonly get: <T>(name: string) => T | undefined
   inject(dependencies: readonly string[], callback: (runtime: SlotRuntime) => unknown): { dispose(): Promise<void> }
+}
+
+type UiSessionFace = Readonly<{
+  sessionStatus?: Observable<
+    | ReadonlyMap<string, Readonly<{ pendingInteraction?: unknown }>>
+    | Readonly<Record<string, Readonly<{ pendingInteraction?: unknown }> | undefined>>
+  >
+}>
+
+type LocaleFace = Readonly<{
+  resolveText?: (value: unknown) => string
+}>
+
+function adaptPendingInteraction(raw: unknown, locale: LocaleFace | undefined): ChatPendingInteraction | undefined {
+  if (raw === null || typeof raw !== 'object') return undefined
+  const record = raw as Record<string, unknown>
+  if (record['kind'] === 'approval' && typeof record['answer'] === 'function') {
+    const answerFn = record['answer'] as (outcome: 'allowed-once' | 'rejected') => Promise<void>
+    const delegateFn = typeof record['delegate'] === 'function' ? (record['delegate'] as () => void) : undefined
+    let reason = typeof record['reason'] === 'string' ? record['reason'] : ''
+    if (record['displayReason'] !== undefined) {
+      if (typeof record['displayReason'] === 'string' && record['displayReason'].trim() !== '') {
+        reason = record['displayReason'].trim()
+      } else if (typeof locale?.resolveText === 'function') {
+        try {
+          const resolved = locale.resolveText(record['displayReason'])
+          if (typeof resolved === 'string' && resolved.trim() !== '') reason = resolved.trim()
+        } catch {
+          // Keep raw reason on locale formatting failure.
+        }
+      }
+    }
+    const callId = typeof record['callId'] === 'string' && record['callId'] !== '' ? record['callId'] : undefined
+    const toolName = typeof record['toolName'] === 'string' && record['toolName'] !== '' ? record['toolName'] : 'tool'
+    const key = typeof record['key'] === 'string' && record['key'] !== ''
+      ? record['key']
+      : callId ?? toolName
+    return {
+      kind: 'approval',
+      key,
+      toolName,
+      ...(callId === undefined ? {} : { callId }),
+      reason,
+      answerable: record['answerable'] !== false,
+      answer: outcome => answerFn.call(raw, outcome),
+      ...(delegateFn === undefined ? {} : { delegate: () => delegateFn.call(raw) }),
+    }
+  }
+  if ((record['kind'] === 'question' || record['kind'] === 'plan-review')
+    && typeof record['answer'] === 'function' && typeof record['dismiss'] === 'function') {
+    const rawQuestions = Array.isArray(record['questions']) ? record['questions'] : []
+    const questions: ChatQuestionItem[] = rawQuestions.flatMap((entry, index): ChatQuestionItem[] => {
+      if (entry === null || typeof entry !== 'object') return []
+      const q = entry as Record<string, unknown>
+      const id = typeof q['id'] === 'string' && q['id'] !== '' ? q['id'] : `q-${index}`
+      const question = typeof q['question'] === 'string' ? q['question'] : ''
+      const header = typeof q['header'] === 'string' && q['header'] !== '' ? q['header'] : undefined
+      const rawOptions = Array.isArray(q['options']) ? q['options'] : undefined
+      const options = rawOptions?.flatMap(opt => {
+        if (opt === null || typeof opt !== 'object') return []
+        const o = opt as Record<string, unknown>
+        if (typeof o['label'] !== 'string') return []
+        return [{
+          label: o['label'],
+          ...(typeof o['description'] === 'string' ? { description: o['description'] } : {}),
+        }]
+      })
+      const multiSelect = typeof q['multiSelect'] === 'boolean' ? q['multiSelect'] : undefined
+      return [{
+        id,
+        question,
+        ...(header === undefined ? {} : { header }),
+        ...(options === undefined ? {} : { options }),
+        ...(multiSelect === undefined ? {} : { multiSelect }),
+      }]
+    })
+    const rawReview = record['review']
+    const review = rawReview !== null && typeof rawReview === 'object'
+      ? {
+          ...(typeof (rawReview as Record<string, unknown>)['title'] === 'string'
+            ? { title: (rawReview as Record<string, unknown>)['title'] as string }
+            : {}),
+          ...(typeof (rawReview as Record<string, unknown>)['summary'] === 'string'
+            ? { summary: (rawReview as Record<string, unknown>)['summary'] as string }
+            : {}),
+          ...(typeof (rawReview as Record<string, unknown>)['content'] === 'string'
+            ? { content: (rawReview as Record<string, unknown>)['content'] as string }
+            : {}),
+        }
+      : undefined
+    const key = typeof record['key'] === 'string' && record['key'] !== '' ? record['key'] : `${record['kind']}`
+    const answerFn = record['answer'] as (input: unknown) => Promise<void>
+    const dismissFn = record['dismiss'] as () => Promise<void>
+    return {
+      kind: record['kind'],
+      key,
+      questions,
+      ...(review === undefined ? {} : { review }),
+      answer: (input: Readonly<{ answers: readonly ChatQuestionAnswer[] }>) => answerFn.call(raw, input),
+      dismiss: () => dismissFn.call(raw),
+    }
+  }
+  return undefined
 }
 
 /** Sidebar entry: the 02 水墨化鹏 fish-and-peng mark, cropped square and shown as a round avatar. */
@@ -176,6 +283,54 @@ export async function apply(ctx: ClientContext): Promise<() => Promise<void>> {
           } catch { /* the native plugins page may not be registered in an embedding */ }
         },
       }
+      const fallbackApprovals = new Map<string, ChatPendingToolApproval>()
+      const fallbackListeners = new Map<string, Set<() => void>>()
+      const notifyFallback = (sessionId: string) => {
+        for (const listener of fallbackListeners.get(sessionId) ?? []) listener()
+      }
+      const hasUiSessionStatus = () => {
+        const uiSession = ctx.get<UiSessionFace>('uiSession')
+        return uiSession?.sessionStatus !== undefined
+          && typeof uiSession.sessionStatus.getSnapshot === 'function'
+          && typeof uiSession.sessionStatus.subscribe === 'function'
+      }
+      let disposeFallbackApproval: (() => void) | undefined
+      if (!hasUiSessionStatus() && typeof ctx.remote.$on === 'function') {
+        try {
+          disposeFallbackApproval = ctx.remote.$on('approval/request', (rawPayload: unknown) => {
+            if (rawPayload === null || typeof rawPayload !== 'object') return undefined
+            const req = rawPayload as Record<string, unknown>
+            const sessionId = typeof req['sessionId'] === 'string' ? req['sessionId'].trim() : ''
+            if (sessionId === '') return undefined
+            const callId = typeof req['callId'] === 'string' && req['callId'] !== '' ? req['callId'] : undefined
+            const toolName = typeof req['toolName'] === 'string' && req['toolName'] !== '' ? req['toolName'] : 'tool'
+            const reason = typeof req['reason'] === 'string' ? req['reason'] : ''
+            const key = typeof req['id'] === 'string' && req['id'] !== '' ? req['id'] : (callId ?? toolName)
+            return new Promise<'allowed-once' | 'rejected'>(resolve => {
+              const entry: ChatPendingToolApproval = {
+                kind: 'approval',
+                key,
+                toolName,
+                ...(callId === undefined ? {} : { callId }),
+                reason,
+                answerable: true,
+                answer: async outcome => {
+                  if (fallbackApprovals.get(sessionId)?.key === entry.key) {
+                    fallbackApprovals.delete(sessionId)
+                    notifyFallback(sessionId)
+                  }
+                  resolve(outcome)
+                },
+              }
+              fallbackApprovals.set(sessionId, entry)
+              notifyFallback(sessionId)
+            })
+          })
+        } catch {
+          // Ignore if remote event bridge rejects fallback registration.
+        }
+      }
+
       const chatRuntime: ChatRuntime = {
         sessions: () => ctx.get<ChatSessions>('sessions'),
         fileUploads: () => ctx.get<ChatUploads>('fileUpload'),
@@ -405,6 +560,53 @@ export async function apply(ctx: ClientContext): Promise<() => Promise<void>> {
             return false
           }
         },
+        pendingInteraction: (sessionId) => {
+          const uiSession = ctx.get<UiSessionFace>('uiSession')
+          const statusSnap = uiSession?.sessionStatus?.getSnapshot()
+          if (statusSnap !== undefined) {
+            const entry = statusSnap instanceof Map
+              ? statusSnap.get(sessionId)
+              : (statusSnap as Record<string, Readonly<{ pendingInteraction?: unknown }> | undefined>)[sessionId]
+            const adapted = adaptPendingInteraction(entry?.pendingInteraction, ctx.get<LocaleFace>('locale'))
+            if (adapted !== undefined) return adapted
+          }
+          return fallbackApprovals.get(sessionId)
+        },
+        subscribePendingInteraction: (sessionId, listener) => {
+          const cleanups: Array<() => void> = []
+          const uiSession = ctx.get<UiSessionFace>('uiSession')
+          if (uiSession?.sessionStatus !== undefined && typeof uiSession.sessionStatus.subscribe === 'function') {
+            cleanups.push(uiSession.sessionStatus.subscribe(listener))
+          }
+          let set = fallbackListeners.get(sessionId)
+          if (set === undefined) {
+            set = new Set()
+            fallbackListeners.set(sessionId, set)
+          }
+          set.add(listener)
+          cleanups.push(() => {
+            const current = fallbackListeners.get(sessionId)
+            current?.delete(listener)
+            if (current?.size === 0) fallbackListeners.delete(sessionId)
+          })
+          return () => {
+            for (const dispose of cleanups) {
+              try { dispose() } catch { /* ignore */ }
+            }
+          }
+        },
+        ...(typeof remote.pendingApprovals === 'function'
+          ? { pendingApprovals: () => remote.pendingApprovals!() }
+          : {}),
+        ...(typeof remote.decideApproval === 'function'
+          ? {
+              decideApproval: async (source, proposalId, decision, reason) => {
+                const result = await remote.decideApproval!(source, proposalId, decision, reason)
+                if (result.ok && result.value.applied) notifyConsoleRefresh(remote)
+                return result
+              },
+            }
+          : {}),
       }
 
       const panel = (seats: Readonly<Record<string, unknown>>) =>
@@ -454,6 +656,9 @@ export async function apply(ctx: ClientContext): Promise<() => Promise<void>> {
       ]
       return () => {
         for (const dispose of [...disposers].reverse()) dispose()
+        try { disposeFallbackApproval?.() } catch { /* ignore */ }
+        fallbackApprovals.clear()
+        fallbackListeners.clear()
       }
     })
     return async () => {

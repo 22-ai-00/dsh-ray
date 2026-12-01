@@ -47,6 +47,7 @@ import {
   type ApprovalProposalSnapshot,
   type EmergencyStopState,
   type LeaseState,
+  type PendingApprovalProposalSnapshot,
   type PreDispatchRollbackInput,
   type StatefulAuthorizationInput,
 } from './ledger.js'
@@ -1538,6 +1539,12 @@ export class AssistantPolicyService extends Service {
   ): ApprovalDispatchSnapshot[] {
     this.assertActive()
     return this.ledger.listPendingApprovalDispatches(limit, after)
+  }
+
+  /** List non-expired pending approval proposals newest-first for the Desktop Owner Console. */
+  listPendingProposals(limit = 30): readonly PendingApprovalProposalSnapshot[] {
+    this.assertActive()
+    return this.ledger.listPendingProposals(limit)
   }
 
   /** Host-only facts for the current owner route; no diff, summary or reason. */

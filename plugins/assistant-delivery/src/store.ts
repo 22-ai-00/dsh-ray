@@ -6672,6 +6672,17 @@ export class DeliveryStore {
     return row === undefined ? undefined : outboxFromRow(row).intent.approval
   }
 
+  findApprovalOutboxByProposal(proposalId: string): OutboxRecord | undefined {
+    this.assertOpen()
+    const proposal = validateBindingText(proposalId, 'proposalId', 256)
+    const row = this.database.prepare(`${outboxSelect}
+      WHERE json_valid(intent_json)
+        AND json_extract(intent_json, '$.format') = 'approval'
+        AND json_extract(intent_json, '$.approval.proposalId') = ?
+      ORDER BY created_at DESC, id DESC LIMIT 1`).get(proposal) as OutboxRow | undefined
+    return row === undefined ? undefined : outboxFromRow(row)
+  }
+
   getModelPicker(operationId: string, bindingId: string): ModelPickerIntent | undefined {
     return this.getModelPickerRecord(operationId, bindingId)?.intent.modelPicker
   }

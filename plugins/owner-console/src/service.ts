@@ -31,9 +31,11 @@ import {
 import { detectFrozenSystemdProfile, SelfUpgradeProber } from './upgrade-probe.js'
 import type {
   AssistantChatContext, AssistantVersionReport, AutonomyBudgetLimits, AutonomyBudgetTier, AutonomySetupAction,
-  AutonomySetupStatus, FeishuQrOnboardingSnapshot, OwnerConsoleControlActionResult, OwnerConsoleGrowthReport,
-  OwnerConsoleModelCatalog, OwnerConsoleRayGrowthReport, OwnerConsoleRaySelfState, OwnerConsoleRayWorkerTickets, SelfUpgradePreview, SelfUpgradeStatus, SetupDoctorReport,
+  AutonomySetupStatus, FeishuQrOnboardingSnapshot, OwnerConsoleApprovalItem, OwnerConsoleControlActionResult,
+  OwnerConsoleGrowthReport, OwnerConsoleModelCatalog, OwnerConsolePendingApprovals, OwnerConsoleRayGrowthReport,
+  OwnerConsoleRaySelfState, OwnerConsoleRayWorkerTickets, SelfUpgradePreview, SelfUpgradeStatus, SetupDoctorReport,
 } from './typert.js'
+import { presentPolicyApprovalProposal, presentRayKernelApprovalProposal } from './approval-presenter.js'
 import { collectOwnerConsoleVersionInfo } from './version-info.js'
 import { readOwnerConsoleGrowthReport } from './growth-report.js'
 import {
@@ -110,6 +112,7 @@ export class OwnerConsoleService extends TypertRemoteService {
   private readonly feishuQr: FeishuQrOnboardingManager
   private readonly restartProfileFn: (input: TriggerProfileRestartInput) => Promise<OwnerConsoleWriteResult>
   private readonly reconcileStoreFn: (dir: string, manager: unknown) => Promise<boolean>
+  private readonly desktopApprovalRoutes = new Map<object, () => void>()
 
   constructor(
     ctx: Context,
@@ -132,6 +135,7 @@ export class OwnerConsoleService extends TypertRemoteService {
     this.restartProfileFn = restartProfileFn
     this.reconcileStoreFn = deps.reconcileStore ?? reconcileProfilePnpmStore
     this.installAssistantPromptScope()
+    this.installDesktopApprovalRoute()
     this.installSelfIterationControlTool()
     this.installVersionInfoTool()
     this.installModelCatalogInvalidation()
@@ -514,6 +518,7 @@ export class OwnerConsoleService extends TypertRemoteService {
         interests: readonly { id: string; topic: string; weight: number; lastActiveAt: number }[]
       }
       recentAutobiography: readonly { entryId: string; timestamp: number; kind: string; summary: string; reason: string; vetoed?: boolean }[]
+      pendingProposals?: readonly { proposalId: string; section: string; summary: string; reason: string; proposedAt: number; status: string }[]
       missingCredentials: readonly { id: string; service: string; label?: string; required: boolean; reason: string }[]
     }
     vetoByOwner?: (input: { targetEntryId?: string; targetCapabilityId?: string; reason?: string; ownerProof: string }) => Promise<{
@@ -541,8 +546,76 @@ export class OwnerConsoleService extends TypertRemoteService {
     }
   }
 
+  private ensureDesktopApprovalRoute(agent: unknown): void {
+    if (agent === null || typeof agent !== 'object') return
+    if (this.desktopApprovalRoutes.has(agent)) return
+    if (!this.isAuthorizedOwnerAgent(agent)) return
+    const delivery = this.host.get('assistantDelivery' as never) as {
+      bindDesktopOwnerApprovalRoute?: (target: unknown) => (() => void) | undefined
+    } | undefined
+    if (typeof delivery?.bindDesktopOwnerApprovalRoute !== 'function') return
+    try {
+      const release = delivery.bindDesktopOwnerApprovalRoute(agent)
+      if (typeof release === 'function') this.desktopApprovalRoutes.set(agent, release)
+    } catch {
+      // Ignore if owner approval binding is unavailable or session has a direct non-owner binding.
+    }
+  }
+
+  private releaseDesktopApprovalRoute(agent: unknown): void {
+    if (agent === null || typeof agent !== 'object') return
+    const release = this.desktopApprovalRoutes.get(agent)
+    if (release === undefined) return
+    this.desktopApprovalRoutes.delete(agent)
+    try { release() } catch { /* ignore */ }
+  }
+
+  private installDesktopApprovalRoute(): void {
+    try {
+      this.host.inject(['agents' as never, 'assistantDelivery' as never], (depCtx: unknown) => {
+        const runtime = depCtx as {
+          agents?: { list?: () => readonly unknown[] }
+          on?: (event: string, listener: (payload?: { agent?: unknown }) => void) => () => void
+        }
+        const sweep = () => {
+          for (const agent of runtime.agents?.list?.() ?? []) {
+            this.ensureDesktopApprovalRoute(agent)
+          }
+        }
+        sweep()
+        const disposers: Array<() => void> = []
+        if (typeof runtime.on === 'function') {
+          try {
+            const offCreated = runtime.on('agent/created', payload => {
+              this.ensureDesktopApprovalRoute(payload?.agent)
+            })
+            if (typeof offCreated === 'function') disposers.push(offCreated)
+            const offDisposed = runtime.on('agent/disposed', payload => {
+              this.releaseDesktopApprovalRoute(payload?.agent)
+            })
+            if (typeof offDisposed === 'function') disposers.push(offDisposed)
+          } catch {
+            // Ignore event subscription failures in test Context stubs.
+          }
+        }
+        return () => {
+          for (const dispose of disposers.splice(0).reverse()) {
+            try { dispose() } catch { /* ignore */ }
+          }
+          for (const [agent, release] of this.desktopApprovalRoutes.entries()) {
+            this.desktopApprovalRoutes.delete(agent)
+            try { release() } catch { /* ignore */ }
+          }
+        }
+      })
+    } catch {
+      // Ignore if test Context stub lacks inject(); Host runtime always supplies it.
+    }
+  }
+
   private wenyaoPromptForAgent(agent: unknown): string {
     if (this.resolveWenyaoSessionId(agent) === '') return ''
+    this.ensureDesktopApprovalRoute(agent)
     if (this.getRaySelf() !== undefined) return ''
     const { workspace } = resolveAssistantWorkspace(this.host)
     return buildWenyaoSystemPrompt(workspace, readAssistantChatCapabilities(this.host))
@@ -550,6 +623,7 @@ export class OwnerConsoleService extends TypertRemoteService {
 
   private wenyaoIdentityContextForAgent(agent: unknown): string {
     if (this.resolveWenyaoSessionId(agent) === '') return ''
+    this.ensureDesktopApprovalRoute(agent)
     if (this.getRaySelf() !== undefined) return ''
     const { workspace } = resolveAssistantWorkspace(this.host)
     return buildWenyaoIdentityContext(workspace)
@@ -1874,6 +1948,203 @@ export class OwnerConsoleService extends TypertRemoteService {
         activeGoalsCount: report.selfGoals.stageGoals.filter(g => g.status === 'active').length,
         idealsCount: report.selfGoals.ideals.length,
       }),
+    })
+  }
+
+  private collectPendingPolicyApprovals(): readonly OwnerConsoleApprovalItem[] {
+    const policy = (this.host as { get?: (key: string) => unknown }).get?.('assistantPolicy') as {
+      listPendingProposals?: (limit?: number) => readonly {
+        id: string
+        action: string
+        resource: string
+        summary: string
+        reason: string
+        status: string
+        version: number
+        createdAt: number
+        expiresAt: number
+        diffText?: string
+      }[]
+    } | undefined
+    if (typeof policy?.listPendingProposals !== 'function') return []
+    const delivery = (this.host as { get?: (key: string) => unknown }).get?.('assistantDelivery') as {
+      inspectPendingApprovalIntent?: (proposalId: string) => { text?: string } | undefined
+    } | undefined
+    try {
+      const items: OwnerConsoleApprovalItem[] = []
+      for (const proposal of policy.listPendingProposals(30)) {
+        let deliveryText: string | undefined
+        if (typeof delivery?.inspectPendingApprovalIntent === 'function') {
+          try {
+            deliveryText = delivery.inspectPendingApprovalIntent(proposal.id)?.text
+          } catch {
+            // Best-effort delivery diff lookup.
+          }
+        }
+        items.push(presentPolicyApprovalProposal({
+          ...proposal,
+          ...(deliveryText === undefined ? {} : { deliveryText }),
+        }))
+      }
+      return items
+    } catch {
+      return []
+    }
+  }
+
+  private collectPendingRayKernelApprovals(): readonly OwnerConsoleApprovalItem[] {
+    const raySelf = this.getRaySelf()
+    if (raySelf === undefined || typeof raySelf.snapshot !== 'function') return []
+    try {
+      const snap = raySelf.snapshot(30)
+      const proposals = Array.isArray(snap.pendingProposals) ? snap.pendingProposals : []
+      return proposals
+        .filter(proposal => proposal.status === 'pending')
+        .map(proposal => presentRayKernelApprovalProposal(proposal))
+    } catch {
+      return []
+    }
+  }
+
+  /** List pending durable Policy & Ray Body Kernel approvals for interactive Desktop review. */
+  async pendingApprovals(): Promise<OwnerConsolePendingApprovals> {
+    const combined = [
+      ...this.collectPendingPolicyApprovals(),
+      ...this.collectPendingRayKernelApprovals(),
+    ].sort((left, right) => right.createdAt - left.createdAt || left.id.localeCompare(right.id))
+      .slice(0, 60)
+    return Object.freeze({
+      items: Object.freeze(combined),
+      updatedAt: Date.now(),
+    })
+  }
+
+  /** Settle a pending Policy or Ray Body Kernel approval from the Desktop console and reconcile state. */
+  async decideApproval(
+    source: 'policy' | 'ray-kernel',
+    proposalId: string,
+    decision: 'approved' | 'rejected',
+    reason = '',
+  ): Promise<OwnerConsoleWriteResult> {
+    const cleanId = proposalId.trim()
+    if (cleanId === '') {
+      return Object.freeze({ applied: false, entry: 'approval', note: '请提供有效的审批编号。' })
+    }
+    if (source === 'ray-kernel') {
+      return this.decideRayKernelProposal(cleanId, decision)
+    }
+    const policy = (this.host as { get?: (key: string) => unknown }).get?.('assistantPolicy') as {
+      getProposal?: (id: string) => {
+        proposalId: string
+        principal: string
+        status: string
+        version: number
+        expiresAt: number
+        diffHash: string
+        summary: string
+      } | undefined
+      decideProposal?: (input: {
+        proposalId: string
+        principal: string
+        expectedVersion: number
+        decision: 'approved' | 'rejected'
+        reason: string
+      }) => unknown
+    } | undefined
+    if (policy === undefined || typeof policy.getProposal !== 'function' || typeof policy.decideProposal !== 'function') {
+      return Object.freeze({ applied: false, entry: 'approval', note: '策略服务当前不可用，无法完成审批。' })
+    }
+    let proposal: ReturnType<NonNullable<typeof policy.getProposal>>
+    try {
+      proposal = policy.getProposal(cleanId)
+    } catch (error: unknown) {
+      return Object.freeze({ applied: false, entry: 'approval', note: `读取审批详情失败：${String(error)}` })
+    }
+    if (proposal === undefined) {
+      return Object.freeze({ applied: false, entry: 'approval', note: '未找到对应的审批请求，可能已失效或不存在。' })
+    }
+    if (proposal.status !== 'pending') {
+      return Object.freeze({ applied: false, entry: 'approval', note: '该审批请求已被处理，无需重复操作。' })
+    }
+    if (Date.now() >= proposal.expiresAt) {
+      return Object.freeze({ applied: false, entry: 'approval', note: '该审批请求已过期，请让助手重新发起。' })
+    }
+    const cleanReason = reason.trim().slice(0, 600)
+    const decisionReason = cleanReason !== ''
+      ? cleanReason
+      : (decision === 'approved' ? 'owner approved in desktop console' : 'owner rejected in desktop console')
+    const delivery = (this.host as { get?: (key: string) => unknown }).get?.('assistantDelivery') as {
+      inspectPendingApprovalIntent?: (id: string) => {
+        operationId: string
+        bindingId: string
+        callbackChatId: string
+        principal: unknown
+        approval: { expectedVersion: number; diffHash: string }
+      } | undefined
+      settleApproval?: (input: {
+        operationId: string
+        callbackEventId: string
+        callbackChatId: string
+        bindingId: string
+        principal: unknown
+        proposalId: string
+        expectedVersion: number
+        diffHash: string
+        decision: 'approved' | 'rejected'
+        reason: string
+      }) => unknown
+    } | undefined
+    try {
+      const intent = typeof delivery?.inspectPendingApprovalIntent === 'function'
+        ? delivery.inspectPendingApprovalIntent(cleanId)
+        : undefined
+      if (intent !== undefined
+        && intent.approval.expectedVersion === proposal.version
+        && typeof delivery?.settleApproval === 'function') {
+        delivery.settleApproval({
+          operationId: intent.operationId,
+          callbackEventId: `desktop-console:${cleanId}:${Date.now()}:${proposal.version}`,
+          callbackChatId: intent.callbackChatId,
+          bindingId: intent.bindingId,
+          principal: intent.principal,
+          proposalId: cleanId,
+          expectedVersion: intent.approval.expectedVersion,
+          diffHash: intent.approval.diffHash,
+          decision,
+          reason: decisionReason,
+        })
+      } else {
+        policy.decideProposal({
+          proposalId: cleanId,
+          principal: proposal.principal,
+          expectedVersion: proposal.version,
+          decision,
+          reason: decisionReason,
+        })
+      }
+    } catch (error: unknown) {
+      return Object.freeze({
+        applied: false,
+        entry: 'approval',
+        note: `提交审批决定失败：${error instanceof Error ? error.message : String(error)}`,
+      })
+    }
+    const memory = (this.host as { get?: (key: string) => unknown }).get?.('personalMemory') as {
+      reconcileProposals?: (limit?: number) => unknown
+    } | undefined
+    if (typeof memory?.reconcileProposals === 'function') {
+      try { await Promise.resolve(memory.reconcileProposals(30)) } catch { /* best-effort reconcile */ }
+    }
+    const wiki = (this.host as { get?: (key: string) => unknown }).get?.('personalWiki') as {
+      reconcileProposals?: (limit?: number) => unknown
+    } | undefined
+    if (typeof wiki?.reconcileProposals === 'function') {
+      try { await Promise.resolve(wiki.reconcileProposals(30)) } catch { /* best-effort reconcile */ }
+    }
+    return Object.freeze({
+      applied: true,
+      entry: 'approval',
+      note: decision === 'approved' ? '已批准该请求。' : '已拒绝该请求。',
     })
   }
 }

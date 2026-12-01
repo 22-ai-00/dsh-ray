@@ -11,11 +11,13 @@ import { KAI_FONT, QUIET_PHRASE } from './art.js'
 import { WENYAO_BACKDROP_DATA_URI, WENYAO_BACKDROP_HEIGHT, WENYAO_BACKDROP_WIDTH, WENYAO_ICON_DATA_URI, WENYAO_SEAL_DATA_URI } from './artwork.js'
 import { codeFont, renderChatMarkdown } from './chat-markdown.js'
 import {
-  boundedText, chatMessages, forgetChatSession, isAuthChatError, modelSelectionFromProjection, openDedicatedChatSession,
-  pendingUserMessages, permissionLabel, permissionOptions, permissionValue, remoteFailureSummary,
-  requiresPermissionConfirmation, sendChatMessage, streamingAssistantText,
-  type ChatBinding, type ChatEventWindow, type ChatMessage, type ChatReference, type ChatRuntime,
-  type ChatSessionSnapshot, type PermissionCatalog, type SpeechRecognitionLike,
+  boundedText, chatMessages, chatUserAttachmentsByKey, extractClipboardFiles, forgetChatSession, formatFileSize,
+  isAuthChatError, isImageBlob, modelSelectionFromProjection, openDedicatedChatSession, pendingUserMessages,
+  permissionLabel, permissionOptions, permissionValue, remoteFailureSummary, requiresPermissionConfirmation,
+  sendChatMessage, streamingAssistantText,
+  type ChatBinding, type ChatEventWindow, type ChatMessage, type ChatPendingInteraction, type ChatPendingQuestion,
+  type ChatPendingToolApproval, type ChatQuestionAnswer, type ChatReference, type ChatRuntime,
+  type ChatSessionSnapshot, type ChatUserAttachment, type PermissionCatalog, type SpeechRecognitionLike,
 } from './chat.js'
 import { ModelRouteSelects, resolveEffectiveModelCatalog } from './model-route-ui.js'
 import {
@@ -25,10 +27,10 @@ import {
   parseOwnerVersionQuery,
   parseOwnerVetoCommand,
 } from './nl-control.js'
-import type { AssistantChatContext, OwnerConsoleModelCatalog } from './typert.js'
+import type { AssistantChatContext, OwnerConsoleApprovalItem, OwnerConsoleModelCatalog } from './typert.js'
 import {
   accent, backdropImageStyle, backdropStyle, border, borderStrong, buttonStyle, caption, danger,
-  el, hairline, hintStyle, idle, ink, muted, placeholder, primaryButtonStyle, sunken,
+  el, hairline, hintStyle, idle, ink, muted, placeholder, primaryButtonStyle, sunken, surface,
   tint, toneColor, type StatusTone,
 } from './ui.js'
 
@@ -780,14 +782,298 @@ function rankAuthRecoveryAlternatives(
   return pool.slice(0, 4).map(entry => entry.item)
 }
 
+function renderUserAttachments(attachments: readonly ChatUserAttachment[] | undefined) {
+  if (attachments === undefined || attachments.length === 0) return null
+  return el('div', {
+    'data-owner-console-user-attachments': '',
+    style: { display: 'flex', flexWrap: 'wrap', gap: 6, marginTop: 6 },
+  },
+  ...attachments.map((att, index) => el('span', {
+    key: `${att.kind}:${att.name}:${index}`,
+    style: {
+      display: 'inline-flex',
+      alignItems: 'center',
+      gap: 4,
+      padding: '2px 8px',
+      borderRadius: 999,
+      fontSize: 11.5,
+      background: tint,
+      border: `1px solid ${hairline}`,
+      color: ink,
+    },
+  },
+  att.kind === 'image' ? '🖼️' : '📎',
+  att.name,
+  att.size !== undefined && att.size > 0
+    ? el('span', { style: { color: caption, fontSize: 11 } }, `· ${formatFileSize(att.size)}`)
+    : null)))
+}
+
+const approvalCardStyle = {
+  display: 'grid',
+  gap: 8,
+  padding: '10px 14px',
+  borderRadius: 12,
+  border: `1px solid ${borderStrong}`,
+  background: surface,
+  boxShadow: '0 4px 16px rgba(0, 0, 0, 0.08)',
+  fontSize: 12.5,
+  color: ink,
+} as const
+
+function ToolApprovalBanner({
+  interaction,
+  busy,
+  onAnswer,
+}: Readonly<{
+  interaction: ChatPendingToolApproval
+  busy: boolean
+  onAnswer: (outcome: 'allowed-once' | 'rejected') => void
+}>) {
+  return el('div', {
+    role: 'alertdialog',
+    'aria-label': '工具执行授权',
+    'data-owner-console-tool-approval': interaction.key,
+    style: approvalCardStyle,
+  },
+  el('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' } },
+    el('div', { style: { display: 'inline-flex', alignItems: 'center', gap: 6, fontWeight: 600 } },
+      el('span', {
+        style: {
+          padding: '1px 7px',
+          borderRadius: 999,
+          fontSize: 11,
+          background: tint,
+          color: accent,
+          border: `1px solid ${hairline}`,
+        },
+      }, '工具授权'),
+      el('span', {}, interaction.toolName)),
+    interaction.callId === undefined
+      ? null
+      : el('span', { style: { fontFamily: codeFont, fontSize: 11, color: caption } }, interaction.callId)),
+  el('div', { style: { color: muted, lineHeight: 1.45, whiteSpace: 'pre-wrap' } },
+    interaction.reason.trim() !== '' ? interaction.reason : '文鳐请求执行该工具操作，请确认是否允许。'),
+  !interaction.answerable
+    ? el('div', { style: { fontSize: 11.5, color: caption } }, '该请求当前由其他端或父会话处理，暂不可在此响应。')
+    : el('div', { style: { display: 'flex', gap: 8, justifyContent: 'flex-end', flexWrap: 'wrap' } },
+      el('button', {
+        type: 'button',
+        style: { ...buttonStyle, color: danger, borderColor: `color-mix(in srgb, ${danger} 35%, ${border})` },
+        disabled: busy,
+        onClick: () => onAnswer('rejected'),
+      }, busy ? '处理中…' : '拒绝'),
+      el('button', {
+        type: 'button',
+        style: primaryButtonStyle,
+        disabled: busy,
+        onClick: () => onAnswer('allowed-once'),
+      }, busy ? '处理中…' : '允许一次')))
+}
+
+function QuestionInteractionBanner({
+  interaction,
+  busy,
+  onSubmit,
+  onDismiss,
+}: Readonly<{
+  interaction: ChatPendingQuestion
+  busy: boolean
+  onSubmit: (answers: readonly ChatQuestionAnswer[]) => void
+  onDismiss: () => void
+}>) {
+  const [drafts, setDrafts] = useState<Readonly<Record<string, { selected: readonly string[]; custom: string }>>>({})
+
+  useEffect(() => {
+    setDrafts({})
+  }, [interaction.key])
+
+  const toggleOption = (questionId: string, label: string, multiSelect: boolean) => {
+    setDrafts(prev => {
+      const current = prev[questionId] ?? { selected: [], custom: '' }
+      const nextSelected = multiSelect
+        ? (current.selected.includes(label)
+          ? current.selected.filter(item => item !== label)
+          : [...current.selected, label])
+        : (current.selected.includes(label) ? [] : [label])
+      return { ...prev, [questionId]: { ...current, selected: nextSelected } }
+    })
+  }
+
+  const updateCustom = (questionId: string, custom: string) => {
+    setDrafts(prev => {
+      const current = prev[questionId] ?? { selected: [], custom: '' }
+      return { ...prev, [questionId]: { ...current, custom } }
+    })
+  }
+
+  const submitAnswers = () => {
+    const answers: ChatQuestionAnswer[] = interaction.questions.map(q => {
+      const entry = drafts[q.id] ?? { selected: [], custom: '' }
+      const trimmedCustom = entry.custom.trim()
+      return {
+        id: q.id,
+        selected: entry.selected,
+        ...(trimmedCustom === '' ? {} : { custom: trimmedCustom }),
+      }
+    })
+    onSubmit(answers)
+  }
+
+  return el('div', {
+    role: 'dialog',
+    'aria-label': interaction.kind === 'plan-review' ? '方案确认' : '文鳐提问',
+    'data-owner-console-question': interaction.key,
+    style: approvalCardStyle,
+  },
+  el('div', { style: { fontWeight: 600 } }, interaction.kind === 'plan-review' ? '请确认执行方案' : '文鳐需要您的确认'),
+  interaction.review?.title ? el('div', { style: { fontWeight: 500 } }, interaction.review.title) : null,
+  interaction.review?.summary ? el('div', { style: { color: muted } }, interaction.review.summary) : null,
+  interaction.review?.content
+    ? el('pre', {
+      style: {
+        margin: 0,
+        padding: 8,
+        borderRadius: 8,
+        background: sunken,
+        fontFamily: codeFont,
+        fontSize: 11.5,
+        maxHeight: 160,
+        overflow: 'auto',
+        whiteSpace: 'pre-wrap',
+      },
+    }, interaction.review.content)
+    : null,
+  ...interaction.questions.map(q => {
+    const state = drafts[q.id] ?? { selected: [], custom: '' }
+    const multi = q.multiSelect === true
+    return el('div', { key: q.id, style: { display: 'grid', gap: 6 } },
+      el('div', { style: { color: ink, fontWeight: 500 } },
+        q.header ? `${q.header}：` : '',
+        q.question),
+      q.options && q.options.length > 0
+        ? el('div', { style: { display: 'flex', flexWrap: 'wrap', gap: 6 } },
+          ...q.options.map(opt => {
+            const active = state.selected.includes(opt.label)
+            return el('button', {
+              key: opt.label,
+              type: 'button',
+              'aria-pressed': active,
+              disabled: busy,
+              style: active
+                ? { ...primaryButtonStyle, padding: '4px 10px', fontSize: 12 }
+                : { ...buttonStyle, padding: '4px 10px', fontSize: 12 },
+              title: opt.description,
+              onClick: () => toggleOption(q.id, opt.label, multi),
+            }, opt.label)
+          }))
+        : null,
+      el('input', {
+        type: 'text',
+        value: state.custom,
+        disabled: busy,
+        'aria-label': `${q.question || q.id} 补充说明`,
+        placeholder: '输入回答或补充说明…',
+        onChange: (event: { target: { value: string } }) => updateCustom(q.id, event.target.value),
+        style: {
+          padding: '5px 9px',
+          borderRadius: 8,
+          border: `1px solid ${border}`,
+          background: sunken,
+          color: ink,
+          fontSize: 12,
+          outline: 'none',
+        },
+      }))
+  }),
+  el('div', { style: { display: 'flex', gap: 8, justifyContent: 'flex-end', flexWrap: 'wrap' } },
+    el('button', { type: 'button', style: buttonStyle, disabled: busy, onClick: onDismiss }, '跳过'),
+    el('button', { type: 'button', style: primaryButtonStyle, disabled: busy, onClick: submitAnswers }, busy ? '提交中…' : '提交回答')))
+}
+
+function PolicyApprovalDeck({
+  items,
+  busyId,
+  onDecide,
+}: Readonly<{
+  items: readonly OwnerConsoleApprovalItem[]
+  busyId: string
+  onDecide: (item: OwnerConsoleApprovalItem, decision: 'approved' | 'rejected') => void
+}>) {
+  if (items.length === 0) return null
+  return el('div', {
+    'data-owner-console-policy-approvals': '',
+    style: { display: 'grid', gap: 8 },
+  },
+  ...items.map(item => {
+    const busy = busyId === item.id
+    return el('div', {
+      key: `${item.source}:${item.id}`,
+      role: 'region',
+      'aria-label': `待审批请求：${item.title}`,
+      'data-policy-approval-id': item.id,
+      style: approvalCardStyle,
+    },
+    el('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' } },
+      el('div', { style: { display: 'inline-flex', alignItems: 'center', gap: 6, minWidth: 0 } },
+        el('span', {
+          style: {
+            padding: '1px 7px',
+            borderRadius: 999,
+            fontSize: 11,
+            background: tint,
+            color: accent,
+            border: `1px solid ${hairline}`,
+            flex: 'none',
+          },
+        }, item.category),
+        el('strong', { style: { fontWeight: 600, fontSize: 12.5 } }, item.title)),
+      el('span', { style: { fontSize: 11, color: caption } }, items.length > 1 ? `待您授权（共 ${items.length} 项）` : '待您授权')),
+    item.summary !== '' ? el('div', { style: { color: muted, lineHeight: 1.45 } }, item.summary) : null,
+    item.detail.trim() !== ''
+      ? el('details', { style: { fontSize: 11.5, color: muted } },
+        el('summary', { style: { cursor: 'pointer', color: caption } }, '查看具体变更内容'),
+        el('pre', {
+          style: {
+            margin: '6px 0 0',
+            padding: 8,
+            borderRadius: 8,
+            background: sunken,
+            fontFamily: codeFont,
+            fontSize: 11.5,
+            maxHeight: 160,
+            overflow: 'auto',
+            whiteSpace: 'pre-wrap',
+            wordBreak: 'break-word',
+          },
+        }, item.detail))
+      : null,
+    el('div', { style: { display: 'flex', gap: 8, justifyContent: 'flex-end', flexWrap: 'wrap' } },
+      el('button', {
+        type: 'button',
+        style: { ...buttonStyle, color: danger, borderColor: `color-mix(in srgb, ${danger} 35%, ${border})` },
+        disabled: busyId !== '',
+        onClick: () => onDecide(item, 'rejected'),
+      }, busy ? '提交中…' : '拒绝'),
+      el('button', {
+        type: 'button',
+        style: primaryButtonStyle,
+        disabled: busyId !== '',
+        onClick: () => onDecide(item, 'approved'),
+      }, busy ? '提交中…' : '批准')))
+  }))
+}
+
 /** Open-canvas Markdown transcript row for 文鳐 assistant dialog. */
 function ChatMessageRow({
   message,
   onCopy,
+  attachments,
   authRecovery,
 }: Readonly<{
   message: ChatMessage
   onCopy: (text: string) => void
+  attachments?: readonly ChatUserAttachment[] | undefined
   authRecovery?: ChatAuthRecovery
 }>) {
   if (message.kind === 'tool') {
@@ -906,7 +1192,9 @@ function ChatMessageRow({
           : null))
   }
   if (message.kind === 'user') {
-    return el('div', { 'data-chat-message-kind': 'user', style: userBubbleStyle }, message.text)
+    return el('div', { 'data-chat-message-kind': 'user', style: userBubbleStyle },
+      message.text !== '' ? el('div', {}, message.text) : null,
+      renderUserAttachments(attachments))
   }
   return el('div', { 'data-chat-message-kind': 'assistant', style: assistantRowStyle },
     renderChatMarkdown(message.text, onCopy),
@@ -1080,9 +1368,25 @@ type KeyboardEventLike = {
 function Composer(props: ComposerProps) {
   const input = useRef<HTMLInputElement | null>(null)
   const textareaRef = useRef<HTMLTextAreaElement | null>(null)
+  const [previewUrls, setPreviewUrls] = useState<readonly (string | undefined)[]>([])
   const hasPayload = props.draft.trim() !== '' || props.files.length > 0
   const blocked = props.disabled || props.sending || !hasPayload
   const showSendButton = !props.running || hasPayload
+
+  useEffect(() => {
+    if (typeof URL === 'undefined' || typeof URL.createObjectURL !== 'function') {
+      setPreviewUrls([])
+      return
+    }
+    const next = props.files.map(file => (isImageBlob(file) ? URL.createObjectURL(file) : undefined))
+    setPreviewUrls(next)
+    return () => {
+      if (typeof URL.revokeObjectURL !== 'function') return
+      for (const url of next) {
+        if (url !== undefined) URL.revokeObjectURL(url)
+      }
+    }
+  }, [props.files])
 
   // Smoothly auto-size textarea height between 1 compact line and 180px without jumpiness;
   // clear inline height when empty so live --dsh-content-font-size changes never clip the placeholder.
@@ -1120,23 +1424,33 @@ function Composer(props: ComposerProps) {
   },
   ...props.files.map((file, index) => {
     const name = (file as Blob & { name?: string }).name ?? `附件 ${index + 1}`
+    const size = typeof file.size === 'number' && file.size > 0 ? formatFileSize(file.size) : undefined
+    const previewUrl = previewUrls[index]
     return el('li', {
       key: `${name}:${index}`,
       'data-chat-round': '',
       style: {
         display: 'inline-flex',
         alignItems: 'center',
-        gap: 5,
-        padding: '2px 7px 2px 9px',
-        borderRadius: 999,
+        gap: 6,
+        padding: previewUrl !== undefined ? '3px 7px 3px 4px' : '2px 7px 2px 9px',
+        borderRadius: previewUrl !== undefined ? 10 : 999,
         border: `1px solid ${border}`,
         fontSize: 12,
         background: sunken,
         color: ink,
       },
     },
-    el('span', { style: { color: muted, display: 'inline-flex' } }, PaperclipIcon()),
-    el('span', { style: { maxWidth: 200, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, name),
+    previewUrl !== undefined
+      ? el('img', {
+        src: previewUrl,
+        alt: name,
+        'data-owner-console-attachment-preview': '',
+        style: { width: 32, height: 32, borderRadius: 6, objectFit: 'cover', flex: 'none' },
+      })
+      : el('span', { style: { color: muted, display: 'inline-flex' } }, PaperclipIcon()),
+    el('span', { style: { maxWidth: 200, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } },
+      size === undefined ? name : `${name} (${size})`),
     el('button', {
       type: 'button',
       'data-chat-ghost-btn': '',
@@ -1166,10 +1480,19 @@ function Composer(props: ComposerProps) {
     value: props.draft,
     rows: 1,
     'aria-label': '给文鳐的消息',
-    placeholder: '给文鳐发消息…（Enter 发送，Shift+Enter 换行）',
+    placeholder: '给文鳐发消息…（支持粘贴截图 / 拖拽文件，Enter 发送，Shift+Enter 换行）',
     disabled: props.disabled || props.sending,
     onChange: (event: { target: { value: string } }) => props.onDraft(event.target.value),
     onKeyDown: props.onKeyDown,
+    onPaste: (event: { clipboardData?: { getData?: (type: string) => string } | null; preventDefault?: () => void }) => {
+      const pastedFiles = extractClipboardFiles(event.clipboardData)
+      if (pastedFiles.length === 0) return
+      props.onFiles(pastedFiles)
+      const plainText = typeof event.clipboardData?.getData === 'function'
+        ? event.clipboardData.getData('text/plain')
+        : ''
+      if (plainText === '') event.preventDefault?.()
+    },
     style: composerTextareaStyle,
   }),
   el('div', {
@@ -1292,6 +1615,13 @@ export function OwnerConsoleChat({ runtime, onOpenSettings }: OwnerConsoleChatPr
   const [catalog, setCatalog] = useState<CatalogState>({ phase: 'loading' })
   const [pendingPermission, setPendingPermission] = useState<string>()
   const [switching, setSwitching] = useState(false)
+  const [pendingInteraction, setPendingInteraction] = useState<ChatPendingInteraction>()
+  const [interactionBusy, setInteractionBusy] = useState(false)
+  const [policyApprovals, setPolicyApprovals] = useState<readonly OwnerConsoleApprovalItem[]>([])
+  const [policyBusyId, setPolicyBusyId] = useState('')
+  const [draggingFiles, setDraggingFiles] = useState(false)
+  const dragDepthRef = useRef(0)
+  const policyApprovalCountRef = useRef(0)
   const [permissionNotice, setPermissionNotice] = useState('')
   const [draft, setDraft] = useState('')
   const [files, setFiles] = useState<readonly Blob[]>([])
@@ -1418,6 +1748,58 @@ export function OwnerConsoleChat({ runtime, onOpenSettings }: OwnerConsoleChatPr
   const binding = state.phase === 'ready' ? state.binding : undefined
   activeSessionIdRef.current = binding?.sessionId
 
+  useEffect(() => {
+    setInteractionBusy(false)
+    if (binding === undefined) {
+      setPendingInteraction(undefined)
+      return
+    }
+    const read = () => {
+      setPendingInteraction(runtime.pendingInteraction?.(binding.sessionId))
+    }
+    read()
+    const unsubscribe = runtime.subscribePendingInteraction?.(binding.sessionId, () => {
+      setInteractionBusy(false)
+      read()
+    })
+    return () => {
+      unsubscribe?.()
+    }
+  }, [runtime, binding])
+
+  const refreshPolicyApprovals = async () => {
+    if (typeof runtime.pendingApprovals !== 'function') return
+    try {
+      const result = await runtime.pendingApprovals()
+      if (!alive.current) return
+      if (result.ok) {
+        policyApprovalCountRef.current = result.value.items.length
+        setPolicyApprovals(result.value.items)
+      }
+    } catch {
+      // Best-effort polling; transient RPC failures recover on the next cycle.
+    }
+  }
+
+  useEffect(() => {
+    if (typeof runtime.pendingApprovals !== 'function') {
+      setPolicyApprovals([])
+      return
+    }
+    void refreshPolicyApprovals()
+    const timer = globalThis.setInterval(() => {
+      void refreshPolicyApprovals()
+    }, 5_000)
+    return () => {
+      globalThis.clearInterval(timer)
+    }
+  }, [runtime])
+
+  useEffect(() => {
+    if (typeof runtime.pendingApprovals !== 'function') return
+    if (snapshot.running === false) void refreshPolicyApprovals()
+  }, [runtime, snapshot.running, binding?.sessionId])
+
   // Session lifecycle, durable transcript, permissions, and modelSelection subscriptions.
   useEffect(() => {
     setPendingPermission(undefined)
@@ -1490,6 +1872,7 @@ export function OwnerConsoleChat({ runtime, onOpenSettings }: OwnerConsoleChatPr
   const messages = chatMessages(window.entries)
   const displayMessages = localMessages.length === 0 ? messages : [...messages, ...localMessages]
   const pending = pendingUserMessages(window.entries, snapshot.pendingSubmissions, inbox, snapshot.running === true)
+  const userAttachments = chatUserAttachmentsByKey(window.entries, snapshot.pendingSubmissions, inbox)
   const streaming = streamingAssistantText(window.entries)
   const lastAssistant = [...displayMessages].reverse().find(message => message.kind === 'assistant')
   const voiceAvailable = runtime.voiceAvailable()
@@ -1995,34 +2378,40 @@ export function OwnerConsoleChat({ runtime, onOpenSettings }: OwnerConsoleChatPr
           disabled: loadingOlder,
           onClick: loadOlder,
         }, loadingOlder ? '正在载入更早的消息…' : '载入更早的消息')) : null,
-      ...displayMessages.map((message, index) => jsx(ChatMessageRow, {
-        message,
-        onCopy: (value: string) => copyTextToClipboard(value, setNotice),
-        ...(index < messages.length && message.kind === 'error'
-          ? {
-            authRecovery: {
-              activeProvider: activeModelProvider,
-              activeModel: activeModelId,
-              defaultProvider: effectiveCatalog.defaultSelection.provider,
-              defaultModel: effectiveCatalog.defaultSelection.model,
-              defaultEffort: effectiveCatalog.defaultSelection.reasoningEffort ?? '',
-              alternatives: authAlternatives,
-              disabled: !ready || modelSwitching || typeof runtime.selectSessionModel !== 'function',
-              isLatestAuthError: index === lastAuthErrorIndex,
-              resolvedByLaterReply: index < lastAssistantIndex,
-              userSwitchedLocally: localSelection !== undefined,
-              ...(typeof runtime.selectSessionModel === 'function' ? { onSwitchModel: handleModelRouteChange } : {}),
-              onOpenSettings,
-            },
-          }
-          : {}),
-      }, message.key)),
+      ...displayMessages.map((message, index) => {
+        const rowAttachments = message.kind === 'user' ? userAttachments.get(message.key) : undefined
+        return jsx(ChatMessageRow, {
+          message,
+          onCopy: (value: string) => copyTextToClipboard(value, setNotice),
+          ...(rowAttachments === undefined ? {} : { attachments: rowAttachments }),
+          ...(index < messages.length && message.kind === 'error'
+            ? {
+              authRecovery: {
+                activeProvider: activeModelProvider,
+                activeModel: activeModelId,
+                defaultProvider: effectiveCatalog.defaultSelection.provider,
+                defaultModel: effectiveCatalog.defaultSelection.model,
+                defaultEffort: effectiveCatalog.defaultSelection.reasoningEffort ?? '',
+                alternatives: authAlternatives,
+                disabled: !ready || modelSwitching || typeof runtime.selectSessionModel !== 'function',
+                isLatestAuthError: index === lastAuthErrorIndex,
+                resolvedByLaterReply: index < lastAssistantIndex,
+                userSwitchedLocally: localSelection !== undefined,
+                ...(typeof runtime.selectSessionModel === 'function' ? { onSwitchModel: handleModelRouteChange } : {}),
+                onOpenSettings,
+              },
+            }
+            : {}),
+        }, message.key)
+      }),
       ...pending.transcript.map(item => el('div', {
         key: item.key,
         'data-chat-message-kind': 'user',
         'data-chat-message-pending': 'transcript',
         style: userBubbleStyle,
-      }, item.text)),
+      },
+      item.text !== '' ? el('div', {}, item.text) : null,
+      renderUserAttachments(userAttachments.get(item.key)))),
       streaming !== ''
         ? el('div', { key: 'streaming', 'data-chat-message-kind': 'streaming', style: assistantRowStyle, 'aria-live': 'polite' },
           el('div', { style: { display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 11.5, color: caption, marginBottom: 4 } },
@@ -2046,9 +2435,108 @@ export function OwnerConsoleChat({ runtime, onOpenSettings }: OwnerConsoleChatPr
         'data-chat-message-pending': 'queued',
         style: { ...userBubbleStyle, opacity: 0.82 },
       },
-      el('div', {}, item.text),
+      item.text !== '' ? el('div', {}, item.text) : null,
+      renderUserAttachments(userAttachments.get(item.key)),
       el('div', { style: { marginTop: 4, fontSize: 11, color: caption, textAlign: 'right' } }, '排队中'))),
     ]
+  }
+
+  const handleAnswerToolApproval = (outcome: 'allowed-once' | 'rejected') => {
+    if (pendingInteraction?.kind !== 'approval' || interactionBusy) return
+    setInteractionBusy(true)
+    setNotice(undefined)
+    void pendingInteraction.answer(outcome).then(() => {
+      if (!alive.current) return
+      setInteractionBusy(false)
+      setPendingInteraction(binding === undefined ? undefined : runtime.pendingInteraction?.(binding.sessionId))
+    }, (cause: unknown) => {
+      if (!alive.current) return
+      setInteractionBusy(false)
+      setNotice({ tone: 'error', text: cause instanceof Error ? boundedText(cause.message) : '提交工具授权失败。' })
+    })
+  }
+
+  const handleSubmitQuestion = (answers: readonly ChatQuestionAnswer[]) => {
+    if (pendingInteraction === undefined || pendingInteraction.kind === 'approval' || interactionBusy) return
+    setInteractionBusy(true)
+    setNotice(undefined)
+    void pendingInteraction.answer({ answers }).then(() => {
+      if (!alive.current) return
+      setInteractionBusy(false)
+      setPendingInteraction(binding === undefined ? undefined : runtime.pendingInteraction?.(binding.sessionId))
+    }, (cause: unknown) => {
+      if (!alive.current) return
+      setInteractionBusy(false)
+      setNotice({ tone: 'error', text: cause instanceof Error ? boundedText(cause.message) : '提交回答失败。' })
+    })
+  }
+
+  const handleDismissQuestion = () => {
+    if (pendingInteraction === undefined || pendingInteraction.kind === 'approval' || interactionBusy) return
+    setInteractionBusy(true)
+    setNotice(undefined)
+    void pendingInteraction.dismiss().then(() => {
+      if (!alive.current) return
+      setInteractionBusy(false)
+      setPendingInteraction(binding === undefined ? undefined : runtime.pendingInteraction?.(binding.sessionId))
+    }, (cause: unknown) => {
+      if (!alive.current) return
+      setInteractionBusy(false)
+      setNotice({ tone: 'error', text: cause instanceof Error ? boundedText(cause.message) : '取消确认失败。' })
+    })
+  }
+
+  const handleDecidePolicyApproval = (item: OwnerConsoleApprovalItem, decision: 'approved' | 'rejected') => {
+    if (typeof runtime.decideApproval !== 'function' || policyBusyId !== '') return
+    setPolicyBusyId(item.id)
+    setNotice(undefined)
+    void runtime.decideApproval(item.source, item.id, decision, '').then(res => {
+      if (!alive.current) return
+      setPolicyBusyId('')
+      if (!res.ok) {
+        setNotice({ tone: 'error', text: remoteFailureSummary(res.error) })
+        return
+      }
+      setNotice({ tone: res.value.applied ? 'info' : 'error', text: res.value.note })
+      void refreshPolicyApprovals()
+    }, (cause: unknown) => {
+      if (!alive.current) return
+      setPolicyBusyId('')
+      setNotice({ tone: 'error', text: cause instanceof Error ? boundedText(cause.message) : '审批请求提交失败。' })
+    })
+  }
+
+  const liveInteractionBanner = pendingInteraction === undefined
+    ? null
+    : pendingInteraction.kind === 'approval'
+      ? jsx(ToolApprovalBanner, {
+        interaction: pendingInteraction,
+        busy: interactionBusy,
+        onAnswer: handleAnswerToolApproval,
+      })
+      : jsx(QuestionInteractionBanner, {
+        interaction: pendingInteraction,
+        busy: interactionBusy,
+        onSubmit: handleSubmitQuestion,
+        onDismiss: handleDismissQuestion,
+      })
+
+  const policyApprovalBanner = policyApprovals.length === 0
+    ? null
+    : jsx(PolicyApprovalDeck, {
+      items: policyApprovals,
+      busyId: policyBusyId,
+      onDecide: handleDecidePolicyApproval,
+    })
+
+  const hasDraggedFiles = (event: { dataTransfer?: { types?: ArrayLike<string>; files?: ArrayLike<Blob> } | null }): boolean => {
+    const types = event.dataTransfer?.types
+    if (types !== undefined) {
+      for (let index = 0; index < types.length; index += 1) {
+        if (types[index] === 'Files') return true
+      }
+    }
+    return (event.dataTransfer?.files?.length ?? 0) > 0
   }
 
   const pendingConfirmBanner = pendingPermission === undefined
@@ -2182,7 +2670,33 @@ export function OwnerConsoleChat({ runtime, onOpenSettings }: OwnerConsoleChatPr
     onChange: handleModelRouteChange,
   })
 
-  return el('section', { 'aria-label': '文鳐对话', 'data-owner-console-chat': '', style: chatRootStyle },
+  return el('section', {
+    'aria-label': '文鳐对话',
+    'data-owner-console-chat': '',
+    ...(draggingFiles ? { 'data-owner-console-dragging': 'true' } : {}),
+    style: chatRootStyle,
+    onDragEnter: (event: { dataTransfer?: { types?: ArrayLike<string>; files?: ArrayLike<Blob> } | null }) => {
+      if (!hasDraggedFiles(event)) return
+      dragDepthRef.current += 1
+      setDraggingFiles(true)
+    },
+    onDragOver: (event: { dataTransfer?: { types?: ArrayLike<string>; files?: ArrayLike<Blob> } | null; preventDefault?: () => void }) => {
+      if (!hasDraggedFiles(event)) return
+      event.preventDefault?.()
+      setDraggingFiles(true)
+    },
+    onDragLeave: () => {
+      if (dragDepthRef.current > 0) dragDepthRef.current -= 1
+      if (dragDepthRef.current === 0) setDraggingFiles(false)
+    },
+    onDrop: (event: { dataTransfer?: { files?: ArrayLike<Blob> | null } | null; preventDefault?: () => void }) => {
+      event.preventDefault?.()
+      dragDepthRef.current = 0
+      setDraggingFiles(false)
+      const dropped = event.dataTransfer?.files ?? null
+      if (dropped !== null && dropped.length > 0) addFiles(dropped)
+    },
+  },
     el('div', { style: backdropStyle },
       el('img', {
         src: WENYAO_BACKDROP_DATA_URI,
@@ -2245,6 +2759,21 @@ export function OwnerConsoleChat({ runtime, onOpenSettings }: OwnerConsoleChatPr
           title: '回到底部',
           onClick: scrollToBottom,
         }, ArrowDownIcon()) : null,
+        draggingFiles ? el('div', {
+          'data-owner-console-drop-banner': '',
+          style: {
+            padding: '8px 14px',
+            borderRadius: 10,
+            border: `1px dashed ${accent}`,
+            background: tint,
+            color: accent,
+            fontSize: 12.5,
+            fontWeight: 500,
+            textAlign: 'center',
+          },
+        }, '松开鼠标即可添加图片或文件') : null,
+        liveInteractionBanner,
+        policyApprovalBanner,
         pendingConfirmBanner,
         permissionNoticeBanner,
         noticeBanner,
