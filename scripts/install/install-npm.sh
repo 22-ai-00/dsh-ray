@@ -5,7 +5,7 @@ set -euo pipefail
 # `release:prepare`.
 # A remote `curl | bash` invocation therefore fetches every executable helper
 # from one tagged release and refuses changed payloads before it executes any.
-DSH_RAY_PINNED_RELEASE_REF='v0.3.1'
+DSH_RAY_PINNED_RELEASE_REF='v0.3.2'
 DSH_RAY_PINNED_COMMON_SHA256='6b8324705c9a39f6c7c2596fcaa7e918970b370d5e1cbc637103552277dd61b7'
 DSH_RAY_PINNED_LIFECYCLE_CONFIG_SHA256='04370dd95342f25ccd219128f30fd1bab8339b32f06fba594091832c79ee0f96'
 DSH_RAY_PINNED_LIFECYCLE_PROFILE_SHA256='8d8501569946309d8d7b7b33b52c5845ff93bc53dcd7fedf8787af43425fdbb1'
