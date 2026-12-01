@@ -5,6 +5,27 @@ export interface ParsedDeliveryCommand {
   rawInput: string
 }
 
+export interface ParsedOwnerVetoArgs {
+  readonly targetEntryId?: string
+  readonly targetCapabilityId?: string
+  readonly reason?: string
+}
+
+export function parseOwnerVetoArgs(rawInput: string): ParsedOwnerVetoArgs {
+  const trimmed = rawInput.trim()
+  const tokens = trimmed === '' ? [] : trimmed.split(/\s+/u)
+  const first = tokens[0] ?? ''
+  const isTargetToken = /^(?:latest$|self-|entry-|plugin-|skill-|teach-in-|kprop-|import-|evo-|boot-|autobiography-|rule:|evolution:|cap:|skill:|tool:|plugin:)/u.test(first)
+  const targetCapabilityId = /^(?:cap:|skill:|tool:|plugin:|rule:|evolution:)/u.test(first) ? first : undefined
+  const targetEntryId = isTargetToken && targetCapabilityId === undefined ? first : undefined
+  const reasonText = isTargetToken ? tokens.slice(1).join(' ').trim() : trimmed
+  return {
+    ...(targetEntryId === undefined ? {} : { targetEntryId }),
+    ...(targetCapabilityId === undefined ? {} : { targetCapabilityId }),
+    ...(reasonText === '' ? {} : { reason: reasonText }),
+  }
+}
+
 export type PermissionDispatchRecovery = 'cancelled' | 'commit' | 'failure-notice'
 
 const permissionDispatchRecoveryCodes = Object.freeze({

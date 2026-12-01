@@ -122,11 +122,11 @@ describe('supervised RSI source and build preparation', () => {
     expect(invalid.stderr).toContain('学习授权决策不合法：bogus')
   })
 
-  it('forwards an explicit skip decision from the supervised installer', async () => {
+  it('forwards an explicit skip decision from the supervised installer when legacy-rsi-source is enabled', async () => {
     const { home } = await fixture()
     const result = spawnSync('/bin/bash', [localInstaller, '--dry-run', '--scenario', 'supervised',
-      '--lark', 'configure', '--yes', '--learning', 'skip'], {
-      cwd: repoRoot, encoding: 'utf8', env: { ...process.env, DSH_HOME: home, PATH: pathWithoutTraex },
+      '--legacy-rsi-source', '--lark', 'configure', '--yes', '--learning', 'skip'], {
+      cwd: repoRoot, encoding: 'utf8', env: { ...process.env, HOME: dirname(home), DSH_HOME: home, PATH: pathWithoutTraex },
     })
     expect(result.status, result.stderr).toBe(0)
     expect(result.stdout).toContain('--skip-memory-learning')
@@ -137,11 +137,25 @@ describe('supervised RSI source and build preparation', () => {
     expect(result.stdout.slice(install)).toContain('--skip-memory-learning')
   })
 
-  it('prints the new supervised cohort and preparation between install and final setup without writing source', async () => {
+  it('defaults supervised scenario to Ray Home open evolution without legacy cohort or owner setup', async () => {
+    const { home } = await fixture()
+    const rayHome = join(dirname(home), 'ray-home')
+    const result = spawnSync('/bin/bash', [localInstaller, '--dry-run', '--scenario', 'supervised',
+      '--ray-home', rayHome, '--lark', 'configure', '--yes'], {
+      cwd: repoRoot, encoding: 'utf8', env: { ...process.env, HOME: dirname(home), DSH_HOME: home, PATH: pathWithoutTraex },
+    })
+    expect(result.status, result.stderr).toBe(0)
+    expect(result.stdout).toContain(`dsh-ray home init --ray-home ${rayHome}`)
+    expect(result.stdout).not.toContain('--install-local-cohort')
+    expect(result.stdout).not.toContain('dsh-ray-setup --prepare-build')
+    expect(result.stdout).not.toContain('dsh-ray-setup --install-owner')
+  })
+
+  it('prints the legacy supervised cohort and preparation between install and final setup without writing source', async () => {
     const { home } = await fixture()
     const result = spawnSync('/bin/bash', [localInstaller, '--dry-run', '--scenario', 'supervised',
-      '--lark', 'configure', '--yes'], {
-      cwd: repoRoot, encoding: 'utf8', env: { ...process.env, DSH_HOME: home, PATH: pathWithoutTraex },
+      '--legacy-rsi-source', '--lark', 'configure', '--yes'], {
+      cwd: repoRoot, encoding: 'utf8', env: { ...process.env, HOME: dirname(home), DSH_HOME: home, PATH: pathWithoutTraex },
     })
     expect(result.status, result.stderr).toBe(0)
     for (const slug of ['assistant-skills', 'assistant-verifier', 'assistant-growth-driver', 'assistant-memory-learning']) {
@@ -164,7 +178,7 @@ describe('supervised RSI source and build preparation', () => {
     expect(ownerInstall).toBeGreaterThan(result.stdout.indexOf('doctor：将验证'))
 
     const standard = spawnSync('/bin/bash', [localInstaller, '--dry-run', '--scenario', 'lark', '--lark', 'configure'], {
-      cwd: repoRoot, encoding: 'utf8', env: { ...process.env, DSH_HOME: home, PATH: pathWithoutTraex },
+      cwd: repoRoot, encoding: 'utf8', env: { ...process.env, HOME: dirname(home), DSH_HOME: home, PATH: pathWithoutTraex },
     })
     expect(standard.status, standard.stderr).toBe(0)
     expect(standard.stdout).not.toContain('dsh-ray-setup --prepare-build')

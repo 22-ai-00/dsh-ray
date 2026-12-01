@@ -23,8 +23,7 @@ describe('dsh-ray-personal-wiki', () => {
   })
 
   test('ships bounded private defaults and verified rc.1 peers', () => {
-    expect(bundle).toContain("dshHomePath('personal-wiki/vault')")
-    expect(bundle).toContain("dshHomePath('personal-wiki/state.sqlite')")
+    expect(bundle).not.toContain('dshHomePath(')
     expect(bundle).toContain('readMaxBytes: 8192')
     expect(bundle).toContain('- assistantPolicy')
     expect(manifest.dependencies['@deepseek-ai/schemastery']).toBe('catalog:')

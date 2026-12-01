@@ -597,5 +597,57 @@ describe('Domain Guards (http, lark, calendar, shell)', () => {
       })).rejects.toMatchObject({ name: 'ShellGuardError', code: 'aborted' })
       expect(spawned).toBe(false)
     })
+
+    it('confines executeShellGuardedAction via OS isolation when denyPaths are provided and blocks Ray kernel/credential reads', async () => {
+      const dir = await makeTempDir('shell-guard-deny-')
+      const safeCwd = join(dir, 'workspace')
+      const rayKernel = join(dir, 'ray', 'kernel')
+      const rayCreds = join(dir, 'ray', 'credentials')
+      await mkdir(safeCwd, { mode: 0o700 })
+      await mkdir(rayKernel, { recursive: true, mode: 0o700 })
+      await mkdir(rayCreds, { recursive: true, mode: 0o700 })
+      const kernelFile = join(rayKernel, 'kernel.json')
+      const credFile = join(rayCreds, 'token.json')
+      await writeFile(kernelFile, '{"canary":"KERNEL_SECRET"}', { mode: 0o600 })
+      await writeFile(credFile, '{"token":"CRED_SECRET"}', { mode: 0o600 })
+
+      const realExec = await (await import('node:fs/promises')).realpath(process.execPath)
+      const grant = {
+        classification: 'shell-command' as const,
+        allowedCwds: [safeCwd],
+        allowedCommands: [{ executable: realExec, allowedArgPrefixes: [['-e']], maxArgs: 4 }],
+        allowedEnvKeys: [],
+        maxTimeoutMs: 10_000,
+        maxStdoutBytes: 4096,
+        maxStderrBytes: 4096,
+        allowNetwork: false as const,
+      }
+
+      const probeJs = `const fs = require('node:fs'); let k = 'OK', c = 'OK'; try { k = fs.readFileSync(${JSON.stringify(kernelFile)}, 'utf8'); } catch (e) { k = 'ERR:' + e.code; } try { c = fs.readFileSync(${JSON.stringify(credFile)}, 'utf8'); } catch (e) { c = 'ERR:' + e.code; } console.log(JSON.stringify({ k, c, ok: 'ran' }));`
+      const res = await executeShellGuardedAction({
+        grantDestination: grant,
+        requestDestination: { classification: 'shell-command', executable: realExec, cwd: safeCwd },
+        payload: { executable: realExec, args: ['-e', probeJs], cwd: safeCwd, timeoutMs: 8_000 },
+        remainingLeaseMs: 8_000,
+        signal: new AbortController().signal,
+        deps: { denyPaths: [rayKernel, rayCreds] },
+      })
+      expect(res.exitCode).toBe(0)
+      const parsed = JSON.parse(res.stdout) as { k: string; c: string; ok: string }
+      expect(parsed.ok).toBe('ran')
+      expect(parsed.k).toMatch(/^ERR:/u)
+      expect(parsed.c).toMatch(/^ERR:/u)
+
+      // Conflict between cwd and denyPaths is rejected pre-spawn
+      const kernelCwdGrant = { ...grant, allowedCwds: [rayKernel] }
+      await expect(executeShellGuardedAction({
+        grantDestination: kernelCwdGrant,
+        requestDestination: { classification: 'shell-command', executable: realExec, cwd: rayKernel },
+        payload: { executable: realExec, args: ['-e', 'console.log(1)'], cwd: rayKernel, timeoutMs: 5_000 },
+        remainingLeaseMs: 5_000,
+        signal: new AbortController().signal,
+        deps: { denyPaths: [rayKernel] },
+      })).rejects.toMatchObject({ name: 'ShellGuardError', code: 'grant-invalid', dispatched: false })
+    })
   })
 })

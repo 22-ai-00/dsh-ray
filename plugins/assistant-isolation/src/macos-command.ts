@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process'
-import { constants } from 'node:fs'
+import { constants, realpathSync } from 'node:fs'
 import { access, lstat, realpath } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { posix, sep } from 'node:path'
@@ -18,8 +18,11 @@ export interface MacosSeatbeltCommandProfileInput {
   readOnlyRoots?: readonly string[]
   writablePaths?: readonly string[]
   executablePaths?: readonly string[]
+  denyPaths?: readonly string[]
   workspaceWritable?: boolean
   allowNetwork?: boolean
+  allowDefaultHostAccess?: boolean
+  allowOwnedSharedCwd?: boolean
 }
 
 export interface MacosSeatbeltCommandInput {
@@ -30,8 +33,11 @@ export interface MacosSeatbeltCommandInput {
   readOnlyRoots?: readonly string[]
   writablePaths?: readonly string[]
   executablePaths?: readonly string[]
+  denyPaths?: readonly string[]
   workspaceWritable?: boolean
   allowNetwork?: boolean
+  allowDefaultHostAccess?: boolean
+  allowOwnedSharedCwd?: boolean
   env?: Readonly<Record<string, string>>
   stdin?: string
   maxStdinBytes?: number
@@ -134,9 +140,58 @@ function isOverbroadMacosWritablePath(target: string, home: string): boolean {
   )
 }
 
+function expandMacosDenyPaths(rawPaths: readonly string[] | undefined): string[] {
+  if (!rawPaths || rawPaths.length === 0) return []
+  const set = new Set<string>()
+  const addWithSidecars = (p: string): void => {
+    set.add(p)
+    if (p.endsWith('.sqlite')) {
+      set.add(`${p}-wal`)
+      set.add(`${p}-shm`)
+      set.add(`${p}-journal`)
+    }
+  }
+  for (const entry of rawPaths) {
+    const validated = assertDarwinCanonicalPath(entry, 'denyPath')
+    addWithSidecars(validated)
+    if (process.platform === 'darwin') {
+      try {
+        const real = realpathSync(validated)
+        if (canonicalAbsolutePath(real, 'darwin') && !hasAsciiControlChar(real)) {
+          addWithSidecars(real)
+        }
+      } catch {
+        // Ignore missing path; unresolved canonical path remains denied.
+      }
+    }
+  }
+  return [...set].sort()
+}
+
+export function buildMacosSeatbeltDenyRules(denyPaths: readonly string[] | undefined): string {
+  const expanded = expandMacosDenyPaths(denyPaths)
+  if (expanded.length === 0) return ''
+  const clauses: string[] = []
+  for (const p of expanded) {
+    clauses.push(`(subpath ${quote(p)})`)
+    clauses.push(`(literal ${quote(p)})`)
+  }
+  return `(deny file-read* file-write* ${clauses.join(' ')})`
+}
+
 export function buildMacosSeatbeltCommandProfile(input: MacosSeatbeltCommandProfileInput): string {
   const workspacePath = assertDarwinCanonicalPath(input.workspacePath, 'workspace')
   const tmpPath = assertDarwinCanonicalPath(input.tmpPath, 'tmp')
+  const denyPaths = expandMacosDenyPaths(input.denyPaths)
+  for (const denied of denyPaths) {
+    if (isPathWithinOrEqual(workspacePath, denied, 'darwin') || isPathWithinOrEqual(tmpPath, denied, 'darwin')) {
+      throw new Error(`assistant-isolation: workspace or tmp overlaps macOS denyPath: ${denied}`)
+    }
+  }
+  const denyRules = buildMacosSeatbeltDenyRules(denyPaths)
+  if (input.allowDefaultHostAccess) {
+    return `(version 1) (allow default)${denyRules ? ` ${denyRules}` : ''}`
+  }
   const readOnlyRoots = [...new Set((input.readOnlyRoots ?? []).map(root => assertDarwinCanonicalPath(root, 'readOnlyRoot')))].sort()
   const rawHome = process.env.HOME || homedir()
   const home = canonicalAbsolutePath(rawHome, 'darwin') ? rawHome : ''
@@ -199,7 +254,8 @@ export function buildMacosSeatbeltCommandProfile(input: MacosSeatbeltCommandProf
   const networkRules = input.allowNetwork
     ? ' (allow system-socket) (allow network-outbound) (allow mach-lookup (global-name "com.apple.SystemConfiguration.configd") (global-name "com.apple.dnssd.service") (global-name "com.apple.trustd") (global-name "com.apple.trustd.agent")) (allow file-read* (literal "/private/etc/resolv.conf") (subpath "/private/var/run") (subpath "/System/Library/Security") (subpath "/Library/Keychains"))'
     : ''
-  return `(version 1) (deny default) (allow process-fork) (allow signal (target same-sandbox)) (allow process-info* (target same-sandbox)) (allow process-exec ${execTargets.join(' ')}) (allow sysctl-read (sysctl-name-prefix "hw.") (sysctl-name-prefix "kern.") (sysctl-name-prefix "machdep.")) (allow file-read-metadata ${metadata}) (allow file-read-data (literal "/")) (allow file-read* ${readTargets.join(' ')}) (allow file-write* ${writeTargets.join(' ')})${networkRules}`
+  const denySuffix = denyRules ? ` ${denyRules}` : ''
+  return `(version 1) (deny default) (allow process-fork) (allow signal (target same-sandbox)) (allow process-info* (target same-sandbox)) (allow process-exec ${execTargets.join(' ')}) (allow sysctl-read (sysctl-name-prefix "hw.") (sysctl-name-prefix "kern.") (sysctl-name-prefix "machdep.")) (allow file-read-metadata ${metadata}) (allow file-read-data (literal "/")) (allow file-read* ${readTargets.join(' ')}) (allow file-write* ${writeTargets.join(' ')})${denySuffix}${networkRules}`
 }
 
 export async function verifyMacosSandboxExec(
@@ -283,10 +339,17 @@ export async function runMacosSeatbeltCommand(
   if (!await verifyMacosSandboxExec(sandboxExec, adapter)) return failure('sandbox-exec-unavailable')
 
   const fsUid = adapter && process.platform !== 'darwin' ? (process.getuid?.() ?? uid) : uid
-  if (!await privateDirOk(input.workspacePath, platform, fsUid) || !await safeWorkspaceTree(input.workspacePath)) {
+  const allowSharedWorkspace = input.allowOwnedSharedCwd === true || input.allowDefaultHostAccess === true
+  const workspaceDirOk = allowSharedWorkspace
+    ? canonicalAbsolutePath(input.workspacePath, platform) && await lstat(input.workspacePath).then(s => s.isDirectory() && !s.isSymbolicLink() && (adapter && process.platform !== 'darwin' ? true : s.uid === fsUid), () => false)
+    : await privateDirOk(input.workspacePath, platform, fsUid) && await safeWorkspaceTree(input.workspacePath)
+  if (!workspaceDirOk) {
     return failure('invalid-private-workspace')
   }
-  if (!await privateDirOk(input.tmpPath, platform, fsUid) || !await safeWorkspaceTree(input.tmpPath)) {
+  const tmpDirOk = allowSharedWorkspace
+    ? canonicalAbsolutePath(input.tmpPath, platform) && await lstat(input.tmpPath).then(s => s.isDirectory() && !s.isSymbolicLink() && (adapter && process.platform !== 'darwin' ? true : s.uid === fsUid), () => false)
+    : await privateDirOk(input.tmpPath, platform, fsUid) && await safeWorkspaceTree(input.tmpPath)
+  if (!tmpDirOk) {
     return failure('invalid-private-tmp')
   }
 
@@ -314,6 +377,18 @@ export async function runMacosSeatbeltCommand(
   if (!Array.isArray(executablePaths) || executablePaths.length > 16 || executablePaths.some(p => !isSafeExecPath(p))) {
     return failure('invalid-executable-paths')
   }
+  const denyPaths = input.denyPaths ?? []
+  if (!Array.isArray(denyPaths) || denyPaths.length > 64) {
+    return failure('invalid-deny-paths')
+  }
+  for (const denied of denyPaths) {
+    if (!canonicalAbsolutePath(denied, 'darwin') || hasAsciiControlChar(denied)) {
+      return failure('invalid-deny-paths')
+    }
+    if (isPathWithinOrEqual(input.workspacePath, denied, 'darwin') || isPathWithinOrEqual(input.tmpPath, denied, 'darwin')) {
+      return failure('denied-path-conflict')
+    }
+  }
 
   const maxStdin = input.maxStdinBytes ?? MAX_STDIN
   if (input.stdin !== undefined && (typeof input.stdin !== 'string' || Buffer.byteLength(input.stdin) > maxStdin)) {
@@ -334,8 +409,10 @@ export async function runMacosSeatbeltCommand(
     readOnlyRoots,
     writablePaths,
     executablePaths,
+    denyPaths,
     workspaceWritable: input.workspaceWritable ?? false,
     allowNetwork: input.allowNetwork === true,
+    allowDefaultHostAccess: input.allowDefaultHostAccess === true,
   })
   const env = buildScrubbedMacosEnv({
     workspacePath: input.workspacePath,

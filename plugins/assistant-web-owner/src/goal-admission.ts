@@ -452,7 +452,11 @@ export function prepareGoalAdmission(input: GoalAdmissionInput, source: string, 
           { id: `${triggerId}-native-wait`, effect: 'allow', subject: { kind: 'agent', id: input.preset, workspace: input.workspace, principal: principalId }, actions: ['wait', 'pause'], resource: { kind: 'goal', id: 'business-context' }, context: { initiators: ['background'] } },
           { id: `${triggerId}-wait-tool`, effect: 'allow', subject: { kind: 'agent', id: input.preset, workspace: input.workspace, principal: principalId }, actions: ['execute'], resource: { kind: 'tool', id: 'goal_wait_event' }, context: { initiators: ['external', 'background'] } },
         ])
-        normalizeEventTriggersConfig({ ...eventTriggers!.toJSON(), databasePath: literalPath(eventTriggers!.get('databasePath', true), input, 'EventTriggers databasePath') })
+        const eventTriggersConfig = eventTriggers!.toJSON() as Record<string, unknown>
+        if (eventTriggers!.has('databasePath')) {
+          eventTriggersConfig.databasePath = literalPath(eventTriggers!.get('databasePath', true), input, 'EventTriggers databasePath')
+        }
+        normalizeEventTriggersConfig(eventTriggersConfig)
       }
 
     }

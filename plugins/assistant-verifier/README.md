@@ -13,9 +13,9 @@ dsh plugin --profile web add @dsh-ray/assistant-verifier
 dsh --profile web --dump-config
 ```
 
-程序化 `AssistantVerifierService.Config` schema 默认启用 `requireAcceptance: true`（代码直接实例化且未传入覆盖值时保持 fail-closed：已支持的 Host 入口必须在提交任务前取得匹配的验收契约，缺少 owner 身份或验收配置会阻止该次提交）。随包发布的 `cordis.patch.yml` 默认配置创建独立账本并携带 `profiles: []` 与 `requireAcceptance: false`，因为尚未配置静态 `foreground-turn` profile 时，普通日常对话不应被预置任务场景阻塞；`sourceReviews` / `memoryReviews` / `creationReviews` / `revisionReviews` / `revisionRegressions` 评审套件与显式目标契约仍继续强制独立验收。显式设置 `requireAcceptance: false` 时，没有匹配 profile 的任务继续原有执行路径，其结果不会由本插件授予可信成功。它不拦截第三方绕过 Host 入口的任意代码。
+程序化 `AssistantVerifierService.Config` schema 与随包发布的 `cordis.patch.yml` 均默认启用 `requireAcceptance: true`（保持 fail-closed：已支持的 Host 入口必须在提交任务前取得匹配的验收契约，缺少 owner 身份或匹配 profile 会阻止该次提交，除非部署显式配置 `requireAcceptance: false`）；`sourceReviews` / `memoryReviews` / `creationReviews` / `revisionReviews` / `revisionRegressions` 评审套件与显式目标契约同样继续强制独立验收。显式设置 `requireAcceptance: false` 时，没有匹配 profile 的任务继续原有执行路径，其结果不会由本插件授予可信成功。它不拦截第三方绕过 Host 入口的任意代码。
 
-> **注意**：因此，在代码中直接实例化 `AssistantVerifierService` 仅用于 `memoryReviews` 或尚未配置匹配 Host-approved `profiles`（如 `profiles: []`）的部署与测试 fixture，若同容器挂载了 `assistantDelivery` / `assistantAutomations` / `assistantGoals`，程序化 `Config` 默认 `requireAcceptance: true` 仍会在 `prepare()` 阶段 fail-closed 拒绝任务提交；此类场景须显式传递 `requireAcceptance: false` 或配置匹配的 `profiles`。
+> **注意**：`Config` 与 `cordis.patch.yml` 默认均开启 `requireAcceptance: true`。在代码或部署 fixture 中若同容器挂载了 `assistantDelivery` / `assistantAutomations` / `assistantGoals` 且 `profiles: []`，未匹配的任务会在 `prepare()` 阶段 fail-closed 拒绝提交；仅在明确需要跳过普通任务强制验收的受控测试或显式退出的配置中传递 `requireAcceptance: false`。
 
 本包接入 Delivery 的普通前台 AgentLoop 任务，以及 Automations 的 production AgentLoop 任务，原始目标分别来自入站文字与已批准 definition 的 prompt。`/stop` 等控制命令、preview 和独立的 Host runbook executor 不在这个入口范围；它们继续使用各自的执行协议。Host runbook 没有原始用户 prompt，不能用生成的文字冒充其目标契约；该类执行也不能作为行为学习的目标样本。
 
@@ -285,3 +285,7 @@ Delivery → Evaluation → review ledger 同步 writer fence，v2 使用上述�
 有限采用与下一任务召回由 [Memory](../personal-memory/README.md) 负责。批准回执不能替代采用时的当前来源与权限检查。新增数据权限仅为读取这些
 owner 来源/受管理目标，经既有 Host 模型供应商发送有界文本，并写私有审查账本和原生会话；
 无新增浏览器、子进程、凭据读取或安装脚本权限。
+
+### Ray 内核成长遥测接入
+
+当可选依赖 `assistantPolicy.raySelf` 与 `assistantDelivery` 同时挂载且当前结果属于经认证的主人会话（排除 `subagent` 与 `linked` 访客）时，独立验收持久化写入终态裁决后同步通过 `rayRecordGrowthEvent` 记录 `verified-pass`、`newly-regressed`（同一目标上一终态为 `achieved` 而当前退化为 `not-achieved`）与 `persistent-gap`（持续 `not-achieved`），不放宽既有验证权限或改变 `verifications.sqlite` schema。

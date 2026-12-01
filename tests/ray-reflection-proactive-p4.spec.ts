@@ -212,6 +212,7 @@ describe('Ray P4 end-to-end: Kernel energy ledger, 4-cadence reflection, aspirat
       .toBe('propose-work-requires-explicit-owner-consent')
 
     // Assemble runtime context on active conversation mentioning Rust -> ray:proactive-mentions surfaces mention!
+    raySelf.setSessionRole('desktop-p4-main', 'front-consciousness')
     const fakeSession = ctx.sessions.create(SessionId('desktop-p4-main'), {
       meta: { cwd: workspace, agentPreset: 'standard' },
     })
@@ -252,6 +253,7 @@ describe('Ray P4 end-to-end: Kernel energy ledger, 4-cadence reflection, aspirat
     // 4. Record objective growth events & candidate triple, run all 4 reflection cadences
     raySelf.recordGrowthEvent({ category: 'owner-task', metricKey: 'p4-task', value: 10 })
     raySelf.recordGrowthEvent({ category: 'owner-correction', metricKey: 'p4-corr', value: 1 })
+    raySelf.recordGrowthEvent({ category: 'repeat-request', metricKey: 'p4-rep', value: 2 })
     raySelf.recordGrowthEvent({ category: 'verified-pass', metricKey: 'p4-pass', value: 8 })
     raySelf.recordGrowthEvent({ category: 'newly-regressed', metricKey: 'p4-reg', value: 1 })
     raySelf.recordGrowthEvent({ category: 'persistent-gap', metricKey: 'p4-gap', value: 3 })
@@ -297,6 +299,7 @@ describe('Ray P4 end-to-end: Kernel energy ledger, 4-cadence reflection, aspirat
     expect(consoleGrowth.active).toBe(true)
     expect(consoleGrowth.ownerService?.newlyRegressedCount).toBe(1)
     expect(consoleGrowth.ownerService?.persistentGapCount).toBe(3)
+    expect(consoleGrowth.ownerService?.repeatRequestRate).toBeCloseTo(0.2, 5)
     expect(consoleGrowth.proactiveValue?.selfCapabilityInvocations).toBe(5)
     expect(consoleGrowth.selfGoals?.trustLevel).toBe('low-self-reported')
 

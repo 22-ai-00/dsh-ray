@@ -24,8 +24,7 @@ describe('dsh-ray-assistant-automations', () => {
   })
 
   test('ships disabled private defaults and verified rc.1 peers', () => {
-    expect(bundle).toContain("dshHomePath('assistant-automations/state.sqlite')")
-    expect(bundle).toContain("dshHomePath('assistant-automations/runs')")
+    expect(bundle).not.toContain('dshHomePath(')
     expect(bundle).toContain('- assistantPolicy')
     expect(bundle).toContain('schedulerEnabled: false')
     expect(manifest.dependencies['@deepseek-ai/schemastery']).toBe('catalog:')

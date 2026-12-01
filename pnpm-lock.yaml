@@ -595,6 +595,12 @@ importers:
       '@deepseek-ai/schemastery':
         specifier: 'catalog:'
         version: 3.19.0
+      '@dsh-ray/assistant-growth-contract':
+        specifier: workspace:*
+        version: link:../../packages/assistant-growth-contract
+      '@dsh-ray/assistant-isolation':
+        specifier: workspace:*
+        version: link:../assistant-isolation
       '@dsh-ray/task-acceptance-contract':
         specifier: workspace:*
         version: link:../../packages/task-acceptance-contract
@@ -644,9 +650,6 @@ importers:
       '@dsh-ray/assistant-goals':
         specifier: workspace:*
         version: link:../assistant-goals
-      '@dsh-ray/assistant-isolation':
-        specifier: workspace:*
-        version: link:../assistant-isolation
       '@dsh-ray/assistant-policy':
         specifier: workspace:*
         version: link:../assistant-policy
@@ -1529,6 +1532,9 @@ importers:
       '@deepseek-ai/schemastery':
         specifier: 'catalog:'
         version: 3.19.0
+      '@dsh-ray/assistant-growth-contract':
+        specifier: workspace:*
+        version: link:../../packages/assistant-growth-contract
       '@dsh-ray/task-acceptance-contract':
         specifier: workspace:*
         version: link:../../packages/task-acceptance-contract
@@ -2432,6 +2438,9 @@ importers:
       '@dsh-ray/assistant-automations':
         specifier: workspace:*
         version: link:../assistant-automations
+      '@dsh-ray/assistant-isolation':
+        specifier: workspace:*
+        version: link:../assistant-isolation
       '@dsh-ray/assistant-policy':
         specifier: workspace:*
         version: link:../assistant-policy
@@ -2576,6 +2585,9 @@ importers:
       '@dsh-ray/assistant-isolation':
         specifier: workspace:*
         version: link:../assistant-isolation
+      typescript:
+        specifier: 'catalog:'
+        version: 6.0.3
     devDependencies:
       '@deepseek-ai/cordis':
         specifier: 'catalog:'
@@ -2610,9 +2622,6 @@ importers:
       '@types/node':
         specifier: 'catalog:'
         version: 22.20.0
-      typescript:
-        specifier: 'catalog:'
-        version: 6.0.3
       vitest:
         specifier: 'catalog:'
         version: 4.1.8(@types/node@22.20.0)(jsdom@29.1.1)(vite@8.2.1(@types/node@22.20.0)(esbuild@0.27.7)(yaml@2.9.0))

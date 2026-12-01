@@ -699,12 +699,14 @@ function isActivationEligibleSignal(signal: SignalRow): boolean {
 }
 
 export class PreferenceStore {
-  readonly #database: DatabaseSync
+  #database: DatabaseSync
+  readonly #path: string
   readonly #now: () => number
   readonly #options: Required<Omit<PreferenceStoreOptions, 'path' | 'now'>>
   #closed = false
 
   constructor(options: PreferenceStoreOptions) {
+    this.#path = options.path
     this.#database = openPreferenceDatabase(options.path)
     this.#now = options.now ?? Date.now
     this.#options = Object.freeze({
@@ -3494,6 +3496,21 @@ export class PreferenceStore {
     if (this.#closed) return
     this.#closed = true
     this.#database.close()
+  }
+
+  checkpoint(): void {
+    if (this.#closed || this.#path === ':memory:') return
+    this.#database.exec('PRAGMA wal_checkpoint(TRUNCATE)')
+  }
+
+  closeForReload(): void {
+    this.close()
+  }
+
+  reopen(): void {
+    if (!this.#closed) return
+    this.#database = openPreferenceDatabase(this.#path)
+    this.#closed = false
   }
 
   #normalizeSignal(input: PreferenceSignalInput, now: number) {

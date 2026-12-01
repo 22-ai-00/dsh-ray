@@ -530,7 +530,7 @@ describe('ordinary-use RSI manifest factory', () => {
     } finally { await rm(root, { recursive: true, force: true }) }
   })
 
-  test('normalizes stale requireAcceptance: true with empty profiles to false with matching runtimeObserver digest', async () => {
+  test('preserves requireAcceptance: true with empty profiles with matching runtimeObserver digest', async () => {
     const { root, input } = await fixture()
     try {
       const staleRows = parse(input.targetEffective) as Array<{ id: string; config?: Record<string, unknown> }>
@@ -545,7 +545,7 @@ describe('ordinary-use RSI manifest factory', () => {
       })
       const compiledRows = parse(compiled.targetPatch) as Array<{ id: string; config: Record<string, unknown> }>
       const compiledVerifier = compiledRows.find(r => r.id === 'dsh-ray-assistant-verifier')!.config
-      expect(compiledVerifier.requireAcceptance).toBe(false)
+      expect(compiledVerifier.requireAcceptance).toBe(true)
       expect(manifest.controlPlane.runtimeObserver!.targets.find(t => t.entryId === 'dsh-ray-assistant-verifier')!.configDigest)
         .toBe(runtimeConfigDigest(compiledVerifier))
     } finally { await rm(root, { recursive: true, force: true }) }

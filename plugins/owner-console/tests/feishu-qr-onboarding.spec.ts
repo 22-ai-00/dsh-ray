@@ -187,7 +187,7 @@ describe('Feishu official QR onboarding (RFC 8628)', () => {
       now: () => 1_700_000_000_000,
       sleep: async (ms) => { sleepCalls.push(ms) },
       platform: 'darwin',
-      env: {},
+      env: { RAY_HOME: 'false' },
     })
 
     const started = await manager.start({
@@ -321,7 +321,7 @@ describe('Feishu official QR onboarding (RFC 8628)', () => {
       now: () => 1_700_000_000_000,
       sleep: async () => {},
       platform: 'darwin',
-      env: {},
+      env: { RAY_HOME: 'false' },
     })
 
     const started = await manager.start({
@@ -400,7 +400,7 @@ describe('Feishu official QR onboarding (RFC 8628)', () => {
       now: () => 1_700_000_000_000,
       sleep: async () => {},
       platform: 'darwin',
-      env: {},
+      env: { RAY_HOME: 'false' },
     })
     const startedReuse = await reuseMgr.start({
       host: makeHost(dshHome, profileDir, 'desktop'),
@@ -425,7 +425,7 @@ describe('Feishu official QR onboarding (RFC 8628)', () => {
       now: () => 1_700_000_000_000,
       sleep: async () => {},
       platform: 'darwin',
-      env: {},
+      env: { RAY_HOME: 'false' },
     })
     const deniedStart = await deniedMgr.start({
       host: makeHost(dshHome, profileDir, 'desktop'),
@@ -448,7 +448,7 @@ describe('Feishu official QR onboarding (RFC 8628)', () => {
       now: () => 1_700_000_000_000,
       sleep: async () => {},
       platform: 'darwin',
-      env: {},
+      env: { RAY_HOME: 'false' },
     })
     const vaultErrStart = await vaultErrMgr.start({
       host: makeHost(dshHome, profileDir, 'desktop'),
@@ -474,7 +474,7 @@ describe('Feishu official QR onboarding (RFC 8628)', () => {
       storeSecretFn: async () => {},
       now: () => 1_700_000_000_000,
       platform: 'darwin',
-      env: {},
+      env: { RAY_HOME: 'false' },
     })
     const cancelStart = await cancelMgr.start({
       host: makeHost(dshHome, profileDir, 'desktop'),
@@ -495,7 +495,7 @@ describe('Feishu official QR onboarding (RFC 8628)', () => {
 
     mkdirSync(join(dshHome, 'rsi-local-cohorts', 'desktop'), { recursive: true })
     writeFileSync(join(dshHome, 'rsi-local-cohorts', 'desktop', 'receipt.json'), '{}')
-    const frozenMgr = new FeishuQrOnboardingManager({ platform: 'linux', env: {} })
+    const frozenMgr = new FeishuQrOnboardingManager({ platform: 'linux', env: { RAY_HOME: 'false' } })
     const frozenRes = await frozenMgr.start({
       host: makeHost(dshHome, profileDir, 'desktop'),
       getDescriptors: () => [],
@@ -530,7 +530,7 @@ describe('Feishu official QR onboarding (RFC 8628)', () => {
       renderQrFn: async () => 'data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=',
       storeSecretFn: async () => {},
       platform: 'darwin',
-      env: {},
+      env: { RAY_HOME: 'false' },
     })
     const svc = new OwnerConsoleService(ctx, { feishuAppId: '' }, undefined, undefined, undefined, undefined, qrMgr)
     const status = await svc.status()
@@ -562,7 +562,7 @@ describe('Feishu official QR onboarding (RFC 8628)', () => {
       now: () => clock,
       sleep: async (ms) => { clock += ms },
       platform: 'darwin',
-      env: {},
+      env: { RAY_HOME: 'false' },
     })
     const expStart = await expireMgr.start({
       host: makeHost(dshHome, profileDir, 'desktop'),
@@ -591,7 +591,7 @@ describe('Feishu official QR onboarding (RFC 8628)', () => {
       now: () => 1_700_000_000_000,
       sleep: async () => {},
       platform: 'darwin',
-      env: {},
+      env: { RAY_HOME: 'false' },
     })
     const splitStart = await splitMgr.start({
       host: makeHost(dshHome, profileDir, 'desktop'),
@@ -619,7 +619,7 @@ describe('Feishu official QR onboarding (RFC 8628)', () => {
       now: () => 1_700_000_000_000,
       sleep: async () => {},
       platform: 'darwin',
-      env: {},
+      env: { RAY_HOME: 'false' },
     })
     const netFailStart = await netFailMgr.start({
       host: makeHost(dshHome, profileDir, 'desktop'),
@@ -642,7 +642,7 @@ describe('Feishu official QR onboarding (RFC 8628)', () => {
       renderQrFn: async () => 'data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=',
       storeSecretFn: async () => {},
       platform: 'darwin',
-      env: {},
+      env: { RAY_HOME: 'false' },
     })
     const s1 = await supersedeMgr.start({
       host: makeHost(dshHome, profileDir, 'desktop'),
@@ -675,7 +675,7 @@ describe('Feishu official QR onboarding (RFC 8628)', () => {
       now: () => 1_700_000_000_000,
       sleep: async () => {},
       platform: 'darwin',
-      env: {},
+      env: { RAY_HOME: 'false' },
     })
     const appStart = await applyingMgr.start({
       host: makeHost(dshHome, profileDir, 'desktop'),
@@ -742,7 +742,7 @@ describe('Feishu official QR onboarding (RFC 8628)', () => {
       now: () => 1_700_000_000_000,
       sleep: async () => {},
       platform: 'darwin',
-      env: {},
+      env: { RAY_HOME: 'false' },
     })
 
     const started = await mgr.start({
@@ -807,7 +807,7 @@ describe('Feishu official QR onboarding (RFC 8628)', () => {
       now: () => 1_700_000_000_000,
       sleep: async () => {},
       platform: 'darwin',
-      env: {},
+      env: { RAY_HOME: 'false' },
     })
     const hexStart = await hexMgr.start({
       host: makeHost(dshHome, profileDir, 'desktop'),
@@ -828,7 +828,7 @@ describe('Feishu official QR onboarding (RFC 8628)', () => {
     const valMgr = new FeishuQrOnboardingManager({
       fetchFn: async () => { throw new Error('unexpected network call during validation test') },
       platform: 'darwin',
-      env: {},
+      env: { RAY_HOME: 'false' },
     })
     const badAcc = await valMgr.start({
       host: makeHost(dshHome, profileDir, 'desktop'),
@@ -869,7 +869,7 @@ describe('Feishu official QR onboarding (RFC 8628)', () => {
       renderQrFn: async () => 'data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=',
       storeSecretFn: async () => {},
       platform: 'darwin',
-      env: {},
+      env: { RAY_HOME: 'false' },
     })
     const pendingStart = inFlightCancelMgr.start({
       host: makeHost(dshHome, profileDir, 'desktop'),
@@ -901,7 +901,7 @@ describe('Feishu official QR onboarding (RFC 8628)', () => {
       now: () => clock,
       sleep: async () => {},
       platform: 'darwin',
-      env: {},
+      env: { RAY_HOME: 'false' },
     })
     const raceStart = await raceMgr.start({
       host: makeHost(dshHome, profileDir, 'desktop'),
@@ -937,7 +937,7 @@ describe('Feishu official QR onboarding (RFC 8628)', () => {
       now: () => 1_700_000_000_000,
       sleep: async () => {},
       platform: 'darwin',
-      env: {},
+      env: { RAY_HOME: 'false' },
     })
     const badYamlStart = await badYamlMgr.start({
       host: makeHost(dshHome, profileDir, 'desktop'),
@@ -973,7 +973,7 @@ describe('Feishu official QR onboarding (RFC 8628)', () => {
       renderQrFn: async () => 'data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=',
       storeSecretFn: async () => {},
       platform: 'darwin',
-      env: {},
+      env: { RAY_HOME: 'false' },
     })
     const hostWithMissingBundles = {
       get: (name: string) => {
@@ -1010,7 +1010,7 @@ describe('Feishu official QR onboarding (RFC 8628)', () => {
       renderQrFn: async () => 'data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=',
       storeSecretFn: async () => {},
       platform: 'darwin',
-      env: {},
+      env: { RAY_HOME: 'false' },
     })
     const pendingPreflightStart = cancelPreflightMgr.start({
       host: makeHost(dshHome, profileDir, 'desktop'),
@@ -1040,7 +1040,7 @@ describe('Feishu official QR onboarding (RFC 8628)', () => {
         signal.addEventListener('abort', () => reject(new Error('AbortError')), { once: true })
       }),
       platform: 'darwin',
-      env: {},
+      env: { RAY_HOME: 'false' },
     })
     const abortSleepStart = await abortRejectSleepMgr.start({
       host: makeHost(dshHome, profileDir, 'desktop'),
@@ -1090,7 +1090,7 @@ describe('Feishu official QR onboarding (RFC 8628)', () => {
       renderQrFn: async () => 'data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=',
       storeSecretFn: async () => {},
       platform: 'darwin',
-      env: {},
+      env: { RAY_HOME: 'false' },
     })
     try {
       const startedTimer = await timerMgr.start({
@@ -1123,7 +1123,7 @@ describe('Feishu official QR onboarding (RFC 8628)', () => {
       now: () => 1_700_000_000_000,
       sleep: async () => {},
       platform: 'darwin',
-      env: {},
+      env: { RAY_HOME: 'false' },
     })
     const rbStart = await rollbackMgr.start({
       host: hostAllBundlesReady,
@@ -1198,7 +1198,7 @@ describe('Feishu official QR onboarding (RFC 8628)', () => {
       now: () => 1_700_000_000_000,
       sleep: async () => {},
       platform: 'darwin',
-      env: {},
+      env: { RAY_HOME: 'false' },
     })
 
     const ctx = new Context()
@@ -1272,7 +1272,7 @@ describe('Feishu official QR onboarding (RFC 8628)', () => {
       now: () => 1_700_000_000_000,
       sleep: async () => {},
       platform: 'darwin',
-      env: {},
+      env: { RAY_HOME: 'false' },
     })
     const noOpenStart = await noOpenIdMgr.start({
       host: makeHost(dshHome, profileDir, 'desktop'),
@@ -1303,7 +1303,7 @@ describe('Feishu official QR onboarding (RFC 8628)', () => {
       now: () => 1_700_000_000_000,
       sleep: async () => {},
       platform: 'darwin',
-      env: {},
+      env: { RAY_HOME: 'false' },
     })
     const errStart = await errPromoteMgr.start({
       host: makeHost(dshHome, profileDir, 'desktop'),
@@ -1327,7 +1327,7 @@ describe('Feishu official QR onboarding (RFC 8628)', () => {
       renderQrFn: async () => 'data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=',
       storeSecretFn: async () => {},
       platform: 'darwin',
-      env: {},
+      env: { RAY_HOME: 'false' },
     })
     const res = await mgr.start({
       host: makeHost(dshHome, profileDir, 'desktop'),

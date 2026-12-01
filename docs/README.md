@@ -18,13 +18,13 @@
 
 ## 自迭代主线
 
-- [当前状态](rsi-status.md)：唯一进展入口；目标是在普通使用中完成反馈、改进、独立验证、采用和后续观察。
-- [Ray 自主成长设计](ray-autonomous-self.md)：身体内核、永续生命流（前台意识+持久 worker）、情景记忆、点子池与主动性、分级热插拔、Ray Home 搬家/传授及 P1–P6 路线。
+- [当前状态](rsi-status.md)：唯一进展入口；汇集 `v0.3.0` 自主成长、三端单活生命流与无损情景记忆全部已验证能力边界，持续追踪发布后日常真实收益。
+- [Ray 自主成长设计](ray-autonomous-self.md)：为生存而主动协作的核心本质、OS 沙箱身体内核、三端永续生命流（前台意识+受控持久 worker）、无损情景记忆、统一点子池与四级反思、分级热插拔及 Ray Home 搬家/传授架构。
 - [双 Host 安装](../plugins/lark-channel/docs/rsi-setup.md)、[有限试用采用](bounded-live-adoption.md)：当前主线部署与采用合同。
 - [Linux 原生运行时](dockerless-runtime.md)：无 Docker 安装、委派 cgroup v1 / 统一 cgroup v2 要求，以及 pre-owner 维护与已有 owner 迁移的不同边界。
-- [持久后台任务](../plugins/assistant-work-items/README.md)：默认关闭；显式授权后支持诊断、断点召回、报告回复续办与主人结果反馈。
-- [自动记忆学习](../plugins/assistant-memory-learning/README.md)：前台事实/经验，以及另行授权的后台结果经验；独立审查、有限采用与来源撤回。后台工程 Growth 和后续真实任务收益仍待验收。
-- [联想记忆层](../plugins/assistant-association/README.md)：进程内存双缓冲关联图与 ≤5ms 联想召回（Slice S1–S4，Schema v4）；由 `--plugin-preset dogfood` 安装并启用本地联想与 Hebbian/WP22 参数自调参（S3 做梦建边/observe 信号与 S4 隔离子进程只读 Web 学习均默认关闭），配合[macOS Dogfood 预设](examples/dogfood-macos.profile.json)与 `dsh-ray growth-report` 第 6 节开展日常记忆通道验收。
+- [持久后台任务](../plugins/assistant-work-items/README.md)：融合 `RayWorkerTicketRuntime` 受控持久 Worker 调度、断点召回、报告回复续办与主人结果反馈。
+- [自动记忆学习](../plugins/assistant-memory-learning/README.md)：前台无损情景记忆与经验提取，以及受独立审查与撤回保护的后台结果经验（含 `teach` 传授包来源消费）；发布后长期收益持续观测。
+- [联想记忆层](../plugins/assistant-association/README.md)：进程内存双缓冲关联图与 ≤5ms 联想召回（Slice S1–S4，Schema v4）；统一汇聚做梦奇想、事件触发与 Web 学习进入点子池并支持参数自调参。
 - [完整验收合同](rsi-acceptance.md)：涉及具体能力或发布审查时查阅，保留完整成功条件与限定验收边界。
 - [持续成长设计](continuous-personal-assistant-growth.md)：产品目标、反馈信任和自治边界；偏好学习不替代工具/插件自迭代。
 

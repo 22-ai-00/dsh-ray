@@ -96,6 +96,9 @@ Options:
   --isolation-lease-minutes <n> Autonomy grant lease (default: 60)
   --isolation-runtime-minutes <n> Cumulative reserved runtime budget (default: 10)
   --mode <mode>             standard or supervised-growth (auto resolves by platform; explicit standard opts out)
+  --ray-home <absolute>     Portable Ray Home root (default: ~/.ray; pass disabled/false/off to disable)
+  --legacy-rsi-source       Opt in to legacy \$DSH_HOME/rsi-sources preparation and dsh-ray-setup --install-owner
+  --skip-build              Local installer only: skip pnpm install and pnpm build steps
   --with <add-on>           Add coding, traex, console, health, heartbeat, events, bridge, proactive, or dreaming (repeatable)
   --proactive <mode>        auto, on, or off (default: auto; control Proactive reminders & preparation bundles)
   --dreaming <mode>         auto, on, or off (default: auto; install assistant-dreaming dormant unless prerequisites exist)
@@ -3668,6 +3671,26 @@ dsh_ray_apply_lark() {
   esac
 }
 
+dsh_ray_ensure_ray_home() {
+  local ray_home="$1"
+  local dry_run="$2"
+  printf '\nRay Home 自主状态初始化：\n'
+  if [[ "$dry_run" == '1' ]]; then
+    dsh_ray_print_command dsh-ray home init --ray-home "$ray_home"
+    return 0
+  fi
+  if ! command -v dsh-ray >/dev/null 2>&1; then
+    dsh_ray_fail 1 '找不到 dsh-ray 命令，无法初始化 Ray Home。'
+    return $?
+  fi
+  dsh-ray home init --ray-home "$ray_home" >/dev/null || {
+    local status=$?
+    dsh_ray_fail "$status" "Ray Home 初始化失败：$ray_home"
+    return $?
+  }
+  printf 'Ray Home 已就绪：%s\n' "$ray_home"
+}
+
 dsh_ray_prepare_rsi_source() {
   local profile="$1"
   local dsh_home="$2"
@@ -4430,6 +4453,11 @@ dsh_ray_install() {
   local plugin_preset='auto'
   local learning_mode='auto'
   local dry_run='0'
+  local ray_home="${RAY_HOME:-}"
+  local ray_home_explicit='0'
+  local ray_home_disabled='0'
+  local legacy_rsi_source="${DSH_RAY_LEGACY_RSI_SOURCE:-0}"
+  local skip_build='0'
   local add_ons=()
 
   while [[ $# -gt 0 ]]; do
@@ -4489,6 +4517,20 @@ dsh_ray_install() {
         deployment_mode="$2"
         deployment_mode_explicit='1'
         shift 2
+        ;;
+      --ray-home)
+        [[ $# -ge 2 ]] || { dsh_ray_fail 2 '--ray-home 需要一个值。'; return $?; }
+        ray_home="$2"
+        ray_home_explicit='1'
+        shift 2
+        ;;
+      --legacy-rsi-source)
+        legacy_rsi_source='1'
+        shift
+        ;;
+      --skip-build)
+        skip_build='1'
+        shift
         ;;
       --with)
         [[ $# -ge 2 ]] || { dsh_ray_fail 2 '--with 需要一个值。'; return $?; }
@@ -4997,7 +5039,29 @@ dsh_ray_install() {
       }
     fi
   fi
-  if [[ "$scenario" == 'supervised' ]]; then
+  if [[ -n "$ray_home" ]]; then
+    local lower_ray_home
+    lower_ray_home="$(printf '%s' "$ray_home" | tr '[:upper:]' '[:lower:]')"
+    if [[ "$lower_ray_home" == 'false' || "$lower_ray_home" == 'disabled' || "$lower_ray_home" == 'off' ]]; then
+      ray_home_disabled='1'
+    elif [[ "$ray_home" != /* ]]; then
+      dsh_ray_fail 2 '--ray-home / RAY_HOME 必须是绝对路径（或 disabled/false/off）。'
+      return $?
+    fi
+    if [[ "$ray_home_explicit" == '1' || -n "${RAY_HOME:-}" ]]; then
+      export RAY_HOME="$ray_home"
+    fi
+  fi
+  local effective_ray_home=''
+  if [[ "$ray_home_disabled" != '1' ]]; then
+    if [[ -n "$ray_home" ]]; then
+      effective_ray_home="$ray_home"
+    elif [[ -n "${HOME:-}" ]]; then
+      effective_ray_home="${HOME}/.ray"
+    fi
+  fi
+
+  if [[ "$scenario" == 'supervised' && "$legacy_rsi_source" == '1' ]]; then
     if [[ "$deployment_mode_explicit" == '1' && "$deployment_mode" != 'supervised-growth' ]]; then
       dsh_ray_fail 2 '--scenario supervised 需要 --mode supervised-growth（或省略 --mode）。'
       return $?
@@ -5150,7 +5214,7 @@ dsh_ray_install() {
   # a fresh supervised install defaults to authorize, an existing profile keeps
   # its recorded decision, and a retry never flips skip into authorize or renews
   # an already issued grant.
-  if [[ "$operation" != 'install' || "$deployment_mode" != 'supervised-growth' ]]; then
+  if [[ "$operation" != 'install' || ( "$deployment_mode" != 'supervised-growth' && "$scenario" != 'supervised' ) ]]; then
     if [[ "$learning_mode" != 'auto' ]]; then
       dsh_ray_fail 2 "--learning $learning_mode 仅适用于 supervised 安装。"
       return $?
@@ -5184,7 +5248,7 @@ dsh_ray_install() {
   fi
   local learning_decision='preserve'
   local rsi_learning_flag='preserve'
-  if [[ "$operation" == 'install' && "$deployment_mode" == 'supervised-growth' ]]; then
+  if [[ "$operation" == 'install' && ( "$deployment_mode" == 'supervised-growth' || "$scenario" == 'supervised' ) ]]; then
     local install_intent_valid='0' intent_record='' intent_status=0 intent_preset_refresh='0'
     local intent_scenario='' intent_learning='' intent_preset='' intent_at='' intent_p='' intent_d='' intent_g=''
     if intent_record="$(dsh_ray_read_install_intent "$dsh_home")"; then
@@ -5324,7 +5388,7 @@ dsh_ray_install() {
     return $?
   fi
 
-  if [[ "$source_mode" == 'local' && "$operation" != 'uninstall' ]]; then
+  if [[ "$source_mode" == 'local' && "$operation" != 'uninstall' && "$skip_build" != '1' ]]; then
     printf '\n准备并构建当前仓库：\n'
     if [[ "$dry_run" == '1' ]]; then
       if [[ "$operation" == 'upgrade' ]]; then
@@ -5652,7 +5716,7 @@ NODE
   # and progress are quiet, while real package-manager errors stay visible and
   # retain their non-zero status.  The installer already prints the exact cohort
   # and every lifecycle stage above/below this call.
-  if [[ "$source_mode" == 'local' && "$deployment_mode" == 'supervised-growth' ]]; then
+  if [[ "$source_mode" == 'local' && "$deployment_mode" == 'supervised-growth' && "$legacy_rsi_source" == '1' ]]; then
     dsh_ray_install_local_cohort "$profile" "$dsh_home" "$repo_root" "$dry_run" "${selected_slugs[@]}" || return $?
   elif [[ "$dry_run" == '1' ]]; then
     if [[ "$source_mode" == 'npm' ]]; then
@@ -5674,7 +5738,7 @@ NODE
       dsh_ray_heal_host_module_fallback "$dsh_home" "$(dsh --version 2>/dev/null || true)" || return $?
     fi
   fi
-  if [[ "$operation" == 'install' && "$deployment_mode" == 'supervised-growth' ]]; then
+  if [[ "$operation" == 'install' && "$deployment_mode" == 'supervised-growth' && "$legacy_rsi_source" == '1' ]]; then
     dsh_ray_prepare_rsi_source "$profile" "$dsh_home" "$source_mode" "$repo_root" "$dry_run" || return $?
   fi
   if [[ "$scenario" == 'web' || "$scenario" == 'autonomy' ]]; then
@@ -5878,12 +5942,15 @@ NODE
 
   if [[ "$operation" == 'install' ]]; then
     dsh_ray_ensure_rsi_cli "$source_mode" "$repo_root" "$resolved_plugin_version" "$dry_run" || return $?
+    if [[ "$ray_home_disabled" != '1' && -n "$effective_ray_home" ]]; then
+      dsh_ray_ensure_ray_home "$effective_ray_home" "$dry_run" || return $?
+    fi
   fi
 
-  if [[ "$operation" == 'install' && "$deployment_mode" == 'supervised-growth' && "$lark_mode" != 'skip' ]]; then
+  if [[ "$operation" == 'install' && "$deployment_mode" == 'supervised-growth' && "$legacy_rsi_source" == '1' && "$lark_mode" != 'skip' ]]; then
     dsh_ray_wait_owner_dm "$profile" "$dsh_home" "$owner_wait_seconds" "$dry_run"
   fi
-  if [[ "$operation" == 'install' && "$deployment_mode" == 'supervised-growth' ]]; then
+  if [[ "$operation" == 'install' && "$deployment_mode" == 'supervised-growth' && "$legacy_rsi_source" == '1' ]]; then
     dsh_ray_install_rsi_owner "$profile" "$dsh_home" "$source_mode" "$repo_root" "$dry_run" "$ack_existing_automations" "$rsi_learning_flag" || return $?
   fi
 
@@ -5893,7 +5960,7 @@ NODE
   # after the owner RSI setup so owner-dependent prerequisites exist; it is
   # idempotent, and an explicit --plugin-preset, a guided decline or an existing
   # profile's explicit configuration wins over this implicit default.
-  if [[ "$operation" == 'install' && "$deployment_mode" == 'supervised-growth' && "$lark_mode" != 'skip' ]]; then
+  if [[ "$operation" == 'install' && ( "$deployment_mode" == 'supervised-growth' || "$scenario" == 'supervised' ) && "$lark_mode" != 'skip' ]]; then
     local assembly_status=0
     dsh_ray_apply_supervised_learning_assembly "$profile" "$dsh_home" "$dry_run" \
       "$plugin_preset_requested" "$plugin_preset_declined" "$fresh_profile" || assembly_status=$?

@@ -3,8 +3,10 @@ import { acceptanceDigest } from '@dsh-ray/task-acceptance-contract'
 import {
   assertDefinitionProtocol,
   createDefinition,
+  isValidWorkflowFamily,
   validateStepGraph,
   WORKFLOW_FAMILY_IDS,
+  type BuiltinWorkflowFamilyId,
   type CreateDefinitionOptions,
   type SkillBinding,
   type SkillCompensationKind,
@@ -146,7 +148,7 @@ export function projectWorkflowLineage(options: {
   })
 }
 
-export const WORKFLOW_FAMILIES: Readonly<Record<WorkflowFamilyId, WorkflowFamilyMetadata>> = Object.freeze({
+export const WORKFLOW_FAMILIES: Readonly<Record<BuiltinWorkflowFamilyId, WorkflowFamilyMetadata>> = Object.freeze({
   'repo-ci-fix': Object.freeze({
     id: 'repo-ci-fix',
     description: 'Repository and CI failure triage, targeted fix, and verification summary.',
@@ -472,16 +474,25 @@ export function classifyWorkflowFamily(
 ): WorkflowClassificationResult {
   const matchedTools = [...new Set(steps.map(step => step.toolName))]
   if (options?.workflowFamily !== undefined) {
-    if (!familySet.has(options.workflowFamily)) {
+    if (!isValidWorkflowFamily(options.workflowFamily)) {
       throw new Error(`assistant-skills: unsupported workflow family ${String(options.workflowFamily)}`)
     }
-    const meta = WORKFLOW_FAMILIES[options.workflowFamily]
+    if (familySet.has(options.workflowFamily)) {
+      const meta = WORKFLOW_FAMILIES[options.workflowFamily as BuiltinWorkflowFamilyId]
+      return Object.freeze({
+        family: meta.id,
+        confidence: 'explicit',
+        matchedTools: Object.freeze(matchedTools),
+        recommendedPreconditions: meta.defaultPreconditions,
+        recommendedCompensation: meta.defaultCompensation,
+      })
+    }
     return Object.freeze({
-      family: meta.id,
+      family: options.workflowFamily,
       confidence: 'explicit',
       matchedTools: Object.freeze(matchedTools),
-      recommendedPreconditions: meta.defaultPreconditions,
-      recommendedCompensation: meta.defaultCompensation,
+      recommendedPreconditions: options.preconditions ?? 'current-owner-policy-and-fresh-goal',
+      recommendedCompensation: 'rollback-state',
     })
   }
 
@@ -499,7 +510,7 @@ export function classifyWorkflowFamily(
   }
 
   const serialized = JSON.stringify({ steps, description: options?.description ?? '' }).toLowerCase()
-  const scores: Record<WorkflowFamilyId, number> = {
+  const scores: Record<BuiltinWorkflowFamilyId, number> = {
     'repo-ci-fix': 0,
     'calendar-meeting-prep': 0,
     'email-inbox-triage': 0,
@@ -530,7 +541,7 @@ export function classifyWorkflowFamily(
   if (/\b(wiki|vault|knowledge|synthesis|notes?)\b/u.test(serialized)) scores['wiki-knowledge-synthesis'] += 3
   if (/\b(package\.json|manifest|dependency|dependencies|config|audit|lockfile)\b/u.test(serialized)) scores['dependency-config-audit'] += 4
 
-  let bestFamily: WorkflowFamilyId = 'repo-ci-fix'
+  let bestFamily: BuiltinWorkflowFamilyId = 'repo-ci-fix'
   let bestScore = -1
   for (const id of WORKFLOW_FAMILY_IDS) {
     if (scores[id] > bestScore) {

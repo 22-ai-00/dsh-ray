@@ -193,7 +193,8 @@ function json(value: unknown): boolean {
 }
 function clone<T>(value: T): T { if (!json(value)) fail('assistant-skills: invalid JSON value'); return JSON.parse(JSON.stringify(value)) as T }
 function scopeKey(scope: unknown): string { if (!scope || typeof scope !== 'object' || Array.isArray(scope) || !json(scope)) fail('assistant-skills: invalid scope'); return acceptanceDigest(scope) }
-function name(value: unknown): value is string { return typeof value === 'string' && /^[a-z](?:[a-z0-9-]{0,62}[a-z0-9])?$/u.test(value) }
+export function isStoreSkillName(value: unknown): value is string { return typeof value === 'string' && /^[a-z](?:[a-z0-9-]{0,62}[a-z0-9])?$/u.test(value) }
+function name(value: unknown): value is string { return isStoreSkillName(value) }
 function version(value: unknown, allowZero = false): value is number { return typeof value === 'number' && Number.isSafeInteger(value) && value >= (allowZero ? 0 : 1) && value <= 1_000_000_000 }
 function text(value: unknown, maximum = 512): value is string { return typeof value === 'string' && value.length > 0 && value.length <= maximum && !/[\p{Cc}]/u.test(value) }
 function runId(scope: unknown, sessionId: string, invocationId: string): string { return `skill-run-${acceptanceDigest([scope, sessionId, invocationId])}` }
@@ -375,11 +376,18 @@ function privatePath(path: string): void {
 
 /** Owner-scoped immutable definitions and no-replay invocation receipts. */
 export class SkillStore {
-  readonly #db: DatabaseSync
+  #db: DatabaseSync
+  readonly #path: string
+  #reloading = false
   constructor(path: string) {
-    if (path !== ':memory:') privatePath(path)
-    this.#db = new DatabaseSync(path)
-    this.#db.exec(`PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA busy_timeout=250;
+    this.#path = path
+    this.#db = this.#openDb()
+  }
+  #openDb(): DatabaseSync {
+    if (this.#path !== ':memory:') privatePath(this.#path)
+    const db = new DatabaseSync(this.#path)
+    this.#db = db
+    db.exec(`PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA busy_timeout=250;
       CREATE TABLE IF NOT EXISTS skill_definitions(scope_key TEXT NOT NULL, name TEXT NOT NULL, version INTEGER NOT NULL, retired INTEGER NOT NULL, definition_json TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, PRIMARY KEY(scope_key,name,version)) STRICT, WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS skill_runs(id TEXT PRIMARY KEY, scope_key TEXT NOT NULL, identity_json TEXT NOT NULL, run_json TEXT NOT NULL, state TEXT NOT NULL CHECK(state IN ('running','succeeded','failed','unknown'))) STRICT;
       CREATE TABLE IF NOT EXISTS skill_delegated_arms(scope_key TEXT PRIMARY KEY, plan_digest TEXT NOT NULL, cell_id TEXT NOT NULL, binding_digest TEXT NOT NULL, binding_json TEXT NOT NULL, UNIQUE(plan_digest,cell_id)) STRICT, WITHOUT ROWID;
@@ -401,13 +409,13 @@ export class SkillStore {
       CREATE INDEX IF NOT EXISTS skill_compensations_run ON skill_compensations(scope_key,run_id);
 `)
     const recoveryNow = Date.now()
-    this.#db.prepare("UPDATE skill_runs SET state='unknown', run_json=json_set(run_json, '$.state', 'unknown', '$.updatedAt', ?) WHERE state='running'").run(recoveryNow)
-    this.#db.prepare("UPDATE skill_compensations SET state='unknown', record_json=json_set(record_json, '$.status', 'unknown', '$.detail', coalesce(json_extract(record_json, '$.detail'), 'recovered-pending-as-unknown'), '$.updatedAt', ?) WHERE state='pending'").run(recoveryNow)
-    this.#db.exec('BEGIN IMMEDIATE')
+    db.prepare("UPDATE skill_runs SET state='unknown', run_json=json_set(run_json, '$.state', 'unknown', '$.updatedAt', ?) WHERE state='running'").run(recoveryNow)
+    db.prepare("UPDATE skill_compensations SET state='unknown', record_json=json_set(record_json, '$.status', 'unknown', '$.detail', coalesce(json_extract(record_json, '$.detail'), 'recovered-pending-as-unknown'), '$.updatedAt', ?) WHERE state='pending'").run(recoveryNow)
+    db.exec('BEGIN IMMEDIATE')
     try {
       const migrationTime = Date.now()
-      this.#db.prepare("UPDATE skill_watches SET state='revoked', watch_json=json_set(watch_json, '$.state', 'revoked', '$.updatedAt', ?) WHERE state='watching' AND (coalesce(json_extract(watch_json, '$.proofVersion'), '') NOT IN ('sole-skill-run/v1','canonical-goal-outcome/v2') OR EXISTS (SELECT 1 FROM skill_deployments deployment WHERE deployment.scope_key=skill_watches.scope_key AND json_extract(deployment.deployment_json, '$.watchId')=skill_watches.id AND deployment.state IN ('canary','promoted') AND (length(coalesce(json_extract(deployment.deployment_json, '$.admissionDigest'), ''))<>64 OR coalesce(json_extract(deployment.deployment_json, '$.admissionDigest'), '') GLOB '*[^0-9a-f]*' OR length(coalesce(json_extract(deployment.deployment_json, '$.candidateDefinitionDigest'), ''))<>64 OR coalesce(json_extract(deployment.deployment_json, '$.candidateDefinitionDigest'), '') GLOB '*[^0-9a-f]*' OR coalesce(json_type(deployment.deployment_json, '$.taskFamily'), '')<>'object' OR coalesce(json_type(skill_watches.watch_json, '$.taskFamily'), '')<>'object')))").run(migrationTime)
-      const active = this.#db.prepare("SELECT scope_key, deployment_json FROM skill_deployments WHERE state IN ('canary','promoted')").all() as { scope_key: string; deployment_json: string }[]
+      db.prepare("UPDATE skill_watches SET state='revoked', watch_json=json_set(watch_json, '$.state', 'revoked', '$.updatedAt', ?) WHERE state='watching' AND (coalesce(json_extract(watch_json, '$.proofVersion'), '') NOT IN ('sole-skill-run/v1','canonical-goal-outcome/v2') OR EXISTS (SELECT 1 FROM skill_deployments deployment WHERE deployment.scope_key=skill_watches.scope_key AND json_extract(deployment.deployment_json, '$.watchId')=skill_watches.id AND deployment.state IN ('canary','promoted') AND (length(coalesce(json_extract(deployment.deployment_json, '$.admissionDigest'), ''))<>64 OR coalesce(json_extract(deployment.deployment_json, '$.admissionDigest'), '') GLOB '*[^0-9a-f]*' OR length(coalesce(json_extract(deployment.deployment_json, '$.candidateDefinitionDigest'), ''))<>64 OR coalesce(json_extract(deployment.deployment_json, '$.candidateDefinitionDigest'), '') GLOB '*[^0-9a-f]*' OR coalesce(json_type(deployment.deployment_json, '$.taskFamily'), '')<>'object' OR coalesce(json_type(skill_watches.watch_json, '$.taskFamily'), '')<>'object')))").run(migrationTime)
+      const active = db.prepare("SELECT scope_key, deployment_json FROM skill_deployments WHERE state IN ('canary','promoted')").all() as { scope_key: string; deployment_json: string }[]
       for (const row of active) {
         const deployment = JSON.parse(row.deployment_json) as SkillDeployment
         const watch = this.#watch(row.scope_key, deployment.watchId)
@@ -416,15 +424,32 @@ export class SkillStore {
           this.#putDeployment(row.scope_key, { ...deployment, state: 'blocked', updatedAt: migrationTime })
         }
       }
-      this.#db.exec('COMMIT')
-    } catch (error) { try { this.#db.exec('ROLLBACK') } catch {} throw error }
-    this.#db.prepare("UPDATE skill_deployments SET state='blocked', deployment_json=json_set(deployment_json, '$.state', 'blocked', '$.updatedAt', ?) WHERE state IN ('canary','promoted') AND EXISTS (SELECT 1 FROM json_each(skill_deployments.deployment_json, '$.runIds') claimed JOIN skill_runs run ON run.id=claimed.value AND run.scope_key=skill_deployments.scope_key WHERE run.state IN ('unknown','failed'))").run(Date.now())
-    this.#db.prepare("UPDATE skill_comparisons SET state='unknown', comparison_json=json_set(comparison_json, '$.state', 'unknown', '$.updatedAt', ?) WHERE state='running'").run(Date.now())
-    this.#db.exec("CREATE UNIQUE INDEX IF NOT EXISTS skill_runs_one_active ON skill_runs(scope_key,json_extract(identity_json,'$.sessionId'),json_extract(identity_json,'$.goalId')) WHERE state='running'")
-    this.#db.exec("CREATE UNIQUE INDEX IF NOT EXISTS skill_runs_one_delegated_arm ON skill_runs(scope_key,json_extract(identity_json,'$.delegationDigest')) WHERE json_extract(identity_json,'$.delegationDigest') IS NOT NULL")
-    this.#db.exec("CREATE UNIQUE INDEX IF NOT EXISTS skill_comparisons_one_active ON skill_comparisons(scope_key) WHERE state='running'")
+      db.exec('COMMIT')
+    } catch (error) { try { db.exec('ROLLBACK') } catch {} throw error }
+    db.prepare("UPDATE skill_deployments SET state='blocked', deployment_json=json_set(deployment_json, '$.state', 'blocked', '$.updatedAt', ?) WHERE state IN ('canary','promoted') AND EXISTS (SELECT 1 FROM json_each(skill_deployments.deployment_json, '$.runIds') claimed JOIN skill_runs run ON run.id=claimed.value AND run.scope_key=skill_deployments.scope_key WHERE run.state IN ('unknown','failed'))").run(Date.now())
+    db.prepare("UPDATE skill_comparisons SET state='unknown', comparison_json=json_set(comparison_json, '$.state', 'unknown', '$.updatedAt', ?) WHERE state='running'").run(Date.now())
+    db.exec("CREATE UNIQUE INDEX IF NOT EXISTS skill_runs_one_active ON skill_runs(scope_key,json_extract(identity_json,'$.sessionId'),json_extract(identity_json,'$.goalId')) WHERE state='running'")
+    db.exec("CREATE UNIQUE INDEX IF NOT EXISTS skill_runs_one_delegated_arm ON skill_runs(scope_key,json_extract(identity_json,'$.delegationDigest')) WHERE json_extract(identity_json,'$.delegationDigest') IS NOT NULL")
+    db.exec("CREATE UNIQUE INDEX IF NOT EXISTS skill_comparisons_one_active ON skill_comparisons(scope_key) WHERE state='running'")
+    return db
   }
-  close(): void { this.#db.close() }
+  checkpointWal(): void {
+    if (this.#reloading) return
+    try { this.#db.exec('PRAGMA wal_checkpoint(TRUNCATE);') } catch {}
+  }
+  closeForReload(): void {
+    if (this.#reloading) return
+    this.#reloading = true
+    try { this.#db.close() } catch {}
+  }
+  reopen(): void {
+    if (!this.#reloading) {
+      try { this.#db.close() } catch {}
+    }
+    this.#db = this.#openDb()
+    this.#reloading = false
+  }
+  close(): void { if (!this.#reloading) this.#db.close() }
   reserveDelegatedArm(scope: object, binding: SkillDelegatedArmBinding): void {
     const key = scopeKey(scope)
     if (!delegatedArmBinding(binding) || binding.recipientScopeDigest !== acceptanceDigest(scope) || binding.expiresAt <= Date.now()) fail('assistant-skills: invalid delegated arm')
@@ -637,6 +662,33 @@ export class SkillStore {
       if (this.#db.prepare('UPDATE skill_definitions SET retired=1, definition_json=?, updated_at=? WHERE scope_key=? AND name=? AND version=? AND retired=0').run(JSON.stringify(retired), now, key, skillName, expectedVersion).changes !== 1) fail('assistant-skills: version conflict')
       this.#db.exec('COMMIT'); return clone(retired)
     } catch (error) { try { this.#db.exec('ROLLBACK') } catch {} throw error }
+  }
+  retireByNameAcrossScopes(skillName: string): number {
+    if (!name(skillName)) fail('assistant-skills: invalid skill reference')
+    this.#db.exec('BEGIN IMMEDIATE')
+    try {
+      const rows = this.#db.prepare(`
+        SELECT scope_key, version, definition_json
+        FROM skill_definitions current
+        WHERE name = ? AND retired = 0
+          AND version = (SELECT MAX(version) FROM skill_definitions v WHERE v.scope_key = current.scope_key AND v.name = current.name)
+      `).all(skillName) as Array<{ scope_key: string; version: number; definition_json: string }>
+      const now = Date.now()
+      let retiredCount = 0
+      for (const row of rows) {
+        const parsed = JSON.parse(row.definition_json) as StoredSkillDefinition
+        const retired = { ...parsed, retired: true, updatedAt: now }
+        const res = this.#db.prepare(
+          'UPDATE skill_definitions SET retired=1, definition_json=?, updated_at=? WHERE scope_key=? AND name=? AND version=? AND retired=0',
+        ).run(JSON.stringify(retired), now, row.scope_key, skillName, row.version)
+        retiredCount += Number(res.changes)
+      }
+      this.#db.exec('COMMIT')
+      return retiredCount
+    } catch (error) {
+      try { this.#db.exec('ROLLBACK') } catch {}
+      throw error
+    }
   }
   stageCandidate(scope: object, definition: SkillDefinition, options: SkillCandidateOptions): SkillCandidate {
     const key = scopeKey(scope)

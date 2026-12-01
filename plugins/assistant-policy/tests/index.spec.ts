@@ -31,8 +31,8 @@ describe('dsh-ray-assistant-policy', () => {
     expect(entrypoint.HUMAN_APPROVAL_REASON).toContain('ask-human')
   })
 
-  it('ships a private DSH-home database default and the verified host peers', () => {
-    expect(bundle).toContain("dshHomePath('assistant-policy/policy.sqlite')")
+  it('ships default policy config without hardcoding $DSH_HOME databasePath and pins verified host peers', () => {
+    expect(bundle).not.toContain('dshHomePath(')
     expect(bundle).toContain('toolDefaultEffect: deny')
     expect(bundle).toContain('autoReview:')
     expect(bundle).toContain('enabled: true')

@@ -1,11 +1,11 @@
 #!/usr/bin/env node
 
 import { createHash, randomBytes } from 'node:crypto'
-import { accessSync, constants, realpathSync } from 'node:fs'
+import { accessSync, constants, existsSync, realpathSync } from 'node:fs'
 import { chmod, lstat, mkdir, open, readFile, readdir, rename, rm, unlink } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { createRequire } from 'node:module'
-import { basename, delimiter, dirname, isAbsolute, join, normalize, win32 } from 'node:path'
+import { basename, delimiter, dirname, isAbsolute, join, normalize, resolve, win32 } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { createInterface } from 'node:readline/promises'
@@ -2112,6 +2112,64 @@ function normalizeSetupResourcePath(path: string): string {
   }
 }
 
+function isDisabledRayHomeValue(value: unknown): boolean {
+  if (value === false) return true
+  if (typeof value !== 'string') return false
+  const lower = value.trim().toLowerCase()
+  return lower === 'false' || lower === 'disabled' || lower === 'off'
+}
+
+function resolveRayHomeFromEffectiveSequenceWithSource(
+  rows: YAMLSeq,
+  env: NodeJS.ProcessEnv = process.env,
+): Readonly<{ rayHome: string | undefined; explicit: boolean }> {
+  for (const item of rows.items) {
+    if (!isMap(item)) continue
+    const id = item.get('id') as unknown
+    const name = item.get('name') as unknown
+    const cfg = item.get('config', true) as Node | undefined
+    if (!isMap(cfg)) continue
+    if (id === 'dsh-ray-assistant-policy' || name === '@dsh-ray/assistant-policy') {
+      const val = cfg.get('rayHome') as unknown
+      if (isDisabledRayHomeValue(val)) return { rayHome: undefined, explicit: true }
+      if (typeof val === 'string' && val.trim() !== '' && isAbsolute(val.trim())) return { rayHome: resolve(val.trim()), explicit: true }
+    }
+    if (id === 'dsh-ray-personal-assistant' || name === '@dsh-ray/personal-assistant') {
+      const pol = cfg.get('assistantPolicy', true) as Node | undefined
+      if (isMap(pol) && pol.has('rayHome')) {
+        const val = pol.get('rayHome') as unknown
+        if (isDisabledRayHomeValue(val)) return { rayHome: undefined, explicit: true }
+        if (typeof val === 'string' && val.trim() !== '' && isAbsolute(val.trim())) return { rayHome: resolve(val.trim()), explicit: true }
+      }
+    }
+  }
+  const envRay = env['RAY_HOME']
+  if (isDisabledRayHomeValue(envRay)) return { rayHome: undefined, explicit: true }
+  if (typeof envRay === 'string' && envRay.trim() !== '' && isAbsolute(envRay.trim())) return { rayHome: resolve(envRay.trim()), explicit: true }
+  const home = env['HOME']
+  return { rayHome: resolve(home && isAbsolute(home) ? home : homedir(), '.ray'), explicit: false }
+}
+
+function defaultStatePathForEffectiveRow(
+  rows: YAMLSeq,
+  dshHome: string,
+  pluginSlug: string,
+  filename: string,
+): string {
+  const { rayHome, explicit } = resolveRayHomeFromEffectiveSequenceWithSource(rows)
+  const legacyDb = platformJoin(dshHome, pluginSlug, filename)
+  if (rayHome === undefined) return legacyDb
+  const rayDb = platformJoin(rayHome, 'state', pluginSlug, filename)
+  if (explicit) {
+    if (existsSync(rayDb)) return rayDb
+    if (existsSync(legacyDb)) return legacyDb
+    return rayDb
+  }
+  if (existsSync(legacyDb)) return legacyDb
+  if (existsSync(rayDb)) return rayDb
+  return rayDb
+}
+
 function dshEffectiveDataPath(value: unknown, dshHome: string, field: string): string {
   const expression = /^dshHomePath\((['"])([^'"\\]+)\1\)$/u
   if (typeof value === 'string') {
@@ -2146,7 +2204,10 @@ export function deliveryDatabasePathFromEffectiveProfile(effectiveProfile: strin
   }
   const config = delivery.get('config', true) as Node | undefined
   if (!isMap(config)) throw new Error('lark-channel setup: effective assistant-delivery config must be a mapping')
-  return dshEffectiveDataPath(config.get('databasePath'), dshHome, 'assistant-delivery databasePath')
+  const rawDb = config.get('databasePath')
+  return rawDb === undefined
+    ? defaultStatePathForEffectiveRow(document.contents, dshHome, 'assistant-delivery', 'state.sqlite')
+    : dshEffectiveDataPath(rawDb, dshHome, 'assistant-delivery databasePath')
 }
 
 function effectiveProfileHasEnabledLarkChannel(effectiveProfile: string, profile: string): boolean {
@@ -2197,7 +2258,10 @@ function effectiveDeliveryConsumerDatabasePaths(
     // adapter. A stopped service may restart later; configuration alone only
     // proves that it cannot consume when the scheduler is explicitly disabled.
     if (schedulerEnabled === false) continue
-    paths.push(dshEffectiveDataPath(config.get('databasePath'), dshHome, 'assistant-delivery databasePath'))
+    const rawDb = config.get('databasePath')
+    paths.push(rawDb === undefined
+      ? defaultStatePathForEffectiveRow(document.contents, dshHome, 'assistant-delivery', 'state.sqlite')
+      : dshEffectiveDataPath(rawDb, dshHome, 'assistant-delivery databasePath'))
   }
   return paths
 }

@@ -1,5 +1,6 @@
 import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync } from 'node:fs'
 import { createRequire } from 'node:module'
+import { homedir } from 'node:os'
 import { basename, dirname, extname, isAbsolute, join, resolve, sep } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { pathToFileURL } from 'node:url'
@@ -85,9 +86,37 @@ export interface CollectDeliveryVersionReportOptions {
 interface ResolvedBoundary {
   readonly dshHome: string | null
   readonly canonicalDshHome: string | null
+  readonly rayHome: string | null
+  readonly canonicalRayHome: string | null
   readonly homeUnsafe: boolean
   readonly profile: string | null
   readonly profiles: readonly string[]
+}
+
+function resolveRayHomeDir(ctx: Context): string | null {
+  try {
+    const policy = ctx.get('assistantPolicy' as never) as { rayHomeDir?: () => unknown } | undefined
+    if (policy !== undefined && typeof policy.rayHomeDir === 'function') {
+      const live = policy.rayHomeDir()
+      if (typeof live === 'string' && live.trim() !== '' && isAbsolute(live.trim())) {
+        return resolve(live.trim())
+      }
+      if (live === undefined) {
+        return null
+      }
+    }
+  } catch {
+    // Ignore when assistantPolicy is not loaded.
+  }
+  const envRay = process.env['RAY_HOME']
+  if (typeof envRay === 'string' && envRay.trim() !== '') {
+    const trimmed = envRay.trim()
+    const lower = trimmed.toLowerCase()
+    if (lower === 'false' || lower === 'disabled' || lower === 'off') return null
+    if (isAbsolute(trimmed)) return resolve(trimmed)
+  }
+  const home = process.env['HOME']
+  return resolve(home && isAbsolute(home) ? home : homedir(), '.ray')
 }
 
 interface LoaderEntryLike {
@@ -352,6 +381,8 @@ function resolveBoundary(
     return {
       dshHome: null,
       canonicalDshHome: null,
+      rayHome: null,
+      canonicalRayHome: null,
       homeUnsafe: false,
       profile,
       profiles: [],
@@ -375,6 +406,21 @@ function resolveBoundary(
     }
   }
 
+  let rayHome: string | null = resolveRayHomeDir(ctx)
+  let canonicalRayHome: string | null = null
+  if (rayHome !== null && existsSync(rayHome)) {
+    try {
+      const rst = lstatSync(rayHome)
+      if (!rst.isDirectory() || rst.isSymbolicLink()) {
+        rayHome = null
+      } else {
+        canonicalRayHome = realpathSync(rayHome)
+      }
+    } catch {
+      rayHome = null
+    }
+  }
+
   const profiles = canonicalDshHome && !homeUnsafe
     ? safeListProfiles(dshHome, canonicalDshHome)
     : []
@@ -382,6 +428,8 @@ function resolveBoundary(
   return {
     dshHome,
     canonicalDshHome,
+    rayHome,
+    canonicalRayHome,
     homeUnsafe,
     profile,
     profiles,
@@ -588,9 +636,13 @@ function withReadOnlySqlite<T>(
       return undefined
     }
     realTarget = realpathSync(target)
-    const logicallyWithin = target.startsWith(`${boundary.dshHome}${sep}`)
+    const logicallyWithinDsh = target.startsWith(`${boundary.dshHome}${sep}`)
       || target.startsWith(`${boundary.canonicalDshHome}${sep}`)
-    if (!logicallyWithin || !realTarget.startsWith(`${boundary.canonicalDshHome}${sep}`)) {
+    const withinDsh = logicallyWithinDsh && realTarget.startsWith(`${boundary.canonicalDshHome}${sep}`)
+    const withinRay = boundary.rayHome !== null && boundary.canonicalRayHome !== null
+      && (target.startsWith(`${boundary.rayHome}${sep}`) || target.startsWith(`${boundary.canonicalRayHome}${sep}`))
+      && realTarget.startsWith(`${boundary.canonicalRayHome}${sep}`)
+    if (!withinDsh && !withinRay) {
       diagnostics.push(`skipped out-of-boundary sqlite ledger: ${basename(target)}`)
       return undefined
     }
@@ -692,12 +744,34 @@ function parseDshHomePathArgs(rawArgs: string): string[] | undefined {
   return segments.length > 0 ? segments : undefined
 }
 
-function isWithinDshHome(resolvedPath: string, dshHome: string, canonicalHome: string | null): boolean {
+function isWithinDshHome(
+  resolvedPath: string,
+  dshHome: string,
+  canonicalHome: string | null,
+  rayHome: string | null = null,
+  canonicalRayHome: string | null = null,
+): boolean {
   const canon = canonicalHome ?? dshHome
-  return resolvedPath === dshHome
+  if (
+    resolvedPath === dshHome
     || resolvedPath.startsWith(`${dshHome}${sep}`)
     || resolvedPath === canon
     || resolvedPath.startsWith(`${canon}${sep}`)
+  ) {
+    return true
+  }
+  if (rayHome !== null) {
+    const canonRay = canonicalRayHome ?? rayHome
+    if (
+      resolvedPath === rayHome
+      || resolvedPath.startsWith(`${rayHome}${sep}`)
+      || resolvedPath === canonRay
+      || resolvedPath.startsWith(`${canonRay}${sep}`)
+    ) {
+      return true
+    }
+  }
+  return false
 }
 
 function resolvePathExpr(
@@ -705,6 +779,8 @@ function resolvePathExpr(
   dshHome: string,
   canonicalHome: string | null = null,
   diagnostics?: string[],
+  rayHome: string | null = null,
+  canonicalRayHome: string | null = null,
 ): string | undefined {
   let trimmed: string | undefined
   if (typeof rawValue === 'string') {
@@ -725,7 +801,7 @@ function resolvePathExpr(
       return undefined
     }
     const resolved = resolve(dshHome, ...args)
-    if (!isWithinDshHome(resolved, dshHome, canonicalHome)) {
+    if (!isWithinDshHome(resolved, dshHome, canonicalHome, rayHome, canonicalRayHome)) {
       diagnostics?.push(`skipped out-of-bounds dshHomePath ledger path: ${trimmed}`)
       return undefined
     }
@@ -733,7 +809,7 @@ function resolvePathExpr(
   }
   if (isAbsolute(trimmed)) {
     const resolved = resolve(trimmed)
-    if (!isWithinDshHome(resolved, dshHome, canonicalHome)) {
+    if (!isWithinDshHome(resolved, dshHome, canonicalHome, rayHome, canonicalRayHome)) {
       diagnostics?.push(`skipped out-of-bounds ledger path: ${trimmed}`)
       return undefined
     }
@@ -886,35 +962,35 @@ function collectPatchDbPaths(
     const fam = classifyPluginFamily(row.id) ?? classifyPluginFamily(row.name)
     if (fam) {
       if (fam === 'growthDriver') {
-        const usagePath = resolvePathExpr(row.usageDatabasePath, boundary.dshHome!, boundary.canonicalDshHome, diagnostics)
+        const usagePath = resolvePathExpr(row.usageDatabasePath, boundary.dshHome!, boundary.canonicalDshHome, diagnostics, boundary.rayHome, boundary.canonicalRayHome)
         if (usagePath) into.growthDriver.add(usagePath)
-        const dbPath = resolvePathExpr(row.databasePath, boundary.dshHome!, boundary.canonicalDshHome, diagnostics)
+        const dbPath = resolvePathExpr(row.databasePath, boundary.dshHome!, boundary.canonicalDshHome, diagnostics, boundary.rayHome, boundary.canonicalRayHome)
         if (dbPath) into.growthDriver.add(dbPath)
       } else if (fam === 'controlPlane') {
-        const dbPath = resolvePathExpr(row.databasePath, boundary.dshHome!, boundary.canonicalDshHome, diagnostics)
+        const dbPath = resolvePathExpr(row.databasePath, boundary.dshHome!, boundary.canonicalDshHome, diagnostics, boundary.rayHome, boundary.canonicalRayHome)
         if (dbPath) into.controlPlane.add(dbPath)
-        const stateDir = resolvePathExpr(row.statePath, boundary.dshHome!, boundary.canonicalDshHome, diagnostics)
+        const stateDir = resolvePathExpr(row.statePath, boundary.dshHome!, boundary.canonicalDshHome, diagnostics, boundary.rayHome, boundary.canonicalRayHome)
         if (stateDir) {
           into.controlPlane.add(join(stateDir, 'control.sqlite'))
           into.controlPlane.add(join(stateDir, 'creation-adoptions.sqlite'))
           into.controlPlane.add(join(stateDir, 'revision-adoptions.sqlite'))
         }
       } else if (fam === 'goals') {
-        const dbPath = resolvePathExpr(row.databasePath, boundary.dshHome!, boundary.canonicalDshHome, diagnostics)
+        const dbPath = resolvePathExpr(row.databasePath, boundary.dshHome!, boundary.canonicalDshHome, diagnostics, boundary.rayHome, boundary.canonicalRayHome)
         if (dbPath) {
           into.goals.add(`${dbPath}.strategies`)
           into.goals.add(dbPath)
         }
       } else if (fam === 'verifier') {
-        const dbPath = resolvePathExpr(row.databasePath, boundary.dshHome!, boundary.canonicalDshHome, diagnostics)
+        const dbPath = resolvePathExpr(row.databasePath, boundary.dshHome!, boundary.canonicalDshHome, diagnostics, boundary.rayHome, boundary.canonicalRayHome)
         if (dbPath) addVerifierVariants(into.verifier, dbPath)
       } else {
-        const dbPath = resolvePathExpr(row.databasePath, boundary.dshHome!, boundary.canonicalDshHome, diagnostics)
+        const dbPath = resolvePathExpr(row.databasePath, boundary.dshHome!, boundary.canonicalDshHome, diagnostics, boundary.rayHome, boundary.canonicalRayHome)
         if (dbPath) into[fam].add(dbPath)
       }
     }
     if (row.id.includes('personal-assistant') || row.name.endsWith('/personal-assistant')) {
-      const pmPath = resolvePathExpr(row.personalMemoryDatabasePath, boundary.dshHome!, boundary.canonicalDshHome, diagnostics)
+      const pmPath = resolvePathExpr(row.personalMemoryDatabasePath, boundary.dshHome!, boundary.canonicalDshHome, diagnostics, boundary.rayHome, boundary.canonicalRayHome)
       if (pmPath) into.memory.add(pmPath)
     }
   }
@@ -1005,7 +1081,7 @@ function discoverCandidateSqlitePaths(
           const rawCfg = rec(entry.options?.config)
           const effCfg = rec(entry.fiber?.config)
           for (const cfg of [effCfg, rawCfg]) {
-            const dbPath = resolvePathExpr(cfg['databasePath'], boundary.dshHome, boundary.canonicalDshHome)
+            const dbPath = resolvePathExpr(cfg['databasePath'], boundary.dshHome, boundary.canonicalDshHome, undefined, boundary.rayHome, boundary.canonicalRayHome)
             if (dbPath) {
               if (modName.includes('assistant-goals')) {
                 addPath(`${dbPath}.strategies`)
@@ -1016,9 +1092,9 @@ function discoverCandidateSqlitePaths(
                 addPath(dbPath)
               }
             }
-            addPath(resolvePathExpr(rec(cfg['usageLearning'])['databasePath'], boundary.dshHome, boundary.canonicalDshHome))
-            addPath(resolvePathExpr(rec(cfg['personalMemory'])['databasePath'], boundary.dshHome, boundary.canonicalDshHome))
-            const stateDir = resolvePathExpr(cfg['statePath'], boundary.dshHome, boundary.canonicalDshHome)
+            addPath(resolvePathExpr(rec(cfg['usageLearning'])['databasePath'], boundary.dshHome, boundary.canonicalDshHome, undefined, boundary.rayHome, boundary.canonicalRayHome))
+            addPath(resolvePathExpr(rec(cfg['personalMemory'])['databasePath'], boundary.dshHome, boundary.canonicalDshHome, undefined, boundary.rayHome, boundary.canonicalRayHome))
+            const stateDir = resolvePathExpr(cfg['statePath'], boundary.dshHome, boundary.canonicalDshHome, undefined, boundary.rayHome, boundary.canonicalRayHome)
             if (stateDir) {
               addPath(join(stateDir, 'control.sqlite'))
               addPath(join(stateDir, 'creation-adoptions.sqlite'))
@@ -1108,6 +1184,31 @@ function discoverCandidateSqlitePaths(
       addPath(join(dshHome, 'rsi-authorities', prof, 'state', 'control-plane', 'control.sqlite'))
       addPath(join(dshHome, 'rsi-authorities', prof, 'state', 'control-plane', 'creation-adoptions.sqlite'))
       addPath(join(dshHome, 'rsi-authorities', prof, 'state', 'control-plane', 'revision-adoptions.sqlite'))
+    }
+
+    const rayRoot = boundary.canonicalRayHome ?? boundary.rayHome
+    if (rayRoot) {
+      addPath(join(rayRoot, 'state', 'assistant-work-items', 'state.sqlite'))
+      addPath(join(rayRoot, 'state', 'assistant-growth-driver', 'usage.sqlite'))
+      addPath(join(rayRoot, 'state', 'assistant-growth-driver', 'state.sqlite'))
+      addPath(join(rayRoot, 'state', 'assistant-dreaming', 'state.sqlite'))
+      addPath(join(rayRoot, 'state', 'assistant-recovery', 'recovery.sqlite'))
+      addPath(join(rayRoot, 'state', 'assistant-goals', 'goals.sqlite.strategies'))
+      addPath(join(rayRoot, 'state', 'assistant-goals', 'goals.sqlite'))
+      addPath(join(rayRoot, 'state', 'assistant-memory-learning', 'learning.sqlite'))
+      addPath(join(rayRoot, 'state', 'assistant-memory-learning', 'state.sqlite'))
+      addPath(join(rayRoot, 'state', 'personal-memory', 'memory.sqlite'))
+      addPath(join(rayRoot, 'state', 'preference-learning', 'preferences.sqlite'))
+      addPath(join(rayRoot, 'state', 'assistant-evolution', 'evolution.sqlite'))
+      addPath(join(rayRoot, 'state', 'assistant-skills', 'skills.sqlite'))
+      addPath(join(rayRoot, 'state', 'assistant-growth-experiments', 'growth.sqlite'))
+      addPath(join(rayRoot, 'state', 'assistant-association', 'state.sqlite'))
+      addPath(join(rayRoot, 'state', 'assistant-evaluation', 'evaluation.sqlite'))
+      addVerifierVariants(candidates, join(rayRoot, 'state', 'assistant-verifier', 'verification.sqlite'))
+      addPath(join(rayRoot, 'state', 'plugin-control-plane', 'control.sqlite'))
+      addPath(join(rayRoot, 'state', 'plugin-control-plane', 'creation-adoptions.sqlite'))
+      addPath(join(rayRoot, 'state', 'plugin-control-plane', 'revision-adoptions.sqlite'))
+      addPath(join(rayRoot, 'plugins', 'hotplug.sqlite'))
     }
   }
 

@@ -780,7 +780,8 @@ export interface WithdrawalCascadeResult {
 }
 
 export class AssociationStore {
-  readonly #db: DatabaseSync
+  #db: DatabaseSync
+  #closed = false
 
   constructor(database: DatabaseSync) {
     this.#db = database
@@ -790,7 +791,14 @@ export class AssociationStore {
     return this.#db
   }
 
+  setDatabase(database: DatabaseSync): void {
+    this.#db = database
+    this.#closed = false
+  }
+
   close(): void {
+    if (this.#closed) return
+    this.#closed = true
     this.#db.close()
   }
 

@@ -16,20 +16,44 @@ export interface PreparationRecord {
 
 /** The preparation intent and result are private, durable data; neither is goal completion evidence. */
 export class PreparationStore {
-  readonly #db: DatabaseSync
+  #db: DatabaseSync
+  readonly #path: string
   readonly #enqueueListeners = new Set<(record: PreparationRecord) => void>()
+  #reloading = false
   constructor(path: string) {
-    if (path !== ':memory:') privatePath(path)
-    this.#db = new DatabaseSync(path)
-    this.#db.exec(`PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA busy_timeout=250;
+    this.#path = path
+    this.#db = this.#openDb()
+  }
+  #openDb(): DatabaseSync {
+    if (this.#path !== ':memory:') privatePath(this.#path)
+    const db = new DatabaseSync(this.#path)
+    db.exec(`PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA busy_timeout=250;
       CREATE TABLE IF NOT EXISTS proactive_preparations(id TEXT PRIMARY KEY, scope_key TEXT NOT NULL, goal_id TEXT NOT NULL, state TEXT NOT NULL, token TEXT, payload_json TEXT NOT NULL) STRICT;
       CREATE INDEX IF NOT EXISTS proactive_preparations_scope ON proactive_preparations(scope_key,goal_id);`)
+    this.#db = db
     // A previous process may have dispatched a paid request. Never retry that
     // uncertain call automatically; a concurrent opener fences its late result.
-    for (const row of this.#db.prepare("SELECT id FROM proactive_preparations WHERE state='running'").all() as { id: string }[]) {
+    for (const row of db.prepare("SELECT id FROM proactive_preparations WHERE state='running'").all() as { id: string }[]) {
       const value = this.get(row.id)!
       this.#write({ ...value, state: 'unknown', reason: 'process-interrupted', updatedAt: Date.now() }, 'running')
     }
+    return db
+  }
+  checkpoint(): void {
+    if (this.#reloading) return
+    try { this.#db.exec('PRAGMA wal_checkpoint(TRUNCATE);') } catch {}
+  }
+  closeForReload(): void {
+    if (this.#reloading) return
+    this.#reloading = true
+    try { this.#db.close() } catch {}
+  }
+  reopen(): void {
+    if (!this.#reloading) {
+      try { this.#db.close() } catch {}
+    }
+    this.#db = this.#openDb()
+    this.#reloading = false
   }
   onEnqueue(listener: (record: PreparationRecord) => void): () => void {
     this.#enqueueListeners.add(listener)
@@ -116,5 +140,5 @@ export class PreparationStore {
     return this.#db.prepare(`UPDATE proactive_preparations SET state=?,token=?,payload_json=? WHERE id=? AND state=?${token === undefined ? '' : ' AND token=?'}`)
       .run(value.state, value.token ?? null, JSON.stringify(value), value.id, expected, ...(token === undefined ? [] : [token])).changes === 1
   }
-  close(): void { this.#enqueueListeners.clear(); this.#db.close() }
+  close(): void { this.#enqueueListeners.clear(); if (!this.#reloading) this.#db.close() }
 }

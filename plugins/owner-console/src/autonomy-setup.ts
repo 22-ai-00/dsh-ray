@@ -3,7 +3,7 @@ import {
   chmodSync, constants, existsSync, lstatSync, mkdirSync, openSync, readdirSync,
   readFileSync, realpathSync, renameSync, closeSync, writeFileSync,
 } from 'node:fs'
-import { homedir } from 'node:os'
+import { homedir, userInfo } from 'node:os'
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { Document, isAlias, isMap, isScalar, isSeq, parseDocument, Scalar, YAMLMap, YAMLSeq } from 'yaml'
@@ -173,15 +173,64 @@ function safeRealpath(targetPath: string): string | null {
   }
 }
 
-function canonicalPathAllowMissingLeaf(targetPath: string): string | null {
+function safeOsUserHomeDir(): string | undefined {
+  try {
+    const dir = userInfo().homedir
+    return dir && isAbsolute(dir) ? resolve(dir) : undefined
+  } catch {
+    return undefined
+  }
+}
+
+function isAllowedAncestorSymlink(candidate: string, resolved: string): boolean {
+  if (candidate === resolved) return false
+  if (process.platform === 'darwin' && (candidate === '/tmp' || candidate === '/var' || candidate === '/etc')) {
+    return true
+  }
+  const osHome = safeOsUserHomeDir()
+  return osHome !== undefined && candidate === osHome
+}
+
+function canonicalPathAllowMissingLeaf(targetPath: string, rejectLeafSymlink = false): string | null {
   const resolved = resolve(targetPath)
-  const existing = safeRealpath(resolved)
-  if (existing !== null) return existing
-  const parent = dirname(resolved)
-  if (parent === resolved) return null
-  const canonicalParent = canonicalPathAllowMissingLeaf(parent)
-  if (canonicalParent === null) return null
-  return join(canonicalParent, basename(resolved))
+  if (rejectLeafSymlink) {
+    let cursor = resolved
+    for (;;) {
+      try {
+        const st = lstatSync(cursor)
+        if (st.isSymbolicLink() && !isAllowedAncestorSymlink(cursor, resolved)) {
+          return null
+        }
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') return null
+      }
+      const parent = dirname(cursor)
+      if (parent === cursor) break
+      cursor = parent
+    }
+  }
+
+  let canonCursor = resolved
+  const suffix: string[] = []
+  for (;;) {
+    let st
+    try {
+      st = lstatSync(canonCursor)
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') return null
+      const parent = dirname(canonCursor)
+      if (parent === canonCursor) return null
+      suffix.unshift(basename(canonCursor))
+      canonCursor = parent
+      continue
+    }
+    if (rejectLeafSymlink && suffix.length === 0 && st.isSymbolicLink()) return null
+    try {
+      return resolve(realpathSync(canonCursor), ...suffix)
+    } catch {
+      return null
+    }
+  }
 }
 
 export function insideDirectory(root: string, candidate: string): boolean {
@@ -215,7 +264,7 @@ export function checkScopedDbPath(
   if (!isAbsolute(rawString) || (canonicalHome === null && canonicalRayHome === null)) {
     return { display: rawString, resolved: null, scoped: false }
   }
-  const canonicalCandidate = canonicalPathAllowMissingLeaf(rawString)
+  const canonicalCandidate = canonicalPathAllowMissingLeaf(rawString, true)
   if (canonicalCandidate === null) {
     return { display: rawString, resolved: null, scoped: false }
   }
@@ -234,29 +283,100 @@ export function checkScopedDbPath(
   }
 }
 
+export function isExplicitlyDisabledRayHome(value: unknown): boolean {
+  if (value === false) return true
+  if (typeof value !== 'string') return false
+  const normalized = value.trim().toLowerCase()
+  return normalized === 'false' || normalized === 'disabled' || normalized === 'off'
+}
+
+export function defaultUserRayHome(env: NodeJS.ProcessEnv = process.env): string {
+  const fromEnv = strOrNull(env['RAY_HOME'])
+  if (fromEnv !== null && !isExplicitlyDisabledRayHome(fromEnv) && isAbsolute(fromEnv)) {
+    return resolve(fromEnv)
+  }
+  const home = strOrNull(env['HOME'])
+  return resolve(home !== null && isAbsolute(home) ? home : homedir(), '.ray')
+}
+
+export function defaultRayPluginStatePath(rayHome: string, pluginSlug: string, filename: string): string {
+  return join(rayHome, 'state', pluginSlug, filename)
+}
+
+export interface ResolvedRayHomeInfo {
+  readonly rayHome: string | null
+  readonly explicit: boolean
+  readonly disabled: boolean
+}
+
+export function resolveConfiguredRayHomeWithSource(
+  host: AutonomyHostContext,
+  seq: YAMLSeq | undefined,
+  descriptors: readonly SettingsDescriptor[],
+  env: NodeJS.ProcessEnv = process.env,
+): ResolvedRayHomeInfo {
+  try {
+    const policy = host.get('assistantPolicy') as { rayHomeDir?: () => string | undefined } | undefined
+    if (policy !== undefined && typeof policy.rayHomeDir === 'function') {
+      const live = strOrNull(policy.rayHomeDir())
+      if (live !== null && isAbsolute(live)) {
+        return { rayHome: canonicalPathAllowMissingLeaf(live, true), explicit: true, disabled: false }
+      }
+      if (policy.rayHomeDir() === undefined) {
+        // Policy might be disabled or running :memory:; fall through to config/env only if not explicitly disabled in YAML.
+      }
+    }
+  } catch {
+    // Ignore missing assistantPolicy on offline probes.
+  }
+  for (const rowId of ['dsh-ray-assistant-policy', 'dsh-ray-personal-assistant'] as const) {
+    const cfg = mergeDescriptorConfig(descriptors, rowId, seq ? getPatchRowConfig(seq, rowId) : {})
+    const rawCfg = rowId === 'dsh-ray-personal-assistant'
+      ? (asPlainRecord(cfg['assistantPolicy'])['rayHome'] ?? cfg['rayHome'])
+      : cfg['rayHome']
+    if (isExplicitlyDisabledRayHome(rawCfg)) return { rayHome: null, explicit: true, disabled: true }
+    const fromCfg = strOrNull(rawCfg)
+    if (fromCfg !== null && isAbsolute(fromCfg)) {
+      return { rayHome: canonicalPathAllowMissingLeaf(fromCfg, true), explicit: true, disabled: false }
+    }
+  }
+  const rawEnv = env['RAY_HOME']
+  if (isExplicitlyDisabledRayHome(rawEnv)) return { rayHome: null, explicit: true, disabled: true }
+  const fromEnv = strOrNull(rawEnv)
+  if (fromEnv !== null && isAbsolute(fromEnv)) {
+    return { rayHome: canonicalPathAllowMissingLeaf(fromEnv, true), explicit: true, disabled: false }
+  }
+  return { rayHome: canonicalPathAllowMissingLeaf(defaultUserRayHome(env), true), explicit: false, disabled: false }
+}
+
 export function resolveConfiguredRayHome(
   host: AutonomyHostContext,
   seq: YAMLSeq | undefined,
   descriptors: readonly SettingsDescriptor[],
   env: NodeJS.ProcessEnv = process.env,
 ): string | null {
-  try {
-    const policy = host.get('assistantPolicy') as { rayHomeDir?: () => string | undefined } | undefined
-    const live = strOrNull(policy?.rayHomeDir?.())
-    if (live !== null && isAbsolute(live)) return canonicalPathAllowMissingLeaf(live)
-  } catch {
-    // Ignore missing assistantPolicy on offline probes.
+  return resolveConfiguredRayHomeWithSource(host, seq, descriptors, env).rayHome
+}
+
+export function selectDefaultPluginDbPath(
+  canonicalHome: string | null,
+  rayHomeInfo: Pick<ResolvedRayHomeInfo, 'rayHome' | 'explicit'>,
+  raySubdir: string,
+  rayFilename: string,
+  legacySubdir: string,
+  legacyFilename: string,
+): string | null {
+  const rayDb = rayHomeInfo.rayHome !== null ? defaultRayPluginStatePath(rayHomeInfo.rayHome, raySubdir, rayFilename) : null
+  const legacyDb = canonicalHome !== null ? join(canonicalHome, legacySubdir, legacyFilename) : null
+  if (rayDb === null) return legacyDb
+  if (rayHomeInfo.explicit) {
+    if (existsSync(rayDb)) return rayDb
+    if (legacyDb !== null && existsSync(legacyDb)) return legacyDb
+    return rayDb
   }
-  if (seq !== undefined) {
-    for (const rowId of ['dsh-ray-assistant-policy', 'dsh-ray-personal-assistant'] as const) {
-      const cfg = mergeDescriptorConfig(descriptors, rowId, getPatchRowConfig(seq, rowId))
-      const fromCfg = strOrNull(cfg['rayHome'])
-      if (fromCfg !== null && isAbsolute(fromCfg)) return canonicalPathAllowMissingLeaf(fromCfg)
-    }
-  }
-  const fromEnv = strOrNull(env['RAY_HOME'])
-  if (fromEnv !== null && isAbsolute(fromEnv)) return canonicalPathAllowMissingLeaf(fromEnv)
-  return null
+  if (legacyDb !== null && existsSync(legacyDb)) return legacyDb
+  if (existsSync(rayDb)) return rayDb
+  return rayDb
 }
 
 export function resolveProfilePaths(host: AutonomyHostContext, env: NodeJS.ProcessEnv): ProfilePaths {
@@ -303,9 +423,16 @@ export function resolveProfilePaths(host: AutonomyHostContext, env: NodeJS.Proce
     }
   }
 
-  const canonicalRayHome = strOrNull(env['RAY_HOME'])
-    ? (isAbsolute(strOrNull(env['RAY_HOME'])!) ? canonicalPathAllowMissingLeaf(strOrNull(env['RAY_HOME'])!) : null)
-    : null
+  let canonicalRayHome: string | null = null
+  const rawEnvRay = env['RAY_HOME']
+  if (!isExplicitlyDisabledRayHome(rawEnvRay)) {
+    const fromEnv = strOrNull(rawEnvRay)
+    if (fromEnv !== null) {
+      canonicalRayHome = isAbsolute(fromEnv) ? canonicalPathAllowMissingLeaf(fromEnv, true) : null
+    } else {
+      canonicalRayHome = canonicalPathAllowMissingLeaf(defaultUserRayHome(env), true)
+    }
+  }
   return {
     dshHome,
     canonicalHome,
@@ -370,6 +497,7 @@ export function ensureVerifierDefaults(
   doc: Document,
   verifierCfgNode: YAMLMap,
   runtimeVerifierCfg?: Readonly<Record<string, unknown>>,
+  rayHome: string | null = null,
 ): void {
   const existingDb: unknown = verifierCfgNode.get('databasePath', true)
   const existingDbInvalid = existingDb === undefined
@@ -379,6 +507,8 @@ export function ensureVerifierDefaults(
     const runtimeDb = strOrNull(runtimeVerifierCfg?.['databasePath'])
     if (runtimeDb !== null && isAbsolute(runtimeDb)) {
       verifierCfgNode.set('databasePath', createPlainNode(doc, runtimeDb))
+    } else if (rayHome !== null) {
+      verifierCfgNode.set('databasePath', createPlainNode(doc, defaultRayPluginStatePath(rayHome, 'assistant-verifier', 'verification.sqlite')))
     } else {
       verifierCfgNode.set('databasePath', jsDshHomeScalar('assistant-verifier/verification.sqlite'))
     }
@@ -409,14 +539,10 @@ export function ensureVerifierDefaults(
     const profiles = Array.isArray(runtimeVerifierCfg?.['profiles']) ? runtimeVerifierCfg['profiles'] : []
     verifierCfgNode.set('profiles', createPlainNode(doc, profiles))
   }
-  const resolvedProfiles = yamlNodeToJs(verifierCfgNode.get('profiles', true), doc)
-  const hasProfiles = Array.isArray(resolvedProfiles) && resolvedProfiles.length > 0
   if (!verifierCfgNode.has('requireAcceptance')) {
-    const req = !hasProfiles
-      ? false
-      : typeof runtimeVerifierCfg?.['requireAcceptance'] === 'boolean'
-        ? runtimeVerifierCfg['requireAcceptance']
-        : true
+    const req = typeof runtimeVerifierCfg?.['requireAcceptance'] === 'boolean'
+      ? runtimeVerifierCfg['requireAcceptance']
+      : true
     verifierCfgNode.set('requireAcceptance', createPlainNode(doc, req))
   }
 }
@@ -585,6 +711,7 @@ export function inspectOwnerRoute(
   paths: ProfilePaths,
   seq: YAMLSeq | undefined,
   descriptors: readonly SettingsDescriptor[],
+  env: NodeJS.ProcessEnv = process.env,
 ): ResolvedOwnerRouteInfo {
   const patchDelivery = seq ? getPatchRowConfig(seq, 'dsh-ray-assistant-delivery') : {}
   const deliveryCfg = mergeDescriptorConfig(descriptors, 'dsh-ray-assistant-delivery', patchDelivery)
@@ -603,13 +730,21 @@ export function inspectOwnerRoute(
   const defaultPreset = strOrNull(deliveryCfg['defaultAgentPreset']) ?? 'standard'
 
   const dbPathNode = deliveryNode?.get('databasePath', true) ?? deliveryCfg['databasePath']
-  const canonicalRayHome = resolveConfiguredRayHome(host, seq, descriptors)
+  const rayInfo = resolveConfiguredRayHomeWithSource(host, seq, descriptors, env)
+  const effectiveRayHome = rayInfo.rayHome
   const scopedDeliveryDb = checkScopedDbPath(
     dbPathNode,
     paths.canonicalHome,
-    canonicalRayHome ?? paths.canonicalRayHome ?? null,
+    effectiveRayHome,
   )
-  const defaultDeliveryDb = paths.canonicalHome !== null ? join(paths.canonicalHome, 'assistant-delivery', 'state.sqlite') : null
+  const defaultDeliveryDb = selectDefaultPluginDbPath(
+    paths.canonicalHome,
+    { rayHome: effectiveRayHome, explicit: rayInfo.explicit },
+    'assistant-delivery',
+    'state.sqlite',
+    'assistant-delivery',
+    'state.sqlite',
+  )
   const deliveryDbPath = scopedDeliveryDb.resolved ?? defaultDeliveryDb
 
   const deliveryService = host.get('assistantDelivery') as Readonly<{
@@ -941,7 +1076,8 @@ export async function inspectAutonomyWizardStatus(
   }
   const seq = doc && isSeq(doc.contents) ? doc.contents : undefined
 
-  const canonicalRayHome = resolveConfiguredRayHome(host, seq, descriptors) ?? paths.canonicalRayHome ?? null
+  const rayHomeInfo = resolveConfiguredRayHomeWithSource(host, seq, descriptors, env)
+  const canonicalRayHome = rayHomeInfo.rayHome
   const unscopedDbPaths: string[] = []
   const checkDbNode = (label: string, rawNode: unknown): string | null => {
     if (rawNode === undefined) return null
@@ -952,7 +1088,7 @@ export async function inspectAutonomyWizardStatus(
     return checked.display
   }
 
-  const ownerRoute = inspectOwnerRoute(host, paths, seq, descriptors)
+  const ownerRoute = inspectOwnerRoute(host, paths, seq, descriptors, env)
   const modelRoute = inspectModelRoute(host, seq, descriptors, installedPackages)
   const pp = getPersonalAndPolicyConfigs(seq, descriptors)
 
@@ -1184,10 +1320,27 @@ export function resolveScopedDbTarget(
   subdir: string,
   filename: string,
   existingNode: unknown,
+  canonicalRayHome: string | null = null,
+  preferLegacyIfExists = false,
+  rayFilename = filename,
 ): string {
-  const existing = checkScopedDbPath(existingNode, canonicalHome)
+  const existing = checkScopedDbPath(existingNode, canonicalHome, canonicalRayHome)
   if (existing.scoped && existing.resolved !== null) {
     return existing.resolved
+  }
+  if (canonicalRayHome !== null) {
+    const legacyTarget = join(canonicalHome, subdir, filename)
+    const rayTarget = defaultRayPluginStatePath(canonicalRayHome, subdir, rayFilename)
+    if (preferLegacyIfExists && existsSync(legacyTarget)) {
+      if (!insideDirectory(canonicalHome, legacyTarget)) {
+        throw new Error(`目标数据库路径越出 $DSH_HOME：${legacyTarget}`)
+      }
+      return legacyTarget
+    }
+    if (!insideDirectory(canonicalRayHome, rayTarget)) {
+      throw new Error(`目标数据库路径越出 RAY_HOME：${rayTarget}`)
+    }
+    return rayTarget
   }
   const target = join(canonicalHome, subdir, filename)
   if (!insideDirectory(canonicalHome, target)) {
@@ -1356,21 +1509,30 @@ function readMemoryLearningStoreGrant(
   }
 }
 
-function maxSqliteFileGeneration(canonicalHome: string, profileSlug: string): number {
-  const dir = join(canonicalHome, 'assistant-memory-learning')
+function maxSqliteFileGeneration(
+  canonicalHome: string,
+  profileSlug: string,
+  canonicalRayHome: string | null = null,
+): number {
+  const dirs = [
+    join(canonicalHome, 'assistant-memory-learning'),
+    ...(canonicalRayHome !== null ? [join(canonicalRayHome, 'state', 'assistant-memory-learning')] : []),
+  ]
   let maxGen = 1
-  try {
-    if (!existsSync(dir)) return maxGen
-    const re = new RegExp(`^${profileSlug.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')}-g([0-9]+)\\.sqlite$`, 'u')
-    for (const entry of readdirSync(dir)) {
-      const m = re.exec(entry)
-      if (m !== null) {
-        const parsed = Number.parseInt(m[1] ?? '1', 10)
-        if (Number.isSafeInteger(parsed) && parsed > maxGen) maxGen = parsed
+  const re = new RegExp(`^${profileSlug.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')}-g([0-9]+)\\.sqlite$`, 'u')
+  for (const dir of dirs) {
+    try {
+      if (!existsSync(dir)) continue
+      for (const entry of readdirSync(dir)) {
+        const m = re.exec(entry)
+        if (m !== null) {
+          const parsed = Number.parseInt(m[1] ?? '1', 10)
+          if (Number.isSafeInteger(parsed) && parsed > maxGen) maxGen = parsed
+        }
       }
+    } catch {
+      // Directory absent or unreadable.
     }
-  } catch {
-    // Directory absent or unreadable.
   }
   return maxGen
 }
@@ -1381,6 +1543,7 @@ function resolveMemoryLearningDbPaths(
   seq: YAMLSeq | undefined,
   descriptors: readonly SettingsDescriptor[],
   pp: ReturnType<typeof getPersonalAndPolicyConfigs>,
+  env: NodeJS.ProcessEnv = process.env,
 ): Readonly<{ personalMemoryDbPath: string; verifierDbPath: string; memoryLearningDbPath: string }> {
   const pmRow = seq
     ? (pp.layout === 'split'
@@ -1392,11 +1555,15 @@ function resolveMemoryLearningDbPaths(
   const pmSectionNode = pp.layout === 'split'
     ? pmCfgNode
     : (isMap(pmRaw) ? pmRaw : undefined)
+  const rayInfo = resolveConfiguredRayHomeWithSource({ get: () => undefined }, seq, descriptors, env)
+  const canonicalRayHome = rayInfo.rayHome
   const personalMemoryDbPath = resolveScopedDbTarget(
     canonicalHome,
     'personal-memory',
     'memory.sqlite',
     pmSectionNode?.get('databasePath', true) ?? pp.personalMemoryCfg['databasePath'],
+    canonicalRayHome,
+    !rayInfo.explicit,
   )
 
   const verifierNode = seq ? getPatchRowConfigNode(seq, 'dsh-ray-assistant-verifier') : undefined
@@ -1410,6 +1577,8 @@ function resolveMemoryLearningDbPaths(
     'assistant-verifier',
     'verification.sqlite',
     verifierNode?.get('databasePath', true) ?? verifierCfg['databasePath'],
+    canonicalRayHome,
+    !rayInfo.explicit,
   )
 
   const memNode = seq ? getPatchRowConfigNode(seq, 'dsh-ray-assistant-memory-learning') : undefined
@@ -1423,6 +1592,9 @@ function resolveMemoryLearningDbPaths(
     'assistant-memory-learning',
     `${profileSlug}.sqlite`,
     memNode?.get('databasePath', true) ?? memCfg['databasePath'],
+    canonicalRayHome,
+    !rayInfo.explicit,
+    'learning.sqlite',
   )
   return Object.freeze({ personalMemoryDbPath, verifierDbPath, memoryLearningDbPath })
 }
@@ -1449,6 +1621,7 @@ export function inspectMemoryLearningGrantConflicts(
   paths: ProfilePaths,
   seq: YAMLSeq | undefined,
   descriptors: readonly SettingsDescriptor[],
+  env: NodeJS.ProcessEnv = process.env,
 ): MemoryGrantConflictReport {
   const emptyGrants = new Map<string, string>()
   const emptyReviews = new Map<string, Readonly<{ digest: string; max: number }>>()
@@ -1488,7 +1661,7 @@ export function inspectMemoryLearningGrantConflicts(
 
   const profileSlug = normalizeProfileSlug(paths.profileName)
   const dbPaths = paths.canonicalHome !== null
-    ? resolveMemoryLearningDbPaths(paths.canonicalHome, profileSlug, seq, descriptors, pp)
+    ? resolveMemoryLearningDbPaths(paths.canonicalHome, profileSlug, seq, descriptors, pp, env)
     : null
   const storedAdoptGrants = dbPaths !== null ? readPersonalMemoryGrants(dbPaths.personalMemoryDbPath) : emptyGrants
   const storedReviewGrants = dbPaths !== null ? readVerifierReviewGrants(dbPaths.verifierDbPath) : emptyReviews
@@ -1559,11 +1732,12 @@ export function inspectMemoryLearningGrantConflicts(
     }
   }
 
+  const rayHomeForConflicts = resolveConfiguredRayHome({ get: () => undefined }, seq, descriptors, env)
   let maxGen = Math.max(
     parseGrantGeneration(adoptId),
     parseGrantGeneration(reviewId),
     parseGrantGeneration(extractId),
-    paths.canonicalHome !== null ? maxSqliteFileGeneration(paths.canonicalHome, profileSlug) : 1,
+    paths.canonicalHome !== null ? maxSqliteFileGeneration(paths.canonicalHome, profileSlug, rayHomeForConflicts) : 1,
   )
   for (const key of storedAdoptGrants.keys()) maxGen = Math.max(maxGen, parseGrantGeneration(key))
   for (const key of storedReviewGrants.keys()) maxGen = Math.max(maxGen, parseGrantGeneration(key))
@@ -1787,7 +1961,7 @@ export async function applyAutonomyWizardSetup(
 
   const settings = host.get('settings') as SettingsService | undefined
   const descriptors = settings?.describe({ redactSecrets: true }) ?? []
-  const owner = inspectOwnerRoute(host, paths, seq, descriptors)
+  const owner = inspectOwnerRoute(host, paths, seq, descriptors, env)
   if (!owner.active || owner.authorityId === null || owner.authorityHash === null || owner.principalId === null
     || owner.principalRecordId === null || owner.principalVersion === null) {
     return failResult('assistant-delivery', owner.missingReason ?? 'owner 主体 lineage 不完整，拒绝签发自主授权')
@@ -1854,6 +2028,10 @@ export async function applyAutonomyWizardSetup(
   const newRules: Record<string, unknown>[] = []
   const enabledNames: string[] = []
 
+  const setupRayHomeInfo = resolveConfiguredRayHomeWithSource(host, seq, descriptors, env)
+  const setupRayHome = setupRayHomeInfo.rayHome
+  const preferLegacyIfExists = !setupRayHomeInfo.explicit
+
   // 1) Memory self-learning + Verifier + PersonalMemory adoption (3 independent authorities)
   if (input.enableMemoryLearning) {
     const baseExtractAuthId = `${prefix}-memory-extract-${profileSlug}`
@@ -1864,13 +2042,17 @@ export async function applyAutonomyWizardSetup(
     const existingVerifierCfg = getPatchRowConfig(seq, 'dsh-ray-assistant-verifier')
     const existingReviewCfg = asPlainRecord(existingVerifierCfg['memoryReviews'])
     const existingAdoptCfg = asPlainRecord(pp.personalMemoryCfg['automaticLearning'])
-    const dbPaths = resolveMemoryLearningDbPaths(paths.canonicalHome, profileSlug, seq, descriptors, pp)
+    const dbPaths = resolveMemoryLearningDbPaths(paths.canonicalHome, profileSlug, seq, descriptors, pp, env)
     const baseMemoryDbPath = resolveScopedDbTarget(
       paths.canonicalHome,
       'assistant-memory-learning',
       `${profileSlug}.sqlite`,
       existingMemNode?.get('databasePath', true) ?? existingMemCfg['databasePath'],
+      setupRayHome,
+      preferLegacyIfExists,
+      'learning.sqlite',
     )
+    const rotateInRayHome = setupRayHome !== null && insideDirectory(setupRayHome, baseMemoryDbPath) ? setupRayHome : null
     const storedAdoptGrants = readPersonalMemoryGrants(dbPaths.personalMemoryDbPath)
     const storedReviewGrants = readVerifierReviewGrants(dbPaths.verifierDbPath)
     const memoryBudgetId = findReusableWorkspaceOrGlobalBudgetId(existingBudgets, 'workspace', `${prefix}-memory-learning-${profileSlug}`)
@@ -1880,7 +2062,7 @@ export async function applyAutonomyWizardSetup(
       parseGrantGeneration(strOrNull(existingAdoptCfg['authorityId'])),
       parseGrantGeneration(strOrNull(existingReviewCfg['authorityId'])),
       parseGrantGeneration(strOrNull(existingMemCfg['authorityId'])),
-      maxSqliteFileGeneration(paths.canonicalHome, profileSlug),
+      maxSqliteFileGeneration(paths.canonicalHome, profileSlug, setupRayHome),
     )
     for (const key of storedAdoptGrants.keys()) maxSeenGen = Math.max(maxSeenGen, parseGrantGeneration(key))
     for (const key of storedReviewGrants.keys()) maxSeenGen = Math.max(maxSeenGen, parseGrantGeneration(key))
@@ -1891,7 +2073,7 @@ export async function applyAutonomyWizardSetup(
       const candidateAdoptId = formatGrantIdWithGeneration(baseAdoptAuthId, gen)
       const candidateDbPath = gen <= 1
         ? baseMemoryDbPath
-        : resolveScopedDbTarget(paths.canonicalHome!, 'assistant-memory-learning', `${profileSlug}-g${gen}.sqlite`, undefined)
+        : resolveScopedDbTarget(paths.canonicalHome!, 'assistant-memory-learning', `${profileSlug}-g${gen}.sqlite`, undefined, rotateInRayHome)
       const workItemExperiences = typeof input.workItemExperiences === 'boolean' ? input.workItemExperiences : true
       const candidateReviewConfig = {
         authorityId: candidateReviewId,
@@ -2027,12 +2209,23 @@ export async function applyAutonomyWizardSetup(
     verifierRow.delete('disabled')
     const verifierCfgNode = ensureConfigMap(doc, verifierRow, 'config')
     const runtimeVerifierDesc = findEntry(descriptors, candidate => candidate === 'dsh-ray-assistant-verifier')
-    ensureVerifierDefaults(doc, verifierCfgNode, runtimeVerifierDesc ? boundedConfig(runtimeVerifierDesc.value) : undefined)
+    const verifierRayHome = (preferLegacyIfExists && existsSync(join(paths.canonicalHome, 'assistant-verifier', 'verification.sqlite')))
+      ? null
+      : setupRayHome
+    ensureVerifierDefaults(doc, verifierCfgNode, runtimeVerifierDesc ? boundedConfig(runtimeVerifierDesc.value) : undefined, verifierRayHome)
     verifierCfgNode.set('memoryReviews', createPlainNode(doc, reviewConfig))
 
     const learnerRow = ensurePatchRow(doc, seq, 'dsh-ray-assistant-memory-learning', '@dsh-ray/assistant-memory-learning')
     learnerRow.set('disabled', false)
     learnerRow.set('config', createPlainNode(doc, learningConfig))
+
+    const rayDefaultNode = (pluginSlug: string, filename: string, dshRelPath: string) => {
+      if (setupRayHome === null) return jsDshHomeScalar(dshRelPath)
+      if (preferLegacyIfExists && paths.canonicalHome !== null && existsSync(join(paths.canonicalHome, dshRelPath))) {
+        return jsDshHomeScalar(dshRelPath)
+      }
+      return createPlainNode(doc, defaultRayPluginStatePath(setupRayHome, pluginSlug, filename))
+    }
 
     if (pp.layout === 'split') {
       const pmRow = ensurePatchRow(doc, seq, 'dsh-ray-personal-memory', '@dsh-ray/personal-memory')
@@ -2041,14 +2234,14 @@ export async function applyAutonomyWizardSetup(
         const runtimePmDb = strOrNull(pp.personalMemoryCfg['databasePath'])
         pmCfgNode.set('databasePath', runtimePmDb !== null && isAbsolute(runtimePmDb)
           ? createPlainNode(doc, runtimePmDb)
-          : jsDshHomeScalar('personal-memory/memory.sqlite'))
+          : rayDefaultNode('personal-memory', 'memory.sqlite', 'personal-memory/memory.sqlite'))
       }
       pmCfgNode.set('automaticLearning', createPlainNode(doc, adoptionConfig))
     } else {
       const paRow = ensurePatchRow(doc, seq, 'dsh-ray-personal-assistant', '@dsh-ray/personal-assistant')
       const paCfgNode = ensureConfigMap(doc, paRow, 'config')
       const pmNode = ensureConfigMap(doc, paCfgNode, 'personalMemory')
-      if (!pmNode.has('databasePath')) pmNode.set('databasePath', jsDshHomeScalar('personal-memory/memory.sqlite'))
+      if (!pmNode.has('databasePath')) pmNode.set('databasePath', rayDefaultNode('personal-memory', 'memory.sqlite', 'personal-memory/memory.sqlite'))
       pmNode.set('automaticLearning', createPlainNode(doc, adoptionConfig))
     }
 
@@ -2079,6 +2272,9 @@ export async function applyAutonomyWizardSetup(
       'assistant-dreaming',
       `${profileSlug}.sqlite`,
       existingDreamNode?.get('databasePath', true) ?? existingDreamCfg['databasePath'],
+      setupRayHome,
+      preferLegacyIfExists,
+      'state.sqlite',
     )
     const dreamingBudgetId = `${prefix}-dreaming-${profileSlug}`
     const prevNotify = typeof existingDreamCfg['maxNotificationsPerDay'] === 'number'
@@ -2125,6 +2321,9 @@ export async function applyAutonomyWizardSetup(
       'assistant-growth-driver',
       `${profileSlug}-usage.sqlite`,
       isMap(existingUsageNode) ? existingUsageNode.get('databasePath', true) : existingUsageCfg['databasePath'],
+      setupRayHome,
+      preferLegacyIfExists,
+      'usage.sqlite',
     )
     const growthBudgetId = findReusableWorkspaceOrGlobalBudgetId(existingBudgets, 'global', `${prefix}-growth-reviews-${profileSlug}`)
     const growthScanBudgetId = `${prefix}-growth-scan-${profileSlug}`
@@ -2180,12 +2379,20 @@ export async function applyAutonomyWizardSetup(
   }
 
   // Merge finite assistantPolicy budgets & rules without removing existing rules or relaxing budget gate.
+  const setupRayHomeForPolicy = setupRayHome
+  const defaultStateScalar = (pluginSlug: string, filename: string, dshRelPath: string) => {
+    if (setupRayHomeForPolicy === null) return jsDshHomeScalar(dshRelPath)
+    if (preferLegacyIfExists && paths.canonicalHome !== null && existsSync(join(paths.canonicalHome, dshRelPath))) {
+      return jsDshHomeScalar(dshRelPath)
+    }
+    return createPlainNode(doc, defaultRayPluginStatePath(setupRayHomeForPolicy, pluginSlug, filename))
+  }
   const mergedBudgets = upsertById(existingBudgets, newBudgets)
   const mergedRules = upsertById(pp.policyCfg['rules'], newRules)
   if (pp.layout === 'split') {
     const policyRow = ensurePatchRow(doc, seq, 'dsh-ray-assistant-policy', '@dsh-ray/assistant-policy')
     const pCfg = ensureConfigMap(doc, policyRow, 'config')
-    if (!pCfg.has('databasePath')) pCfg.set('databasePath', jsDshHomeScalar('assistant-policy/policy.sqlite'))
+    if (!pCfg.has('databasePath')) pCfg.set('databasePath', defaultStateScalar('assistant-policy', 'policy.sqlite', 'assistant-policy/policy.sqlite'))
     for (const key of ['proposalMaintenanceIntervalMs', 'toolDefaultEffect', 'autoReview'] as const) {
       if (!pCfg.has(key) && pp.policyCfg[key] !== undefined) pCfg.set(key, createPlainNode(doc, pp.policyCfg[key]))
     }
@@ -2194,28 +2401,28 @@ export async function applyAutonomyWizardSetup(
 
     const autoRow = ensurePatchRow(doc, seq, 'dsh-ray-assistant-automations', '@dsh-ray/assistant-automations')
     const aCfg = ensureConfigMap(doc, autoRow, 'config')
-    if (!aCfg.has('databasePath')) aCfg.set('databasePath', jsDshHomeScalar('assistant-automations/state.sqlite'))
-    if (!aCfg.has('runsPath')) aCfg.set('runsPath', jsDshHomeScalar('assistant-automations/runs'))
+    if (!aCfg.has('databasePath')) aCfg.set('databasePath', defaultStateScalar('assistant-automations', 'state.sqlite', 'assistant-automations/state.sqlite'))
+    if (!aCfg.has('runsPath')) aCfg.set('runsPath', defaultStateScalar('assistant-automations', 'runs', 'assistant-automations/runs'))
     aCfg.set('schedulerEnabled', true)
     aCfg.set('allowUnbudgetedExecution', false)
   } else {
     const paRow = ensurePatchRow(doc, seq, 'dsh-ray-personal-assistant', '@dsh-ray/personal-assistant')
     const paCfg = ensureConfigMap(doc, paRow, 'config')
     const polNode = ensureConfigMap(doc, paCfg, 'assistantPolicy')
-    if (!polNode.has('databasePath')) polNode.set('databasePath', jsDshHomeScalar('assistant-policy/policy.sqlite'))
+    if (!polNode.has('databasePath')) polNode.set('databasePath', defaultStateScalar('assistant-policy', 'policy.sqlite', 'assistant-policy/policy.sqlite'))
     polNode.set('budgets', createPlainNode(doc, mergedBudgets))
     polNode.set('rules', createPlainNode(doc, mergedRules))
 
     const pmNode = ensureConfigMap(doc, paCfg, 'personalMemory')
-    if (!pmNode.has('databasePath')) pmNode.set('databasePath', jsDshHomeScalar('personal-memory/memory.sqlite'))
+    if (!pmNode.has('databasePath')) pmNode.set('databasePath', defaultStateScalar('personal-memory', 'memory.sqlite', 'personal-memory/memory.sqlite'))
 
     const wikiNode = ensureConfigMap(doc, paCfg, 'personalWiki')
-    if (!wikiNode.has('vaultRoot')) wikiNode.set('vaultRoot', jsDshHomeScalar('personal-wiki/vault'))
-    if (!wikiNode.has('databasePath')) wikiNode.set('databasePath', jsDshHomeScalar('personal-wiki/state.sqlite'))
+    if (!wikiNode.has('vaultRoot')) wikiNode.set('vaultRoot', defaultStateScalar('personal-wiki', 'vault', 'personal-wiki/vault'))
+    if (!wikiNode.has('databasePath')) wikiNode.set('databasePath', defaultStateScalar('personal-wiki', 'state.sqlite', 'personal-wiki/state.sqlite'))
 
     const autoNode = ensureConfigMap(doc, paCfg, 'assistantAutomations')
-    if (!autoNode.has('databasePath')) autoNode.set('databasePath', jsDshHomeScalar('assistant-automations/state.sqlite'))
-    if (!autoNode.has('runsPath')) autoNode.set('runsPath', jsDshHomeScalar('assistant-automations/runs'))
+    if (!autoNode.has('databasePath')) autoNode.set('databasePath', defaultStateScalar('assistant-automations', 'state.sqlite', 'assistant-automations/state.sqlite'))
+    if (!autoNode.has('runsPath')) autoNode.set('runsPath', defaultStateScalar('assistant-automations', 'runs', 'assistant-automations/runs'))
     autoNode.set('schedulerEnabled', true)
     autoNode.set('allowUnbudgetedExecution', false)
   }

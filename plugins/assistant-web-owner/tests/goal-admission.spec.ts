@@ -34,7 +34,10 @@ async function fixture(now = Date.now(), mode: 'v1' | 'v2' = 'v1') {
     const holder = isSeq(document.contents) ? document.contents.items.find(row => isMap(row) && row.has('insert')) : undefined
     const inserts = isMap(holder) ? holder.get('insert', true) : undefined
     if (!isSeq(inserts)) throw new Error('fixture expected published inserts')
-    for (const row of inserts.items) effectiveDocument.add(row)
+    for (const row of inserts.items) {
+      if (slug === 'personal-assistant' && isMap(row)) row.setIn(['config', 'assistantPolicy', 'rayHome'], join(dshHome, '.ray'))
+      effectiveDocument.add(row)
+    }
   }
   const effective = effectiveDocument.toString()
   const initial = prepareWebOwnerProfile(input, '[]', effective)
@@ -334,7 +337,7 @@ llm-pi-ai:
     const task = repositoryTask({ expiresAt: now + 300_000, acceptance: 'goal-step', maxActions: 30, outcome, events })
     const plan = prepareGoalAdmission(f.input, withoutKeychain(f.prepared.patch), effective, task, f.snapshot, now, undefined, eventSupport)
     const source = config(plan.patch, 'dsh-ray-event-triggers'), trigger = source.triggers[0]
-    expect(source.databasePath).toBe("dshHomePath('event-triggers/state.sqlite')")
+    expect(source.databasePath).toBeUndefined()
     expect(source).toMatchObject({ pollerEnabled: true, pollIntervalMs: 5000, requestTimeoutMs: 10000 })
     expect(trigger).toMatchObject({ kind: 'github-repository', observerLifetime: 'goal', repository: 'octo/example', branch: 'automation/result', maxFires: 2,
       observer: { principalRecordId: f.snapshot.owner.id, principalVersion: f.snapshot.owner.version, ownerRouteId: plan.admissionId, expiresAt: now + 300_000 } })
@@ -351,7 +354,7 @@ llm-pi-ai:
     }
     const ctx = new Context()
     try {
-      await ctx.plugin(AssistantPolicyService, { databasePath: join(f.input.dshHome, 'event-budget-regression.sqlite'), budgets: policy.budgets })
+      await ctx.plugin(AssistantPolicyService, { databasePath: join(f.input.dshHome, 'event-budget-regression.sqlite'), rayHome: false, budgets: policy.budgets })
       const reserve = (budgetId: string, id: string, key: string) => ctx.assistantPolicy.reserve({ budgetId, subject: { kind: 'background', id }, amount: 1, idempotencyKey: key })
       ctx.assistantPolicy.finalize(reserve(`${plan.admissionId}-runs`, 'wake', 'wake-before-event').reservationId, 1)
       ctx.assistantPolicy.finalize(reserve(`${trigger.id}-runs`, trigger.automationId, 'event-1').reservationId, 1)

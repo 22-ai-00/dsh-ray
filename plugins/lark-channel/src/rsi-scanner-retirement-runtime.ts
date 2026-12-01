@@ -68,7 +68,7 @@ export async function applyScannerRetirementMaintenance(input: {
   let policyFiber: Fiber | undefined
   let automationsFiber: Fiber | undefined
   try {
-    policyFiber = context.plugin(AssistantPolicyService, { ...policy, proposalMaintenanceIntervalMs: 0 })
+    policyFiber = context.plugin(AssistantPolicyService, { ...policy, rayHome: false, proposalMaintenanceIntervalMs: 0 })
     await policyFiber.await()
     if (!context.get('assistantPolicy')) throw new Error('retirement Policy service is unavailable')
     signal.throwIfAborted()

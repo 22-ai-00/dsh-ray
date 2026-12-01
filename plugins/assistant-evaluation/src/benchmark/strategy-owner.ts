@@ -184,7 +184,7 @@ export async function createBenchmarkStrategyOwnerRuntime(
     await ctx.plugin(NativeToolExecutor)
     await ctx.plugin(AgentRegistry)
     await ctx.plugin(Loader, { baseUrl: import.meta.url }); await ctx.loader.create({ name: '@deepseek-ai/dsh-session-persistence-jsonl', config: { root: join(runtimeRoot, 'sessions'), compression: 'none' } }); await ctx.loader.await()
-    await ctx.plugin(AssistantPolicyService, { databasePath: join(runtimeRoot, 'policy.sqlite'), toolDefaultEffect: 'deny', rules: [
+    await ctx.plugin(AssistantPolicyService, { databasePath: join(runtimeRoot, 'policy.sqlite'), rayHome: false, toolDefaultEffect: 'deny', rules: [
       { id: 'benchmark-pair-issue', effect: 'allow', subject: { kind: 'external', id: `local:${bootstrapId}` }, actions: ['pair.issue'], resource: { kind: 'message', id: 'pairing' }, context: { initiators: ['foreground'] } },
       { id: 'benchmark-owner-ingest', effect: 'allow', subject: { kind: 'external', id: principalId }, actions: ['pair.confirm', 'ingest'], resource: { kind: 'message', id: '*' }, context: { initiators: ['external'] } },
       { id: 'benchmark-owner-reply', effect: 'allow', subject: { kind: 'agent', id: preset, workspace, principal: principalId }, actions: ['reply'], resource: { kind: 'message', id: '*' }, context: { initiators: ['external'] } },

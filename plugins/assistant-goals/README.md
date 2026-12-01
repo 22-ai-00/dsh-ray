@@ -325,3 +325,7 @@ Host 可以调用 `inspectOwnerGoalExecution`，按当前 Delivery owner route�
 When bounded preauthorized creation is configured but no Goal exists, the current authenticated owner turn receives a short native-goal entry explanation. Snapshot/create Policy and live owner-turn checks still apply; the explanation neither creates a Goal nor authorizes an objective, and does not prescribe implementation tools.
 
 That entry also exposes the exact public objective text shared by the current owner's configured step and outcome profiles, bounded by the context size. It excludes private criteria, commands and expected outputs. The model can select the objective that matches the owner's request without guessing the exact authorization string; actual creation still rechecks the profile, owner, Policy and budget. A differently worded or expanded objective is not implicitly authorized.
+
+## Host-only Ray worker ticket projection
+
+`syncRayWorkerTicket(ticket)` provides a Host-only projection on `AssistantGoalsService` that mirrors Ray persistent worker tickets from `assistant-delivery` into `GoalStore.observe(scope, native, true)` with deterministic `sha256` goal IDs, mapped phases (`active` / `paused` / `blocked` / `complete`), and monotonic revisions, preserving `GoalStore` schema v3 and stored payload validation.

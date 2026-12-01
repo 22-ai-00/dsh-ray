@@ -117,14 +117,14 @@ export interface GrowthSourcePlanePort {
 
   /** Optional read-only repository inventory; the Host owns the repository and baseline. */
   inspectSourceTargets?(input: {
-    repository: string
+    repository: string | null
     baseCommit?: string
     signal: AbortSignal
     assertCurrent: () => void
   }): Promise<GrowthSourceTargets>
   /** Read committed text only; paths=[] discovers the bounded plugin manifest. */
   inspectSource(input: {
-    repository: string
+    repository: string | null
     name: string
     paths: readonly string[]
     baseCommit?: string
@@ -133,7 +133,7 @@ export interface GrowthSourcePlanePort {
   }): Promise<GrowthSourceSnapshot>
   /** Inspect the Host's fixed new-plugin template, never an arbitrary model path. */
   inspectCreateSource?(input: {
-    repository: string
+    repository: string | null
     name: string
     paths: readonly string[]
     baseCommit?: string
@@ -170,7 +170,7 @@ export interface GrowthSourcePlanePort {
   prepareModifySourcePlan(input: {
     gapId: string
     name: string
-    repository: string
+    repository: string | null
     files: readonly GrowthSourcePreparedFile[]
     idempotencyKey: string
     expectedBaseCommit: string
@@ -188,7 +188,9 @@ export interface GrowthSourcePlanePort {
     parentPlanId?: string
     gapId: string
     name: string
-    repository: string
+    kind?: 'service' | 'channel' | 'ui' | 'tool'
+    reason?: string
+    repository: string | null
     files: readonly GrowthSourcePreparedFile[]
     idempotencyKey: string
     expectedBaseCommit: string

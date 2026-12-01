@@ -328,9 +328,14 @@ function validateStoredPayloads(database: DatabaseSync): void {
 }
 
 export class GoalStore {
-  readonly #database: DatabaseSync
+  #database: DatabaseSync
+  readonly #path: string
+  #closed = false
 
-  constructor(path: string) { this.#database = openDatabase(path) }
+  constructor(path: string) {
+    this.#path = path
+    this.#database = openDatabase(path)
+  }
 
   #transaction<T>(operation: () => T): T {
     try { this.#database.exec('BEGIN IMMEDIATE') } catch { fail('conflict') }
@@ -479,7 +484,26 @@ export class GoalStore {
     return freeze({ goals: records.length, awaitingVerification: records.filter(record => record.native.phase === 'complete').length })
   }
 
-  close(): void { this.#database.close() }
+  close(): void {
+    if (this.#closed) return
+    this.#closed = true
+    this.#database.close()
+  }
+
+  checkpointWal(): void {
+    if (this.#closed || this.#path === ':memory:') return
+    this.#database.exec('PRAGMA wal_checkpoint(TRUNCATE);')
+  }
+
+  closeForReload(): void {
+    this.close()
+  }
+
+  reopen(): void {
+    if (!this.#closed) return
+    this.#database = openDatabase(this.#path)
+    this.#closed = false
+  }
 }
 
 export { message }

@@ -248,7 +248,7 @@ async function fixture(withVerification = false, withAdoption = false, withReten
     ledger: { id: 'ledger', path: join(statePath, 'control.sqlite') }, catalog: { id: 'catalog', path: catalogPath },
     executor: { id: 'executor', version: '1', path: '/bin/true', sha256: 'a'.repeat(64), environmentAllowlist: [] },
     hostPolicy: defaultHostAttestationPolicy, releaseReceiptTtlMs: 30_000, approvalKeys: [], hostAttestationKeys: [], releaseKeys: [], releaseAuthorizationKeys: [] })
-  const config: Config = { statePath, catalogPath, trustPath: join(root, 'trust.json'),
+  const config: Config & { statePath: string; catalogPath: string; trustPath: string } = { statePath, catalogPath, trustPath: join(root, 'trust.json'),
     ...(withVerification ? { creationVerifications: { authority, publicKey } } : {}),
     ...(capability ? { creationCapabilities: capability } : {}),
     ...(withRevision ? { revisionVerifications: { authority: revisionAuthority, publicKey } } : {}),

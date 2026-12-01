@@ -178,7 +178,7 @@ export function deriveScannerRetirementConfiguration(input: ScannerRetirementCon
     }
     const policyConfig = object(personal.assistantPolicy) as unknown as PolicyConfig
     const automationsConfig = object(personal.assistantAutomations) as unknown as AutomationsConfig
-    absolute(policyConfig.databasePath); absolute(automationsConfig.databasePath); absolute(automationsConfig.runsPath)
+    absolute(policyConfig.databasePath); const automationsDatabasePath = absolute(automationsConfig.databasePath); absolute(automationsConfig.runsPath)
     const databasePath = absolute(delivery.databasePath)
     if (!Array.isArray(delivery.ownerRoutes)) fail()
     const authorities = delivery.ownerRoutes.map(canonicalAuthority)
@@ -234,6 +234,6 @@ export function deriveScannerRetirementConfiguration(input: ScannerRetirementCon
     checkDatabases([personal, delivery, ...[growth, control, memory].filter((value): value is Record<string, unknown> => value !== undefined)])
     return freeze({ effectiveConfigDigest: createHash('sha256').update(input.effectiveConfig).digest('hex'),
       ownerQuery: { databasePath, authority, principalRecordId: owner.principalRecordId, frozenPrincipalVersion: owner.principalVersion },
-      automationsDatabasePath: automationsConfig.databasePath, policyConfig, automationsConfig, targets })
+      automationsDatabasePath, policyConfig, automationsConfig, targets })
   } catch { return fail() }
 }

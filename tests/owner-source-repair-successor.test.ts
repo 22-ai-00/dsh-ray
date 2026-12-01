@@ -254,7 +254,9 @@ test('successor accepts only a byte-identical copied owner database with the sam
   expect(ownerRepairSuccessorSnapshotEquivalent({ ...copied, schemaVersion: 31 },
     { ...original, schemaVersion: 31 })).toBe(true)
   expect(ownerRepairSuccessorSnapshotEquivalent({ ...copied, schemaVersion: 32 },
-    { ...original, schemaVersion: 32 })).toBe(false)
+    { ...original, schemaVersion: 32 })).toBe(true)
+  expect(ownerRepairSuccessorSnapshotEquivalent({ ...copied, schemaVersion: 33 },
+    { ...original, schemaVersion: 33 })).toBe(false)
   expect(ownerRepairSuccessorSnapshotEquivalent({ ...copied, schemaVersion: 30,
     bindings: [{ id: 'other' }] }, { ...original, schemaVersion: 30 })).toBe(false)
   expect(ownerRepairSuccessorSnapshotEquivalent({ ...copied, schemaVersion: 27 }, original)).toBe(false)

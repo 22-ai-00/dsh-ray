@@ -124,7 +124,7 @@ const activeHoursSchema = Schema.object({
 }).default(undefined as unknown as DreamingActiveHours) as Schema<DreamingActiveHours | undefined>
 
 const schema = Schema.object({
-  enabled: Schema.boolean().default(false),
+  enabled: Schema.boolean(),
   retired: Schema.boolean().default(false),
   scope: scopeSchema,
   databasePath: boundedText(4_096),

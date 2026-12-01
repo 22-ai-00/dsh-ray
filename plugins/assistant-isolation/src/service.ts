@@ -28,6 +28,7 @@ import { runMacosSeatbeltCommand, verifyMacosSandboxExec, type MacosSeatbeltAdap
 import { readNativeReceipt, reconcileNativeReceiptJob, writeNativeReceiptSync } from './native-job-recovery.js'
 import { verifyNativeMacRuntime } from './native-runtime.js'
 import { runWindowsJobProcess, verifyWindowsJobRunner, type WindowsJobAdapter } from './windows-job.js'
+import { installRayHostKernelIsolation } from './host-kernel-isolation.js'
 
 export { Config }
 export const isolationPrincipalDigest = (principal: string): string => createHash('sha256').update(principal).digest('hex')
@@ -123,6 +124,7 @@ export class AssistantIsolationService extends Service {
         && !(preauthorizedScopedTools.has(execution.name) && this.ctx.get('assistantPolicy')?.isPreauthorizedTool?.(execution))) throw new Error('assistant-isolation: this scope requires isolated execution')
       return await next()
     })
+    installRayHostKernelIsolation(ctx, () => this.ctx.get('assistantPolicy')?.rayHomeDir?.())
     this.#ready = this.#startController()
     // Store the failure for run() without an unhandled background rejection.
     void this.#ready.catch(() => { this.#active = false })

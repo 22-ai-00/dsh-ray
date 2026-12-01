@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto'
-import { isAbsolute, normalize, resolve } from 'node:path'
+import { homedir } from 'node:os'
+import { isAbsolute, join, normalize, resolve } from 'node:path'
 import { Context, Service } from '@deepseek-ai/cordis'
 import {
   acceptanceCanonicalJson, acceptanceDigest, acceptanceProtocolForTask, createTaskAcceptanceContract, createTaskVerificationReceipt,
@@ -190,7 +191,37 @@ export class AssistantVerifierService extends Service<Config> {
 
   constructor(ctx: Context, config: Config, options: { now?: () => number } = {}) {
     super(ctx, 'assistantVerifier')
+    if (config === undefined || config === null || typeof config !== 'object' || Array.isArray(config)) {
+      throw new Error('assistant-verifier: invalid configuration: configuration object is required')
+    }
     const normalized = Config(config)
+    let resolvedDatabasePath = normalized.databasePath
+    if (resolvedDatabasePath === undefined) {
+      const policy = ctx.get('assistantPolicy' as never) as { rayHomeDir?: () => string | undefined } | undefined
+      let rayHome: string | undefined
+      if (policy !== undefined) {
+        rayHome = typeof policy.rayHomeDir === 'function' ? policy.rayHomeDir() : undefined
+      } else {
+        const envRay = process.env['RAY_HOME']
+        if (typeof envRay === 'string' && envRay.trim() !== '') {
+          const trimmed = envRay.trim()
+          const lower = trimmed.toLowerCase()
+          if (lower !== 'false' && lower !== 'disabled' && lower !== 'off' && isAbsolute(trimmed)) {
+            rayHome = resolve(trimmed)
+          }
+        } else {
+          const home = process.env['HOME']
+          rayHome = resolve(home && isAbsolute(home) ? home : homedir(), '.ray')
+        }
+      }
+      const envDsh = process.env['DSH_HOME']
+      const dshHome = typeof envDsh === 'string' && envDsh.trim() !== '' && isAbsolute(envDsh.trim())
+        ? resolve(envDsh.trim())
+        : join(homedir(), '.dsh')
+      resolvedDatabasePath = rayHome !== undefined && rayHome.trim() !== ''
+        ? join(rayHome, 'state', 'assistant-verifier', 'verification.sqlite')
+        : join(dshHome, 'assistant-verifier', 'verification.sqlite')
+    }
     const sourceReviews = normalized.sourceReviews === undefined ? undefined : validateSourceReviewConfig(normalized.sourceReviews)
     const memoryReviews = normalized.memoryReviews === undefined ? undefined : validateMemoryReviewConfig(normalized.memoryReviews)
     const creationReviews = normalized.creationReviews === undefined ? undefined : validateCreationReviewConfig(normalized.creationReviews)
@@ -201,7 +232,7 @@ export class AssistantVerifierService extends Service<Config> {
     this.#compiled = compileAcceptanceProfiles(normalized)
     this.#now = options.now ?? Date.now
     this.#requireAcceptance = normalized.requireAcceptance ?? true
-    this.#store = new AcceptanceStore(normalized.databasePath)
+    this.#store = new AcceptanceStore(resolvedDatabasePath)
     for (const name of producerNames) {
       const current = ctx.get(name as never) as unknown
       if (isProducer(current)) this.#bind(name, current)
@@ -215,8 +246,43 @@ export class AssistantVerifierService extends Service<Config> {
       ctx.logger.warn('assistant-verifier reconciliation failed: %s', error instanceof Error ? error.message : 'unknown')
     }) }, interval)
     timer?.unref?.()
+    const policyExt = ctx.get('assistantPolicy' as never) as {
+      rayHomeDir?: () => string | undefined
+      raySelf?: {
+        registerDatabase?: (plugin: string, dbPath: string, migratedFrom?: string) => void
+        registerDatabaseParticipant?: (p: {
+          id: string
+          checkpoint?: () => void
+          beforeCloneImport: () => void
+          afterCloneImport: () => void
+        }) => () => void
+      }
+    } | undefined
+    const verifierRayHome = policyExt !== undefined && typeof policyExt.rayHomeDir === 'function'
+      ? policyExt.rayHomeDir()
+      : undefined
+    let unregisterDbParticipant: (() => void) | undefined
+    if (policyExt?.raySelf !== undefined && resolvedDatabasePath !== ':memory:'
+      && verifierRayHome !== undefined && verifierRayHome.trim() !== '') {
+      const normalizedDb = resolve(resolvedDatabasePath)
+      const normalizedRayHome = resolve(verifierRayHome)
+      if (normalizedDb.startsWith(`${normalizedRayHome}/`) || normalizedDb.startsWith(`${normalizedRayHome}\\`)) {
+        try { policyExt.raySelf.registerDatabase?.('assistant-verifier', resolvedDatabasePath) } catch {}
+        if (typeof policyExt.raySelf.registerDatabaseParticipant === 'function') {
+          unregisterDbParticipant = policyExt.raySelf.registerDatabaseParticipant({
+            id: 'assistant-verifier',
+            checkpoint: () => this.#store.checkpoint(),
+            beforeCloneImport: () => this.#store.closeForReload(),
+            afterCloneImport: () => {
+              this.#store.reopen()
+            },
+          })
+        }
+      }
+    }
     ctx.effect(() => async () => {
       this.#active = false
+      unregisterDbParticipant?.()
       this.#controller.abort(new Error('assistant-verifier disposed'))
       if (timer !== undefined) clearInterval(timer)
       for (const binding of this.#bindings.values()) binding.dispose()
@@ -232,7 +298,7 @@ export class AssistantVerifierService extends Service<Config> {
     if (sourceReviews) ctx.inject(['agents', 'sessions', 'tools', 'llm', 'systemPrompt', 'assistantPolicy'], injected => {
       injected.effect(() => {
         if (!this.#active) return () => {}
-        const reviewer = new SourceReviewRuntime(injected, sourceReviews, normalized.databasePath)
+        const reviewer = new SourceReviewRuntime(injected, sourceReviews, resolvedDatabasePath)
         this.#sourceReviewer = reviewer; this.#sourceReviewers.add(reviewer)
         return async () => {
           if (this.#sourceReviewer === reviewer) this.#sourceReviewer = undefined
@@ -243,7 +309,7 @@ export class AssistantVerifierService extends Service<Config> {
     if (memoryReviews) ctx.inject(['agents', 'sessions', 'tools', 'llm', 'systemPrompt', 'assistantPolicy', 'assistantDelivery', 'assistantEvaluation'], injected => {
       injected.effect(() => {
         if (!this.#active) return () => {}
-        const reviewer = new MemoryReviewRuntime(injected, memoryReviews, normalized.databasePath)
+        const reviewer = new MemoryReviewRuntime(injected, memoryReviews, resolvedDatabasePath)
         this.#memoryReviewer = reviewer; this.#memoryReviewers.add(reviewer)
         return async () => {
           if (this.#memoryReviewer === reviewer) this.#memoryReviewer = undefined
@@ -254,7 +320,7 @@ export class AssistantVerifierService extends Service<Config> {
     if (creationReviews) ctx.inject(['agents', 'sessions', 'tools', 'llm', 'systemPrompt', 'assistantPolicy', 'pluginControlPlane' as never], injected => {
       injected.effect(() => {
         if (!this.#active) return () => {}
-        const reviewer = new CreationReviewRuntime(injected, creationReviews, normalized.databasePath)
+        const reviewer = new CreationReviewRuntime(injected, creationReviews, resolvedDatabasePath)
         this.#creationReviewer = reviewer; this.#creationReviewers.add(reviewer)
         return async () => {
           if (this.#creationReviewer === reviewer) this.#creationReviewer = undefined
@@ -265,7 +331,7 @@ export class AssistantVerifierService extends Service<Config> {
     if (revisionReviews) ctx.inject(['agents', 'sessions', 'tools', 'llm', 'systemPrompt', 'assistantPolicy', 'pluginControlPlane' as never], injected => {
       injected.effect(() => {
         if (!this.#active) return () => {}
-        const reviewer = new RevisionReviewRuntime(injected, revisionReviews, normalized.databasePath)
+        const reviewer = new RevisionReviewRuntime(injected, revisionReviews, resolvedDatabasePath)
         this.#revisionReviewer = reviewer; this.#revisionReviewers.add(reviewer)
         return async () => {
           if (this.#revisionReviewer === reviewer) this.#revisionReviewer = undefined
@@ -276,7 +342,7 @@ export class AssistantVerifierService extends Service<Config> {
     if (revisionRegressions) ctx.inject(['pluginControlPlane' as never], injected => {
       injected.effect(() => {
         if (!this.#active) return () => {}
-        const reviewer = new RevisionRegressionReviewRuntime(injected, revisionRegressions, normalized.databasePath,
+        const reviewer = new RevisionRegressionReviewRuntime(injected, revisionRegressions, resolvedDatabasePath,
           parent => this.#creationReviewer?.readRetainedCases(parent))
         this.#revisionRegressionReviewer = reviewer; this.#revisionRegressionReviewers.add(reviewer)
         return async () => {
@@ -833,6 +899,77 @@ export class AssistantVerifierService extends Service<Config> {
       this.#store.finish({ contractId: contract.id, workerId: this.#workerId, fencingToken: job.fencingToken,
         now, receipt, reason: receipt?.objectiveStatus === 'achieved' ? 'verified' : receipt?.objectiveStatus ?? 'contract-expired',
         ...(execution.quiescent && (receipt === null || receipt.objectiveStatus === 'unknown') ? { retryAt: now + 5_000 * job.attempt } : {}) })
+      if (receipt !== null && (receipt.objectiveStatus === 'achieved' || receipt.objectiveStatus === 'not-achieved')) {
+        try {
+          const policy = this.ctx.get('assistantPolicy' as never, false) as {
+            raySelf?: {
+              recordGrowthEvent?: (input: {
+                category: 'verified-pass' | 'newly-regressed' | 'persistent-gap'
+                metricKey: string
+                subjectId?: string
+                detail?: Readonly<Record<string, unknown>>
+              }) => void
+            }
+          } | undefined
+          if (typeof policy?.raySelf?.recordGrowthEvent === 'function') {
+            let isOwnerContract = true
+            const delivery = this.ctx.get('assistantDelivery' as never, false) as {
+              listActiveOwnerRouteScopes?: () => readonly { principalRecordId: string }[]
+              listActiveOwnerBindingScopes?: () => readonly { principalRecordId: string }[]
+              hasAnyBindings?: () => boolean
+              getPrincipalByRecordId?: (id: string) => { role?: string; status?: string } | undefined
+            } | undefined
+            if (delivery !== undefined) {
+              const ownerIds = new Set([
+                ...(delivery.listActiveOwnerRouteScopes?.() ?? []).map(s => s.principalRecordId),
+                ...(delivery.listActiveOwnerBindingScopes?.() ?? []).map(s => s.principalRecordId),
+              ])
+              const principal = delivery.getPrincipalByRecordId?.(contract.owner.principalRecordId)
+              if (principal !== undefined) {
+                if (principal.role !== 'owner' || principal.status !== 'active') {
+                  isOwnerContract = false
+                }
+              } else if (ownerIds.size === 0 && delivery.hasAnyBindings?.()) {
+                isOwnerContract = false
+              }
+              if (isOwnerContract && ownerIds.size > 0 && !ownerIds.has(contract.owner.principalRecordId)) {
+                isOwnerContract = false
+              }
+            }
+            if (isOwnerContract) {
+              if (receipt.objectiveStatus === 'achieved') {
+                policy.raySelf.recordGrowthEvent({
+                  category: 'verified-pass',
+                  metricKey: `verifier:${contract.task.kind}`,
+                  subjectId: receipt.id,
+                  detail: { contractId: contract.id, objective: contract.objective.slice(0, 120) },
+                })
+              } else {
+                const prior = this.#store.priorTerminalStatusForObjective(contract, receipt.id)
+                if (prior.lastStatus === 'achieved') {
+                  policy.raySelf.recordGrowthEvent({
+                    category: 'newly-regressed',
+                    metricKey: `verifier:${contract.task.kind}`,
+                    subjectId: receipt.id,
+                    detail: { contractId: contract.id, objective: contract.objective.slice(0, 120) },
+                  })
+                } else if (prior.consecutiveFailuresSincePass >= 1) {
+                  policy.raySelf.recordGrowthEvent({
+                    category: 'persistent-gap',
+                    metricKey: `verifier:${contract.task.kind}`,
+                    subjectId: receipt.id,
+                    detail: {
+                      contractId: contract.id,
+                      objective: contract.objective.slice(0, 120),
+                      consecutiveFailures: prior.consecutiveFailuresSincePass + 1,
+                    },
+                  })
+                }
+              }
+            }
+          }
+        } catch { /* Telemetry must not interrupt durable receipt emission. */ }
+      }
       if (receipt !== null) {
         try { this.ctx.emit('assistant-verifier/receipt', Object.freeze({ contractId: contract.id, contractDigest: contract.digest, receiptId: receipt.id, receiptDigest: receipt.digest, taskKind: contract.task.kind })) }
         catch { /* A best-effort nudge must not interrupt the durable Evaluation outbox. */ }

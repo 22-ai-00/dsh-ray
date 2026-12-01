@@ -5,6 +5,7 @@ import { homedir } from 'node:os'
 import { isAbsolute, join, normalize, resolve } from 'node:path'
 import { createInterface } from 'node:readline/promises'
 import { type Document, isMap, isScalar, isSeq, parseDocument, Scalar, stringify, YAMLMap, YAMLSeq } from 'yaml'
+import { isPathInsideRoot, resolveConfiguredRayHome } from '@dsh-ray/assistant-growth-contract'
 import { INTAKE_RULE_PRESET_TIERS } from './intake-presets.js'
 import { type EffectiveProfileDumpReader, findRow, readEffectiveProfileDump } from './profile-setup.js'
 
@@ -745,7 +746,7 @@ function assertDreamingEnableAllowed(effective: YAMLMap): void {
   const budgetAmount = effective.get('budgetAmount')
   if (typeof budgetAmount !== 'number' || !Number.isSafeInteger(budgetAmount) || budgetAmount < 1) missing.push('budgetAmount')
   if (missing.length > 0) {
-    fail(`assistant-dreaming requires explicit owner scope, $DSH_HOME databasePath, provider/model and finite budget before enabling (missing: ${missing.join(', ')})`)
+    fail(`assistant-dreaming requires explicit owner scope, $DSH_HOME or Ray Home databasePath, provider/model and finite budget before enabling (missing: ${missing.join(', ')})`)
   }
 }
 
@@ -1010,6 +1011,10 @@ function scopedDatabaseResolver(options: {
     if (patchHasConfigKey(patch, options.id, 'databasePath')) return []
     if (current === undefined) return options.setWhenMissing ? [['databasePath', targetPath]] : []
     const currentValue = nodeValue(current)
+    const activeRayHome = resolveConfiguredRayHome(undefined)
+    if (typeof currentValue === 'string' && activeRayHome !== undefined && isPathInsideRoot(activeRayHome, currentValue)) {
+      return []
+    }
     if (currentValue !== options.publishedDefault) return []
     if (normalize(options.publishedDefault) === normalize(targetPath)) return []
     if (sqliteStateExists(options.publishedDefault, options.companion)) {
@@ -1590,7 +1595,7 @@ function formatWrite(result: PluginWriteResult): string {
 
 function formatKnownTypeHint(type: KnownType): string {
   if (typeof type !== 'string') return type.join('|')
-  if (type === 'path') return 'absolute path under $DSH_HOME'
+  if (type === 'path') return 'absolute path under $DSH_HOME or Ray Home'
   if (type === 'string[]') return 'JSON string array'
   return type
 }
@@ -1628,7 +1633,7 @@ async function guided(args: PluginSetupArgs, io: PluginSetupIo, options: PluginS
       const keysHint = formatKnownKeysHint(shown.summary.id)
       if (keysHint !== undefined) io.write(keysHint)
       if (shown.summary.id === 'dsh-ray-assistant-dreaming') {
-        io.write('  Note: enabling assistant-dreaming requires explicit scope, $DSH_HOME databasePath, provider, model, budgetId and budgetAmount.\n')
+        io.write('  Note: enabling assistant-dreaming requires explicit scope, $DSH_HOME or Ray Home databasePath, provider, model, budgetId and budgetAmount.\n')
       }
       const action = (await ask('[e]nable, [d]isable, [s]et key, [u]nset key, [b]ack: ')).toLowerCase()
       let result: PluginWriteResult | undefined

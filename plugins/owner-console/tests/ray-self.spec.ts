@@ -225,6 +225,7 @@ describe('owner-console Ray Self integration & path fences', () => {
             correctionCount: 1,
             correctionRate: 0.0667,
             repeatRequestCount: 0,
+            repeatRequestRate: 0,
             verifiedPassCount: 14,
             totalTokens: 12_800,
             avgLatencyMs: 920,
@@ -291,5 +292,86 @@ describe('owner-console Ray Self integration & path fences', () => {
 
     await act(async () => { root.unmount() })
     container.remove()
+  })
+
+  it('rejects subagent, delegationDepth, internal memory sessions, and non-owner/revoked Delivery bindings in ownsAssistantSession and isAuthorizedOwnerAgent', async () => {
+    const dshHome = mkdtempSync(join(tmpdir(), 'oc-owner-iso-dsh-'))
+    tempDirs.push(dshHome)
+    const ctx = new Context()
+    ctx.provide('typert' as never, { register: () => () => {} } as never)
+    ctx.provide('profileContext' as never, { home: dshHome, name: 'desktop', dir: join(dshHome, 'profiles', 'desktop') } as never)
+    ctx.provide('assistantDelivery' as never, {
+      hasNonOwnerOrRevokedBinding: (id: string) => id === 'linked-desktop' || id === 'revoked-desktop',
+      canRequestRestart: () => false,
+    } as never)
+
+    const svc = new OwnerConsoleService(ctx, { feishuAppId: '' })
+    await svc.registerAssistantSession('desktop-valid', true)
+    await svc.registerAssistantSession('linked-desktop', true)
+    await svc.registerAssistantSession('revoked-desktop', true)
+    await svc.registerAssistantSession('memory-extract-oc', true)
+    await svc.registerAssistantSession('memory-review-oc', true)
+    await svc.registerAssistantSession(' Memory-Extract-1 ', true)
+    await svc.registerAssistantSession('MEMORY-REVIEW-1', true)
+
+    expect(svc.ownsAssistantSession('desktop-valid')).toBe(true)
+    expect(svc.ownsAssistantSession('linked-desktop')).toBe(false)
+    expect(svc.ownsAssistantSession('revoked-desktop')).toBe(false)
+    expect(svc.ownsAssistantSession('memory-extract-oc')).toBe(false)
+    expect(svc.ownsAssistantSession('memory-review-oc')).toBe(false)
+    expect(svc.ownsAssistantSession(' Memory-Extract-1 ')).toBe(false)
+    expect(svc.ownsAssistantSession('MEMORY-REVIEW-1')).toBe(false)
+
+    const isAuth = (svc as unknown as { isAuthorizedOwnerAgent: (a: unknown) => boolean }).isAuthorizedOwnerAgent.bind(svc)
+    expect(isAuth({ id: 'desktop-valid', session: { id: 'desktop-valid', header: {} } })).toBe(true)
+    expect(isAuth({ id: 'desktop-valid', session: { id: 'desktop-valid', header: { delegationDepth: 0 } } })).toBe(true)
+    expect(isAuth({ id: 'desktop-valid', session: { id: 'desktop-valid', header: { origin: 'subagent' } } })).toBe(false)
+    expect(isAuth({ id: 'desktop-valid', session: { id: 'desktop-valid', header: { origin: 'subagent', delegationDepth: 0 } } })).toBe(false)
+    expect(isAuth({ id: 'desktop-valid', session: { id: 'desktop-valid', header: { delegationDepth: 1 } } })).toBe(false)
+    expect(isAuth({ id: 'linked-desktop', session: { id: 'linked-desktop', header: {} } })).toBe(false)
+    expect(isAuth({ id: 'memory-extract-oc', session: { id: 'memory-extract-oc', header: {} } })).toBe(false)
+    expect(isAuth({ id: ' Memory-Extract-1 ', session: { id: ' Memory-Extract-1 ', header: {} } })).toBe(false)
+    expect(isAuth({ id: 'MEMORY-REVIEW-1', session: { id: 'MEMORY-REVIEW-1', header: {} } })).toBe(false)
+
+    await ctx.fiber.restart()
+  })
+
+  it('prefers Delivery canonical owner session in assistantChatContext, excludes ray_worker_* sessions, and syncs rotation updates', async () => {
+    const dshHome = mkdtempSync(join(tmpdir(), 'oc-canonical-dsh-'))
+    tempDirs.push(dshHome)
+    let currentCanonical = 'canon-gen-1'
+    const ctx = new Context()
+    ctx.provide('typert' as never, { register: () => () => {} } as never)
+    ctx.provide('profileContext' as never, { home: dshHome, name: 'desktop', dir: join(dshHome, 'profiles', 'desktop') } as never)
+    ctx.provide('assistantDelivery' as never, {
+      ownsSession: (id: string) => id === currentCanonical,
+      hasNonOwnerOrRevokedBinding: (id: string) => id === 'linked-bad' || id === 'revoked-bad',
+      workerTicketsRuntime: () => ({ ownsWorkerSession: (id: string) => id === 'worker-owned-1' }),
+      canonicalOwnerSession: () => ({ canonicalSessionId: currentCanonical }),
+      convergeOwnerSessions: async () => ({ canonicalSessionId: currentCanonical }),
+      canRequestRestart: () => false,
+    } as never)
+
+    const svc = new OwnerConsoleService(ctx, { feishuAppId: '' })
+    await svc.registerAssistantSession('manual-desktop-compat', false)
+    const rejectedWorker = await svc.registerAssistantSession('ray_worker_leak', true)
+    expect(rejectedWorker.applied).toBe(false)
+    expect(svc.ownsAssistantSession('ray_worker_leak')).toBe(false)
+    expect(svc.ownsAssistantSession('worker-owned-1')).toBe(false)
+    expect(svc.ownsAssistantSession('linked-bad')).toBe(false)
+    expect(svc.ownsAssistantSession('canon-gen-1')).toBe(true)
+
+    const snap1 = await svc.assistantChatContext()
+    expect(snap1.activeSessionId).toBe('canon-gen-1')
+    expect(snap1.knownSessionIds).toContain('canon-gen-1')
+    expect(snap1.knownSessionIds).toContain('manual-desktop-compat')
+
+    currentCanonical = 'canon-gen-2'
+    ctx.emit('assistant-delivery/canonical-session-updated' as never, { canonicalSessionId: 'canon-gen-2' } as never)
+    const snap2 = await svc.assistantChatContext()
+    expect(snap2.activeSessionId).toBe('canon-gen-2')
+    expect(svc.ownsAssistantSession('canon-gen-2')).toBe(true)
+
+    await ctx.fiber.restart()
   })
 })

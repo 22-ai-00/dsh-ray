@@ -1,4 +1,5 @@
-import { isAbsolute, resolve } from 'node:path'
+import { homedir } from 'node:os'
+import { isAbsolute, join, resolve } from 'node:path'
 import Schema from '@deepseek-ai/schemastery'
 import type { WorkItemErrorCode, WorkItemReportStatus, WorkItemScope } from './types.ts'
 import { WorkItemError } from './types.ts'
@@ -407,8 +408,8 @@ const sourcesSchema = Schema.object({
 export const ConfigSchema = Schema.object({
   enabled: Schema.boolean().default(true),
   mode: Schema.union(['observe', 'active'] as const).default('observe'),
-  databasePath: Schema.string().required(),
-  workRoot: Schema.string().required(),
+  databasePath: Schema.string(),
+  workRoot: Schema.string(),
   intakeSourceId: Schema.string().default('work-items/v1'),
   workerAutomationId: Schema.string(),
   // Object schemas default to {}; the union preserves an absent optional scope.
@@ -661,7 +662,7 @@ export function anySourceEnabled(config: NormalizedConfig): boolean {
  * `intakeLedger.evaluation` enabled (auto-transition ready); active-scoped
  * capabilities default on when their preconditions hold.
  */
-export function normalizeConfig(raw: Config, now = Date.now()): NormalizedConfig {
+export function normalizeConfig(raw: Config, now = Date.now(), defaultRayHome?: string | null): NormalizedConfig {
   const value = plainObject(raw, 'config')
   rejectUnknown(value, TOP_LEVEL_KEYS, 'config')
   const rawOwnerReportFeedback = value['ownerReportFeedback']
@@ -670,8 +671,36 @@ export function normalizeConfig(raw: Config, now = Date.now()): NormalizedConfig
   if (typeof enabled !== 'boolean') fail('invalid-input', 'enabled must be a boolean')
   const mode = value['mode'] ?? 'observe'
   if (mode !== 'observe' && mode !== 'active') fail('invalid-input', "mode must be 'observe' or 'active'")
-  const databasePath = assertAbsolute(text(value['databasePath'], 'databasePath', 4_096), 'databasePath')
-  const workRoot = assertAbsolute(text(value['workRoot'], 'workRoot', 4_096), 'workRoot')
+  const resolveDefaultBase = () => {
+    let rayHome: string | undefined
+    if (defaultRayHome !== undefined) {
+      rayHome = defaultRayHome === null ? undefined : defaultRayHome
+    } else {
+      const envRay = process.env['RAY_HOME']
+      if (typeof envRay === 'string' && envRay.trim() !== '') {
+        const trimmed = envRay.trim()
+        const lower = trimmed.toLowerCase()
+        if (lower !== 'false' && lower !== 'disabled' && lower !== 'off' && isAbsolute(trimmed)) {
+          rayHome = resolve(trimmed)
+        }
+      } else {
+        const home = process.env['HOME']
+        rayHome = resolve(home && isAbsolute(home) ? home : homedir(), '.ray')
+      }
+    }
+    if (rayHome !== undefined && rayHome.trim() !== '') {
+      return join(rayHome, 'state', 'assistant-work-items')
+    }
+    const envDsh = process.env['DSH_HOME']
+    const dshHome = typeof envDsh === 'string' && envDsh.trim() !== '' && isAbsolute(envDsh.trim())
+      ? resolve(envDsh.trim())
+      : join(homedir(), '.dsh')
+    return join(dshHome, 'assistant-work-items')
+  }
+  const rawDb = value['databasePath'] === undefined ? join(resolveDefaultBase(), 'state.sqlite') : value['databasePath']
+  const rawWorkRoot = value['workRoot'] === undefined ? join(resolveDefaultBase(), 'work') : value['workRoot']
+  const databasePath = assertAbsolute(text(rawDb, 'databasePath', 4_096), 'databasePath')
+  const workRoot = assertAbsolute(text(rawWorkRoot, 'workRoot', 4_096), 'workRoot')
   if (databasePath === workRoot) fail('invalid-input', 'databasePath and workRoot must differ')
   if (workRoot.startsWith(`${databasePath}/`)) fail('invalid-input', 'databasePath must not contain workRoot')
   const intakeSourceId = text(value['intakeSourceId'] ?? 'work-items/v1', 'intakeSourceId', 128)

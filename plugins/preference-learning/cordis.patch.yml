@@ -6,7 +6,6 @@
         - systemPrompt
       config:
         enabled: true
-        databasePath: !!js dshHomePath('preference-learning/preferences.sqlite')
         signalTtlMs: 7776000000
         hypothesisTtlMs: 2592000000
         minSignalsForActivation: 2

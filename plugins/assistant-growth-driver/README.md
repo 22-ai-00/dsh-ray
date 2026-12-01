@@ -97,8 +97,9 @@ devDependency 或锁文件变更）。聚焦测试用最小 fake `ctx.ptcRuntime
 | `apiKeyEnv` | 随供应 | 可选凭据引用名；未设置时由对应 adapter 管理凭据。引用优先经 credentials 解析，再读同名环境变量；不接受或打印明文 key。 |
 | `workflowOwnerAnchored.enabled` | `true` | owner-anchored workflow 轨独立开关（默认开启，可设 `false` 关闭）；显式置 `true` 时要求驱动本体 `enabled: true` 且已声明 `scope`，否则启动报错。 |
 | `workflowOwnerAnchored.maxCommitsPerWake` | `5` | 单轮最多尝试提交的候选数（1–50）；goals/delivery 不可用、authority/route 漂移即中断本轮。幂等重放代价很低。 |
-| `pluginSourceProposals.enabled` | `true` | 默认开启（未配置 `repository` 时安全待命）；通过可选 `pluginControlPlane` 服务准备插件提案。缺少该服务或构建器未配置时仍保持四工具基线。 |
-| `pluginSourceProposals.repository` | 无 | 显式启用或提供路径时必填的绝对规范仓库路径；由 owner 配置，模型不可传入。 |
+| `pluginSourceProposals.enabled` | `true` | 默认开启；未配置 `repository` 且 `Ray Home` (`rayHotplug` + `assistantEvaluation` + `raySelf`) 就绪时默认将源码轨目标设至 `<rayHome>/plugins`（`target: 'ray-home'`）；缺失对应服务时安全待命。显式配置 `target: 'repository'` 或提供 `repository` 路径时仍委托 `pluginControlPlane`。 |
+| `pluginSourceProposals.target` | `'ray-home'`（省略 `repository` 时） | 可选 `'ray-home' \| 'repository'`；设为 `'repository'` 时要求同时提供绝对规范 `repository` 路径。 |
+| `pluginSourceProposals.repository` | `null`（省略时） | 配置为 `'repository'` 或显式传入 `repository` 键时必填的绝对规范仓库路径；由 owner 配置，模型不可传入。在 Ray Home 模式下可省略，源码写入 `<rayHome>/plugins/sources/<slug>` 并经独立 Stage 1 + Stage 2 热加载验证。 |
 | `pluginSourceProposals.preparationMode` | `durable` | `inline` 保持本轮隔离构建；`durable`（默认）只把已读、冻结 base 的内容排入 Control Plane 自己的持久队列。队列 authority、构建超时和执行生命周期都由 Control Plane 配置，独立于模型 wake。 |
 | `pluginSourceProposals.allowCreation` | `true` | `durable` 模式下默认开启（`inline` 下自动关闭，可设 `false` 关闭）新插件候选。还须配置 Control Plane 的独立 `sourceJobs.creation` 授权；缺少创建读取接口或有效命名规则时保持既有修改工具。 |
 | `pluginSourceProposals.allowModification` | `true` | 设为 `false` 时不提供既有插件修改工具；创建读取必须显式使用 `mode: create`。原生创建路径应同时配置 Control Plane 的 `sourceJobs.allowedModes: [create]`。 |

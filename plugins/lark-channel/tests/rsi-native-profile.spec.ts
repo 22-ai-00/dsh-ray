@@ -463,7 +463,7 @@ describe('native owner learning profile', () => {
     }
   })
 
-  test('normalizes stale requireAcceptance: true with empty profiles to false and keeps runtimeObserver digest matching', async () => {
+  test('preserves requireAcceptance: true with empty profiles and keeps runtimeObserver digest matching', async () => {
     const input = await fixture()
     const rows = parse(input.targetEffective) as Array<{ id: string; config?: Record<string, unknown> }>
     const verifierRow = rows.find(row => row.id === 'dsh-ray-assistant-verifier')!
@@ -471,7 +471,7 @@ describe('native owner learning profile', () => {
     const compiled = compileNativeRsiProfile({ ...input, targetEffective: stringify(rows) })
     const compiledRows = parse(compiled.targetPatch) as Array<{ id: string; config: Record<string, unknown> }>
     const compiledVerifier = compiledRows.find(row => row.id === 'dsh-ray-assistant-verifier')!.config
-    expect(compiledVerifier.requireAcceptance).toBe(false)
+    expect(compiledVerifier.requireAcceptance).toBe(true)
     const verifierTarget = compiled.manifest.controlPlane.runtimeObserver!.targets.find(t => t.entryId === 'dsh-ray-assistant-verifier')!
     expect(verifierTarget.configDigest).toBe(runtimeConfigDigest(compiledVerifier))
   })

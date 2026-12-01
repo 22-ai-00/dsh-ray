@@ -53,7 +53,7 @@ const naturalOwnerReplyQuotedSpans = (): RegExp =>
   /** Fenced code, curly/double-quoted prose, inline code, and clearly quoted single spans. */
   /```[\s\S]*?```|“[^”]*”|"[^"]*"|`[^`]*`|(?<![\p{L}\p{N}])'[^'\n]{1,200}'(?![\p{L}\p{N}])/gu
 
-function naturalOwnerReplyWithoutQuotes(text: string): string {
+export function naturalOwnerReplyWithoutQuotes(text: string): string {
   return text.replace(naturalOwnerReplyQuotedSpans(), '')
 }
 

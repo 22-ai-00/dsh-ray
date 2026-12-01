@@ -111,15 +111,15 @@ describe('guided onboarding installer dry-run', () => {
     expect(result.stdout).not.toContain('--store-key')
   })
 
-  test('supervised install waits for the first owner DM unless disabled', async () => {
+  test('supervised install waits for the first owner DM unless disabled when legacy-rsi-source is enabled', async () => {
     const home = await temporaryHome()
-    const waited = installer(['--dry-run', '--yes', '--scenario', 'supervised', '--lark', 'configure'], home)
+    const waited = installer(['--dry-run', '--yes', '--scenario', 'supervised', '--legacy-rsi-source', '--lark', 'configure'], home)
     expect(waited.status, waited.stderr).toBe(0)
     expect(waited.stdout).toMatch(/dsh-ray-setup --wait-owner-dm --profile web --dsh-home \S+ --timeout-seconds 600/)
     expect(waited.stdout).toContain('只有已绑定的 owner 可以操作和授权')
     expect(waited.stdout.indexOf('--wait-owner-dm')).toBeLessThan(waited.stdout.indexOf('install-owner'))
 
-    const disabled = installer(['--dry-run', '--yes', '--scenario', 'supervised', '--lark', 'configure', '--owner-wait-seconds', '0'], home)
+    const disabled = installer(['--dry-run', '--yes', '--scenario', 'supervised', '--legacy-rsi-source', '--lark', 'configure', '--owner-wait-seconds', '0'], home)
     expect(disabled.status, disabled.stderr).toBe(0)
     expect(disabled.stdout).not.toContain('--wait-owner-dm')
   })
@@ -146,9 +146,9 @@ describe('guided onboarding installer dry-run', () => {
     expect(invalid.stderr).toContain('--plugin-preset 只能是预设名')
   })
 
-  test('fresh supervised install auto-applies the learning assembly after owner setup', async () => {
+  test('fresh legacy supervised install auto-applies the learning assembly after owner setup', async () => {
     const home = await temporaryHome()
-    const result = installer(['--dry-run', '--yes', '--scenario', 'supervised', '--lark', 'configure'], home)
+    const result = installer(['--dry-run', '--yes', '--scenario', 'supervised', '--legacy-rsi-source', '--lark', 'configure'], home)
     expect(result.status, result.stderr).toBe(0)
     expect(result.stdout).toContain('自治学习装配')
     const preset = result.stdout.indexOf('dsh-plugin-setup preset recommended --yes')
@@ -158,7 +158,7 @@ describe('guided onboarding installer dry-run', () => {
     expect(result.stdout).toContain('--enable-ordinary-use-learning')
     expect(result.stdout).toContain('常驻服务：将重启以加载自治学习装配')
 
-    const skipped = installer(['--dry-run', '--yes', '--scenario', 'supervised', '--lark', 'configure', '--plugin-preset', 'skip'], home)
+    const skipped = installer(['--dry-run', '--yes', '--scenario', 'supervised', '--legacy-rsi-source', '--lark', 'configure', '--plugin-preset', 'skip'], home)
     expect(skipped.status, skipped.stderr).toBe(0)
     expect(skipped.stdout).not.toContain('dsh-plugin-setup preset')
     expect(skipped.stdout).not.toContain('自治学习装配')
@@ -168,7 +168,7 @@ describe('guided onboarding installer dry-run', () => {
     const existing = await temporaryHome()
     await mkdir(join(existing, 'profiles', 'web'), { recursive: true })
     await writeFile(join(existing, 'profiles', 'web', 'package.json'), '{"name":"dsh-profile-web","type":"module","dependencies":{},"dsh":{"profile":{"bundles":[]}}}\n')
-    const kept = installer(['--dry-run', '--yes', '--scenario', 'supervised', '--lark', 'configure'], existing)
+    const kept = installer(['--dry-run', '--yes', '--scenario', 'supervised', '--legacy-rsi-source', '--lark', 'configure'], existing)
     expect(kept.status, kept.stderr).toBe(0)
     expect(kept.stdout).toContain('现有 profile 保留显式插件配置')
     expect(kept.stdout).not.toContain('dsh-plugin-setup preset recommended --yes')
@@ -267,15 +267,15 @@ describe('guided onboarding installer dry-run', () => {
     expect((await stat(existing)).mode & 0o777).toBe(0o755)
   })
 
-  test('learning authorization is explicit on the owner setup and skip forwards its own flag', async () => {
-    const authorized = installer(['--dry-run', '--yes', '--scenario', 'supervised', '--lark', 'configure'], await temporaryHome())
+  test('learning authorization is explicit on the legacy owner setup and skip forwards its own flag', async () => {
+    const authorized = installer(['--dry-run', '--yes', '--scenario', 'supervised', '--legacy-rsi-source', '--lark', 'configure'], await temporaryHome())
     expect(authorized.status, authorized.stderr).toBe(0)
     expect(authorized.stdout).toContain('学习授权：已授权普通使用与记忆学习')
     expect(authorized.stdout).toContain('--enable-ordinary-use-learning')
     expect(authorized.stdout).not.toContain('--skip-memory-learning')
 
     const skippedHome = await temporaryHome()
-    const skipped = installer(['--dry-run', '--yes', '--scenario', 'supervised', '--lark', 'configure', '--learning', 'skip'], skippedHome)
+    const skipped = installer(['--dry-run', '--yes', '--scenario', 'supervised', '--legacy-rsi-source', '--lark', 'configure', '--learning', 'skip'], skippedHome)
     expect(skipped.status, skipped.stderr).toBe(0)
     expect(skipped.stdout).toContain('学习授权：已跳过')
     expect(skipped.stdout).toContain('--skip-memory-learning')
@@ -310,7 +310,7 @@ describe('guided onboarding installer dry-run', () => {
       return home
     }
     const run = (home: string, extra: string[] = []) => installer(
-      ['--dry-run', '--yes', '--scenario', 'supervised', '--lark', 'configure', ...extra], home)
+      ['--dry-run', '--yes', '--scenario', 'supervised', '--legacy-rsi-source', '--lark', 'configure', ...extra], home)
 
     // A recorded skip survives a profile that already exists: the marker, not
     // package.json freshness, owns the learning decision.

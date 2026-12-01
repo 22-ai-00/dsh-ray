@@ -8,7 +8,7 @@
 
 当前切片：**文鳐专属个人助手对话窗口 + 分类优化设置页**。
 
-- **文鳐专属对话窗口**（左侧栏「文鳐」的默认视图）：独立于 DSH 原生编码界面的 `conversation.content`，由 `src/chat-view.ts` 提供专属个人助手体验：顶部显示文鳐身份徽章与已加载能力胶囊（记忆 / Wiki / 飞书），不暴露内部工作区路径（助手工作区固定默认 `$DSH_HOME/assistant-workspace`），支持一键开启「新对话」与打开 ⚙ 设置；内置同 `/model` 的级联模型与 Effort 下拉切换条、权限预设开关、推荐开场白、Markdown 代码块渲染与复制、流式预览、附件上传及浏览器语音转写/朗读；并在输入框中支持 `/version`、`/autonomy version` 及「查看版本」「自己迭代了多少次？」等受限自然语言版本/自迭代次数本地即时查询（通过只读 `ownerConsole/versionInfo` RPC 返回结构化 Markdown 摘要，不消耗额外模型回合；自由表达的版本与迭代次数询问由已授权的 `owner_console_version_info` Host 工具处理）。底层仍直接复用 DSH 宿主 `sessions` 持久事件日志与 agent loop（不自建第二套 loop），且仅对文鳐助手注册表记录的会话在 `$DSH_HOME/assistant-workspace` 中注入 `owner-console:wenyao-persona` 身份提示，零干扰 DSH 原生编程对话。
+- **文鳐专属对话窗口**（左侧栏「文鳐」的默认视图）：独立于 DSH 原生编码界面的 `conversation.content`，由 `src/chat-view.ts` 提供专属个人助手体验：顶部显示文鳐身份徽章与已加载能力胶囊（记忆 / Wiki / 飞书），不暴露内部工作区路径（助手工作区固定默认 `$DSH_HOME/assistant-workspace`），支持一键开启「新对话」与打开 ⚙ 设置；内置同 `/model` 的级联模型与 Effort 下拉切换条、权限预设开关、推荐开场白、Markdown 代码块渲染与复制、流式预览、附件上传及浏览器语音转写/朗读；并在输入框中支持 `/veto`（经 `ownerConsole/vetoRaySelf` RPC 确定性 1 轮回退自主演化/技能/插件，不经过 LLM 且拒绝携带附件）、`/version`、`/autonomy version` 及「查看版本」「自己迭代了多少次？」等受限自然语言版本/自迭代次数本地即时查询（通过只读 `ownerConsole/versionInfo` RPC 返回结构化 Markdown 摘要，不消耗额外模型回合；自由表达的版本与迭代次数询问由已授权的 `owner_console_version_info` Host 工具处理）。底层仍直接复用 DSH 宿主 `sessions` 持久事件日志与 agent loop（不自建第二套 loop），且仅对文鳐助手注册表记录的会话在 `$DSH_HOME/assistant-workspace` 中注入 `owner-console:wenyao-persona` 身份提示，零干扰 DSH 原生编程对话。
 - **设置页与 DSH 原生设置槽**（右上角 ⚙ 及 DSH 左侧设置弹窗 `wenyao-assistant`）：按「全部 / 体检自愈 / 模型与工具 / 自主与成长 / 飞书与插件 / 只读诊断」分组浏览 `src/settings-cards.ts` 卡片，提供一键体检自愈、`/model` 级联模型/Effort 与 CLI 路径下拉选择器、自主能力一键授权向导与飞书极简安全接入。除「文鳐」⚙ 设置页外，
   客户端还向 DSH `0.2.2-rc.5` 注入原生设置扩展槽：左侧栏设置分组 `settings.section` / `settings.section.icon`
   （「文鳐助手」）、通用设置一行快捷切换 `settings.general.item`（默认编程工具 `TraeX` / `Antigravity` /
@@ -54,6 +54,7 @@ Host 侧的 `typert` 与 Web 侧的 `react` 由 DSH 提供。安装后左侧栏�
 | 主动准备与工作项 | `assistant-proactive` 未验证草稿（接受 / 拒绝 / 取消）、WP22 主人注意力放宽请求（仅本次授权 / 拒绝）及 `assistant-work-items` `observe` / `would-admit` 观察队列 | `assistantProactive` + `assistantWorkItems`（+ `assistantEvaluation` 回退，可缺省） |
 | 成长与记忆学习 | `assistant-memory-learning` 剩余额度/授权可用性、`assistant-growth-driver` 最近唤醒、`usageHealth` 与 `dreamingIntake` 统计 | `assistantMemoryLearning` + `assistantGrowthDriver`（可缺省） |
 | 成长计分卡（只读）（`GrowthReportCard`） | 支持切换 `7 天 / 14 天 / 30 天` 窗口，只读汇总五组闭环指标（任务与纠正/重做/撤回率及趋势、新增与有来源记忆/提示词暴露/同类纠正变化、候选生成/验收通过与失败/采用/回退、通知送达/反应/忽略与 `would-accept` 吻合度及 1/4 留出已决样本数、按冻结模型分层的成本与延迟均值/P50/P95）以及记忆通道 14 天预登记口径与主动放宽 20 样本门控，严格区分「无数据（`no-data`）」与「窗口内为 0（`zero`）」 | `growthReport`（复用 `assistantEvaluation` / `pluginControlPlane` / `assistantWorkItems` 只读接口与可选只读 SQLite，零 schema 变更） |
+| 自主进化与成长面板（只读）（`RaySelfPanelCard`） | 当 `rayGrowthReport()` 可用时只读展示身体内核精力/自由精力余额、自主人格/兴趣/阶段目标摘要（`selfGoals` 严格标注 `low-self-reported`）及 11 项内生成长遥测指标（含 `ownerService` 中的 `ownerTaskCount`、`correctionRate`、`repeatRequestRate`、`medianLatencyMs` 等，严格与主观自报隔离） | `rayGrowthReport`（复用 `assistantPolicy.raySelf` 与内核 `growth_events` 只读投影） |
 | 版本与自迭代统计（只读）（`versionInfo`） | 返回 `dsh-ray/version/v1`（`schemaVersion: 1`）整体助手版本、绑定与运行中的 `@deepseek-ai/dsh` Host 版本、core 与 evolved 插件清单（去重不双计），以及 20 余项严格区分 `no-data`（`null`）与 `zero`（`0`）的自迭代/演进/升级计数；同步暴露 Host 工具 `owner_console_version_info`（仅对已授权 Owner 会话可见与执行）与对话端 `/version`、`/autonomy version` 及自然语言查询 | `versionInfo`（`src/version-info.ts` 只读 `DatabaseSync` + `.dsh-ray-host.json` + `.dsh-ray/upgrade-history.jsonl` + `.dsh-ray-upgrade-backups/` + 可选 Cordis `health()` 回退） |
 | 本项目插件管理 | 本项目的 bundle 层（已安装/已启用/已加载、停用/启用、移除）、已加载条目（按 fiber 阶段的启用/禁用/诊断）、其他未安装 `@dsh-ray/*` 插件下拉列表、一键安装全部可用插件与手动输入安装 `@dsh-ray/*`，以及对 live 字段的合并配置 | `pluginManager`（bundle/entry/安装）+ `settings.describe` / `settings.mutate`（live 字段） |
 | 趋势快照（只读） | 已封存的普通使用趋势快照：序号、计划、窗口边界、会话数、flags、按冻结模型分层的 DiD 与平行趋势、digest 前缀；每页 10 条，可翻到更早一页 | `pluginControlPlane.inspectCreatedCapabilityOrdinaryUseTrendSnapshots`（结构化读取，可缺省） |
@@ -204,6 +205,7 @@ intake 吻合度卡片只读：两个输入框只决定查询哪个 Evaluation �
   也不存在后台自动写配置。
 - 对话窗口只读取当前 retained Session 自己的 `eventSource` / snapshot / `permissions` / `modelSelection`
   projection，用来显示消息流、模型选择和朗读；不读取其它会话、报告或记忆，也不上报内容。
+  当挂载 `assistantDelivery` 时，`assistantChatContext()` 会等待历史会话收敛（`convergeOwnerSessions`），优先绑定并同步 `canonicalOwnerSession` 作为活跃 `activeSessionId`（同步响应 `assistant-delivery/canonical-session-updated` 换代通知，同时保留兼容的桌面本地会话列表并严格过滤 `ray_worker_*`、非 owner、已吊销与内部会话）。
   client bundle 只依赖宿主提供的 `react`（以及 `react/jsx-runtime`）与 Host 注入的客户端服务，
   不 import 其它 DSH 组件包；专属对话流由 `OwnerConsoleChat` 与 `chat-markdown.ts` 独立渲染。
 - 语音识别/合成由浏览器完成，音频或文本可能发送给浏览器厂商的语音服务（不经过 DSH

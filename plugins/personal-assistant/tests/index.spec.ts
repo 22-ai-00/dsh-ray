@@ -1,10 +1,10 @@
 import { Context } from '@deepseek-ai/cordis'
-import { mkdtemp, rm } from 'node:fs/promises'
+import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { readFileSync } from 'node:fs'
-import { afterEach, describe, expect, test } from 'vitest'
-import { apply, name, version } from '../src/index.ts'
+import { afterEach, describe, expect, test, vi } from 'vitest'
+import { apply, Config, name, version } from '../src/index.ts'
 
 const roots: string[] = []
 afterEach(async () => Promise.all(roots.splice(0).map(root => rm(root, { recursive: true, force: true }))))
@@ -147,5 +147,268 @@ describe('personal-assistant core meta-bundle', () => {
       configured: true,
     })
     await grantedCtx.fiber.restart()
+  })
+
+  test('installs Host OS/process kernel isolation on ctx.subprocess when Ray Home is active', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'personal-assistant-iso-'))
+    roots.push(root)
+    const rayHome = join(root, 'ray-home')
+    const ws = join(root, 'workspace')
+    await mkdir(ws, { mode: 0o755 })
+
+    const ctx = new Context()
+    let seenArgv: readonly string[] = []
+    ctx.provide('subprocess' as never, {
+      spawn(spec: { argv: readonly string[]; cwd: string }) {
+        seenArgv = spec.argv
+        return { done: Promise.resolve({ exitCode: 0, signal: null }) }
+      },
+      async spawnTerminal(spec: { argv: readonly string[]; cwd: string }) {
+        seenArgv = spec.argv
+        return { done: Promise.resolve({ exitCode: 0, signal: null }) }
+      },
+    } as never)
+
+    await apply(ctx, {
+      assistantPolicy: { databasePath: join(root, 'policy.sqlite'), rayHome, rules: [], budgets: [] },
+      personalMemory: { databasePath: join(root, 'memory.sqlite'), automaticLearning: false, reconcileIntervalMs: 0 },
+      personalWiki: { vaultRoot: join(root, 'vault'), databasePath: join(root, 'wiki.sqlite') },
+      assistantAutomations: { databasePath: join(root, 'automations.sqlite'), runsPath: join(root, 'runs'), schedulerEnabled: false },
+    })
+
+    await mkdir(join(rayHome, 'credentials'), { recursive: true, mode: 0o700 })
+    await writeFile(join(rayHome, 'credentials', 'token.json'), '{"secret":true}', { mode: 0o600 })
+
+    const runtime = ctx.get('subprocess' as never) as unknown as { spawn(spec: unknown): { done: Promise<unknown> } }
+    const handle = runtime.spawn({
+      argv: ['/bin/sh', '-c', 'cat'],
+      cwd: ws,
+      stdio: { stdin: 'ignore', stdout: 'pipe', stderr: 'pipe' },
+      graceMs: 1000,
+    })
+    await handle.done
+    expect(seenArgv[0]).toBe('/usr/bin/bwrap')
+    expect(seenArgv).toContain(join(rayHome, 'kernel'))
+    expect(seenArgv).toContain(join(rayHome, 'energy'))
+    expect(seenArgv).toContain(join(rayHome, 'credentials'))
+    await ctx.fiber.dispose()
+  })
+
+  test('minimizes cascade teardown on benign assistantPolicy and sub-plugin updates while restarting on structural changes', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'personal-assistant-cascade-'))
+    roots.push(root)
+    const ctx = new Context()
+    const baseConfig = {
+      assistantPolicy: {
+        rayHome: false as const,
+        databasePath: join(root, 'policy.sqlite'),
+        toolDefaultEffect: 'deny' as const,
+        rules: [],
+        budgets: [],
+      },
+      personalMemory: {
+        databasePath: join(root, 'memory.sqlite'),
+        automaticLearning: false,
+        reconcileIntervalMs: 0,
+      },
+      personalWiki: {
+        vaultRoot: join(root, 'vault'),
+        databasePath: join(root, 'wiki.sqlite'),
+      },
+      assistantAutomations: {
+        databasePath: join(root, 'automations.sqlite'),
+        runsPath: join(root, 'runs'),
+        schedulerEnabled: false,
+      },
+    }
+
+    const metaFiber = ctx.plugin({ name, Config, apply }, baseConfig)
+    await metaFiber
+
+    const policyDisposals = vi.fn()
+    const deliveryDisposals = vi.fn()
+    const larkDisposals = vi.fn()
+
+    const deliveryStub = ctx.plugin({
+      name: 'stub-delivery',
+      inject: ['assistantPolicy'],
+      apply(dCtx) {
+        dCtx.effect(() => () => { deliveryDisposals() })
+      },
+    })
+    const larkStub = ctx.plugin({
+      name: 'stub-lark',
+      inject: ['assistantPolicy'],
+      apply(lCtx) {
+        lCtx.effect(() => () => { larkDisposals() })
+      },
+    })
+    await Promise.all([deliveryStub, larkStub])
+
+    const unwrap = (v: unknown) => (v as Record<symbol, unknown>)[Symbol.for('cordis.original')] ?? v
+    const initialDeliveryUid = deliveryStub.uid
+    const initialLarkUid = larkStub.uid
+    const initialPolicyService = unwrap(ctx.get('assistantPolicy'))
+    ctx.on('internal/service', (serviceName) => {
+      if (serviceName === 'assistantPolicy') policyDisposals()
+    })
+
+    // 1. Benign assistantPolicy rule/budget/interval update -> zero downstream cascade!
+    await metaFiber.update({
+      ...baseConfig,
+      assistantPolicy: {
+        ...baseConfig.assistantPolicy,
+        proposalMaintenanceIntervalMs: 30_000,
+        rules: [
+          {
+            id: 'allow-read',
+            effect: 'allow',
+            subject: { kind: 'agent', id: '*', workspace: '*' },
+            actions: ['execute'],
+            resource: { kind: 'tool', id: 'read' },
+            context: { initiators: ['foreground'] },
+          },
+        ],
+        budgets: [
+          { id: 'bg-cap', metric: 'runs', limit: 10, periodMs: 60_000, scope: 'global' },
+        ],
+      },
+    }, true)
+
+    expect(deliveryDisposals).not.toHaveBeenCalled()
+    expect(larkDisposals).not.toHaveBeenCalled()
+    expect(policyDisposals).not.toHaveBeenCalled()
+    expect(deliveryStub.uid).toBe(initialDeliveryUid)
+    expect(larkStub.uid).toBe(initialLarkUid)
+    expect(unwrap(ctx.get('assistantPolicy'))).toBe(initialPolicyService)
+    expect(ctx.assistantPolicy.evaluate({
+      subject: { kind: 'agent', id: 'standard', workspace: '/work/local' },
+      action: 'execute',
+      resource: { kind: 'tool', id: 'read' },
+      context: { initiator: 'foreground' },
+    })).toMatchObject({ effect: 'allow', ruleId: 'allow-read' })
+
+    // 2. Sibling child updates (personalMemory / assistantAutomations) -> restart ONLY that child, keep Policy & downstream active!
+    const initialMemoryService = unwrap(ctx.get('personalMemory'))
+    await metaFiber.update({
+      ...baseConfig,
+      assistantPolicy: {
+        ...baseConfig.assistantPolicy,
+        proposalMaintenanceIntervalMs: 30_000,
+        rules: [
+          {
+            id: 'allow-read',
+            effect: 'allow',
+            subject: { kind: 'agent', id: '*', workspace: '*' },
+            actions: ['execute'],
+            resource: { kind: 'tool', id: 'read' },
+            context: { initiators: ['foreground'] },
+          },
+        ],
+        budgets: [
+          { id: 'bg-cap', metric: 'runs', limit: 10, periodMs: 60_000, scope: 'global' },
+        ],
+      },
+      assistantAutomations: {
+        ...baseConfig.assistantAutomations,
+        schedulerEnabled: true,
+      },
+    }, true)
+    expect(deliveryDisposals).not.toHaveBeenCalled()
+    expect(larkDisposals).not.toHaveBeenCalled()
+    expect(policyDisposals).not.toHaveBeenCalled()
+    expect(unwrap(ctx.get('personalMemory'))).toBe(initialMemoryService)
+
+    // 3. Structural/security boundary update (toolDefaultEffect) -> triggers full restart!
+    await metaFiber.update({
+      ...baseConfig,
+      assistantPolicy: {
+        ...baseConfig.assistantPolicy,
+        toolDefaultEffect: 'allow',
+      },
+    }, true)
+    expect(deliveryDisposals).toHaveBeenCalledTimes(1)
+    expect(larkDisposals).toHaveBeenCalledTimes(1)
+    expect(ctx.assistantPolicy.inspectHostConfiguration().toolDefaultEffect).toBe('allow')
+
+    await ctx.fiber.dispose()
+  })
+
+  test('rolls back previously updated child fibers if a later sibling child fails during internal/update', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'personal-assistant-rollback-'))
+    roots.push(root)
+    const ctx = new Context()
+    const baseConfig = {
+      assistantPolicy: {
+        rayHome: false as const,
+        databasePath: join(root, 'policy.sqlite'),
+        toolDefaultEffect: 'deny' as const,
+        rules: [
+          {
+            id: 'r1-allow-read',
+            effect: 'allow' as const,
+            subject: { kind: 'agent' as const, id: '*', workspace: '*' },
+            actions: ['execute'],
+            resource: { kind: 'tool' as const, id: 'read' },
+            context: { initiators: ['foreground' as const] },
+          },
+        ],
+        budgets: [],
+      },
+      personalMemory: {
+        databasePath: join(root, 'memory.sqlite'),
+        automaticLearning: false,
+        reconcileIntervalMs: 0,
+      },
+      personalWiki: {
+        vaultRoot: join(root, 'vault'),
+        databasePath: join(root, 'wiki.sqlite'),
+      },
+      assistantAutomations: {
+        databasePath: join(root, 'automations.sqlite'),
+        runsPath: join(root, 'runs'),
+        schedulerEnabled: false,
+      },
+    }
+
+    const metaFiber = ctx.plugin({ name, Config, apply }, baseConfig)
+    await metaFiber
+
+    const deliveryDisposals = vi.fn()
+    const deliveryStub = ctx.plugin({
+      name: 'stub-delivery-rollback',
+      inject: ['assistantPolicy'],
+      apply(dCtx) {
+        dCtx.effect(() => () => { deliveryDisposals() })
+      },
+    })
+    await deliveryStub
+
+    // Force downstream child update (personalMemory) to fail after assistantPolicy succeeds in-place.
+    const invalidMemoryPath = join(root, 'not-a-directory')
+    await writeFile(invalidMemoryPath, 'occupied')
+    await expect(metaFiber.update({
+      ...baseConfig,
+      assistantPolicy: {
+        ...baseConfig.assistantPolicy,
+        rules: [],
+      },
+      personalMemory: {
+        ...baseConfig.personalMemory,
+        databasePath: join(invalidMemoryPath, 'memory.sqlite'),
+      },
+    }, true)).rejects.toThrow()
+
+    // Live AssistantPolicyService must be rolled back to match metaFiber.effectiveConfig and preserve downstream fibers.
+    expect(deliveryDisposals).not.toHaveBeenCalled()
+    expect((metaFiber.effectiveConfig as { assistantPolicy: { rules: unknown[] } }).assistantPolicy.rules).toHaveLength(1)
+    expect(ctx.assistantPolicy.evaluate({
+      subject: { kind: 'agent', id: 'standard', workspace: '/work/local' },
+      action: 'execute',
+      resource: { kind: 'tool', id: 'read' },
+      context: { initiator: 'foreground' },
+    })).toMatchObject({ effect: 'allow', ruleId: 'r1-allow-read' })
+
+    await ctx.fiber.dispose()
   })
 })

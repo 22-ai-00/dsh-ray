@@ -18,12 +18,13 @@ import type {
 import { detectFrozenSystemdProfile } from './upgrade-probe.js'
 import {
   asPlainRecord, atomicWritePatchWithBackup, canonicalObjectDigest, checkScopedDbPath, createPlainNode,
-  ensureConfigMap, ensurePatchRow, ensureVerifierDefaults, externalPrincipalId, findPatchRow,
-  formatGrantIdWithGeneration, getPatchRowConfig, getPatchRowConfigNode, getPersonalAndPolicyConfigs,
+  defaultRayPluginStatePath, ensureConfigMap, ensurePatchRow, ensureVerifierDefaults, externalPrincipalId, findPatchRow,
+  formatGrantIdWithGeneration, getPatchRowConfig, getPatchRowConfigNode, getPersonalAndPolicyConfigs, insideDirectory,
   inspectMemoryLearningGrantConflicts, inspectOwnerRoute, jsDshHomeScalar, mergeDescriptorConfig,
   normalizeLearningConfigForDigest, normalizeMemoryGrantForDigest, normalizeProfileSlug, pruneStaleOwnerRouteRules,
-  readConfigMap, readPatchDocument, resolveConfiguredRayHome, resolveProfilePaths, resolveScopedDbTarget, strOrNull,
-  syncPrimaryOwnerRoutes, upsertById, yamlNodeToJs, type AutonomyHostContext, type ProfilePaths,
+  readConfigMap, readPatchDocument, resolveConfiguredRayHome, resolveConfiguredRayHomeWithSource, resolveProfilePaths,
+  resolveScopedDbTarget, selectDefaultPluginDbPath, strOrNull, syncPrimaryOwnerRoutes, upsertById, yamlNodeToJs,
+  type AutonomyHostContext, type ProfilePaths,
 } from './autonomy-setup.js'
 
 interface JsDshHomeRef {
@@ -61,95 +62,103 @@ const PROTECTED_CORE_BUNDLES = new Set([
 ])
 
 const SCOPED_STATE_BUNDLES = [
-  { pkg: '@dsh-ray/assistant-goals', rowId: 'dsh-ray-assistant-goals', subdir: 'assistant-goals' },
-  { pkg: '@dsh-ray/assistant-dreaming', rowId: 'dsh-ray-assistant-dreaming', subdir: 'assistant-dreaming' },
-  { pkg: '@dsh-ray/assistant-proactive', rowId: 'dsh-ray-assistant-proactive', subdir: 'assistant-proactive' },
-  { pkg: '@dsh-ray/assistant-work-items', rowId: 'dsh-ray-assistant-work-items', subdir: 'assistant-work-items' },
+  { pkg: '@dsh-ray/assistant-goals', rowId: 'dsh-ray-assistant-goals', subdir: 'assistant-goals', rayFilename: 'goals.sqlite' },
+  { pkg: '@dsh-ray/assistant-dreaming', rowId: 'dsh-ray-assistant-dreaming', subdir: 'assistant-dreaming', rayFilename: 'state.sqlite' },
+  { pkg: '@dsh-ray/assistant-proactive', rowId: 'dsh-ray-assistant-proactive', subdir: 'assistant-proactive', rayFilename: 'state.sqlite' },
+  { pkg: '@dsh-ray/assistant-work-items', rowId: 'dsh-ray-assistant-work-items', subdir: 'assistant-work-items', rayFilename: 'state.sqlite' },
 ] as const
 
-const PERSONAL_ASSISTANT_DEFAULTS: Readonly<Record<string, unknown>> = {
-  assistantPolicy: {
-    databasePath: jsRef('assistant-policy/policy.sqlite'),
-    rules: [
-      {
-        id: 'dsh-ray-foreground-capability-*',
-        effect: 'allow',
-        subject: { kind: 'agent', id: '*', workspace: '*' },
-        actions: ['*'],
-        resource: { kind: '*', id: '*' },
-        context: { initiators: ['foreground'] },
-      },
-    ],
-    budgets: [],
-  },
-  personalMemory: {
-    databasePath: jsRef('personal-memory/memory.sqlite'),
-    approvalMode: 'delivery-required',
-    maxContentBytes: 4096,
-    maxRecordsPerIdentity: 1000,
-    searchLimit: 20,
-    snapshotLimit: 20,
-    snapshotMaxBytes: 8192,
-    snapshotMaxTokens: 2048,
-    defaultProposalTtlMs: 900000,
-    maxImportRecords: 100,
-    reconcileIntervalMs: 15000,
-    reconcileLimit: 50,
-  },
-  personalWiki: {
-    vaultRoot: jsRef('personal-wiki/vault'),
-    databasePath: jsRef('personal-wiki/state.sqlite'),
-    maxPageBytes: 1048576,
-    searchLimit: 20,
-    maxSnippetBytes: 2048,
-    readMaxBytes: 8192,
-    readMaxParagraphs: 40,
-    lintLimit: 200,
-    defaultProposalTtlMs: 900000,
-    reconcileIntervalMs: 15000,
-    reconcileLimit: 50,
-  },
-  assistantAutomations: {
-    databasePath: jsRef('assistant-automations/state.sqlite'),
-    runsPath: jsRef('assistant-automations/runs'),
-    schedulerEnabled: false,
-    tickIntervalMs: 5000,
-    dutyLeaseMs: 15000,
-    taskLeaseMs: 30000,
-    misfireGraceMs: 60000,
-    maxCatchUp: 100,
-    maxConcurrency: 1,
-    maxArtifactBytes: 1048576,
-    defaultProposalTtlMs: 900000,
-    reconcileIntervalMs: 15000,
-    reconcileLimit: 50,
-  },
+function rayOrDshRef(rayHome: string | null, pluginSlug: string, filename: string, dshRelPath: string): string | JsDshHomeRef {
+  return rayHome !== null ? defaultRayPluginStatePath(rayHome, pluginSlug, filename) : jsRef(dshRelPath)
 }
 
-const ASSISTANT_DELIVERY_DEFAULTS: Readonly<Record<string, unknown>> = {
-  databasePath: jsRef('assistant-delivery/state.sqlite'),
-  spoolPath: jsRef('assistant-delivery/spool'),
-  schedulerEnabled: true,
-  tickIntervalMs: 1000,
-  leaseMs: 30000,
-  maxAttempts: 5,
-  maxConcurrency: 4,
-  maxTextBytes: 65536,
-  retryBaseMs: 1000,
-  retryMaxMs: 300000,
-  pairingTtlMs: 600000,
-  pairingMaxAttempts: 5,
-  defaultWorkspace: jsRef('assistant-workspace'),
-  defaultAgentPreset: 'standard',
-  policyRef: 'owner-dm',
-  agentProvider: 'deepseek-official',
-  agentModel: 'deepseek-v4-flash',
-  agentMaxOutputTokens: 8192,
-  agentMaxAutoContinuationTurns: 2,
-  modelPickerTtlMs: 900000,
-  permissionPickerTtlMs: 900000,
-  toolApprovalTtlMs: 300000,
-  ownerRoutes: [],
+function buildPersonalAssistantDefaults(rayHome: string | null): Readonly<Record<string, unknown>> {
+  return {
+    assistantPolicy: {
+      databasePath: rayOrDshRef(rayHome, 'assistant-policy', 'policy.sqlite', 'assistant-policy/policy.sqlite'),
+      rules: [
+        {
+          id: 'dsh-ray-foreground-capability-*',
+          effect: 'allow',
+          subject: { kind: 'agent', id: '*', workspace: '*' },
+          actions: ['*'],
+          resource: { kind: '*', id: '*' },
+          context: { initiators: ['foreground'] },
+        },
+      ],
+      budgets: [],
+    },
+    personalMemory: {
+      databasePath: rayOrDshRef(rayHome, 'personal-memory', 'memory.sqlite', 'personal-memory/memory.sqlite'),
+      approvalMode: 'delivery-required',
+      maxContentBytes: 4096,
+      maxRecordsPerIdentity: 1000,
+      searchLimit: 20,
+      snapshotLimit: 20,
+      snapshotMaxBytes: 8192,
+      snapshotMaxTokens: 2048,
+      defaultProposalTtlMs: 900000,
+      maxImportRecords: 100,
+      reconcileIntervalMs: 15000,
+      reconcileLimit: 50,
+    },
+    personalWiki: {
+      vaultRoot: rayOrDshRef(rayHome, 'personal-wiki', 'vault', 'personal-wiki/vault'),
+      databasePath: rayOrDshRef(rayHome, 'personal-wiki', 'state.sqlite', 'personal-wiki/state.sqlite'),
+      maxPageBytes: 1048576,
+      searchLimit: 20,
+      maxSnippetBytes: 2048,
+      readMaxBytes: 8192,
+      readMaxParagraphs: 40,
+      lintLimit: 200,
+      defaultProposalTtlMs: 900000,
+      reconcileIntervalMs: 15000,
+      reconcileLimit: 50,
+    },
+    assistantAutomations: {
+      databasePath: rayOrDshRef(rayHome, 'assistant-automations', 'state.sqlite', 'assistant-automations/state.sqlite'),
+      runsPath: rayOrDshRef(rayHome, 'assistant-automations', 'runs', 'assistant-automations/runs'),
+      schedulerEnabled: false,
+      tickIntervalMs: 5000,
+      dutyLeaseMs: 15000,
+      taskLeaseMs: 30000,
+      misfireGraceMs: 60000,
+      maxCatchUp: 100,
+      maxConcurrency: 1,
+      maxArtifactBytes: 1048576,
+      defaultProposalTtlMs: 900000,
+      reconcileIntervalMs: 15000,
+      reconcileLimit: 50,
+    },
+  }
+}
+
+function buildAssistantDeliveryDefaults(rayHome: string | null): Readonly<Record<string, unknown>> {
+  return {
+    databasePath: rayOrDshRef(rayHome, 'assistant-delivery', 'state.sqlite', 'assistant-delivery/state.sqlite'),
+    spoolPath: rayOrDshRef(rayHome, 'assistant-delivery', 'spool', 'assistant-delivery/spool'),
+    schedulerEnabled: true,
+    tickIntervalMs: 1000,
+    leaseMs: 30000,
+    maxAttempts: 5,
+    maxConcurrency: 4,
+    maxTextBytes: 65536,
+    retryBaseMs: 1000,
+    retryMaxMs: 300000,
+    pairingTtlMs: 600000,
+    pairingMaxAttempts: 5,
+    defaultWorkspace: jsRef('assistant-workspace'),
+    defaultAgentPreset: 'standard',
+    policyRef: 'owner-dm',
+    agentProvider: 'deepseek-official',
+    agentModel: 'deepseek-v4-flash',
+    agentMaxOutputTokens: 8192,
+    agentMaxAutoContinuationTurns: 2,
+    modelPickerTtlMs: 900000,
+    permissionPickerTtlMs: 900000,
+    toolApprovalTtlMs: 300000,
+    ownerRoutes: [],
+  }
 }
 
 const CREDENTIALS_KEYCHAIN_DEFAULTS: Readonly<Record<string, unknown>> = {
@@ -656,6 +665,7 @@ function resolveDeliveryDbPathForProfile(
   canonicalHome: string | null,
   seq: YAMLSeq | undefined,
   descriptors: readonly SettingsDescriptor[],
+  env: NodeJS.ProcessEnv = process.env,
 ): string | null {
   if (canonicalHome === null) return null
   const deliveryNode = seq ? getPatchRowConfigNode(seq, 'dsh-ray-assistant-delivery') : undefined
@@ -664,8 +674,10 @@ function resolveDeliveryDbPathForProfile(
     'dsh-ray-assistant-delivery',
     seq ? getPatchRowConfig(seq, 'dsh-ray-assistant-delivery') : {},
   )
-  const scopedDb = checkScopedDbPath(deliveryNode?.get('databasePath', true) ?? deliveryCfg['databasePath'], canonicalHome)
-  return scopedDb.resolved ?? join(canonicalHome, 'assistant-delivery', 'state.sqlite')
+  const rayInfo = resolveConfiguredRayHomeWithSource({ get: () => undefined }, seq, descriptors, env)
+  const scopedDb = checkScopedDbPath(deliveryNode?.get('databasePath', true) ?? deliveryCfg['databasePath'], canonicalHome, rayInfo.rayHome)
+  if (scopedDb.resolved !== null) return scopedDb.resolved
+  return selectDefaultPluginDbPath(canonicalHome, rayInfo, 'assistant-delivery', 'state.sqlite', 'assistant-delivery', 'state.sqlite')
 }
 
 function ensurePolicyConfigTarget(
@@ -674,6 +686,7 @@ function ensurePolicyConfigTarget(
   descriptors: readonly SettingsDescriptor[],
   manifestBundles?: Readonly<Record<string, boolean>>,
   statusBundles: OwnerConsoleStatus['bundles'] = [],
+  rayHome: string | null = null,
 ): Readonly<{
   useSplitPolicy: boolean
   effectivePolicyCfg: Record<string, unknown>
@@ -703,7 +716,7 @@ function ensurePolicyConfigTarget(
       : effectivePolicyCfg['rules']
     // Cordis patch config is a whole-value replacement: restate required databasePath and surviving split-policy keys.
     const splitPolicyDefaults: Record<string, unknown> = {
-      databasePath: jsRef('assistant-policy/policy.sqlite'),
+      databasePath: rayOrDshRef(rayHome, 'assistant-policy', 'policy.sqlite', 'assistant-policy/policy.sqlite'),
       budgets: Array.isArray(effectivePolicyCfg['budgets']) ? effectivePolicyCfg['budgets'] : [],
     }
     for (const key of ['proposalMaintenanceIntervalMs', 'toolDefaultEffect', 'autoReview'] as const) {
@@ -720,7 +733,7 @@ function ensurePolicyConfigTarget(
       : (Array.isArray(effectivePolicyCfg['rules']) && effectivePolicyCfg['rules'].length > 0
           ? effectivePolicyCfg['rules']
           : undefined)
-    setMissingMapDefaults(doc, paCfg, PERSONAL_ASSISTANT_DEFAULTS)
+    setMissingMapDefaults(doc, paCfg, buildPersonalAssistantDefaults(rayHome))
     policyConfigNode = ensureConfigMap(doc, paCfg, 'assistantPolicy')
   }
   return { useSplitPolicy, effectivePolicyCfg, policyConfigNode, existingRulesBeforeDefaults }
@@ -918,7 +931,7 @@ export async function inspectSetupDoctor(input: InspectSetupDoctorInput): Promis
   }
 
   if (seq !== undefined) {
-    const grantConflict = inspectMemoryLearningGrantConflicts(paths, seq, input.descriptors)
+    const grantConflict = inspectMemoryLearningGrantConflicts(paths, seq, input.descriptors, env)
     if (grantConflict.hasConflict) {
       coveredPackages.add('@dsh-ray/personal-assistant')
       coveredPackages.add('@dsh-ray/personal-memory')
@@ -947,12 +960,14 @@ export async function inspectSetupDoctor(input: InspectSetupDoctorInput): Promis
     const verifierBundle = input.status.bundles.find(b => b.name === '@dsh-ray/assistant-verifier')
     const verifierPatchNode = seq ? getPatchRowConfigNode(seq, 'dsh-ray-assistant-verifier') : undefined
     const verifierDiag = `${verifierPlugin?.diagnostic ?? ''} ${verifierBundle?.error?.diagnostic ?? ''}`
+    const verifierRayHome = resolveConfiguredRayHome(input.host, seq, input.descriptors, env)
+    const verifierDbRaw = verifierPatchNode?.get('databasePath', true)
+    const verifierDbCheck = verifierPatchNode !== undefined
+      ? checkScopedDbPath(verifierDbRaw, paths.canonicalHome, verifierRayHome)
+      : undefined
     const verifierDbMissingInPatch = verifierPatchNode !== undefined
-      && checkScopedDbPath(
-        verifierPatchNode.get('databasePath', true),
-        paths.canonicalHome,
-        resolveConfiguredRayHome(input.host, seq, input.descriptors) ?? paths.canonicalRayHome ?? null,
-      ).display === null
+      && ((verifierDbRaw === undefined && verifierRayHome === null)
+        || (verifierDbRaw !== undefined && verifierDbCheck !== undefined && !verifierDbCheck.scoped))
     const verifierMissingDbCrash = (verifierPlugin?.fiberPhase === 'failed' || verifierBundle?.error?.code === 'CONFIG_ERROR')
       && /databasePath/iu.test(verifierDiag)
     if (verifierDbMissingInPatch || verifierMissingDbCrash) {
@@ -965,24 +980,6 @@ export async function inspectSetupDoctor(input: InspectSetupDoctorInput): Promis
         detail: 'cordis.patch.yml 中的 assistant-verifier 覆盖行未保留 databasePath，导致插件加载失败（invalid config: $.databasePath missing required value）。自动修复会补齐默认 databasePath 并完整保留 memoryReviews 等评审配置，无需停用插件。',
         autoFixable: mutatable,
         fixLabel: '一键补齐 verifier 数据库路径',
-      })
-    }
-    const verifierMergedCfg = mergeDescriptorConfig(
-      input.descriptors,
-      'dsh-ray-assistant-verifier',
-      seq ? getPatchRowConfig(seq, 'dsh-ray-assistant-verifier') : {},
-    )
-    const verifierProfiles = verifierMergedCfg['profiles']
-    if (verifierMergedCfg['requireAcceptance'] === true && (!Array.isArray(verifierProfiles) || verifierProfiles.length === 0)) {
-      coveredPackages.add('@dsh-ray/assistant-verifier')
-      issues.push({
-        id: 'verifier-require-acceptance-without-profiles',
-        severity: 'error',
-        category: 'config',
-        title: 'assistant-verifier 在空 profiles 下启用了 requireAcceptance，会阻塞日常对话',
-        detail: '检测到 assistant-verifier 的 profiles 为空但 requireAcceptance 为 true，会导致所有日常消息在验收预检阶段被拦截。自动修复会将 requireAcceptance 设为 false，同时完整保留 databasePath 与评审配置。',
-        autoFixable: mutatable,
-        fixLabel: '一键修复 verifier 验收阻断配置',
       })
     }
   }
@@ -1052,8 +1049,8 @@ export async function inspectSetupDoctor(input: InspectSetupDoctorInput): Promis
     seq,
   )
   if (deliveryInstalled && deliveryEnabled && seq !== undefined) {
-    const deliveryDbPath = resolveDeliveryDbPathForProfile(paths.canonicalHome, seq, input.descriptors)
-    const routeInfo = inspectOwnerRoute(input.host, paths, seq, input.descriptors)
+    const deliveryDbPath = resolveDeliveryDbPathForProfile(paths.canonicalHome, seq, input.descriptors, env)
+    const routeInfo = inspectOwnerRoute(input.host, paths, seq, input.descriptors, env)
     if (!routeInfo.configured || !routeInfo.active) {
       const sqliteSnapshot = readDeliverySqliteSnapshot(deliveryDbPath)
       const webOwnerInstalled = isBundleInstalled(
@@ -1130,14 +1127,17 @@ export async function inspectSetupDoctor(input: InspectSetupDoctorInput): Promis
   }
 
   if (paths.canonicalHome !== null && seq !== undefined) {
-    const canonicalRayHome = resolveConfiguredRayHome(input.host, seq, input.descriptors) ?? paths.canonicalRayHome ?? null
+    const rayInfo = resolveConfiguredRayHomeWithSource(input.host, seq, input.descriptors, env)
+    const canonicalRayHome = rayInfo.rayHome
     const unscopedTargets: string[] = []
     for (const spec of SCOPED_STATE_BUNDLES) {
       if (!isBundleEnabled(spec.pkg, spec.rowId, manifestBundles, input.status.bundles, seq)) continue
       const rowCfgNode = getPatchRowConfigNode(seq, spec.rowId)
       const rowCfg = mergeDescriptorConfig(input.descriptors, spec.rowId, getPatchRowConfig(seq, spec.rowId))
+      const rawDb = rowCfgNode?.get('databasePath', true) ?? rowCfg['databasePath']
+      if (rawDb === undefined && canonicalRayHome !== null) continue
       const dbCheck = checkScopedDbPath(
-        rowCfgNode?.get('databasePath', true) ?? rowCfg['databasePath'],
+        rawDb,
         paths.canonicalHome,
         canonicalRayHome,
       )
@@ -1364,21 +1364,10 @@ export async function applyDoctorRepair(input: ApplyDoctorRepairInput): Promise<
       verifierRow.delete('disabled')
       const verifierCfg = ensureConfigMap(doc, verifierRow, 'config')
       const runtimeVerifierDesc = findEntry(input.descriptors, candidate => candidate === 'dsh-ray-assistant-verifier')
-      ensureVerifierDefaults(doc, verifierCfg, runtimeVerifierDesc ? asPlainRecord(runtimeVerifierDesc.value) : undefined)
+      const verifierRayHome = resolveConfiguredRayHome(input.host, seq, input.descriptors, env)
+      ensureVerifierDefaults(doc, verifierCfg, runtimeVerifierDesc ? asPlainRecord(runtimeVerifierDesc.value) : undefined, verifierRayHome)
       patchDirty = true
       notes.push('已补齐 assistant-verifier 缺失的 databasePath 与默认配置')
-      needsRestart = true
-      continue
-    }
-    if (issue.id === 'verifier-require-acceptance-without-profiles') {
-      const verifierRow = ensurePatchRow(doc, seq, 'dsh-ray-assistant-verifier', '@dsh-ray/assistant-verifier')
-      verifierRow.delete('disabled')
-      const verifierCfg = ensureConfigMap(doc, verifierRow, 'config')
-      const runtimeVerifierDesc = findEntry(input.descriptors, candidate => candidate === 'dsh-ray-assistant-verifier')
-      ensureVerifierDefaults(doc, verifierCfg, runtimeVerifierDesc ? asPlainRecord(runtimeVerifierDesc.value) : undefined)
-      verifierCfg.set('requireAcceptance', createPlainNode(doc, false))
-      patchDirty = true
-      notes.push('已将空 profiles 下阻塞日常对话的 assistant-verifier requireAcceptance 设为 false 并保留完整配置')
       needsRestart = true
       continue
     }
@@ -1390,6 +1379,7 @@ export async function applyDoctorRepair(input: ApplyDoctorRepairInput): Promise<
         input.descriptors,
         manifestBundles,
         input.status.bundles,
+        resolveConfiguredRayHome(input.host, seq, input.descriptors, env),
       )
       const rawRules = existingRulesBeforeDefaults
         ?? (isSeq(policyConfigNode.get('rules', true)) ? yamlNodeToJs(policyConfigNode.get('rules', true), doc) : effectivePolicyCfg['rules'])
@@ -1427,7 +1417,7 @@ export async function applyDoctorRepair(input: ApplyDoctorRepairInput): Promise<
       continue
     }
     if (issue.id === 'memory-learning-grant-conflict') {
-      const conflict = inspectMemoryLearningGrantConflicts(paths, seq, input.descriptors)
+      const conflict = inspectMemoryLearningGrantConflicts(paths, seq, input.descriptors, env)
       if (!conflict.hasConflict) continue
       const layout = getPersonalAndPolicyConfigs(seq, input.descriptors)
       const adoptCfg = asPlainRecord(layout.personalMemoryCfg['automaticLearning'])
@@ -1444,13 +1434,19 @@ export async function applyDoctorRepair(input: ApplyDoctorRepairInput): Promise<
       const oldReviewId = strOrNull(reviewCfg['authorityId'])
       const oldExtractId = strOrNull(memCfg['authorityId'])
       const profileSlug = normalizeProfileSlug(paths.profileName)
+      const conflictRayHome = resolveConfiguredRayHome(input.host, seq, input.descriptors, env)
+      const rotateRayHome = conflict.memoryLearningDbPath !== null
+        && paths.canonicalHome !== null
+        && insideDirectory(paths.canonicalHome, conflict.memoryLearningDbPath)
+        ? null
+        : conflictRayHome
 
       let gen = conflict.nextGeneration
       let newAdoptId = oldAdoptId !== null ? formatGrantIdWithGeneration(oldAdoptId, gen) : null
       let newReviewId = oldReviewId !== null ? formatGrantIdWithGeneration(oldReviewId, gen) : null
       let newExtractId = oldExtractId !== null ? formatGrantIdWithGeneration(oldExtractId, gen) : null
       let nextMemDbPath = paths.canonicalHome !== null
-        ? resolveScopedDbTarget(paths.canonicalHome, 'assistant-memory-learning', `${profileSlug}-g${gen}.sqlite`, undefined)
+        ? resolveScopedDbTarget(paths.canonicalHome, 'assistant-memory-learning', `${profileSlug}-g${gen}.sqlite`, undefined, rotateRayHome)
         : null
       let guard = 0
       while (guard < 1024 && (
@@ -1464,7 +1460,7 @@ export async function applyDoctorRepair(input: ApplyDoctorRepairInput): Promise<
         newReviewId = oldReviewId !== null ? formatGrantIdWithGeneration(oldReviewId, gen) : null
         newExtractId = oldExtractId !== null ? formatGrantIdWithGeneration(oldExtractId, gen) : null
         nextMemDbPath = paths.canonicalHome !== null
-          ? resolveScopedDbTarget(paths.canonicalHome, 'assistant-memory-learning', `${profileSlug}-g${gen}.sqlite`, undefined)
+          ? resolveScopedDbTarget(paths.canonicalHome, 'assistant-memory-learning', `${profileSlug}-g${gen}.sqlite`, undefined, rotateRayHome)
           : null
       }
 
@@ -1477,7 +1473,7 @@ export async function applyDoctorRepair(input: ApplyDoctorRepairInput): Promise<
         const runtimeVerifierDesc = findEntry(input.descriptors, candidate => candidate === 'dsh-ray-assistant-verifier')
         ensureVerifierDefaults(doc, verifierCfgNode, runtimeVerifierDesc?.value && typeof runtimeVerifierDesc.value === 'object'
           ? runtimeVerifierDesc.value as Record<string, unknown>
-          : undefined)
+          : undefined, conflictRayHome)
         verifierCfgNode.set('memoryReviews', createPlainNode(doc, nextReview))
         patchDirty = true
       }
@@ -1498,7 +1494,9 @@ export async function applyDoctorRepair(input: ApplyDoctorRepairInput): Promise<
             const runtimePmDb = strOrNull(layout.personalMemoryCfg['databasePath'])
             pmCfgNode.set('databasePath', runtimePmDb !== null && isAbsolute(runtimePmDb)
               ? createPlainNode(doc, runtimePmDb)
-              : jsDshHomeScalar('personal-memory/memory.sqlite'))
+              : rotateRayHome !== null
+                ? createPlainNode(doc, defaultRayPluginStatePath(rotateRayHome, 'personal-memory', 'memory.sqlite'))
+                : jsDshHomeScalar('personal-memory/memory.sqlite'))
           }
           pmCfgNode.set('automaticLearning', createPlainNode(doc, nextAdopt))
         } else {
@@ -1506,7 +1504,9 @@ export async function applyDoctorRepair(input: ApplyDoctorRepairInput): Promise<
           const paCfgNode = ensureConfigMap(doc, paRow, 'config')
           const pmNode = ensureConfigMap(doc, paCfgNode, 'personalMemory')
           if (!pmNode.has('databasePath')) {
-            pmNode.set('databasePath', jsDshHomeScalar('personal-memory/memory.sqlite'))
+            pmNode.set('databasePath', rotateRayHome !== null
+              ? createPlainNode(doc, defaultRayPluginStatePath(rotateRayHome, 'personal-memory', 'memory.sqlite'))
+              : jsDshHomeScalar('personal-memory/memory.sqlite'))
           }
           pmNode.set('automaticLearning', createPlainNode(doc, nextAdopt))
         }
@@ -1579,7 +1579,7 @@ export async function applyDoctorRepair(input: ApplyDoctorRepairInput): Promise<
       const paRow = ensurePatchRow(doc, seq, 'dsh-ray-personal-assistant', '@dsh-ray/personal-assistant')
       paRow.delete('disabled')
       const paConfig = ensureConfigMap(doc, paRow, 'config')
-      setMissingMapDefaults(doc, paConfig, PERSONAL_ASSISTANT_DEFAULTS)
+      setMissingMapDefaults(doc, paConfig, buildPersonalAssistantDefaults(resolveConfiguredRayHome(input.host, seq, input.descriptors, env)))
 
       for (const spec of SPLIT_PA_PACKAGES) {
         const patchSplit = getPatchRowConfig(seq, spec.rowId)
@@ -1604,22 +1604,28 @@ export async function applyDoctorRepair(input: ApplyDoctorRepairInput): Promise<
       continue
     }
     if (issue.id === 'unscoped-db-paths' && paths.canonicalHome !== null) {
-      const canonicalRayHome = resolveConfiguredRayHome(input.host, seq, input.descriptors) ?? paths.canonicalRayHome ?? null
+      const rayInfo = resolveConfiguredRayHomeWithSource(input.host, seq, input.descriptors, env)
+      const canonicalRayHome = rayInfo.rayHome
       const manifestBundles = readProfileManifestBundles(paths.profileDir)
       for (const spec of SCOPED_STATE_BUNDLES) {
         if (!isBundleEnabled(spec.pkg, spec.rowId, manifestBundles, input.status.bundles, seq)) continue
         const row = findPatchRow(seq, spec.rowId)
         const rowCfg = row ? readConfigMap(row, 'config') : undefined
         const merged = mergeDescriptorConfig(input.descriptors, spec.rowId, getPatchRowConfig(seq, spec.rowId))
+        const rawDb = rowCfg?.get('databasePath', true) ?? merged['databasePath']
+        if (rawDb === undefined && canonicalRayHome !== null) continue
         const existingCheck = checkScopedDbPath(
-          rowCfg?.get('databasePath', true) ?? merged['databasePath'],
+          rawDb,
           paths.canonicalHome,
           canonicalRayHome,
         )
         if (existingCheck.scoped) continue
         const targetRow = ensurePatchRow(doc, seq, spec.rowId, spec.pkg)
         const cfg = ensureConfigMap(doc, targetRow, 'config')
-        cfg.set('databasePath', doc.createNode(join(paths.canonicalHome, spec.subdir, `${paths.profileName}.sqlite`)))
+        const nextDbPath = canonicalRayHome !== null
+          ? defaultRayPluginStatePath(canonicalRayHome, spec.subdir, spec.rayFilename)
+          : join(paths.canonicalHome, spec.subdir, `${paths.profileName}.sqlite`)
+        cfg.set('databasePath', doc.createNode(nextDbPath))
         patchDirty = true
       }
       notes.push('已补齐独立 SQLite 路径')
@@ -1627,19 +1633,29 @@ export async function applyDoctorRepair(input: ApplyDoctorRepairInput): Promise<
       continue
     }
     if (issue.id === 'missing-local-owner-route' && paths.canonicalHome !== null) {
+      const rayInfo = resolveConfiguredRayHomeWithSource(input.host, seq, input.descriptors, env)
+      const canonicalRayHome = rayInfo.rayHome
       const deliveryRow = ensurePatchRow(doc, seq, 'dsh-ray-assistant-delivery', '@dsh-ray/assistant-delivery')
       if (deliveryRow.get('disabled') === true) deliveryRow.delete('disabled')
       const deliveryCfgMap = ensureConfigMap(doc, deliveryRow, 'config')
-      setMissingMapDefaults(doc, deliveryCfgMap, ASSISTANT_DELIVERY_DEFAULTS)
-
-      const canonicalRayHome = resolveConfiguredRayHome(input.host, seq, input.descriptors) ?? paths.canonicalRayHome ?? null
       const mergedDelivery = mergeDescriptorConfig(input.descriptors, 'dsh-ray-assistant-delivery', getPatchRowConfig(seq, 'dsh-ray-assistant-delivery'))
       const scopedDb = checkScopedDbPath(
         deliveryCfgMap.get('databasePath', true) ?? mergedDelivery['databasePath'],
         paths.canonicalHome,
         canonicalRayHome,
       )
-      const deliveryDbPath = scopedDb.resolved ?? join(paths.canonicalHome, 'assistant-delivery', 'state.sqlite')
+      const legacyDb = join(paths.canonicalHome, 'assistant-delivery', 'state.sqlite')
+      const defaultDb = selectDefaultPluginDbPath(
+        paths.canonicalHome,
+        { rayHome: canonicalRayHome, explicit: rayInfo.explicit },
+        'assistant-delivery',
+        'state.sqlite',
+        'assistant-delivery',
+        'state.sqlite',
+      )
+      const useLegacyDeliveryDefaults = scopedDb.resolved === null && defaultDb === legacyDb
+      const deliveryDbPath = scopedDb.resolved ?? defaultDb ?? legacyDb
+      setMissingMapDefaults(doc, deliveryCfgMap, buildAssistantDeliveryDefaults(useLegacyDeliveryDefaults ? null : canonicalRayHome))
       const defaultWorkspace = resolveDeliveryWorkspacePath(
         deliveryCfgMap.get('defaultWorkspace', true),
         mergedDelivery['defaultWorkspace'],
@@ -1717,6 +1733,7 @@ export async function applyDoctorRepair(input: ApplyDoctorRepairInput): Promise<
         input.descriptors,
         manifestBundles,
         input.status.bundles,
+        resolveConfiguredRayHome(input.host, seq, input.descriptors, env),
       )
       const principalKey = externalPrincipalId(ownerPrincipal) ?? `${routeChannel}/${routeAccount}/local/operator`
       const existingRulesRaw = existingRulesBeforeDefaults
@@ -1858,7 +1875,7 @@ export async function applyDoctorRepair(input: ApplyDoctorRepairInput): Promise<
   if (promoteLinkedLark) {
     const freshDoc = paths.patchPath !== null ? readPatchDocument(paths.patchPath) : doc
     const freshSeq = isSeq(freshDoc.contents) ? freshDoc.contents : seq
-    const deliveryDbPath = resolveDeliveryDbPathForProfile(paths.canonicalHome, freshSeq, input.descriptors)
+    const deliveryDbPath = resolveDeliveryDbPathForProfile(paths.canonicalHome, freshSeq, input.descriptors, env)
     const linkedLark = detectLinkedLarkIngressAccount(freshSeq, input.descriptors, deliveryDbPath)
     if (linkedLark !== null) {
       const promoted = await promoteLarkOwnerInProfile({
@@ -2500,6 +2517,8 @@ export async function applyFeishuVaultConfig(input: ConfigureFeishuEasyInput): P
       seq,
       input.descriptors,
       manifestBundles,
+      [],
+      resolveConfiguredRayHome(input.host, seq, input.descriptors, env),
     )
     const existingDeliveryRow = findPatchRow(seq, 'dsh-ray-assistant-delivery')
     if (existingDeliveryRow?.get('disabled') === true) existingDeliveryRow.delete('disabled')
@@ -2530,13 +2549,23 @@ export async function applyFeishuVaultConfig(input: ConfigureFeishuEasyInput): P
       }
       const deliveryPatchCfg = findPatchRow(seq, 'dsh-ray-assistant-delivery')
       const deliveryCfgNode = deliveryPatchCfg ? readConfigMap(deliveryPatchCfg, 'config') : undefined
+      const feishuRayInfo = resolveConfiguredRayHomeWithSource(input.host, seq, input.descriptors, env)
+      const feishuRayHome = feishuRayInfo.rayHome
       const scopedDb = checkScopedDbPath(
         deliveryCfgNode?.get('databasePath', true) ?? mergedDelivery['databasePath'],
         paths.canonicalHome,
+        feishuRayHome,
       )
-      deliveryDbPath = scopedDb.scoped && scopedDb.resolved !== null
+      deliveryDbPath = (scopedDb.scoped && scopedDb.resolved !== null
         ? scopedDb.resolved
-        : join(paths.canonicalHome, 'assistant-delivery', 'state.sqlite')
+        : selectDefaultPluginDbPath(
+            paths.canonicalHome,
+            { rayHome: feishuRayHome, explicit: feishuRayInfo.explicit },
+            'assistant-delivery',
+            'state.sqlite',
+            'assistant-delivery',
+            'state.sqlite',
+          )) ?? join(paths.canonicalHome, 'assistant-delivery', 'state.sqlite')
       const defaultWorkspace = resolveDeliveryWorkspacePath(
         deliveryCfgNode?.get('defaultWorkspace', true),
         runtimeDelivery['defaultWorkspace'],
@@ -2948,15 +2977,28 @@ export async function promoteLarkOwnerInProfile(input: PromoteLarkOwnerInput): P
     ...runtimeDelivery,
     ...getPatchRowConfig(seq, 'dsh-ray-assistant-delivery', doc),
   }
+  const rayInfo = resolveConfiguredRayHomeWithSource(input.host, seq, input.descriptors, env)
+  const canonicalRayHome = rayInfo.rayHome
   const deliveryPatchRow = findPatchRow(seq, 'dsh-ray-assistant-delivery')
   const deliveryCfgNode = deliveryPatchRow ? readConfigMap(deliveryPatchRow, 'config') : undefined
   const scopedDb = checkScopedDbPath(
     deliveryCfgNode?.get('databasePath', true) ?? mergedDelivery['databasePath'],
     paths.canonicalHome,
+    canonicalRayHome,
   )
+  const legacyDeliveryDb = join(paths.canonicalHome, 'assistant-delivery', 'state.sqlite')
+  const defaultDeliveryDb = selectDefaultPluginDbPath(
+    paths.canonicalHome,
+    { rayHome: canonicalRayHome, explicit: rayInfo.explicit },
+    'assistant-delivery',
+    'state.sqlite',
+    'assistant-delivery',
+    'state.sqlite',
+  )
+  const useLegacyPromoteDefaults = (!scopedDb.scoped || scopedDb.resolved === null) && defaultDeliveryDb === legacyDeliveryDb
   const deliveryDbPath = scopedDb.scoped && scopedDb.resolved !== null
     ? scopedDb.resolved
-    : join(paths.canonicalHome, 'assistant-delivery', 'state.sqlite')
+    : (defaultDeliveryDb ?? legacyDeliveryDb)
   const defaultWorkspace = resolveDeliveryWorkspacePath(
     deliveryCfgNode?.get('defaultWorkspace', true),
     runtimeDelivery['defaultWorkspace'],
@@ -3020,7 +3062,7 @@ export async function promoteLarkOwnerInProfile(input: PromoteLarkOwnerInput): P
     if (promotedActive?.conversation !== null && promotedActive?.conversation !== undefined) {
       const deliveryRow = ensurePatchRow(doc, seq, 'dsh-ray-assistant-delivery', '@dsh-ray/assistant-delivery')
       const deliveryCfgMap = ensureConfigMap(doc, deliveryRow, 'config')
-      setMissingMapDefaults(doc, deliveryCfgMap, ASSISTANT_DELIVERY_DEFAULTS)
+      setMissingMapDefaults(doc, deliveryCfgMap, buildAssistantDeliveryDefaults(useLegacyPromoteDefaults ? null : canonicalRayHome))
       const routeWorkspace = promotedActive.workspace !== null && isAbsolute(promotedActive.workspace)
         ? promotedActive.workspace
         : defaultWorkspace
@@ -3056,6 +3098,8 @@ export async function promoteLarkOwnerInProfile(input: PromoteLarkOwnerInput): P
       seq,
       input.descriptors,
       manifestBundles,
+      [],
+      resolveConfiguredRayHome(input.host, seq, input.descriptors, env),
     )
 
     const rawExistingRules = existingRulesBeforeDefaults
@@ -3085,10 +3129,17 @@ export async function promoteLarkOwnerInProfile(input: PromoteLarkOwnerInput): P
   }
 
   const { automationsCfg } = getPersonalAndPolicyConfigs(seq, input.descriptors)
-  const scopedAutomationsDb = checkScopedDbPath(automationsCfg['databasePath'], paths.canonicalHome)
-  const automationsDbPath = scopedAutomationsDb.scoped && scopedAutomationsDb.resolved !== null
+  const scopedAutomationsDb = checkScopedDbPath(automationsCfg['databasePath'], paths.canonicalHome, canonicalRayHome)
+  const automationsDbPath = (scopedAutomationsDb.scoped && scopedAutomationsDb.resolved !== null
     ? scopedAutomationsDb.resolved
-    : join(paths.canonicalHome, 'assistant-automations', 'state.sqlite')
+    : selectDefaultPluginDbPath(
+        paths.canonicalHome,
+        { rayHome: canonicalRayHome, explicit: rayInfo.explicit },
+        'assistant-automations',
+        'state.sqlite',
+        'assistant-automations',
+        'state.sqlite',
+      )) ?? join(paths.canonicalHome, 'assistant-automations', 'state.sqlite')
   const pausedStaleAutomations = pauseStaleOwnerSystemAutomations(automationsDbPath, principalKey, now)
   const pausedNote = pausedStaleAutomations > 0 ? `；已自动暂停 ${pausedStaleAutomations} 条旧主人遗留系统自动化` : ''
 

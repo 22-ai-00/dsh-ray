@@ -1,4 +1,5 @@
-import { isAbsolute } from 'node:path'
+import { homedir } from 'node:os'
+import { isAbsolute, join, resolve } from 'node:path'
 import { Context, Service } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type SkillRegistry from '@deepseek-ai/dsh-skill'
@@ -28,8 +29,8 @@ import { WikiVault } from './vault.js'
 export type { WikiPageChangeEvent, WikiPageChangeKind }
 
 export interface Config {
-  vaultRoot: string
-  databasePath: string
+  vaultRoot?: string
+  databasePath?: string
   maxPageBytes?: number
   searchLimit?: number
   maxSnippetBytes?: number
@@ -87,9 +88,37 @@ Keep curated Markdown as truth. A derived page must cite direct curated evidence
 
 export const PERSONAL_WIKI_APPROVAL_SOURCE = 'dsh-ray-personal-wiki'
 
+function resolveDefaultRayStatePath(ctx: Context | undefined, pluginSlug: string, filename: string): string {
+  const policy = ctx?.get('assistantPolicy' as never) as { rayHomeDir?: () => string | undefined } | undefined
+  let rayHome: string | undefined
+  if (policy !== undefined) {
+    rayHome = typeof policy.rayHomeDir === 'function' ? policy.rayHomeDir() : undefined
+  } else {
+    const envRay = process.env['RAY_HOME']
+    if (typeof envRay === 'string' && envRay.trim() !== '') {
+      const trimmed = envRay.trim()
+      const lower = trimmed.toLowerCase()
+      if (lower !== 'false' && lower !== 'disabled' && lower !== 'off' && isAbsolute(trimmed)) {
+        rayHome = resolve(trimmed)
+      }
+    } else {
+      const home = process.env['HOME']
+      rayHome = resolve(home && isAbsolute(home) ? home : homedir(), '.ray')
+    }
+  }
+  if (rayHome !== undefined && rayHome.trim() !== '') {
+    return join(rayHome, 'state', pluginSlug, filename)
+  }
+  const envDsh = process.env['DSH_HOME']
+  const dshHome = typeof envDsh === 'string' && envDsh.trim() !== '' && isAbsolute(envDsh.trim())
+    ? resolve(envDsh.trim())
+    : join(homedir(), '.dsh')
+  return join(dshHome, pluginSlug, filename)
+}
+
 const configSchema = Schema.object({
-  vaultRoot: Schema.string().required(),
-  databasePath: Schema.string().required(),
+  vaultRoot: Schema.string(),
+  databasePath: Schema.string(),
   maxPageBytes: Schema.number().step(1).min(1).default(1_048_576),
   searchLimit: Schema.number().step(1).min(1).max(100).default(20),
   maxSnippetBytes: Schema.number().step(1).min(1).default(2_048),
@@ -125,17 +154,25 @@ export class PersonalWikiService extends Service {
 
   constructor(ctx: Context, input: Config) {
     super(ctx, 'personalWiki')
+    if (input === undefined || input === null || typeof input !== 'object' || Array.isArray(input)) {
+      throw new Error('personal-wiki: invalid configuration: configuration object is required')
+    }
     let config: Required<Config>
     try {
       config = PersonalWikiService.Config(input) as Required<Config>
     } catch (error) {
       throw new Error(`personal-wiki: invalid configuration: ${String(error)}`, { cause: error })
     }
+    const policy = ctx.get('assistantPolicy') as AssistantPolicyService | undefined
+    if (policy === undefined) throw new Error('personal-wiki: assistantPolicy service is required')
+    config = {
+      ...config,
+      vaultRoot: config.vaultRoot ?? resolveDefaultRayStatePath(ctx, 'personal-wiki', 'vault'),
+      databasePath: config.databasePath ?? resolveDefaultRayStatePath(ctx, 'personal-wiki', 'state.sqlite'),
+    }
     if (!isAbsolute(config.vaultRoot) || !isAbsolute(config.databasePath)) {
       throw new Error('personal-wiki: vaultRoot and databasePath must be absolute paths')
     }
-    const policy = ctx.get('assistantPolicy') as AssistantPolicyService | undefined
-    if (policy === undefined) throw new Error('personal-wiki: assistantPolicy service is required')
     this.config = config
     this.policy = policy
     this.approvalDelivery = ctx.get('assistantDelivery') as AssistantDeliveryService | undefined
@@ -151,8 +188,42 @@ export class PersonalWikiService extends Service {
       }
     })
 
+    let unregisterDbParticipant: (() => void) | undefined
+    const policyExt = this.policy as {
+      rayHomeDir?: () => string | undefined
+      raySelf?: {
+        registerDatabase?: (plugin: string, dbPath: string, migratedFrom?: string) => void
+        registerDatabaseParticipant?: (p: {
+          id: string
+          checkpoint?: () => void
+          beforeCloneImport: () => void
+          afterCloneImport: () => void
+        }) => () => void
+      }
+    }
+    const wikiRayHome = typeof policyExt.rayHomeDir === 'function' ? policyExt.rayHomeDir() : undefined
+    if (policyExt.raySelf !== undefined && config.databasePath !== ':memory:'
+      && wikiRayHome !== undefined && wikiRayHome.trim() !== '') {
+      const normalizedDb = resolve(config.databasePath)
+      const normalizedRayHome = resolve(wikiRayHome)
+      if (normalizedDb.startsWith(`${normalizedRayHome}/`) || normalizedDb.startsWith(`${normalizedRayHome}\\`)) {
+        try { policyExt.raySelf.registerDatabase?.('personal-wiki', config.databasePath) } catch {}
+        if (typeof policyExt.raySelf.registerDatabaseParticipant === 'function') {
+          unregisterDbParticipant = policyExt.raySelf.registerDatabaseParticipant({
+            id: 'personal-wiki',
+            checkpoint: () => this.proposalStore.checkpoint(),
+            beforeCloneImport: () => this.proposalStore.closeForReload(),
+            afterCloneImport: () => {
+              this.proposalStore.reopen()
+            },
+          })
+        }
+      }
+    }
+
     ctx.effect(() => () => {
       this.active = false
+      unregisterDbParticipant?.()
       this.vault.clearPageChangeListeners()
       this.proposalStore.close()
     }, 'personal-wiki.database')

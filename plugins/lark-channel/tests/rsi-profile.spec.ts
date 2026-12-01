@@ -377,14 +377,23 @@ describe('RSI profile compiler', () => {
       const fixedRows = parse(fixedOutput.targetPatch) as Array<{ id: string; config: any }>
       expect(fixedRows.find(row => row.id === 'dsh-ray-assistant-growth-driver')!.config).toMatchObject({ provider: 'custom-gateway', model: 'day1', reasoningEffort: 'high' })
 
-      // Stale effective requireAcceptance: true with empty profiles must be cleared to false.
-      const staleVerifierEffective = targetEffective.replace(
+      // Effective requireAcceptance: true with empty profiles must be preserved (mandatory acceptance default).
+      const verifierEffective = targetEffective.replace(
         '  config: { databasePath: /tmp/verifier.sqlite }',
         '  config: { databasePath: /tmp/verifier.sqlite, profiles: [], requireAcceptance: true }',
       )
-      const clearedOutput = await compileRsiProfiles({ ...input, targetEffective: staleVerifierEffective })
-      const clearedRows = parse(clearedOutput.targetPatch) as Array<{ id: string; config: any }>
-      expect(clearedRows.find(row => row.id === 'dsh-ray-assistant-verifier')!.config.requireAcceptance).toBe(false)
+      const preservedOutput = await compileRsiProfiles({ ...input, targetEffective: verifierEffective })
+      const preservedRows = parse(preservedOutput.targetPatch) as Array<{ id: string; config: any }>
+      expect(preservedRows.find(row => row.id === 'dsh-ray-assistant-verifier')!.config.requireAcceptance).toBe(true)
+
+      // Explicit opt-out requireAcceptance: false remains respected.
+      const optOutVerifierEffective = targetEffective.replace(
+        '  config: { databasePath: /tmp/verifier.sqlite }',
+        '  config: { databasePath: /tmp/verifier.sqlite, profiles: [], requireAcceptance: false }',
+      )
+      const optOutOutput = await compileRsiProfiles({ ...input, targetEffective: optOutVerifierEffective })
+      const optOutRows = parse(optOutOutput.targetPatch) as Array<{ id: string; config: any }>
+      expect(optOutRows.find(row => row.id === 'dsh-ray-assistant-verifier')!.config.requireAcceptance).toBe(false)
     } finally { await rm(root, { recursive: true, force: true }) }
   })
 })

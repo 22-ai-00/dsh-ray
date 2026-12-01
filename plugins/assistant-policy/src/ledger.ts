@@ -643,15 +643,18 @@ function requirePeriod(value: number): void {
 }
 
 export class PolicyLedger {
-  readonly #database: DatabaseSync
+  #database: DatabaseSync
+  readonly #path: string
   readonly #now: () => number
   readonly #pendingPreDispatchRollbacks = new Map<string, PendingPreDispatchRollback>()
   #closed = false
+  #reloading = false
 
   constructor(options: PolicyLedgerOptions) {
+    this.#path = options.path
     this.#now = options.now ?? Date.now
     try {
-      this.#database = openPolicyDatabase(options.path)
+      this.#database = openPolicyDatabase(this.#path)
     } catch (error) {
       if (error instanceof PolicyDatabaseError) {
         throw new PolicyLedgerError(error.code, error.message)
@@ -660,11 +663,41 @@ export class PolicyLedger {
     }
   }
 
+  checkpoint(): void {
+    if (this.#closed || this.#reloading) return
+    try { this.#database.exec('PRAGMA wal_checkpoint(TRUNCATE);') } catch { /* ignore */ }
+  }
+
+  closeForReload(): void {
+    if (this.#closed || this.#reloading) return
+    this.#reloading = true
+    try { this.#database.close() } catch { /* ignore */ }
+  }
+
+  reopen(): void {
+    if (this.#closed) return
+    if (!this.#reloading) {
+      try { this.#database.close() } catch { /* ignore */ }
+    }
+    try {
+      this.#database = openPolicyDatabase(this.#path)
+    } catch (error) {
+      if (error instanceof PolicyDatabaseError) {
+        throw new PolicyLedgerError(error.code, error.message)
+      }
+      throw error
+    } finally {
+      this.#reloading = false
+    }
+  }
+
   close(): void {
     if (this.#closed) return
     this.#closed = true
     this.#pendingPreDispatchRollbacks.clear()
-    this.#database.close()
+    if (!this.#reloading) {
+      this.#database.close()
+    }
   }
 
   #recordPendingRollback(entry: PendingPreDispatchRollback): void {

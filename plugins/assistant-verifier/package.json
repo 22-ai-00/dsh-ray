@@ -41,7 +41,7 @@
     "build": "tsc -p tsconfig.build.json",
     "prepack": "pnpm run build",
     "prepublishOnly": "node ../../scripts/require-pnpm-publish.mjs",
-    "test": "vitest run",
+    "test": "vitest run --config ../../scripts/vitest-package.config.ts",
     "typecheck": "tsc -p tsconfig.json --noEmit"
   },
   "engines": {

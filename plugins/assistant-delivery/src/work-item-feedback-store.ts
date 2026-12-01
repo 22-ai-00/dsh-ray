@@ -5,7 +5,8 @@ import type { WorkItemFeedbackIntent, WorkItemFeedbackSource } from './work-item
 import { workItemReplyCanonical, workItemReplyDigest } from './work-item-replies.js'
 interface Row { inbox_id:string;operation_id:string;admission_sequence:number;item_id:string;source_digest:string;source_json:string;state:WorkItemFeedbackIntent['state'];command_json:string|null;proof_digest:string|null;canonical_json:string|null }
 export class WorkItemFeedbackStore {
-  constructor(private readonly database:DatabaseSync,private readonly transaction:<T>(fn:()=>T)=>T,private readonly getInbox:(id:string)=>InboxRecord|undefined){}
+  constructor(private database:DatabaseSync,private readonly transaction:<T>(fn:()=>T)=>T,private readonly getInbox:(id:string)=>InboxRecord|undefined){}
+  setDatabase(database:DatabaseSync):void{this.database=database}
   get(inboxId:string):WorkItemFeedbackIntent|undefined{
     const row=this.database.prepare('SELECT * FROM delivery_work_item_feedback WHERE inbox_id=?').get(inboxId) as unknown as Row|undefined
     if(!row)return undefined

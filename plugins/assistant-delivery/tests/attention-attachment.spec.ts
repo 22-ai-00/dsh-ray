@@ -148,7 +148,7 @@ describe('over-cap conversion (service)', () => {
     expect(queued.intent).not.toHaveProperty('attachment')
     await f.drain()
     expect(f.send.mock.calls[0]![0].text).toBe(text)
-    expect(deliverySchemaVersion).toBe(31)
+    expect(deliverySchemaVersion).toBe(32)
   })
 
   test('on with a capable adapter: one message with short body and attachment, idempotent replay', async () => {

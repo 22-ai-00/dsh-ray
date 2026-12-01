@@ -5,6 +5,8 @@ import { normalizeForegroundTerminationObservation, type ForegroundTerminationOb
 import {
   INTERRUPTED_INBOX_NOTICE_FAILURE_CODES,
   isNotifiableInterruptedFailureCode,
+  normalizeInterruptedTurnMutationSummary,
+  type InterruptedTurnMutationSummary,
 } from './interrupted-notices.js'
 import { createHash, randomBytes, randomUUID, scryptSync, timingSafeEqual } from 'node:crypto'
 import { isAbsolute } from 'node:path'
@@ -172,6 +174,55 @@ function foregroundSourceText(text: string, limit: number): Readonly<OwnerForegr
   while (end > 0 && end < bytes.length && (bytes[end]! & 0xc0) === 0x80) end--
   return Object.freeze({ text: bytes.subarray(0, end).toString('utf8'), fullTextDigest: createHash('sha256').update(bytes).digest('hex'),
     returnedBytes: end, fullBytes: bytes.length, truncated: end < bytes.length })
+}
+
+export interface OwnerCanonicalSession {
+  readonly id: string
+  readonly rootOwnerId: string
+  readonly workspace: string
+  readonly agentPreset: string
+  readonly canonicalSessionId: string
+  readonly generation: number
+  readonly primaryBindingId: string
+  readonly convergedFromSessions: readonly string[]
+  readonly createdAt: number
+  readonly updatedAt: number
+  readonly version: number
+}
+
+interface OwnerCanonicalSessionRow {
+  id: string
+  root_owner_id: string
+  workspace: string
+  agent_preset: string
+  canonical_session_id: string
+  generation: number
+  primary_binding_id: string
+  converged_from_sessions_json: string
+  created_at: number
+  updated_at: number
+  version: number
+}
+
+function ownerCanonicalSessionFromRow(row: OwnerCanonicalSessionRow): OwnerCanonicalSession {
+  let converged: string[] = []
+  try {
+    const parsed = JSON.parse(row.converged_from_sessions_json) as unknown
+    if (Array.isArray(parsed)) converged = parsed.filter((x): x is string => typeof x === 'string')
+  } catch { /* ignore */ }
+  return Object.freeze({
+    id: row.id,
+    rootOwnerId: row.root_owner_id,
+    workspace: row.workspace,
+    agentPreset: row.agent_preset,
+    canonicalSessionId: row.canonical_session_id,
+    generation: row.generation,
+    primaryBindingId: row.primary_binding_id,
+    convergedFromSessions: Object.freeze(converged),
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+    version: row.version,
+  })
 }
 
 export type DeliveryStoreErrorCode =
@@ -2171,20 +2222,23 @@ export class DeliveryStore {
   readonly workItemReplies: WorkItemRepliesStore
   readonly workItemFeedback: WorkItemFeedbackStore
   readonly attentionAudit: AttentionAuditStore
-  private readonly database: DatabaseSync
+  private database: DatabaseSync
+  private readonly databasePath: string
   /** Scan position only; every candidate is authorized again before a provider retry. */
   private readonly progressRecoveryCursors = new Map<string, {
     credentialFingerprint: string; createdAt: number; inboxId: string
   }>()
-  private readonly databaseInstanceId: string
+  private databaseInstanceId: string
   private readonly now: () => number
   private readonly codeGenerator: () => string
   private readonly maxTextBytes: number
   private closed = false
+  private reloading = false
   private writerTransactionActive = false
 
   constructor(options: DeliveryStoreOptions) {
-    this.database = openDeliveryDatabase(options.path)
+    this.databasePath = options.path
+    this.database = openDeliveryDatabase(this.databasePath)
     this.now = options.now ?? Date.now
     this.codeGenerator = options.codeGenerator ?? (() => randomBytes(5).toString('hex').toUpperCase())
     this.maxTextBytes = options.maxTextBytes ?? 65_536
@@ -2193,6 +2247,10 @@ export class DeliveryStore {
     this.workItemFeedback = new WorkItemFeedbackStore(this.database, operation => this.transaction(operation), id => this.getInbox(id))
     this.attentionAudit = new AttentionAuditStore(this.database,
       operation => this.writerTransactionActive ? operation() : this.transaction(operation), () => this.now())
+    this.databaseInstanceId = this.initializeInstanceMetadata()
+  }
+
+  private initializeInstanceMetadata(): string {
     const instance = this.database.prepare(`
       SELECT instance_id FROM delivery_instance WHERE singleton = 1
     `).get() as { instance_id: string } | undefined
@@ -2201,11 +2259,10 @@ export class DeliveryStore {
       this.closed = true
       throw new DeliveryStoreError('conflict', 'delivery database instance namespace is missing or invalid')
     }
-    this.databaseInstanceId = instance.instance_id
     const now = this.now()
     const authorityDigest = growthObjectDigest({
       contract: 'assistant-delivery-workflow-trace-source/v1',
-      databaseInstanceId: this.databaseInstanceId,
+      databaseInstanceId: instance.instance_id,
       sourceId: WORKFLOW_TRACE_SOURCE_ID,
     })
     this.database.prepare(`
@@ -2226,6 +2283,32 @@ export class DeliveryStore {
       throw new DeliveryStoreError('conflict', 'workflow trace source authority is missing or stale')
     }
     this.detachLinksOfInactiveOwners(now)
+    return instance.instance_id
+  }
+
+  checkpoint(): void {
+    if (this.closed || this.reloading) return
+    try { this.database.exec('PRAGMA wal_checkpoint(TRUNCATE);') } catch {}
+  }
+
+  closeForReload(): void {
+    if (this.closed || this.reloading) return
+    this.reloading = true
+    try { this.database.close() } catch {}
+  }
+
+  reopen(): void {
+    if (this.closed) return
+    if (!this.reloading) {
+      try { this.database.close() } catch {}
+    }
+    this.database = openDeliveryDatabase(this.databasePath)
+    this.workItemReplies.setDatabase(this.database)
+    this.workItemFeedback.setDatabase(this.database)
+    this.attentionAudit.setDatabase(this.database)
+    this.progressRecoveryCursors.clear()
+    this.databaseInstanceId = this.initializeInstanceMetadata()
+    this.reloading = false
   }
 
   /**
@@ -2454,6 +2537,9 @@ export class DeliveryStore {
           SET role = 'owner', status = 'active', linked_to_id = NULL, updated_at = ?, version = version + 1
           WHERE id = ?
         `).run(now, replacement.id)
+        this.database.prepare(`
+          DELETE FROM owner_canonical_sessions WHERE root_owner_id = ?
+        `).run(replacement.id)
       }
 
       // Revoke every linked identity not explicitly rooted in the replacement.
@@ -2488,6 +2574,9 @@ export class DeliveryStore {
           SET status = 'revoked', updated_at = ?, version = version + 1
           WHERE principal_id = ? AND status = 'active'
         `).run(now, owner.id)
+        this.database.prepare(`
+          DELETE FROM owner_canonical_sessions WHERE root_owner_id = ?
+        `).run(owner.id)
       }
       // A challenge issued before the handoff must not be able to reactivate a
       // retired owner after setup has returned successfully.
@@ -2656,6 +2745,21 @@ export class DeliveryStore {
       FROM delivery_principals WHERE key_hash = ?
     `).get(principalHash(input)) as PrincipalRow | undefined
     return row === undefined ? undefined : principalFromRow(row)
+  }
+
+  getPrincipalByRecordId(id: string): DeliveryPrincipal | undefined {
+    this.assertOpen()
+    const row = this.database.prepare(`
+      SELECT id, principal_json, role, status, linked_to_id, created_at, updated_at, version
+      FROM delivery_principals WHERE id = ?
+    `).get(id) as PrincipalRow | undefined
+    return row === undefined ? undefined : principalFromRow(row)
+  }
+
+  hasAnyBindings(): boolean {
+    this.assertOpen()
+    return this.database.prepare('SELECT 1 FROM conversation_bindings LIMIT 1').get() !== undefined
+      || this.database.prepare('SELECT 1 FROM delivery_principals LIMIT 1').get() !== undefined
   }
 
   private getBindingPrincipal(bindingId: string): DeliveryPrincipal | undefined {
@@ -2996,9 +3100,342 @@ export class DeliveryStore {
   }
 
   getBindingBySession(sessionId: string): ConversationBinding | undefined {
+    return this.listBindingsBySession(sessionId)[0]
+  }
+
+  listBindingsBySession(sessionId: string): ConversationBinding[] {
     this.assertOpen()
-    const row = this.database.prepare(`${bindingSelect} WHERE session_id = ?`).get(sessionId) as BindingRow | undefined
-    return row === undefined ? undefined : bindingFromRow(row)
+    const rows = this.database.prepare(`
+      SELECT binding.id, binding.conversation_json, binding.principal_json, binding.workspace,
+        binding.agent_preset, binding.session_id, binding.generation, binding.policy_ref,
+        binding.status, binding.created_at, binding.updated_at, binding.version
+      FROM conversation_bindings AS binding
+      LEFT JOIN delivery_principals AS principal ON principal.id = binding.principal_id
+      WHERE binding.session_id = ?
+      ORDER BY
+        CASE WHEN binding.status = 'active' THEN 0 ELSE 1 END,
+        CASE WHEN principal.status = 'active' AND principal.role = 'owner' THEN 0 ELSE 1 END,
+        binding.updated_at DESC,
+        binding.id ASC
+    `).all(sessionId) as unknown as BindingRow[]
+    return rows.map(bindingFromRow)
+  }
+
+  listActiveOwnerPrincipals(): DeliveryPrincipal[] {
+    this.assertOpen()
+    const rows = this.database.prepare(`
+      SELECT id, principal_json, role, status, linked_to_id, created_at, updated_at, version
+      FROM delivery_principals WHERE role = 'owner' AND status = 'active' ORDER BY created_at ASC, id ASC
+    `).all() as unknown as PrincipalRow[]
+    return rows.map(principalFromRow)
+  }
+
+  listActiveCanonicalWebPrincipals(rootOwnerId: string): DeliveryPrincipal[] {
+    this.assertOpen()
+    const rows = this.database.prepare(`
+      SELECT id, principal_json, role, status, linked_to_id, created_at, updated_at, version
+      FROM delivery_principals
+      WHERE status = 'active'
+        AND ((role = 'owner' AND id = ?) OR (role = 'linked' AND linked_to_id = ?))
+      ORDER BY created_at ASC, id ASC
+    `).all(rootOwnerId, rootOwnerId) as unknown as PrincipalRow[]
+    return rows.map(principalFromRow).filter(p => p.principal.channel === 'web')
+  }
+
+  resolveCanonicalOwnerRoot(principalInput: DeliveryPrincipal | ExternalPrincipalKey | undefined): string | undefined {
+    this.assertOpen()
+    if (principalInput === undefined) return undefined
+    const principal = 'id' in principalInput ? principalInput : this.getPrincipal(principalInput)
+    if (principal?.status !== 'active') return undefined
+    if (principal.role === 'owner') return principal.id
+    if (principal.role === 'linked' && principal.principal.channel === 'web' && principal.linkedToId !== undefined) {
+      const root = this.getPrincipalByRecordId(principal.linkedToId)
+      if (root?.status === 'active' && root.role === 'owner') return root.id
+    }
+    return undefined
+  }
+
+  getCanonicalOwnerSession(input: {
+    rootOwnerId: string
+    workspace: string
+    agentPreset: string
+  }): OwnerCanonicalSession | undefined {
+    this.assertOpen()
+    const row = this.database.prepare(`
+      SELECT id, root_owner_id, workspace, agent_preset, canonical_session_id, generation,
+        primary_binding_id, converged_from_sessions_json, created_at, updated_at, version
+      FROM owner_canonical_sessions
+      WHERE root_owner_id = ? AND workspace = ? AND agent_preset = ?
+    `).get(input.rootOwnerId, input.workspace, input.agentPreset) as OwnerCanonicalSessionRow | undefined
+    return row === undefined ? undefined : ownerCanonicalSessionFromRow(row)
+  }
+
+  getCanonicalOwnerSessionBySessionId(sessionId: string): OwnerCanonicalSession | undefined {
+    this.assertOpen()
+    const row = this.database.prepare(`
+      SELECT id, root_owner_id, workspace, agent_preset, canonical_session_id, generation,
+        primary_binding_id, converged_from_sessions_json, created_at, updated_at, version
+      FROM owner_canonical_sessions
+      WHERE canonical_session_id = ?
+    `).get(sessionId) as OwnerCanonicalSessionRow | undefined
+    return row === undefined ? undefined : ownerCanonicalSessionFromRow(row)
+  }
+
+  listCanonicalOwnerSessions(): OwnerCanonicalSession[] {
+    this.assertOpen()
+    const rows = this.database.prepare(`
+      SELECT id, root_owner_id, workspace, agent_preset, canonical_session_id, generation,
+        primary_binding_id, converged_from_sessions_json, created_at, updated_at, version
+      FROM owner_canonical_sessions
+      ORDER BY created_at ASC, id ASC
+    `).all() as unknown as OwnerCanonicalSessionRow[]
+    return rows.map(ownerCanonicalSessionFromRow)
+  }
+
+  ensureCanonicalOwnerSession(input: {
+    rootOwnerId: string
+    workspace: string
+    agentPreset: string
+    canonicalSessionId: string
+    primaryBindingId: string
+    generation?: number
+    convergedFromSessions?: readonly string[]
+  }): OwnerCanonicalSession {
+    this.assertOpen()
+    const workspace = validateBindingText(input.workspace, 'workspace', 4_096)
+    const agentPreset = validateBindingText(input.agentPreset, 'agentPreset', 128)
+    const canonicalSessionId = validateBindingText(input.canonicalSessionId, 'sessionId', 512)
+    const primaryBindingId = validateBindingText(input.primaryBindingId, 'bindingId', 256)
+    const generation = input.generation ?? 1
+    if (!Number.isSafeInteger(generation) || generation < 1) {
+      throw new DeliveryStoreError('invalid-binding', 'canonical owner session generation is invalid')
+    }
+    return this.transaction(() => {
+      const root = this.getPrincipalByRecordId(input.rootOwnerId)
+      if (root?.status !== 'active' || root.role !== 'owner') {
+        throw new DeliveryStoreError('unauthorized-principal', 'canonical owner root principal is not active owner')
+      }
+      const existing = this.getCanonicalOwnerSession({
+        rootOwnerId: input.rootOwnerId,
+        workspace,
+        agentPreset,
+      })
+      const now = this.now()
+      if (existing !== undefined) {
+        if (input.convergedFromSessions !== undefined && input.convergedFromSessions.length > 0) {
+          const merged = [...new Set([...existing.convergedFromSessions, ...input.convergedFromSessions])]
+          if (merged.length !== existing.convergedFromSessions.length) {
+            this.database.prepare(`
+              UPDATE owner_canonical_sessions
+              SET converged_from_sessions_json = ?, updated_at = ?, version = version + 1
+              WHERE id = ?
+            `).run(JSON.stringify(merged), now, existing.id)
+            return this.getCanonicalOwnerSession({ rootOwnerId: input.rootOwnerId, workspace, agentPreset })!
+          }
+        }
+        return existing
+      }
+      const id = `canon_${randomUUID()}`
+      const converged = [...new Set(input.convergedFromSessions ?? [])]
+      this.database.prepare(`
+        INSERT INTO owner_canonical_sessions (
+          id, root_owner_id, workspace, agent_preset, canonical_session_id, generation,
+          primary_binding_id, converged_from_sessions_json, created_at, updated_at, version
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
+      `).run(
+        id,
+        input.rootOwnerId,
+        workspace,
+        agentPreset,
+        canonicalSessionId,
+        generation,
+        primaryBindingId,
+        JSON.stringify(converged),
+        now,
+        now,
+      )
+      return this.getCanonicalOwnerSession({ rootOwnerId: input.rootOwnerId, workspace, agentPreset })!
+    })
+  }
+
+  addConvergedCanonicalSessions(input: {
+    rootOwnerId: string
+    workspace: string
+    agentPreset: string
+    sessionIds: readonly string[]
+  }): OwnerCanonicalSession | undefined {
+    this.assertOpen()
+    if (input.sessionIds.length === 0) {
+      return this.getCanonicalOwnerSession({
+        rootOwnerId: input.rootOwnerId,
+        workspace: input.workspace,
+        agentPreset: input.agentPreset,
+      })
+    }
+    return this.transaction(() => {
+      const existing = this.getCanonicalOwnerSession({
+        rootOwnerId: input.rootOwnerId,
+        workspace: input.workspace,
+        agentPreset: input.agentPreset,
+      })
+      if (existing === undefined) return undefined
+      const merged = [...new Set([...existing.convergedFromSessions, ...input.sessionIds.filter(s => s.trim() !== '')])]
+      if (merged.length === existing.convergedFromSessions.length) return existing
+      this.database.prepare(`
+        UPDATE owner_canonical_sessions
+        SET converged_from_sessions_json = ?, updated_at = ?, version = version + 1
+        WHERE id = ?
+      `).run(JSON.stringify(merged), this.now(), existing.id)
+      return this.getCanonicalOwnerSession({
+        rootOwnerId: input.rootOwnerId,
+        workspace: input.workspace,
+        agentPreset: input.agentPreset,
+      })
+    })
+  }
+
+  convergeBindingSessionId(bindingId: string, canonicalSessionId: string): ConversationBinding {
+    this.assertOpen()
+    const cleanId = validateBindingText(bindingId, 'bindingId', 256)
+    const cleanSid = validateBindingText(canonicalSessionId, 'sessionId', 512)
+    return this.transaction(() => {
+      const current = this.getBinding(cleanId)
+      if (current === undefined || current.status !== 'active') {
+        throw new DeliveryStoreError('invalid-binding', 'cannot converge missing or revoked binding')
+      }
+      if (current.sessionId === cleanSid) return current
+      this.database.prepare(`
+        UPDATE conversation_bindings
+        SET session_id = ?, updated_at = ?, version = version + 1
+        WHERE id = ? AND status = 'active'
+      `).run(cleanSid, this.now(), cleanId)
+      return this.getBinding(cleanId)!
+    })
+  }
+
+  listCanonicalOwnerBindings(input: {
+    rootOwnerId: string
+    workspace: string
+    agentPreset: string
+  }): ConversationBinding[] {
+    this.assertOpen()
+    const active = this.listActiveBindings()
+    return active.filter(binding =>
+      binding.workspace === input.workspace
+      && binding.agentPreset === input.agentPreset
+      && this.resolveCanonicalOwnerRoot(binding.principal) === input.rootOwnerId)
+  }
+
+  isActiveOwnerSession(sessionId: string): boolean {
+    this.assertOpen()
+    const clean = sessionId.trim()
+    const lower = clean.toLowerCase()
+    if (clean === '' || lower.startsWith('memory-extract-') || lower.startsWith('memory-review-') || clean.startsWith('ray_worker_')) {
+      return false
+    }
+    const bindings = this.listBindingsBySession(clean)
+    for (const binding of bindings) {
+      if (binding.status !== 'active') continue
+      const active = this.getActiveBinding(binding.conversation)
+      const principal = this.getPrincipal(binding.principal)
+      if (active?.id === binding.id
+        && principal?.status === 'active'
+        && principal.role === 'owner'
+        && JSON.stringify(principal.principal) === JSON.stringify(binding.principal)) {
+        return true
+      }
+    }
+    const canonical = this.getCanonicalOwnerSessionBySessionId(clean)
+    if (canonical === undefined) return false
+    const root = this.getPrincipalByRecordId(canonical.rootOwnerId)
+    if (root?.status !== 'active' || root.role !== 'owner') return false
+    return bindings.some(binding => {
+      if (binding.status !== 'active' || binding.workspace !== canonical.workspace || binding.agentPreset !== canonical.agentPreset) {
+        return false
+      }
+      const active = this.getActiveBinding(binding.conversation)
+      return active?.id === binding.id && this.resolveCanonicalOwnerRoot(binding.principal) === root.id
+    })
+  }
+
+  rotateCanonicalOwnerSession(input: {
+    rootOwnerId: string
+    workspace: string
+    agentPreset: string
+    nextSessionId: string
+    nextPrimaryBindingId?: string
+  }): OwnerCanonicalSession | undefined {
+    this.assertOpen()
+    const nextSessionId = validateBindingText(input.nextSessionId, 'sessionId', 512)
+    return this.transaction(() => this.rotateCanonicalOwnerSessionInTx({ ...input, nextSessionId }))
+  }
+
+  private rotateCanonicalOwnerSessionInTx(input: {
+    rootOwnerId: string
+    workspace: string
+    agentPreset: string
+    nextSessionId: string
+    nextPrimaryBindingId?: string
+  }): OwnerCanonicalSession | undefined {
+    const nextSessionId = input.nextSessionId
+    const existing = this.getCanonicalOwnerSession({
+      rootOwnerId: input.rootOwnerId,
+      workspace: input.workspace,
+      agentPreset: input.agentPreset,
+    })
+    if (existing === undefined) return undefined
+    const now = this.now()
+    const previousSessionId = existing.canonicalSessionId
+    const nextPrimaryId = input.nextPrimaryBindingId ?? existing.primaryBindingId
+    const converged = previousSessionId !== nextSessionId
+      ? [...new Set([...existing.convergedFromSessions, previousSessionId])]
+      : [...existing.convergedFromSessions]
+    this.database.prepare(`
+      UPDATE owner_canonical_sessions
+      SET canonical_session_id = ?, generation = generation + 1, primary_binding_id = ?,
+          converged_from_sessions_json = ?, updated_at = ?, version = version + 1
+      WHERE id = ?
+    `).run(nextSessionId, nextPrimaryId, JSON.stringify(converged), now, existing.id)
+    // Rotate any sibling active canonical bindings still pointing at the old canonical session.
+    const siblings = this.listCanonicalOwnerBindings({
+      rootOwnerId: input.rootOwnerId,
+      workspace: input.workspace,
+      agentPreset: input.agentPreset,
+    }).filter(b => b.sessionId === previousSessionId)
+    for (const sibling of siblings) {
+      const siblingPrincipal = this.getPrincipal(sibling.principal)
+      if (siblingPrincipal?.status !== 'active') continue
+      const nextGen = this.nextBindingGenerationByHash(conversationHash(sibling.conversation))
+      const nextSiblingId = `binding_${randomUUID()}`
+      this.database.prepare(`
+        UPDATE conversation_bindings SET status = 'revoked', updated_at = ?, version = version + 1
+        WHERE id = ? AND status = 'active' AND version = ?
+      `).run(now, sibling.id, sibling.version)
+      this.database.prepare(`
+        INSERT INTO conversation_bindings (
+          id, conversation_hash, conversation_json, principal_id, principal_json, workspace, agent_preset,
+          session_id, generation, policy_ref, status, created_at, updated_at, version
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, 1)
+      `).run(
+        nextSiblingId,
+        conversationHash(sibling.conversation),
+        conversationJson(sibling.conversation),
+        siblingPrincipal.id,
+        principalJson(sibling.principal),
+        sibling.workspace,
+        sibling.agentPreset,
+        nextSessionId,
+        nextGen,
+        sibling.policyRef,
+        now,
+        now,
+      )
+    }
+    return this.getCanonicalOwnerSession({
+      rootOwnerId: input.rootOwnerId,
+      workspace: input.workspace,
+      agentPreset: input.agentPreset,
+    })
   }
 
   /** Read one exact Agent owner attestation under a single SQLite snapshot. */
@@ -3276,6 +3713,23 @@ export class DeliveryStore {
       if (queued.changes !== 1) {
         throw new DeliveryStoreError('conflict', 'new-session command queue transition lost a race')
       }
+      const rootOwnerId = this.resolveCanonicalOwnerRoot(principal)
+      if (rootOwnerId !== undefined) {
+        const canonical = this.getCanonicalOwnerSession({
+          rootOwnerId,
+          workspace: current.workspace,
+          agentPreset: current.agentPreset,
+        })
+        if (canonical !== undefined && canonical.canonicalSessionId === current.sessionId) {
+          this.rotateCanonicalOwnerSessionInTx({
+            rootOwnerId,
+            workspace: current.workspace,
+            agentPreset: current.agentPreset,
+            nextSessionId: sessionId,
+            nextPrimaryBindingId: nextBindingId,
+          })
+        }
+      }
       return {
         binding: this.getBinding(nextBindingId)!,
         inbox: this.getInbox(inboxId)!,
@@ -3402,13 +3856,29 @@ export class DeliveryStore {
         SELECT id, principal_json, role, status, linked_to_id, created_at, updated_at, version
         FROM delivery_principals WHERE key_hash = ? AND principal_json = ?
       `).get(principalHash(input.binding.principal), bindingPrincipalJson) as PrincipalRow | undefined
+      const principalAllowed = principal !== undefined
+        && principal.status === 'active'
+        && (
+          principal.role === 'owner'
+          || (
+            principal.role === 'linked'
+            && envelope.channel === 'web'
+            && input.binding.conversation.channel === 'web'
+            && input.binding.principal.channel === 'web'
+            && principal.linked_to_id !== null
+            && (() => {
+              const root = this.getPrincipalByRecordId(principal.linked_to_id)
+              return root?.status === 'active' && root.role === 'owner'
+            })()
+          )
+        )
       if (binding === undefined || binding.status !== 'active'
         || binding.version !== input.binding.version || binding.generation !== input.binding.generation
         || binding.session_id !== sessionId || binding.conversation_json !== bindingConversationJson
         || binding.principal_json !== bindingPrincipalJson
         || principal === undefined || principal.id !== bindingPrincipal?.principal_id
         || principal.id !== input.ownerLineage.principalRecordId || principal.version !== input.ownerLineage.principalVersion
-        || principal.status !== 'active' || principal.role !== 'owner') {
+        || !principalAllowed) {
         throw new DeliveryStoreError('invalid-binding', 'native Inbox binding is no longer an active owner binding')
       }
 
@@ -3439,6 +3909,15 @@ export class DeliveryStore {
         )
       }
 
+      const isDirectNativeOwnerTurn = envelope.kind === 'text'
+        || parseDeliveryCommand(envelope)?.name === 'veto'
+      const vetoCommandFilter = `
+        json_extract(earlier.envelope_json, '$.kind') = 'command'
+        AND NOT (
+          lower(ltrim(json_extract(earlier.envelope_json, '$.text'))) = '/veto'
+          OR lower(ltrim(json_extract(earlier.envelope_json, '$.text'))) GLOB '/veto[ '||char(9)||char(10)||char(13)||']*'
+        )
+      `
       const blocked = this.database.prepare(`
         SELECT 1 FROM inbox_messages AS earlier
         LEFT JOIN conversation_bindings AS earlier_binding ON earlier_binding.id = earlier.binding_id
@@ -3446,7 +3925,8 @@ export class DeliveryStore {
         JOIN delivery_inbox_admissions AS admitted ON admitted.inbox_id = ?
         WHERE earlier.id <> ? AND earlier.status NOT IN ('processed', 'dead_letter')
           AND (
-            (earlier_binding.workspace = ? AND earlier_binding.agent_preset = ?
+            earlier_binding.session_id = ?
+            OR (earlier_binding.workspace = ? AND earlier_binding.agent_preset = ?
               AND earlier_binding.principal_id = ?)
             OR (earlier.binding_id IS NULL
               AND json_extract(earlier.envelope_json, '$.conversation') = json(?)
@@ -3454,10 +3934,12 @@ export class DeliveryStore {
           )
           AND (earlier_admission.admission_sequence < admitted.admission_sequence
             OR earlier.status = 'claimed')
+          ${isDirectNativeOwnerTurn ? `AND (${vetoCommandFilter})` : ''}
         LIMIT 1
       `).get(
         id,
         id,
+        sessionId,
         binding.workspace,
         binding.agent_preset,
         principal.id,
@@ -4021,10 +4503,15 @@ export class DeliveryStore {
             .run(this.now(), inbox.id)
         }
         const succeeded = inbox.status === 'processed' && execution?.status === 'succeeded' && execution.quiescent === 1
+        const fallbackFailureCode = inbox.status === 'dead_letter'
+          && isNotifiableInterruptedFailureCode(inbox.failureCode)
+          && inbox.failureCode !== 'dispatch-ambiguous'
+          ? inbox.failureCode
+          : 'INTERRUPTED_RESULT_UNKNOWN'
         const terminal = current.terminal?.kind === 'failed' || current.terminal?.kind === 'paused'
           ? current.terminal
           : succeeded ? { kind: 'completed' as const }
-            : { kind: 'failed' as const, code: 'INTERRUPTED_RESULT_UNKNOWN' }
+            : { kind: 'failed' as const, code: fallbackFailureCode }
         this.database.prepare(`UPDATE delivery_progress SET state = 'pending', terminal_kind = ?, terminal_code = ?,
           step = step + ?, retry_attempts = retry_attempts + 1, next_retry_at = ?, updated_at = ?
           WHERE inbox_id = ? AND state IN ('active', 'pending') AND retry_attempts < 8`).run(
@@ -4428,6 +4915,7 @@ export class DeliveryStore {
     limit: number
     maxAttempts: number
     maintenanceLimit?: number
+    excludeSessionIds?: ReadonlySet<string>
   }): { record: InboxRecord; fencingToken: number }[] {
     this.assertOpen()
     const ownerId = validateBindingText(input.ownerId, 'ownerId', 256)
@@ -4439,6 +4927,9 @@ export class DeliveryStore {
       throw new DeliveryStoreError('conflict', 'invalid inbox max attempts')
     }
     const maintenanceLimit = boundedMaintenanceLimit(input.maintenanceLimit, input.limit, 'inbox')
+    const excludedSessionsJson = input.excludeSessionIds !== undefined && input.excludeSessionIds.size > 0
+      ? JSON.stringify([...input.excludeSessionIds])
+      : '[]'
     const now = this.now()
     const claims: { record: InboxRecord; fencingToken: number }[] = []
     this.transaction(() => {
@@ -4463,10 +4954,39 @@ export class DeliveryStore {
           ORDER BY candidate_admission.admission_sequence LIMIT ?
         )
       `).run(now, now, input.maxAttempts, maintenanceLimit)
+      const vetoCandidateExpr = `
+        lower(ltrim(json_extract(candidate.envelope_json, '$.text'))) = '/veto'
+        OR lower(ltrim(json_extract(candidate.envelope_json, '$.text'))) GLOB '/veto[ '||char(9)||char(10)||char(13)||']*'
+      `
+      const interruptCommandCandidateExpr = `
+        json_extract(candidate.envelope_json, '$.kind') = 'command'
+        AND lower(trim(json_extract(candidate.envelope_json, '$.text'), ' '||char(9)||char(10)||char(13))) IN ('/stop', '/new', '/clear')
+      `
+      const isDirectOwnerTurnCandidateExpr = `
+        candidate_binding.status = 'active'
+        AND candidate_principal.status = 'active'
+        AND candidate_principal.role = 'owner'
+        AND (
+          json_extract(candidate.envelope_json, '$.kind') = 'text'
+          OR (
+            json_extract(candidate.envelope_json, '$.kind') = 'command'
+            AND (${vetoCandidateExpr})
+          )
+        )
+      `
+      const nonVetoCommandExpr = (alias: string) => `
+        json_extract(${alias}.envelope_json, '$.kind') = 'command'
+        AND NOT (
+          lower(ltrim(json_extract(${alias}.envelope_json, '$.text'))) = '/veto'
+          OR lower(ltrim(json_extract(${alias}.envelope_json, '$.text'))) GLOB '/veto[ '||char(9)||char(10)||char(13)||']*'
+        )
+      `
       const candidates = this.database.prepare(`
         SELECT candidate.id FROM inbox_messages AS candidate
         JOIN conversation_bindings AS candidate_binding
           ON candidate_binding.id = candidate.binding_id
+        JOIN delivery_principals AS candidate_principal
+          ON candidate_principal.id = candidate_binding.principal_id
         JOIN delivery_inbox_admissions AS candidate_admission
           ON candidate_admission.inbox_id = candidate.id
         WHERE candidate.status IN ('queued', 'retry_wait')
@@ -4486,23 +5006,58 @@ export class DeliveryStore {
               ON earlier_binding.id = earlier.binding_id
             JOIN delivery_inbox_admissions AS earlier_admission
               ON earlier_admission.inbox_id = earlier.id
-            WHERE earlier_binding.workspace = candidate_binding.workspace
-              AND earlier_binding.agent_preset = candidate_binding.agent_preset
-              AND earlier_binding.principal_id = candidate_binding.principal_id
+            WHERE (
+                earlier_binding.session_id = candidate_binding.session_id
+                OR (
+                  earlier_binding.workspace = candidate_binding.workspace
+                  AND earlier_binding.agent_preset = candidate_binding.agent_preset
+                  AND earlier_binding.principal_id = candidate_binding.principal_id
+                )
+              )
               AND earlier_admission.admission_sequence < candidate_admission.admission_sequence
               AND earlier.status NOT IN ('processed', 'dead_letter')
+              AND (
+                CASE
+                  WHEN earlier_binding.principal_id <> candidate_binding.principal_id THEN (
+                    NOT (${isDirectOwnerTurnCandidateExpr} OR (${interruptCommandCandidateExpr}))
+                    OR (${nonVetoCommandExpr('earlier')})
+                  )
+                  ELSE (
+                    NOT (${isDirectOwnerTurnCandidateExpr})
+                    OR (${nonVetoCommandExpr('earlier')})
+                  )
+                END
+              )
           )
           AND NOT EXISTS (
             SELECT 1 FROM inbox_messages AS active
             JOIN conversation_bindings AS active_binding
               ON active_binding.id = active.binding_id
-            WHERE active_binding.workspace = candidate_binding.workspace
-              AND active_binding.agent_preset = candidate_binding.agent_preset
-              AND active_binding.principal_id = candidate_binding.principal_id
+            WHERE (
+                active_binding.session_id = candidate_binding.session_id
+                OR (
+                  active_binding.workspace = candidate_binding.workspace
+                  AND active_binding.agent_preset = candidate_binding.agent_preset
+                  AND active_binding.principal_id = candidate_binding.principal_id
+                )
+              )
               AND active.status = 'claimed'
+              AND (
+                CASE
+                  WHEN active_binding.principal_id <> candidate_binding.principal_id THEN (
+                    NOT (${isDirectOwnerTurnCandidateExpr} OR (${interruptCommandCandidateExpr}))
+                    OR (${nonVetoCommandExpr('active')})
+                  )
+                  ELSE (
+                    NOT (${isDirectOwnerTurnCandidateExpr})
+                    OR (${nonVetoCommandExpr('active')})
+                  )
+                END
+              )
           )
+          AND (? = '[]' OR candidate_binding.session_id NOT IN (SELECT value FROM json_each(?)))
         ORDER BY candidate_admission.admission_sequence LIMIT ?
-      `).all(now, input.maxAttempts, input.limit) as unknown as { id: string }[]
+      `).all(now, input.maxAttempts, excludedSessionsJson, excludedSessionsJson, input.limit) as unknown as { id: string }[]
       for (const candidate of candidates) {
         const current = this.getInbox(candidate.id)!
         const previousFence = this.database.prepare('SELECT COALESCE(MAX(fencing_token), 0) AS maximum FROM inbox_attempts WHERE inbox_id = ?')
@@ -4736,7 +5291,19 @@ export class DeliveryStore {
         JOIN delivery_principals AS principal ON principal.id = binding.principal_id
         WHERE inbox.id = ? AND inbox.status = 'claimed' AND inbox.binding_id = ?
           AND binding.status = 'active' AND binding.version = ? AND binding.generation = ?
-          AND principal.status = 'active' AND principal.role = 'owner'
+          AND principal.status = 'active'
+          AND (
+            principal.role = 'owner'
+            OR (
+              principal.role = 'linked'
+              AND json_extract(principal.principal_json, '$.channel') = 'web'
+              AND json_extract(binding.conversation_json, '$.channel') = 'web'
+              AND EXISTS (
+                SELECT 1 FROM delivery_principals AS root
+                WHERE root.id = principal.linked_to_id AND root.status = 'active' AND root.role = 'owner'
+              )
+            )
+          )
           AND principal.id = ? AND principal.version = ?
           AND binding.workspace = ? AND binding.agent_preset = ?
       `).get(input.inboxId, input.binding.id, input.binding.version, input.binding.generation,
@@ -4880,7 +5447,19 @@ export class DeliveryStore {
         AND binding.status = 'active' AND binding.session_id = ?
         AND binding.id = ? AND binding.version = ? AND binding.generation = ?
         AND binding.workspace = ? AND binding.agent_preset = ?
-        AND principal.status = 'active' AND principal.role = 'owner'
+        AND principal.status = 'active'
+        AND (
+          principal.role = 'owner'
+          OR (
+            principal.role = 'linked'
+            AND json_extract(principal.principal_json, '$.channel') = 'web'
+            AND json_extract(binding.conversation_json, '$.channel') = 'web'
+            AND EXISTS (
+              SELECT 1 FROM delivery_principals AS root
+              WHERE root.id = principal.linked_to_id AND root.status = 'active' AND root.role = 'owner'
+            )
+          )
+        )
         AND principal.id = ? AND principal.version = ?
         AND execution.workspace = binding.workspace AND execution.preset = binding.agent_preset
         AND execution.principal_record_id = principal.id AND execution.principal_version = principal.version
@@ -4965,7 +5544,19 @@ export class DeliveryStore {
         JOIN delivery_principals AS principal ON principal.id = binding.principal_id
         WHERE inbox.id = ? AND inbox.status = 'claimed' AND inbox.binding_id = ?
           AND binding.status = 'active' AND binding.version = ? AND binding.generation = ?
-          AND principal.status = 'active' AND principal.role = 'owner'
+          AND principal.status = 'active'
+          AND (
+            principal.role = 'owner'
+            OR (
+              principal.role = 'linked'
+              AND json_extract(principal.principal_json, '$.channel') = 'web'
+              AND json_extract(binding.conversation_json, '$.channel') = 'web'
+              AND EXISTS (
+                SELECT 1 FROM delivery_principals AS root
+                WHERE root.id = principal.linked_to_id AND root.status = 'active' AND root.role = 'owner'
+              )
+            )
+          )
           AND principal.id = ? AND principal.version = ?
           AND binding.workspace = ? AND binding.agent_preset = ?
       `).get(input.inboxId, input.binding.id, input.binding.version, input.binding.generation,
@@ -6840,6 +7431,9 @@ export class DeliveryStore {
           UPDATE delivery_principals SET linked_to_id = NULL, updated_at = ?, version = version + 1
           WHERE role = 'linked' AND status = 'active' AND linked_to_id = ?
         `).run(now, id)
+        this.database.prepare(`
+          DELETE FROM owner_canonical_sessions WHERE root_owner_id = ?
+        `).run(id)
       }
       return principalFromRow(row)
     })
@@ -9560,8 +10154,24 @@ export class DeliveryStore {
       // A released construction can outlive a crash before createBinding. Its Session
       // remains owned by the original identity, even though no binding exists yet.
       try {
-        if (row.principal_record_id !== authority.id
-          || leaseSessionIdentity(JSON.parse(row.target_json) as SessionLeaseTarget) !== leaseSessionIdentity(target)) return { kind: 'denied' }
+        const prevTarget = JSON.parse(row.target_json) as SessionLeaseTarget
+        const exactSameIdentity = row.principal_record_id === authority.id
+          && leaseSessionIdentity(prevTarget) === leaseSessionIdentity(target)
+        if (!exactSameIdentity) {
+          let sharedCanonicalOwner = false
+          if (target.kind === 'bound') {
+            const canonical = this.getCanonicalOwnerSessionBySessionId(sessionId)
+            const prevPrincipalRecord = this.getPrincipalByRecordId(row.principal_record_id)
+            if (canonical !== undefined
+              && target.binding.workspace === canonical.workspace
+              && target.binding.agentPreset === canonical.agentPreset
+              && this.resolveCanonicalOwnerRoot(authority) === canonical.rootOwnerId
+              && this.resolveCanonicalOwnerRoot(prevPrincipalRecord) === canonical.rootOwnerId) {
+              sharedCanonicalOwner = true
+            }
+          }
+          if (!sharedCanonicalOwner) return { kind: 'denied' }
+        }
       } catch { return { kind: 'denied' } }
       if (row.state === 'unknown') return { kind: 'unknown' }
       if (row.state === 'dispatched') {
@@ -9671,10 +10281,196 @@ export class DeliveryStore {
     return principal !== undefined && principal.id === row.principal_record_id && principal.version === row.principal_version ? row : undefined
   }
 
+  markGrowthEventEmitted(inboxId: string, category: string): boolean {
+    this.assertOpen()
+    this.database.exec(`
+      CREATE TABLE IF NOT EXISTS delivery_growth_emitted (
+        inbox_id TEXT NOT NULL,
+        category TEXT NOT NULL,
+        emitted_at INTEGER NOT NULL,
+        PRIMARY KEY (inbox_id, category)
+      ) STRICT;
+    `)
+    const res = this.database.prepare(`
+      INSERT OR IGNORE INTO delivery_growth_emitted (inbox_id, category, emitted_at)
+      VALUES (?, ?, ?)
+    `).run(inboxId, category, this.now())
+    return Number(res.changes) === 1
+  }
+
+  recordInterruptedTurnSummary(input: {
+    inboxId: string
+    failureCode: string
+    summary: InterruptedTurnMutationSummary
+  }): void {
+    this.assertOpen()
+    const summary = normalizeInterruptedTurnMutationSummary(input.summary)
+    if (summary === undefined) {
+      throw new DeliveryStoreError('invalid-intent', 'interrupted turn mutation summary is invalid')
+    }
+    this.database.exec(`
+      CREATE TABLE IF NOT EXISTS delivery_interrupted_turn_summaries (
+        inbox_id TEXT PRIMARY KEY,
+        failure_code TEXT NOT NULL,
+        summary_json TEXT NOT NULL,
+        recorded_at INTEGER NOT NULL
+      ) STRICT;
+    `)
+    this.database.prepare(`
+      INSERT INTO delivery_interrupted_turn_summaries (inbox_id, failure_code, summary_json, recorded_at)
+      VALUES (?, ?, ?, ?)
+      ON CONFLICT(inbox_id) DO UPDATE SET
+        failure_code = excluded.failure_code,
+        summary_json = excluded.summary_json,
+        recorded_at = excluded.recorded_at
+    `).run(input.inboxId, input.failureCode, JSON.stringify(summary), this.now())
+  }
+
+  getInterruptedTurnSummary(inboxId: string): InterruptedTurnMutationSummary | undefined {
+    this.assertOpen()
+    const table = this.database.prepare(
+      `SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'delivery_interrupted_turn_summaries'`,
+    ).get()
+    if (table === undefined) return undefined
+    const row = this.database.prepare(`
+      SELECT summary_json FROM delivery_interrupted_turn_summaries WHERE inbox_id = ?
+    `).get(inboxId) as { summary_json: string } | undefined
+    if (row === undefined) return undefined
+    try {
+      return normalizeInterruptedTurnMutationSummary(JSON.parse(row.summary_json))
+    } catch {
+      return undefined
+    }
+  }
+
+  getForegroundExecutionTiming(inboxId: string): {
+    dispatchedAt: number
+    completedAt: number
+    status: string
+  } | undefined {
+    this.assertOpen()
+    const row = this.database.prepare(`
+      SELECT dispatched_at, completed_at, status
+      FROM delivery_foreground_executions
+      WHERE inbox_id = ? AND status != 'pending' AND completed_at IS NOT NULL
+    `).get(inboxId) as { dispatched_at: number; completed_at: number; status: string } | undefined
+    if (row === undefined) return undefined
+    return {
+      dispatchedAt: row.dispatched_at,
+      completedAt: row.completed_at,
+      status: row.status,
+    }
+  }
+
+  listRecentOwnerInboxTexts(input: {
+    binding: ConversationBinding
+    beforeInboxId: string
+    limit?: number
+  }): readonly { inboxId: string; text: string }[] {
+    this.assertOpen()
+    const boundary = this.database.prepare(`
+      SELECT admission_sequence FROM delivery_inbox_admissions WHERE inbox_id = ?
+    `).get(input.beforeInboxId) as { admission_sequence: number } | undefined
+    if (boundary === undefined) return []
+    const limit = Math.max(1, Math.min(50, Math.trunc(input.limit ?? 20)))
+    const rows = this.database.prepare(`
+      SELECT message.id, message.envelope_json
+      FROM inbox_messages AS message
+      JOIN delivery_inbox_admissions AS admission ON admission.inbox_id = message.id
+      WHERE admission.admission_sequence < ?
+        AND message.status != 'dead_letter'
+        AND (
+          message.binding_id = ?
+          OR message.binding_id IN (SELECT id FROM conversation_bindings WHERE session_id = ?)
+          OR (
+            json_extract(message.envelope_json, '$.conversation') = json(?)
+            AND json_extract(message.envelope_json, '$.principal') = json(?)
+          )
+        )
+      ORDER BY admission.admission_sequence DESC
+      LIMIT ?
+    `).all(
+      boundary.admission_sequence,
+      input.binding.id,
+      input.binding.sessionId,
+      conversationJson(input.binding.conversation),
+      principalJson(input.binding.principal),
+      limit,
+    ) as unknown as Array<{ id: string; envelope_json: string }>
+    const out: Array<{ inboxId: string; text: string }> = []
+    for (const row of rows) {
+      try {
+        const env = JSON.parse(row.envelope_json) as { kind?: unknown; text?: unknown }
+        if (env.kind !== 'text' || typeof env.text !== 'string') continue
+        const trimmed = env.text.trim()
+        if (trimmed === '' || trimmed.startsWith('/')) continue
+        out.push({ inboxId: row.id, text: trimmed })
+      } catch {
+        // Ignore malformed historical envelope.
+      }
+    }
+    return out
+  }
+
+  listActiveOwnerBindingScopes(): readonly {
+    principalId: string
+    principalRecordId: string
+    principalVersion: number
+    workspace: string
+    agentPreset: string
+  }[] {
+    this.assertOpen()
+    const rows = this.database.prepare(`
+      SELECT
+        binding.principal_json,
+        binding.workspace,
+        binding.agent_preset,
+        principal.id AS principal_record_id,
+        principal.version AS principal_version
+      FROM conversation_bindings AS binding
+      JOIN delivery_principals AS principal ON principal.id = binding.principal_id
+      WHERE binding.status = 'active'
+        AND principal.status = 'active'
+        AND principal.role = 'owner'
+      ORDER BY binding.updated_at DESC
+      LIMIT 16
+    `).all() as unknown as Array<{
+      principal_json: string
+      workspace: string
+      agent_preset: string
+      principal_record_id: string
+      principal_version: number
+    }>
+    const out: Array<{
+      principalId: string
+      principalRecordId: string
+      principalVersion: number
+      workspace: string
+      agentPreset: string
+    }> = []
+    for (const row of rows) {
+      try {
+        const p = JSON.parse(row.principal_json) as { channel: string; account: string; tenant: string; user: string }
+        out.push({
+          principalId: externalPrincipalId(p),
+          principalRecordId: row.principal_record_id,
+          principalVersion: row.principal_version,
+          workspace: row.workspace,
+          agentPreset: row.agent_preset,
+        })
+      } catch {
+        // Ignore malformed row.
+      }
+    }
+    return out
+  }
+
   close(): void {
     if (this.closed) return
     this.closed = true
-    this.database.close()
+    if (!this.reloading) {
+      this.database.close()
+    }
   }
 
   private transaction<T>(operation: () => T): T {

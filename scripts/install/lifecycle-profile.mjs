@@ -1854,8 +1854,9 @@ function validCompactOperatorProof(proof) {
   const expected = {
     // v24 adds natural feedback, v25 foreground completion ordering, v26
     // restart fences, v27 progress handles, v28 foreground termination and v29
-    // report/reply sidecars, v30 owner feedback and v31 attention audit; owner identity is unchanged.
-    'assistant-delivery/active-lark-owner-bindings-snapshot/v1': [23, 24, 25, 26, 27, 28, 29, 30, 31],
+    // report/reply sidecars, v30 owner feedback, v31 attention audit and v32
+    // single-live canonical owner sessions; owner identity is unchanged.
+    'assistant-delivery/active-lark-owner-bindings-snapshot/v1': [23, 24, 25, 26, 27, 28, 29, 30, 31, 32],
     'assistant-recovery/operator-snapshot/v1': [5],
     // v16 adds durable scanner retirement; compact identity/digest fields remain
     // unchanged. Keep v15 proofs for recovery of existing lifecycle journals.
@@ -5844,13 +5845,13 @@ async function validateComposedConfig(context, label) {
     const validationProgram = [
       "import { readFile } from 'node:fs/promises'",
       "import { pathToFileURL } from 'node:url'",
-      'const [validatorPath, sourcePath, dshHome, dshExecutable] = process.argv.slice(1)',
+      'const [validatorPath, sourcePath, dshHome, dshExecutable, rayHome] = process.argv.slice(1)',
       'const { validateLifecycleConfig } = await import(pathToFileURL(validatorPath).href)',
-      'await validateLifecycleConfig(await readFile(sourcePath, "utf8"), { dshHome, dshExecutable })',
+      'await validateLifecycleConfig(await readFile(sourcePath, "utf8"), { dshHome, ...(rayHome ? { rayHome } : {}), dshExecutable })',
     ].join(';')
     await sandboxRun(context, [
       process.execPath, '--input-type=module', '--eval', validationProgram,
-      SANDBOX_VALIDATOR_PATH, logicalPath, context.homePath, context.dshExecutable,
+      SANDBOX_VALIDATOR_PATH, logicalPath, context.homePath, context.dshExecutable, process.env.RAY_HOME ?? '',
     ])
   } finally {
     await rm(physicalPath, { force: true })

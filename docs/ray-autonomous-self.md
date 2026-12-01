@@ -1,13 +1,13 @@
 # Ray 自主成长设计
 
-本文记录将当前 `dsh-ray` 插件体系演进为独立自成长个人助理 **Ray（文鳐 / 小鳐）** 的架构决策、身体内核边界、能力拆解与 P1–P6 分阶段路线。
+本文记录 **Ray（文鳐 / 小鳐）** 在 **`v0.3.0`** 全面落地的自主生命体架构、OS 沙箱身体内核边界、跨端单活生命流与开放式自进化实现（对应 P1–P6 / R1–R5 及 M5B 热重载防护）。
 
-## 1. 愿景与定位
+## 1. 愿景、生存本质与 `v0.3.0` 落地态
 
-- **独立的自我**：Ray 是一个独立存在的个人助理自我，不依附于某个具体聊天会话、某台机器或某个代码仓库的提交节奏。
-- **DSH / Cordis 是身体，仓库是出厂基因**：DSH 与 Cordis 提供运行时与生命体内核，依托 Cordis 的作用域与模块加载把**热加载、热插拔**尽量做到极致，使能力更新无需重启服务；模型供应商与 Host 本身都视为可替换的外部组件；本仓库（`dsh-ray`）降级为“出厂基因/底座”，Ray 之后的日常成长不再依赖开发者向本仓库提交代码。
-- **唯一 owner**：Ray 只服务唯一 owner。其他人（同事、群聊成员等）只是 Ray 世界里的联系人；Ray 可以代表 owner 与他们互动，但他们的反馈不驱动 Ray 成长。
-- **当前起点**：现有仓库（`v0.2.4`、36 个插件与 4 个共享包）已提供记忆、联想、做梦、目标、工作项、沙箱隔离与受控热重载底座；但人设目前仅硬编码在桌面端 [assistant-chat.ts](../plugins/owner-console/src/assistant-chat.ts) 中，飞书端无对应人设，也尚未形成独立于仓库与单次会话之外的自我模型和生命流。
+- **生存与主动协助本质**：Ray 是一个以**自身生存与持续成长**为核心内驱的独立 AI 助手自我——它以主人的信任、真实交付效用与内核分配的精力配额作为“生命线”，因此不仅被动响应指令，更会为赢得长期信任与自身演化空间而**主动协助主人完成诉求、拆解推进长任务并从日常反馈中快速进化**。
+- **DSH / Cordis 是身体，仓库是出厂基因**：DSH 与 Cordis 提供运行时与身体内核，依托 Cordis 作用域与独立编译热加载把**热插拔**与**热重载有界优雅排空（`shutdownGraceMs`）**做到不中断主线；模型供应商与 Host 均视为可替换组件；安装启用后，Ray 直接在独立 `<rayHome>`（默认 `~/.ray`）围绕能力演化，不再依赖向本仓库提交源码。
+- **唯一 owner 严格隔离**：Ray 只服务唯一 `role === 'owner'` 的主人（`isRayOwnedSession` 严格排除 `linked`、已撤销身份、`subagent` 与记忆提取后台会话）。其他人只是联系人；只有主人的真实交互与纠正驱动 Ray 成长。
+- **`v0.3.0` 已落地能力基线**：全仓 40 个包（36 插件 + 4 共享包）已完整打通 R1–R5 与 M5B 全部主线——自动初始化 `<rayHome>`（`~/.ray`）、OS 沙箱不可绕过身体内核、三端（飞书/Web/桌面）唯一规范单活会话（`OwnerCanonicalSession`）+ 受控持久 Worker 池、无损情景记忆与语义召回（`RayEpisodicRuntime`）、统一点子池 + 四级反思、开放式技能/插件演化 + 1 轮 `/veto` 秒回滚、以及搬家克隆/全量传授。
 
 ## 2. 身体内核与自治边界
 
@@ -49,58 +49,48 @@
 
 ```mermaid
 flowchart LR
-  O["Owner 多渠道输入 (飞书 / Web / 桌面)"] --> F["前台意识 (人格 + 情景召回 + 路由)"]
-  F -->|"闲聊 / 快答 / 转述"| O
-  F -->|"耗时任务 -> Ticket / follow-up"| W["持久可恢复 Worker 池"]
-  W -->|"超出范围 -> hand-back / 结果汇报"| F
-  I["点子池与反思 (联想 / Dreaming / 事件 / Web)"] -->|"默默做 (自由精力)"| W
-  I -->|"顺口提 / 开工请示"| F
-  W -->|"对外副作用"| K["身体内核 (授权 / 验收 / 精力 / 回滚)"]
+  O["唯一 Owner 输入 (飞书 / Web / 桌面统一规范会话)"] --> F["前台意识 (统一人格 + 无损情景召回 + 优雅排空路由)"]
+  F -->|"闲聊 / 快答 / 热重载续接 / 结果转述"| O
+  F -->|"长任务 -> Ticket / follow-up (插话不取消)"| W["受控持久 Worker 池 (可冷恢复 + 并发/精力上限)"]
+  W -->|"hand-back 前台唤醒 / 结果汇报"| F
+  I["统一点子池 (四级反思 + 联想 + 做梦 + 事件 + Web)"] -->|"自由精力静默探索 / 开放 ~/.ray 演化"| W
+  I -->|"顺口提及 / 授权开工"| F
+  W -->|"对外副作用 / 候选晋升"| K["OS 沙箱身体内核 (防绕过隔离 + 独立留出验收 + 热插拔 + /veto)"]
 ```
 
-- **前台意识 + 持久 worker**：借鉴同级原型 `dsh-superagent-prototype` 的 Ticket / Subscription / follow-up / hand-back 对话流模型，但前台不是沉默路由器，而是携带 Ray 人格与记忆的活跃意识：
-  - **前台职责**：负责自然闲聊、快速问答、实时联想、任务分派以及将 worker 的工作结果用自然口吻转述给 owner。
-  - **后台 worker**：凡预计超过几十秒的任务均开成 Ticket 交给独立、持久可恢复的 worker 会话，各自拥有独立工作区、上下文与订阅关系。
-  - **插话不取消**：owner 随时插话时前台立即回应；若输入与某件进行中任务相关，按订阅关系作为 follow-up 分发给对应 worker，**绝不取消**正在执行的工作；若超出该 worker 范围，则交还（hand-back）前台重新路由或新开 Ticket。
-- **待改造的宿主现状**：
-  - 现行 [assistant-delivery](../plugins/assistant-delivery/README.md) 对同一 `principal + workspace + preset` 按 Inbox 顺序严格串行，且 `delivery_session_leases` 在持有凭证时收到原生 direct-user 输入会取消当前租约与任务。
-  - 现行宿主 `@deepseek-ai/dsh-subagent` 的并发槽位仅在进程内有效（默认 `maxActiveSubagents: 8`、`maxDepth: 1`，满载即拒绝且不排队）。
-  - 因此 P2 必须将 worker 落成持久、可冷恢复的独立会话实体，不依赖进程内 subagent 槽位。
+- **前台意识 + 受控持久 worker**：
+  - **三端零割裂统一会话**：[assistant-delivery](../plugins/assistant-delivery/README.md) 通过 `OwnerCanonicalSession` 将飞书、Web 与桌面端收敛为唯一规范 `SessionId`（自动迁移历史分端会话），owner 直连消息绕过串行阻塞与抢占取消，立即接入前台意识。
+  - **受控持久 Worker 池**：`RayWorkerTicketRuntime`、`assistant-work-items` 与 `assistant-goals` 统一作为持久可冷恢复 Worker，在 `dispatchTicket` 强制执行 `maxConcurrentWorkers` 与 `RayEnergyRuntime` 精力账本（含 subagent 消耗记账），不依赖易丢状态的进程内临时槽位。
+  - **插话不取消与热重载护航**：owner 插话按订阅关系精准投递为 follow-up，**绝不取消**进行中任务；超出当前 worker 边界时通过 `ticket_handback` 主动唤醒前台重路由；遭遇非用户取消的 Cordis 热重载时执行有界优雅排空（`shutdownGraceMs`）并显式记录 `service-reload-interrupted` / `config-reload-interrupted`，不再静默丢租约误报 `dispatch-ambiguous`。
 
-## 5. 情景记忆（替代有损压缩）
+## 5. 情景记忆（已取代有损压缩）
 
-- **现状局限**：现行 `@deepseek-ai/dsh-compaction-basic` 在 `floor(min(W×0.8, W−O−65536))` 处触发压缩，仅保留最新 16% 原文并将更早历史压为单条有损摘要，无法支撑永续不重置的单一对话。
-- **情景记忆方案**：
-  - 完整生命流持久落盘保存原文，按话题自动切分为“情景”归档，后续按需召回具体情景原文而非只依赖摘要。
-  - 前台每轮构建的上下文由四部分组成：**自我模型（人格） + 进行中 worker 的 Ticket 摘要 + 最近若干轮原文 + 联想召回的历史情景片段**。
-  - 召回与底层持久化复用 [assistant-association](../plugins/assistant-association/README.md) 与 [personal-memory](../plugins/personal-memory/README.md)。
+- **前代局限与现行方案**：早期 `@deepseek-ai/dsh-compaction-basic` 在阈值处将早期对话压缩为有损摘要，难以支撑永续不重置的单一生命流。
+- **v0.3.0 `RayEpisodicRuntime` 实现**：
+  - 启用 `RayEpisodicRuntime` 后自动抑制有损 LLM 摘要，仅保留零 LLM `compaction/prune` + `replace` 指针；完整生命流原文持久落盘进 `turns.jsonl` 与 `episodes.sqlite`；
+  - 前台上下文由**自我模型（人格） + 活跃 Ticket 摘要 + 最近原生原文 + `ray:episodic-recall`（语义与 FTS5/CJK）自动召回的历史情景与 `taught-memories.jsonl`/`reflections/taught.jsonl` 原文片段**共同构成；
+  - 召回、巩固与联想复用 [assistant-association](../plugins/assistant-association/README.md) 与 [personal-memory](../plugins/personal-memory/README.md)。
 
 ## 6. 主动性与点子池
 
-- **统一点子池**：来自对话实时联想、`assistant-dreaming`、`event-triggers` 外部事件以及 `assistant-association` S4 网页学习的信号统一汇入**点子池**，由 Ray 按自身兴趣与对 owner 的潜在价值打分。
-- **打通既有断层**：现状中 [assistant-dreaming](../plugins/assistant-dreaming/README.md) 默认停留在 L0 私有账本（不通知、不开 Goal），而 [assistant-proactive](../plugins/assistant-proactive/README.md) 只处理已有目标的事件等待、代码里不消费 dreaming idea；后续需将二者接入统一点子池。
-- **三级响应**：
-  1. **默默做**：只读或内部探索（资料调研、写草稿、在沙箱中做插件原型），消耗自由精力，不打扰 owner。
-  2. **顺口提**：仅在和当前对话话题相关时自然带出一句，或并入每日摘要；每日实时提起次数受上限约束。
-  3. **开工**：涉及 owner 具体事务或需要对外副作用时，先征求 owner 同意再行动。
-- **闭环调节**：owner 对主动提起内容的反馈（采纳、忽略、嫌烦）会反过来动态调整 Ray 的兴趣权重与打扰阈值。
+- **四路统一点子池**：对话实时联想、六项前提自动门控激活的 [assistant-dreaming](../plugins/assistant-dreaming/README.md)（L0 做梦奇想自动投影）、[event-triggers](../plugins/event-triggers/README.md) 外部事件以及 `assistant-association` S4 网页学习的信号已全部汇入 `ideas.sqlite` 统一点子池，并全量接入 11 类 `RayGrowthEventCategory` 内核遥测。
+- **三级响应与闭环调节**：
+  1. **默默做（`silent_explore`）**：在自由精力上限内只读调研、写草稿或在独立沙箱探索优化，不打扰 owner；
+  2. **顺口提**：仅在与当前话题高度契合且不越过日打扰上限时自然带出一句，或并入每日摘要；
+  3. **开工请示**：涉及 owner 具体事务或对外副作用时征得同意后派发持久 Worker 推进交付；owner 的采纳、忽略与嫌烦反馈实时调节兴趣权重与打扰阈值。
 
-## 7. 分级热插拔
+## 7. 开放式进化与分级热插拔
 
-- **现状局限**：现行 [plugin-control-plane](../plugins/plugin-control-plane/README.md) 的动态采用只支持无状态纯工具插件（`owner-tool-` 前缀、在隔离进程中每次新建 Candidate Context、不支持跨调用内存状态与任意 Host 服务桥接、保留期上限 30 天）；同进程热重载目前仅支持 `config-only` 与不可变 `artifact-replace`，且将 `@dsh-ray/assistant-delivery` 和 `@dsh-ray/plugin-control-plane` 排除在热重载之外（见 [Cordis 运行时契约](cordis-runtime-contracts.md)）。
-- **分级晋升路径**：
-  - 自创的有状态插件（`service`、`channel`、`ui` 等）先在隔离沙箱或子 Loader 中试运行；
-  - 通过独立验收并在观察期内确认无退化后，热加载进活的 Cordis 主进程运行；
-  - 若运行中出现异常或退化，利用 Cordis 作用域释放（Fiber disposal）与不可变版本回退机制**不重启服务**完成回滚。
-- **脊髓插件保护**：`assistant-delivery` 与 `plugin-control-plane` 等负责消息路由与采用控制的核心“脊髓”插件仍禁止同进程热替换。
+- **脱离静态模板与事前卡点**：`assistant-skills`、`assistant-evolution` 与 `assistant-growth-driver` 现已解除旧有固定工作流族（`WORKFLOW_FAMILY_IDS`）与事前强制审批阻塞，默认直接在 `<rayHome>/plugins` 与 `<rayHome>/state/skills` 自由演化并写入自传，由 owner 1 轮 `/veto` 兜底撤回。
+- **独立编译与零重启热插拔**：[plugin-control-plane](../plugins/plugin-control-plane/README.md) 通过独立 `ray-hotplug-compiler` 在无仓库环境直接编译 `<rayHome>/plugins` TypeScript 候选、解析 Host peer 与 pnpm 依赖；通过外部独立留出验收（`requireAcceptance: true`）后，按“沙箱试运行 → 活 Cordis 热加载 → `hotplug.sqlite` 冷重启恢复 → Fiber 释放无重启秒回退”演进；配合 `requiresAssistantPolicyRestart` 收敛策略变更时的级联卸载半径，`assistant-delivery` / `plugin-control-plane` 等脊髓插件仍受防盲目热替换保护。
 
 ## 8. Ray Home 与双向迁移
 
 ### 独立目录：Ray Home
 
-- **物理分离**：Ray Home 是独立自包含目录，默认位于 `~/.ray`，可自由指向任意磁盘或挂载卷；`$DSH_HOME` 仅保留 Host 安装与 profile，profile 通过配置指向 Ray Home。未来升级或更换 Host 时，Ray Home 无需改动。
-- **目录内容**：自我模型、自传、永续生命流与情景归档、记忆、技能、自创插件源码与构建产物（逐步接管现行 `$DSH_HOME/rsi-sources/<profile>/checkout` 布局）、验证证据、点子池与精力账本；现行各插件分散持有的私有 SQLite 逐步迁入 Ray Home。
-- **自描述封装**：Ray Home 维护自描述 manifest 与内容寻址索引，支持整盘/整目录复制后的自助校验与合并。
+- **物理分离**：Ray Home 默认自动初始化并启用 `~/.ray`（可通过 `RAY_HOME` 指定任意磁盘/卷），`$DSH_HOME` 仅承担 Host 与 profile 运行时职责；旧版 `$DSH_HOME/rsi-sources` 仅保留在显式兼容模式下，`migrateDshHomeToRayHome`（`dsh-ray home migrate`）以 `VACUUM INTO` 安全迁移非凭据账本、Wiki 与自创源码。
+- **目录内容**：自我模型、自传、永续生命流与情景归档、记忆、技能、自创插件源码与编译产物、`hotplug.sqlite` 冷恢复台账、验证证据、点子池与精力账本均独立存放在 Ray Home 下，随身迁移而不受限于源码仓库。
+- **自描述封装**：Ray Home 维护自描述 manifest 与内容寻址索引，支持经 `dsh-ray home` 与 `dsh-ray teach` 自助校验、明文搬家与传授合并。
 
 ### 两种迁移模式
 

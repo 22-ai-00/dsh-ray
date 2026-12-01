@@ -211,11 +211,13 @@ function errorText(value: unknown): string {
 }
 
 export class EventTriggerStore {
-  private readonly database: DatabaseSync
+  private database: DatabaseSync
+  private readonly path: string
   private readonly now: () => number
   private closed = false
 
   constructor(options: { path: string; now?: () => number }) {
+    this.path = options.path
     this.now = options.now ?? Date.now
     try { this.database = openEventTriggerDatabase(options.path) } catch (error) {
       if (error instanceof EventTriggerDatabaseError) throw new EventTriggerStoreError(error.code, error.message)
@@ -224,6 +226,26 @@ export class EventTriggerStore {
   }
 
   close(): void { if (!this.closed) { this.closed = true; this.database.close() } }
+
+  checkpoint(): void {
+    if (this.closed || this.path === ':memory:') return
+    this.database.exec('PRAGMA wal_checkpoint(TRUNCATE)')
+  }
+
+  closeForReload(): void {
+    this.close()
+  }
+
+  reopen(): void {
+    if (!this.closed) return
+    try {
+      this.database = openEventTriggerDatabase(this.path)
+      this.closed = false
+    } catch (error) {
+      if (error instanceof EventTriggerDatabaseError) throw new EventTriggerStoreError(error.code, error.message)
+      throw error
+    }
+  }
 
   observe(input: {
     triggerId: string

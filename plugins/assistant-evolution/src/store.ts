@@ -533,13 +533,16 @@ export function supervisedGrowthAnalystProposalIdempotencyKey(input: {
  * between an observation and a behavioural change.
  */
 export class EvolutionStore {
-  readonly #database: DatabaseSync
+  #database: DatabaseSync
+  readonly #path: string
   readonly #now: () => number
   readonly #maxSituationBytes: number
   readonly #maxGuidanceBytes: number
   readonly #maxDetailBytes: number
+  #closed = false
 
   constructor(options: EvolutionStoreOptions) {
+    this.#path = options.path
     this.#database = openEvolutionDatabase(options.path)
     this.#now = options.now ?? Date.now
     this.#maxSituationBytes = options.maxSituationBytes ?? 200
@@ -549,7 +552,26 @@ export class EvolutionStore {
   }
 
   close(): void {
+    if (this.#closed) return
+    this.#closed = true
     this.#database.close()
+  }
+
+  checkpoint(): void {
+    if (this.#closed || this.#path === ':memory:') return
+    this.#database.exec('PRAGMA wal_checkpoint(TRUNCATE)')
+  }
+
+  closeForReload(): void {
+    this.close()
+  }
+
+  reopen(): void {
+    if (!this.#closed) return
+    const db = openEvolutionDatabase(this.#path)
+    this.#database = db
+    this.#closed = false
+    this.#backfillEvolutionApplicationReceipts()
   }
 
   /**
@@ -2412,6 +2434,96 @@ export class EvolutionStore {
       replayed,
       rule: settled.result_rule_id === null ? undefined : this.getRule(settled.result_rule_id),
     }
+  }
+
+  commitAutonomousProposal(proposalId: string): {
+    proposal: StoredProposal
+    replayed: boolean
+    rule: StoredRule | undefined
+  } {
+    const id = this.#opaque(proposalId, 'proposalId', 200)
+    let replayed = false
+    this.#database.exec('BEGIN IMMEDIATE')
+    try {
+      const row = this.#requireProposal(id)
+      if (row.status !== 'pending') {
+        replayed = true
+        this.#database.exec('COMMIT')
+      } else {
+        let securityConflict = false
+        let mutation: EvolutionMutation | undefined
+        try {
+          mutation = this.#validateStoredMutation(JSON.parse(row.mutation_json) as EvolutionMutation)
+          securityConflict = digest(mutation) !== row.mutation_hash
+        } catch {
+          securityConflict = true
+        }
+        const now = this.#now()
+        let status: ProposalStatus = securityConflict ? 'conflicted' : 'approved'
+        let ruleId: string | undefined
+        if (!securityConflict && mutation !== undefined) {
+          const applied = this.#applyMutation(mutation, row.scope_key, now)
+          status = applied.status
+          ruleId = applied.ruleId
+        }
+        const updated = this.#database.prepare(`
+          UPDATE evolution_proposals
+          SET status = ?, result_rule_id = ?, updated_at = ?, version = ?
+          WHERE id = ? AND status = 'pending'
+        `).run(status, ruleId ?? null, now, row.version + 1, id)
+        if (updated.changes !== 1) {
+          throw new EvolutionStoreError('invalid-state', 'autonomous proposal settlement lost its transaction lock')
+        }
+        this.#database.exec('COMMIT')
+      }
+    } catch (error) {
+      this.#database.exec('ROLLBACK')
+      throw error
+    }
+    const settled = this.#requireProposal(id)
+    return {
+      proposal: proposal(settled),
+      replayed,
+      rule: settled.result_rule_id === null ? undefined : this.getRule(settled.result_rule_id),
+    }
+  }
+
+  vetoRetireRule(input: {
+    ruleId: string
+    reason: string
+    now?: number
+  }): StoredRule | undefined {
+    const ruleId = this.#serverRuleId(input.ruleId)
+    const reason = this.#bounded(input.reason.trim() || 'owner veto rollback', 'reason', this.#maxDetailBytes)
+    const now = input.now ?? this.#now()
+    this.#database.exec('BEGIN IMMEDIATE')
+    try {
+      const existing = this.#database.prepare('SELECT * FROM evolution_rules WHERE id = ?')
+        .get(ruleId) as unknown as RuleRow | undefined
+      if (existing === undefined) {
+        this.#database.exec('COMMIT')
+        return undefined
+      }
+      if (existing.status !== 'active') {
+        this.#database.exec('COMMIT')
+        return rule(existing)
+      }
+      const nextVersion = existing.version + 1
+      const updated = this.#database.prepare(`
+        UPDATE evolution_rules
+        SET status = 'retired', retired_reason = ?, updated_at = ?, version = ?
+        WHERE id = ? AND status = 'active' AND version = ?
+      `).run(reason, now, nextVersion, ruleId, existing.version)
+      if (updated.changes !== 1) {
+        throw new EvolutionStoreError('version-conflict', 'active rule changed during owner veto')
+      }
+      this.#audit('owner-undo', ruleId, nextVersion, now)
+      this.#database.exec('COMMIT')
+    } catch (error) {
+      this.#database.exec('ROLLBACK')
+      throw error
+    }
+    return this.getRule(ruleId)
   }
 
   #backfillEvolutionApplicationReceipts(): void {

@@ -1,5 +1,9 @@
 import type { ImageAttachmentRef } from '@deepseek-ai/dsh-attachment'
-import { isClassifiedAgentTurnFailureCode } from './interrupted-notices.js'
+import {
+  isClassifiedAgentTurnFailureCode,
+  isReloadInterruptionFailureCode,
+  type ReloadInterruptionFailureCode,
+} from './interrupted-notices.js'
 import {
   isFeedbackDispatchRecoveryCode,
   isFeedbackRetryableFailureCode,
@@ -90,6 +94,17 @@ export class DeliveryAdapterRegistryStoppedError extends Error {
   }
 }
 
+export class ReloadInterruptedError extends Error {
+  constructor(readonly code: ReloadInterruptionFailureCode) {
+    super(`assistant-delivery interrupted by reload (${code})`)
+    this.name = 'ReloadInterruptedError'
+  }
+}
+
+export function isReloadInterruptionSignal(signal: AbortSignal): signal is AbortSignal & { readonly reason: ReloadInterruptedError } {
+  return signal.aborted && signal.reason instanceof ReloadInterruptedError
+}
+
 type AdapterDisposer = () => void | Promise<void>
 
 type AdapterStartOutcome =
@@ -113,36 +128,79 @@ async function boundedWait<T>(operation: Promise<T>, graceMs: number): Promise<T
   }
 }
 
+interface ActiveOperationState {
+  readonly inboxId: string
+  readonly fencingToken: number
+  dispatched: boolean
+  settled: boolean
+}
+
 interface ActiveOperation {
   abort: AbortController
   promise: Promise<void>
+  state?: ActiveOperationState
 }
 
 async function abortAndBoundedDrain(
   active: Map<string, ActiveOperation>,
   leaseMs: number,
   reason: Error,
-): Promise<void> {
-  const snapshot = [...active.entries()]
-  for (const [, entry] of snapshot) entry.abort.abort(reason)
-  if (snapshot.length === 0) return
+  options?: {
+    shutdownGraceMs?: number
+    reloadCode?: ReloadInterruptionFailureCode
+    beforeAbort?: (remaining: ReadonlyArray<[string, ActiveOperation]>, cleanupGraceMs: number) => void
+  },
+): Promise<Array<[string, ActiveOperation]>> {
+  const initialSnapshot = [...active.entries()]
+  if (initialSnapshot.length === 0) return []
 
-  // Abort stops lease renewal immediately. One heartbeat interval gives a
-  // cooperative adapter time to unwind without allowing an uncooperative one
-  // to hold service disposal (and the SQLite handle) forever.
-  const graceMs = Math.max(1, Math.floor(leaseMs / 3))
+  const graceMs = options?.reloadCode !== undefined && (options.shutdownGraceMs ?? 0) > 0
+    ? Math.min(options.shutdownGraceMs!, Math.max(1, Math.floor(leaseMs / 2)))
+    : 0
+  if (graceMs > 0) {
+    let graceTimer: ReturnType<typeof setTimeout> | undefined
+    try {
+      await Promise.race([
+        Promise.all(initialSnapshot.map(([, entry]) => entry.promise)),
+        new Promise<void>(resolve => {
+          graceTimer = setTimeout(resolve, graceMs)
+          graceTimer.unref?.()
+        }),
+      ])
+    } finally {
+      if (graceTimer !== undefined) clearTimeout(graceTimer)
+    }
+  }
+
+  const remaining = [...active.entries()]
+  if (remaining.length === 0) return []
+
+  // Abort stops lease renewal immediately. Give cooperative adapters a bounded
+  // unwind window without allowing an uncooperative one to hold service
+  // disposal (and the SQLite handle) forever.
+  const rawCleanupGraceMs = Math.max(1, Math.floor(leaseMs / 3))
+  const cleanupGraceMs = options?.reloadCode !== undefined
+    ? Math.max(rawCleanupGraceMs, 2_500)
+    : rawCleanupGraceMs
+  options?.beforeAbort?.(remaining, cleanupGraceMs)
+
+  for (const [, entry] of remaining) entry.abort.abort(reason)
   let timeout: ReturnType<typeof setTimeout> | undefined
   try {
     await Promise.race([
-      Promise.all(snapshot.map(([, entry]) => entry.promise)),
-      new Promise<void>(resolve => { timeout = setTimeout(resolve, graceMs) }),
+      Promise.all(remaining.map(([, entry]) => entry.promise)),
+      new Promise<void>(resolve => {
+        timeout = setTimeout(resolve, cleanupGraceMs)
+        timeout.unref?.()
+      }),
     ])
   } finally {
     if (timeout !== undefined) clearTimeout(timeout)
-    for (const [id, entry] of snapshot) {
+    for (const [id, entry] of remaining) {
       if (active.get(id) === entry) active.delete(id)
     }
   }
+  return remaining
 }
 
 export class DeliveryAdapterRegistry {
@@ -507,6 +565,7 @@ export type InboundNotProcessedResult = Extract<InboundProcessResult, { outcome:
 
 /** Durable inputs admitted before an Agent turn becomes dispatch-ambiguous. */
 export interface PreparedInboundMessage {
+  inboxId?: string
   imageAttachments: readonly ImageAttachmentRef[]
   /** Exact route admitted for this claimed turn; runtimes may omit it when they do no LLM dispatch. */
   modelRoute?: Readonly<ModelRouteRef>
@@ -556,10 +615,12 @@ interface InboundCoordinatorOptions {
   processor: () => InboundMessageProcessor | undefined
   ownerId: string
   leaseMs: number
+  shutdownGraceMs?: number
   maxAttempts: number
   maxConcurrency: number
   retryBaseMs: number
   retryMaxMs: number
+  blockedSessions?: () => ReadonlySet<string>
   now?: () => number
   random?: () => number
 }
@@ -569,6 +630,9 @@ export class InboundCoordinator {
   private readonly now: () => number
   private readonly random: () => number
   private stopping = false
+  private stopPromise: Promise<void> | undefined
+  private pendingReloadCode: ReloadInterruptionFailureCode | undefined
+  private pendingStopEntries: ReadonlyArray<[string, ActiveOperation]> | undefined
 
   constructor(private readonly options: InboundCoordinatorOptions) {
     this.now = options.now ?? Date.now
@@ -580,11 +644,19 @@ export class InboundCoordinator {
     this.options.store.recoverInbox({ maxAttempts: this.options.maxAttempts })
     const available = this.options.maxConcurrency - this.active.size
     if (available <= 0) return
+    const excludeSessionIds = this.options.blockedSessions?.()
     const claims = this.options.store.claimInbox({ ownerId: this.options.ownerId, leaseMs: this.options.leaseMs,
-      limit: available, maxAttempts: this.options.maxAttempts })
+      limit: available, maxAttempts: this.options.maxAttempts,
+      ...(excludeSessionIds !== undefined && excludeSessionIds.size > 0 ? { excludeSessionIds } : {}) })
     for (const claim of claims) {
       const abort = new AbortController()
       const stopHeartbeat = this.startLeaseHeartbeat(claim.record.id, claim.fencingToken, abort)
+      const state: ActiveOperationState = {
+        inboxId: claim.record.id,
+        fencingToken: claim.fencingToken,
+        dispatched: false,
+        settled: false,
+      }
       let entry!: ActiveOperation
       const promise = this.process(
         claim.record.id,
@@ -592,6 +664,7 @@ export class InboundCoordinator {
         claim.record.envelope,
         claim.fencingToken,
         abort.signal,
+        state,
         permissionDispatchRecoveryFromFailureCode(claim.record.failureCode),
       )
         .catch(() => {})
@@ -599,14 +672,111 @@ export class InboundCoordinator {
           stopHeartbeat()
           if (this.active.get(claim.record.id) === entry) this.active.delete(claim.record.id)
         })
-      entry = { abort, promise }
+      entry = { abort, promise, state }
       this.active.set(claim.record.id, entry)
     }
   }
 
-  async stop(): Promise<void> {
+  hasActive(): boolean {
+    return this.active.size > 0
+  }
+
+  resume(): void {
+    this.stopping = false
+  }
+
+  private settleInbox(
+    state: ActiveOperationState,
+    params:
+      | { outcome: 'processed' }
+      | { outcome: 'dead_letter'; failureCode: string }
+      | { outcome: 'retry_wait'; failureCode: string; retryAt: number },
+  ): void {
+    if (state.settled) return
+    state.settled = true
+    try {
+      this.options.store.finishInbox({
+        inboxId: state.inboxId,
+        ownerId: this.options.ownerId,
+        fencingToken: state.fencingToken,
+        ...params,
+      })
+    } catch {
+      // Store may already be closed if a late background unwind resolves past teardown.
+    }
+  }
+
+  private renewUnsettledClaims(
+    entries: ReadonlyArray<[string, ActiveOperation]>,
+    cleanupGraceMs: number,
+  ): void {
+    const extendLeaseMs = Math.max(this.options.leaseMs, cleanupGraceMs + 2_000)
+    for (const [, entry] of entries) {
+      if (entry.state === undefined || entry.state.settled) continue
+      try {
+        this.options.store.renewInboxClaim({
+          inboxId: entry.state.inboxId,
+          ownerId: this.options.ownerId,
+          fencingToken: entry.state.fencingToken,
+          leaseMs: extendLeaseMs,
+        })
+      } catch {
+        // Store outage or lost fence will be reconciled on recovery.
+      }
+    }
+  }
+
+  async stop(
+    reloadCode?: ReloadInterruptionFailureCode,
+    options?: { immediate?: boolean },
+  ): Promise<void> {
     this.stopping = true
-    await abortAndBoundedDrain(this.active, this.options.leaseMs, new Error('assistant-delivery is stopping'))
+    if (this.stopPromise !== undefined) {
+      if (reloadCode !== undefined && this.pendingReloadCode === undefined) {
+        this.pendingReloadCode = reloadCode
+        this.renewUnsettledClaims(
+          this.pendingStopEntries ?? [...this.active.entries()],
+          Math.max(Math.floor(this.options.leaseMs / 3), 2_500),
+        )
+      }
+      return await this.stopPromise
+    }
+    this.pendingReloadCode = reloadCode
+    const reason = reloadCode !== undefined
+      ? new ReloadInterruptedError(reloadCode)
+      : new Error('assistant-delivery is stopping')
+    const shutdownGraceMs = options?.immediate === true ? 0 : this.options.shutdownGraceMs
+    const stopping = (async () => {
+      const remaining = await abortAndBoundedDrain(this.active, this.options.leaseMs, reason, {
+        ...(shutdownGraceMs === undefined ? {} : { shutdownGraceMs }),
+        ...(reloadCode === undefined ? {} : { reloadCode }),
+        beforeAbort: (unsettled, cleanupGraceMs) => {
+          this.pendingStopEntries = unsettled
+          if (this.pendingReloadCode === undefined) return
+          this.renewUnsettledClaims(unsettled, cleanupGraceMs)
+        },
+      })
+      const effectiveReloadCode = this.pendingReloadCode
+      if (effectiveReloadCode !== undefined) {
+        for (const [, entry] of remaining) {
+          if (entry.state === undefined || entry.state.settled) continue
+          this.settleInbox(
+            entry.state,
+            entry.state.dispatched
+              ? { outcome: 'dead_letter', failureCode: effectiveReloadCode }
+              : { outcome: 'retry_wait', failureCode: effectiveReloadCode, retryAt: this.now() + this.options.retryBaseMs },
+          )
+        }
+      }
+    })().finally(() => {
+      if (this.stopPromise === stopping) {
+        this.stopPromise = undefined
+        this.pendingReloadCode = undefined
+        this.pendingStopEntries = undefined
+      }
+    })
+    this.stopPromise = stopping
+    await stopping
   }
 
   /** Abort and drain exact claims that a durable command fence made terminal. */
@@ -656,24 +826,27 @@ export class InboundCoordinator {
     envelope: InboundEnvelope,
     fencingToken: number,
     signal: AbortSignal,
+    state: ActiveOperationState,
     permissionDispatchRecovery?: PermissionDispatchRecovery,
   ): Promise<void> {
     const binding = bindingId === undefined ? undefined : this.options.store.getBinding(bindingId)
     if (binding?.status === 'revoked') {
-      this.options.store.finishInbox({ inboxId, ownerId: this.options.ownerId, fencingToken,
-        outcome: 'dead_letter', failureCode: 'binding-revoked' })
+      this.settleInbox(state, { outcome: 'dead_letter', failureCode: 'binding-revoked' })
       return
     }
     if (binding === undefined) {
-      this.options.store.finishInbox({ inboxId, ownerId: this.options.ownerId, fencingToken,
+      this.settleInbox(state, {
         outcome: 'retry_wait', failureCode: 'binding-unavailable',
-        retryAt: this.now() + this.options.retryBaseMs })
+        retryAt: this.now() + this.options.retryBaseMs,
+      })
       return
     }
     const processor = this.options.processor()
     if (processor === undefined) {
-      this.options.store.finishInbox({ inboxId, ownerId: this.options.ownerId, fencingToken,
-        outcome: 'retry_wait', failureCode: 'processor-unavailable', retryAt: this.now() + this.options.retryBaseMs })
+      this.settleInbox(state, {
+        outcome: 'retry_wait', failureCode: 'processor-unavailable',
+        retryAt: this.now() + this.options.retryBaseMs,
+      })
       return
     }
     let prepared: Readonly<PreparedInboundMessage> | undefined
@@ -687,34 +860,58 @@ export class InboundCoordinator {
           ...(permissionDispatchRecovery === undefined ? {} : { permissionDispatchRecovery }),
         })
       } catch {
-        if (signal.aborted) return
-        this.finishInbound(inboxId, fencingToken, {
+        if (signal.aborted) {
+          if (isReloadInterruptionSignal(signal)) {
+            this.settleInbox(state, {
+              outcome: 'retry_wait',
+              failureCode: signal.reason.code,
+              retryAt: this.now() + this.options.retryBaseMs,
+            })
+          }
+          return
+        }
+        this.finishInbound(state, {
           outcome: 'not-processed', failureCode: 'prepare-threw', retryable: true,
         })
         return
       }
-      if (signal.aborted) return
+      if (signal.aborted) {
+        if (isReloadInterruptionSignal(signal)) {
+          this.settleInbox(state, {
+            outcome: 'retry_wait',
+            failureCode: signal.reason.code,
+            retryAt: this.now() + this.options.retryBaseMs,
+          })
+        }
+        return
+      }
       if (preparation.outcome !== 'prepared') {
-        this.finishInbound(inboxId, fencingToken, preparation)
+        this.finishInbound(state, preparation)
         return
       }
       prepared = preparation.message
     }
-    if (signal.aborted) return
+    if (signal.aborted) {
+      if (isReloadInterruptionSignal(signal)) {
+        this.settleInbox(state, {
+          outcome: 'retry_wait',
+          failureCode: signal.reason.code,
+          retryAt: this.now() + this.options.retryBaseMs,
+        })
+      }
+      return
+    }
     const currentBinding = this.options.store.getBinding(binding.id)
     if (currentBinding === undefined || currentBinding.status !== 'active') {
-      this.options.store.finishInbox({ inboxId, ownerId: this.options.ownerId, fencingToken,
-        outcome: 'dead_letter', failureCode: 'binding-revoked' })
+      this.settleInbox(state, { outcome: 'dead_letter', failureCode: 'binding-revoked' })
       return
     }
     if (bindingChangedBeforeDispatch(binding, currentBinding, envelope)) {
-      this.options.store.finishInbox({ inboxId, ownerId: this.options.ownerId, fencingToken,
-        outcome: 'dead_letter', failureCode: 'binding-changed-before-dispatch' })
+      this.settleInbox(state, { outcome: 'dead_letter', failureCode: 'binding-changed-before-dispatch' })
       return
     }
     if (!this.options.store.isAuthorizedPrincipal(currentBinding.principal)) {
-      this.options.store.finishInbox({ inboxId, ownerId: this.options.ownerId, fencingToken,
-        outcome: 'dead_letter', failureCode: 'authorization-revoked-before-dispatch' })
+      this.settleInbox(state, { outcome: 'dead_letter', failureCode: 'authorization-revoked-before-dispatch' })
       return
     }
     const explicitDispatch = processor.dispatchControl === 'explicit'
@@ -780,6 +977,7 @@ export class InboundCoordinator {
             throw error
           }
           dispatchMarked = true
+          state.dispatched = true
         }
       : undefined
     if (!explicitDispatch) {
@@ -788,11 +986,11 @@ export class InboundCoordinator {
           inboxId, ownerId: this.options.ownerId, fencingToken, binding: dispatchBinding,
         })
         dispatchMarked = true
+        state.dispatched = true
       } catch (error) {
         const failureCode = dispatchAuthorizationFailure(error)
         if (failureCode !== undefined) {
-          this.options.store.finishInbox({ inboxId, ownerId: this.options.ownerId, fencingToken,
-            outcome: 'dead_letter', failureCode })
+          this.settleInbox(state, { outcome: 'dead_letter', failureCode })
         }
         // No processor call happened, so lease recovery remains the authority on
         // whether a stale or failed marker is safe to retry.
@@ -804,40 +1002,66 @@ export class InboundCoordinator {
       result = await processor.process(currentBinding, envelope, signal, prepared, markDispatching)
     } catch {
       dispatchGateOpen = false
-      if (signal.aborted) return
+      if (signal.aborted) {
+        if (isReloadInterruptionSignal(signal)) {
+          if (dispatchMarked) {
+            this.settleInbox(state, { outcome: 'dead_letter', failureCode: signal.reason.code })
+          } else {
+            this.settleInbox(state, {
+              outcome: 'retry_wait',
+              failureCode: signal.reason.code,
+              retryAt: this.now() + this.options.retryBaseMs,
+            })
+          }
+        }
+        return
+      }
       if (explicitDispatch && !dispatchMarked) {
         if (dispatchGateBindingFailure !== undefined) {
-          this.options.store.finishInbox({ inboxId, ownerId: this.options.ownerId, fencingToken,
-            outcome: 'dead_letter', failureCode: dispatchGateBindingFailure })
+          this.settleInbox(state, { outcome: 'dead_letter', failureCode: dispatchGateBindingFailure })
           return
         }
-        this.finishInbound(inboxId, fencingToken, {
+        this.finishInbound(state, {
           outcome: 'not-processed', failureCode: 'processor-threw-before-dispatch', retryable: true,
         })
         return
       }
-      this.options.store.finishInbox({ inboxId, ownerId: this.options.ownerId, fencingToken,
-        outcome: 'dead_letter', failureCode: 'processor-ambiguous' })
+      this.settleInbox(state, { outcome: 'dead_letter', failureCode: 'processor-ambiguous' })
       return
     }
     dispatchGateOpen = false
-    if (signal.aborted) return
+    if (signal.aborted) {
+      if (isReloadInterruptionSignal(signal)) {
+        if (dispatchMarked) {
+          const failureCode = result.outcome !== 'processed' && isReloadInterruptionFailureCode(result.failureCode)
+            ? result.failureCode
+            : signal.reason.code
+          this.settleInbox(state, { outcome: 'dead_letter', failureCode })
+        } else {
+          this.settleInbox(state, {
+            outcome: 'retry_wait',
+            failureCode: signal.reason.code,
+            retryAt: this.now() + this.options.retryBaseMs,
+          })
+        }
+      }
+      return
+    }
     if (dispatchGateBindingFailure !== undefined) {
-      this.options.store.finishInbox({ inboxId, ownerId: this.options.ownerId, fencingToken,
-        outcome: 'dead_letter', failureCode: dispatchGateBindingFailure })
+      this.settleInbox(state, { outcome: 'dead_letter', failureCode: dispatchGateBindingFailure })
       return
     }
     if (dispatchGateFailed) {
-      this.finishInbound(inboxId, fencingToken, {
+      this.finishInbound(state, {
         outcome: 'not-processed', failureCode: 'processor-threw-before-dispatch', retryable: true,
       })
       return
     }
     if (dispatchMarked && result.outcome !== 'processed') {
       if (result.failureCode === 'agent-task-timeout'
-        || isClassifiedAgentTurnFailureCode(result.failureCode)) {
-        this.options.store.finishInbox({ inboxId, ownerId: this.options.ownerId, fencingToken,
-          outcome: 'dead_letter', failureCode: result.failureCode })
+        || isClassifiedAgentTurnFailureCode(result.failureCode)
+        || isReloadInterruptionFailureCode(result.failureCode)) {
+        this.settleInbox(state, { outcome: 'dead_letter', failureCode: result.failureCode })
         return
       }
       if (permissionDispatchRecoveryFromFailureCode(result.failureCode) !== undefined
@@ -846,40 +1070,44 @@ export class InboundCoordinator {
         || isLearningDispatchRecoveryCode(result.failureCode)
         || isLearningRetryableFailureCode(result.failureCode)
         || isWorkflowDispatchRecoveryCode(result.failureCode)) {
-        this.finishInbound(inboxId, fencingToken, result)
+        this.finishInbound(state, result)
         return
       }
-      this.options.store.finishInbox({ inboxId, ownerId: this.options.ownerId, fencingToken,
-        outcome: 'dead_letter', failureCode: 'processor-ambiguous' })
+      this.settleInbox(state, { outcome: 'dead_letter', failureCode: 'processor-ambiguous' })
       return
     }
-    this.finishInbound(inboxId, fencingToken, result)
+    this.finishInbound(state, result)
   }
 
-  private finishInbound(inboxId: string, fencingToken: number, result: InboundProcessResult): void {
+  private finishInbound(state: ActiveOperationState, result: InboundProcessResult): void {
+    if (state.settled) return
     if (result.outcome === 'processed') {
-      this.options.store.finishInbox({ inboxId, ownerId: this.options.ownerId, fencingToken, outcome: 'processed' })
+      this.settleInbox(state, { outcome: 'processed' })
       return
     }
     if (result.failureCode === 'agent-task-timeout'
-      || isClassifiedAgentTurnFailureCode(result.failureCode)) {
-      this.options.store.finishInbox({ inboxId, ownerId: this.options.ownerId, fencingToken,
-        outcome: 'dead_letter', failureCode: result.failureCode })
+      || isClassifiedAgentTurnFailureCode(result.failureCode)
+      || isReloadInterruptionFailureCode(result.failureCode)) {
+      this.settleInbox(state, { outcome: 'dead_letter', failureCode: result.failureCode })
       return
     }
     if (result.failureCode === 'session-lease-busy'
-      && this.options.store.deferInboxForSessionLease({ inboxId, ownerId: this.options.ownerId,
-        fencingToken, retryAt: this.now() + Math.max(this.options.retryBaseMs, result.retryAfterMs ?? 0) })) return
-    if (!result.retryable) {
-      this.options.store.finishInbox({ inboxId, ownerId: this.options.ownerId, fencingToken,
-        outcome: 'dead_letter', failureCode: result.failureCode })
+      && this.options.store.deferInboxForSessionLease({ inboxId: state.inboxId, ownerId: this.options.ownerId,
+        fencingToken: state.fencingToken, retryAt: this.now() + Math.max(this.options.retryBaseMs, result.retryAfterMs ?? 0) })) {
+      state.settled = true
       return
     }
-    const current = this.options.store.getInbox(inboxId)!
+    if (!result.retryable) {
+      this.settleInbox(state, { outcome: 'dead_letter', failureCode: result.failureCode })
+      return
+    }
+    const current = this.options.store.getInbox(state.inboxId)!
     const exponential = Math.min(this.options.retryMaxMs,
       this.options.retryBaseMs * (2 ** Math.max(0, current.attemptCount - 1)) * (1 + this.random()))
-    this.options.store.finishInbox({ inboxId, ownerId: this.options.ownerId, fencingToken,
-      outcome: 'retry_wait', failureCode: result.failureCode,
-      retryAt: this.now() + Math.ceil(Math.max(exponential, result.retryAfterMs ?? 0)) })
+    this.settleInbox(state, {
+      outcome: 'retry_wait',
+      failureCode: result.failureCode,
+      retryAt: this.now() + Math.ceil(Math.max(exponential, result.retryAfterMs ?? 0)),
+    })
   }
 }

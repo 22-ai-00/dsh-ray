@@ -157,11 +157,13 @@ function stored(row: ProposalRow): StoredWikiProposal {
 }
 
 export class WikiProposalStore {
-  private readonly database: DatabaseSync
+  private database: DatabaseSync
+  private readonly path: string
   private readonly now: () => number
   private closed = false
 
   constructor(options: { path: string; now?: () => number }) {
+    this.path = options.path
     this.now = options.now ?? Date.now
     try {
       this.database = openWikiDatabase(options.path)
@@ -175,6 +177,26 @@ export class WikiProposalStore {
     if (this.closed) return
     this.closed = true
     this.database.close()
+  }
+
+  checkpoint(): void {
+    if (this.closed || this.path === ':memory:') return
+    this.database.exec('PRAGMA wal_checkpoint(TRUNCATE)')
+  }
+
+  closeForReload(): void {
+    this.close()
+  }
+
+  reopen(): void {
+    if (!this.closed) return
+    try {
+      this.database = openWikiDatabase(this.path)
+      this.closed = false
+    } catch (error) {
+      if (error instanceof WikiDatabaseError) throw new WikiProposalStoreError(error.code, error.message)
+      throw error
+    }
   }
 
   get(id: string): StoredWikiProposal | undefined {

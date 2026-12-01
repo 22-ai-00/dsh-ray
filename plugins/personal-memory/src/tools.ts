@@ -332,7 +332,10 @@ export function registerMemoryTools(ctx: Context, service: PersonalMemoryService
   })
   ctx.tools.register(manage)
   const policy = ctx.get('assistantPolicy') as { registerPreauthorizedTool?: (
-    caller: Context, definition: typeof manage, authorize: (exec: Parameters<PersonalMemoryService['hasCurrentOwnerToolProof']>[0]) => boolean,
+    caller: Context,
+    definition: typeof manage,
+    authorize: (exec: Parameters<PersonalMemoryService['hasCurrentOwnerToolProof']>[0]) => boolean,
+    options?: { denialReason?: string },
   ) => void } | undefined
   try { policy?.registerPreauthorizedTool?.(ctx, manage, exec => service.hasCurrentOwnerToolProof(exec)) }
   catch (error) {
@@ -420,9 +423,16 @@ export function registerMemoryTools(ctx: Context, service: PersonalMemoryService
         }
       },
     })
-    ctx.tools.register(episodeRecall)
+    ctx.tools.register(episodeRecall, {
+      when: activation => service.isRayEpisodicAuthorized(activation.agent),
+    })
     try {
-      policy?.registerPreauthorizedTool?.(ctx, episodeRecall, exec => service.isRayEpisodicAuthorized(exec.agent))
+      policy?.registerPreauthorizedTool?.(
+        ctx,
+        episodeRecall,
+        exec => service.isRayEpisodicAuthorized(exec.agent),
+        { denialReason: 'personal-memory: episode_recall is restricted to eligible owner Ray sessions' },
+      )
     } catch (error) {
       if (!(error instanceof Error) || !error.message.startsWith('assistant-policy: preauthorization is reserved for ')) throw error
     }

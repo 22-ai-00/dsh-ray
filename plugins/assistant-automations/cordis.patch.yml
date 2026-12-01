@@ -4,8 +4,6 @@
       inject:
         - assistantPolicy
       config:
-        databasePath: !!js dshHomePath('assistant-automations/state.sqlite')
-        runsPath: !!js dshHomePath('assistant-automations/runs')
         schedulerEnabled: false
         tickIntervalMs: 5000
         dutyLeaseMs: 15000

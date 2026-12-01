@@ -30,7 +30,7 @@
     "build": "tsc -p tsconfig.build.json",
     "prepack": "pnpm run build",
     "prepublishOnly": "node ../../scripts/require-pnpm-publish.mjs",
-    "test": "vitest run",
+    "test": "vitest run --config ../../scripts/vitest-package.config.ts",
     "typecheck": "tsc -p tsconfig.json --noEmit"
   },
   "engines": {
@@ -57,6 +57,7 @@
   "dependencies": {
     "@deepseek-ai/schemastery": "catalog:",
     "@dsh-ray/assistant-automations": "workspace:*",
+    "@dsh-ray/assistant-isolation": "workspace:*",
     "@dsh-ray/assistant-policy": "workspace:*",
     "@dsh-ray/personal-memory": "workspace:*",
     "@dsh-ray/personal-wiki": "workspace:*"

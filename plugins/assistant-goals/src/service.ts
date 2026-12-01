@@ -9,7 +9,7 @@ import type { AssistantPolicyService } from '@dsh-ray/assistant-policy'
 import Schema from '@deepseek-ai/schemastery'
 import { acceptanceCanonicalJson, acceptanceDigest, validateTaskAcceptanceContract, validateTaskVerificationReceipt } from '@dsh-ray/task-acceptance-contract'
 import { homedir } from 'node:os'
-import { join } from 'node:path'
+import { isAbsolute, join, resolve } from 'node:path'
 import { GoalStore } from './store.js'
 import type { FailureCaptureGoalIdentity, GoalCheckpoint, GoalControlInput, GoalExecutionRun, GoalRecord, GoalRecordChangeEvent, GoalScope, GoalTaskContext, HostFailureEvidenceObservation, HostFailureEvidenceSummary, HostFailureTriggerEvidence, NativeGoalState, OwnerAuthorizedRepairInput, OwnerAuthorizedRepairResumeInput, OwnerFailureCaptureSummaryInput, OwnerFailureTriggerInput, OwnerGoalExecutionSnapshotInput, OwnerGoalRunProof, OwnerGoalRunProofInput } from './types.js'
 import { registerGoalTools } from './tools.js'
@@ -39,9 +39,37 @@ import { GoalOwnerIntentStore, goalOwnerIntentSupplier } from './owner-intent-st
 import { validateOwnerAcceptanceSeal, validateOwnerPreparedAcceptanceInput, resolveOwnerPreparedAcceptanceInput, preparedRegistration, type GoalOwnerAcceptanceSeal, type OwnerPreparedAcceptanceInput, type OwnerPreparedContractInput, type OwnerPreparedRegistration } from './owner-acceptance.js'
 import { GoalOwnerAcceptanceStore } from './owner-acceptance-store.js'
 
+function resolveDefaultRayStatePath(ctx: Context | undefined, pluginSlug: string, filename: string): string {
+  const policy = ctx?.get('assistantPolicy' as never) as { rayHomeDir?: () => string | undefined } | undefined
+  let rayHome: string | undefined
+  if (policy !== undefined) {
+    rayHome = typeof policy.rayHomeDir === 'function' ? policy.rayHomeDir() : undefined
+  } else {
+    const envRay = process.env['RAY_HOME']
+    if (typeof envRay === 'string' && envRay.trim() !== '') {
+      const trimmed = envRay.trim()
+      const lower = trimmed.toLowerCase()
+      if (lower !== 'false' && lower !== 'disabled' && lower !== 'off' && isAbsolute(trimmed)) {
+        rayHome = resolve(trimmed)
+      }
+    } else {
+      const home = process.env['HOME']
+      rayHome = resolve(home && isAbsolute(home) ? home : homedir(), '.ray')
+    }
+  }
+  if (rayHome !== undefined && rayHome.trim() !== '') {
+    return join(rayHome, 'state', pluginSlug, filename)
+  }
+  const envDsh = process.env['DSH_HOME']
+  const dshHome = typeof envDsh === 'string' && envDsh.trim() !== '' && isAbsolute(envDsh.trim())
+    ? resolve(envDsh.trim())
+    : join(homedir(), '.dsh')
+  return join(dshHome, pluginSlug, filename)
+}
+
 export interface Config { eventWaits?: boolean; ownerIntent?: boolean; ownerPreparedAcceptance?: boolean; strategy?: GoalStrategyConfigInput | undefined; preauthorizedCreateMaxRounds?: number; preauthorizedSchedule?: boolean; databasePath?: string; maxContextChars?: number; verifyNativeRounds?: boolean; verifyGoalOutcome?: boolean; stepMaxDurationMs?: number; executionBudget?: GoalBudgetConfig; backgroundWake?: GoalWakeConfig }
 export const Config: Schema<Config> = Schema.object({
-  databasePath: Schema.string().default(join(homedir(), '.dsh', 'assistant-goals.sqlite')),
+  databasePath: Schema.string().default(resolveDefaultRayStatePath(undefined, 'assistant-goals', 'goals.sqlite')),
   preauthorizedCreateMaxRounds: Schema.number().step(1).min(0).max(32).default(0),
   preauthorizedSchedule: Schema.boolean().default(false),
   eventWaits: Schema.boolean().default(false),
@@ -337,7 +365,7 @@ export class AssistantGoalsService extends Service {
     Object.defineProperty(this, 'preauthorizedCreateEnabled', { value: this.#createMaxRounds > 0, enumerable: true, writable: false, configurable: false })
     this.#maxChars = input.maxContextChars ?? 12000
     if (!Number.isSafeInteger(this.#maxChars) || this.#maxChars < 1024 || this.#maxChars > 65536) throw new Error('assistant-goals: invalid context budget')
-    const path = input.databasePath ?? join(homedir(), '.dsh', 'assistant-goals.sqlite')
+    const path = input.databasePath ?? resolveDefaultRayStatePath(ctx, 'assistant-goals', 'goals.sqlite')
     const duration = input.stepMaxDurationMs ?? 60000
     if (!Number.isSafeInteger(duration) || duration < 1 || duration > 300000 || (input.verifyNativeRounds !== undefined && typeof input.verifyNativeRounds !== 'boolean')) throw new Error('assistant-goals: invalid execution limits')
     this.#stepMaxDurationMs = duration
@@ -379,8 +407,53 @@ export class AssistantGoalsService extends Service {
       try { this.#ownerAcceptance = { store: new GoalOwnerAcceptanceStore(`${path}.owner-acceptance`) } }
       catch (error) { this.#ownerIntent?.store.close(); this.#store.close(); throw error }
     }
+    const goalsPolicyExt = ctx.get('assistantPolicy' as never) as {
+      rayHomeDir?: () => string | undefined
+      raySelf?: {
+        registerDatabase?: (plugin: string, dbPath: string, migratedFrom?: string) => void
+        registerDatabaseParticipant?: (p: {
+          id: string
+          checkpoint?: () => void
+          beforeCloneImport: () => void
+          afterCloneImport: () => void
+        }) => () => void
+      }
+    } | undefined
+    const goalsRayHome = goalsPolicyExt !== undefined && typeof goalsPolicyExt.rayHomeDir === 'function'
+      ? goalsPolicyExt.rayHomeDir()
+      : undefined
+    let unregisterDbParticipant: (() => void) | undefined
+    if (goalsPolicyExt?.raySelf !== undefined && path !== ':memory:'
+      && goalsRayHome !== undefined && goalsRayHome.trim() !== '') {
+      const normalizedDb = resolve(path)
+      const normalizedRayHome = resolve(goalsRayHome)
+      if (normalizedDb.startsWith(`${normalizedRayHome}/`) || normalizedDb.startsWith(`${normalizedRayHome}\\`)) {
+        try { goalsPolicyExt.raySelf.registerDatabase?.('assistant-goals', path) } catch {}
+        if (typeof goalsPolicyExt.raySelf.registerDatabaseParticipant === 'function') {
+          unregisterDbParticipant = goalsPolicyExt.raySelf.registerDatabaseParticipant({
+            id: 'assistant-goals',
+            checkpoint: () => {
+              this.#store.checkpointWal()
+              this.#ownerIntent?.store.checkpointWal()
+              this.#ownerAcceptance?.store.checkpointWal()
+            },
+            beforeCloneImport: () => {
+              this.#ownerAcceptance?.store.closeForReload()
+              this.#ownerIntent?.store.closeForReload()
+              this.#store.closeForReload()
+            },
+            afterCloneImport: () => {
+              this.#store.reopen()
+              this.#ownerIntent?.store.reopen()
+              this.#ownerAcceptance?.store.reopen()
+            },
+          })
+        }
+      }
+    }
     ctx.effect(() => () => {
       this.#active = false
+      unregisterDbParticipant?.()
       this.#acceptanceRegistration = undefined
       for (const binding of this.#ownerRepairBindings.values()) binding.dispose()
       this.#ownerRepairBindings.clear()
@@ -2346,6 +2419,62 @@ export class AssistantGoalsService extends Service {
   whenIdle = () => this.#execution.whenIdle()
   /** Host lifecycle read; it grants no Goal mutation or tool authority. */
   hasPendingExecutionSettlement = (agent: Agent | undefined): boolean => this.#execution.hasPendingSettlement(agent)
+  /**
+   * Host-only projection of a persistent Ray worker ticket into `GoalStore` via `observe()`.
+   * Arrow property preserves `#store` private-brand access through Cordis proxies.
+   */
+  syncRayWorkerTicket = (ticket: {
+    readonly ticketId: string
+    readonly sessionId: string
+    readonly title: string
+    readonly objective: string
+    readonly status: 'running' | 'completed' | 'handed_back' | 'failed'
+    readonly principalId: string
+    readonly workspace: string
+    readonly agentPreset: string
+    readonly updatedAt: number
+  }): void => {
+    if (!this.#active) return
+    if (!isAbsolute(ticket.workspace)) return
+    const principalId = ticket.principalId.trim() || 'ray-owner'
+    const scope: GoalScope = {
+      principalId,
+      principalRecordId: principalId,
+      principalVersion: 1,
+      workspace: ticket.workspace,
+      preset: ticket.agentPreset.trim() || 'standard',
+    }
+    const rawObjective = ticket.title.trim()
+      ? `${ticket.title.trim()}: ${ticket.objective.trim()}`
+      : ticket.objective.trim()
+    const objective = rawObjective.slice(0, 16_384)
+    if (objective.length === 0) return
+    const phase: NativeGoalState['phase'] = ticket.status === 'running'
+      ? 'active'
+      : ticket.status === 'handed_back'
+        ? 'paused'
+        : ticket.status === 'completed'
+          ? 'complete'
+          : 'blocked'
+    const existing = this.#store.findNative(scope, ticket.sessionId, ticket.ticketId)
+    if (existing !== undefined && existing.native.objective === objective && existing.native.phase === phase) {
+      return
+    }
+    const revision = existing === undefined ? 1 : existing.native.revision + 1
+    const updatedAt = existing === undefined
+      ? Math.max(0, Math.trunc(ticket.updatedAt))
+      : Math.max(existing.native.updatedAt, Math.trunc(ticket.updatedAt))
+    this.#store.observe(scope, {
+      sessionId: ticket.sessionId,
+      goalId: ticket.ticketId,
+      revision,
+      objective,
+      phase,
+      roundsStarted: 0,
+      maxGoalRounds: 1,
+      updatedAt,
+    }, true)
+  }
   health = () => {
     if (!this.#active) throw new Error('assistant-goals: disposed')
     const contextReady = ['agents', 'goals', 'assistantDelivery', 'assistantPolicy'].every(name => this.ctx.get(name as never, false) !== undefined)

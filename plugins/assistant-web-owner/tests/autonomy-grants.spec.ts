@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs'
 import { mkdtemp, mkdir, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { DeliveryStore } from '../../assistant-delivery/lib/store.js'
 import { AssistantPolicyService } from '../../assistant-policy/lib/index.js'
@@ -28,7 +28,7 @@ afterEach(async () => {
   await Promise.all(roots.splice(0).map(root => rm(root, { recursive: true, force: true })))
 })
 
-function buildEffectiveSource(slugs: readonly string[]): Promise<string> {
+function buildEffectiveSource(slugs: readonly string[], rayHome?: string | false): Promise<string> {
   return (async () => {
     const effectiveDocument = parseDocument('[]')
     for (const slug of slugs) {
@@ -37,7 +37,12 @@ function buildEffectiveSource(slugs: readonly string[]): Promise<string> {
       const holder = isSeq(doc.contents) ? doc.contents.items.find(row => isMap(row) && row.has('insert')) : undefined
       const inserts = isMap(holder) ? holder.get('insert', true) : undefined
       if (!isSeq(inserts)) throw new Error(`missing insert block in ${slug}`)
-      for (const row of inserts.items) effectiveDocument.add(row)
+      for (const row of inserts.items) {
+        if (slug === 'personal-assistant' && rayHome !== undefined && isMap(row)) {
+          row.setIn(['config', 'assistantPolicy', 'rayHome'], rayHome)
+        }
+        effectiveDocument.add(row)
+      }
     }
     return effectiveDocument.toString()
   })()
@@ -53,7 +58,7 @@ function findRow(yamlSource: string, id: string): { id: string; disabled?: boole
   return rows.find(row => row.id === id)!
 }
 
-async function createWebAutonomyFixture(options: { withBinding?: boolean; withSecondBinding?: boolean; withSettingsModel?: boolean } = {}) {
+async function createWebAutonomyFixture(options: { withBinding?: boolean; withSecondBinding?: boolean; withSettingsModel?: boolean; rayHome?: string | false } = {}) {
   const dshHome = await realpath(await mkdtemp(join(tmpdir(), 'web-owner-rsi-grants-')))
   roots.push(dshHome)
   const workspace = join(dshHome, 'workspace')
@@ -69,7 +74,7 @@ async function createWebAutonomyFixture(options: { withBinding?: boolean; withSe
     'assistant-memory-learning',
     'assistant-dreaming',
     'assistant-growth-driver',
-  ])
+  ], options.rayHome === undefined ? join(dshHome, '.ray') : options.rayHome)
 
   const input: WebOwnerSetupInput = { dshHome, profile: 'web', workspace, preset: 'standard' }
   const initial = prepareWebOwnerProfile(input, '[]', effective)
@@ -109,7 +114,7 @@ async function createWebAutonomyFixture(options: { withBinding?: boolean; withSe
 
 describe('web-owner RSI autonomy grants', () => {
   test('compiles and validates independent memory, dreaming, and growth grants passing real plugin validators & AssistantPolicyService', async () => {
-    const f = await createWebAutonomyFixture()
+    const f = await createWebAutonomyFixture({ rayHome: false })
     const now = Date.now()
     const result = await applyWebOwnerAutonomySetup(
       {
@@ -194,6 +199,7 @@ describe('web-owner RSI autonomy grants', () => {
     const ctx = new Context()
     const policyService = new AssistantPolicyService(ctx, {
       databasePath: join(f.dshHome, 'personal-assistant', 'policy.sqlite'),
+      rayHome: false,
       rules: personalCfg.assistantPolicy.rules,
       budgets: personalCfg.assistantPolicy.budgets,
     })
@@ -268,7 +274,7 @@ describe('web-owner RSI autonomy grants', () => {
     expect(rowConfig(first.grants.patch, 'dsh-ray-assistant-memory-learning').workItemExperiences).toBe(false)
     expect(Object.hasOwn(rowConfig(first.grants.patch, 'dsh-ray-assistant-verifier').memoryReviews, 'workItemExperiences')).toBe(false)
     expect(Object.hasOwn(rowConfig(first.grants.patch, 'dsh-ray-personal-assistant').personalMemory.automaticLearning, 'workItemExperiences')).toBe(false)
-    expect(rowConfig(first.grants.patch, 'dsh-ray-assistant-verifier').requireAcceptance).toBe(false)
+    expect(rowConfig(first.grants.patch, 'dsh-ray-assistant-verifier').requireAcceptance).toBe(true)
 
     // Pause dreaming without mentioning memoryLearning/growth -> preserves both and retains dream.* foreground rules.
     const paused = await applyWebOwnerAutonomySetup(
@@ -445,7 +451,7 @@ describe('web-owner RSI autonomy grants', () => {
       'assistant-web-owner',
       'assistant-verifier',
       'assistant-memory-learning',
-    ])
+    ], join(dshHome, '.ray'))
     const initial = prepareWebOwnerProfile({ dshHome, profile: 'web', workspace, preset: 'standard' }, '[]', memoryOnlyEffective)
     const patchPath = join(dshHome, 'profiles', 'web', 'cordis.patch.yml')
     await writeFile(patchPath, initial.patch, { mode: 0o600 })
@@ -522,7 +528,7 @@ describe('web-owner RSI autonomy grants', () => {
     expect(Array.isArray(deliveryCfg.ownerRoutes) && deliveryCfg.ownerRoutes.length > 0).toBe(true)
   })
 
-  test('defaults assistant-verifier requireAcceptance based on profiles while preserving explicit overrides', async () => {
+  test('defaults assistant-verifier requireAcceptance to true even with empty profiles while preserving explicit overrides', async () => {
     const f = await createWebAutonomyFixture()
     const effDoc = parseDocument(f.effective, { customTags: [{ tag: 'tag:yaml.org,2002:js', resolve: (v: string) => v }] })
     const effRows = effDoc.toJS() as Array<{ id?: string; config?: Record<string, unknown> }>
@@ -545,19 +551,19 @@ describe('web-owner RSI autonomy grants', () => {
       basePatch,
       verifierWithoutFlagEffective,
     )
-    expect(rowConfig(compiledDefault.patch, 'dsh-ray-assistant-verifier').requireAcceptance).toBe(false)
+    expect(rowConfig(compiledDefault.patch, 'dsh-ray-assistant-verifier').requireAcceptance).toBe(true)
 
-    // Stale 0.1.88 effective config with requireAcceptance: true & profiles: [] also defaults to false.
+    // Effective config with requireAcceptance: true & profiles: [] preserves true.
     if (verifierIdx >= 0) {
       effDoc.setIn([verifierIdx, 'config', 'requireAcceptance'], true)
       effDoc.setIn([verifierIdx, 'config', 'profiles'], [])
     }
-    const compiledStaleEffective = compileWebOwnerAutonomyGrants(
+    const compiledEmptyProfiles = compileWebOwnerAutonomyGrants(
       { dshHome: f.dshHome, profile: 'web', memoryLearning: true, dailyBudget: 4 },
       basePatch,
       effDoc.toString(),
     )
-    expect(rowConfig(compiledStaleEffective.patch, 'dsh-ray-assistant-verifier').requireAcceptance).toBe(false)
+    expect(rowConfig(compiledEmptyProfiles.patch, 'dsh-ray-assistant-verifier').requireAcceptance).toBe(true)
 
     // Non-empty profiles keep requireAcceptance: true when omitted from patch.
     if (verifierIdx >= 0) {
@@ -601,5 +607,123 @@ describe('web-owner RSI autonomy grants', () => {
       verifierWithoutFlagEffective,
     )
     expect(rowConfig(compiledExplicitTrue.patch, 'dsh-ray-assistant-verifier').requireAcceptance).toBe(true)
+  })
+
+  test('places assistant-memory-learning, assistant-dreaming, and assistant-growth-driver DBs under <rayHome>/state/* when Ray Home is active', async () => {
+    const f = await createWebAutonomyFixture()
+    const rayHome = join(f.dshHome, '.ray')
+    const result = await applyWebOwnerAutonomySetup(
+      {
+        dshHome: f.dshHome,
+        profile: 'web',
+        memoryLearning: true,
+        dreaming: 'enabled',
+        growth: true,
+        usageLearning: true,
+        dailyBudget: 5,
+      },
+      { readEffectiveSource: () => f.effective },
+    )
+    expect(result.ok).toBe(true)
+    const savedPatch = await readFile(f.patchPath, 'utf8')
+    const validatedLearning = validateLearningConfig(rowConfig(savedPatch, 'dsh-ray-assistant-memory-learning'))
+    const validatedDreaming = validateDreamingConfig(rowConfig(savedPatch, 'dsh-ray-assistant-dreaming'))
+    const validatedGrowth = validateGrowthConfig(rowConfig(savedPatch, 'dsh-ray-assistant-growth-driver'))
+    expect(validatedLearning.databasePath).toBe(join(rayHome, 'state', 'assistant-memory-learning', 'learning.sqlite'))
+    expect(validatedDreaming.databasePath).toBe(join(rayHome, 'state', 'assistant-dreaming', 'state.sqlite'))
+    expect(validatedGrowth.usageLearning.databasePath).toBe(join(rayHome, 'state', 'assistant-growth-driver', 'usage.sqlite'))
+  })
+
+  test('preserves unmigrated $DSH_HOME legacy DBs under implicit ~/.ray in compileWebOwnerAutonomyGrants and honors - insert: / top-level rayHome', async () => {
+    const f = await createWebAutonomyFixture({ rayHome: false })
+    const fakeHome = await mkdtemp(join(tmpdir(), 'web-autonomy-implicit-home-'))
+    roots.push(fakeHome)
+    const rayDelivery = join(fakeHome, '.ray', 'state', 'assistant-delivery', 'state.sqlite')
+    await mkdir(dirname(rayDelivery), { recursive: true })
+    await writeFile(rayDelivery, 'unrelated-ray-db')
+
+    await mkdir(join(f.dshHome, 'assistant-memory-learning'), { recursive: true })
+    await writeFile(join(f.dshHome, 'assistant-memory-learning', 'web.sqlite'), 'legacy-learning')
+    await mkdir(join(f.dshHome, 'assistant-dreaming'), { recursive: true })
+    await writeFile(join(f.dshHome, 'assistant-dreaming', 'web.sqlite'), 'legacy-dreaming')
+    await mkdir(join(f.dshHome, 'assistant-policy'), { recursive: true })
+    await writeFile(join(f.dshHome, 'assistant-policy', 'policy.sqlite'), 'legacy-policy')
+    await mkdir(join(f.dshHome, 'personal-memory'), { recursive: true })
+    await writeFile(join(f.dshHome, 'personal-memory', 'memory.sqlite'), 'legacy-memory')
+
+    // Build effectiveSource without explicit rayHome so implicit ~/.ray is used
+    const effectiveWithoutRay = await buildEffectiveSource([
+      'personal-assistant',
+      'assistant-delivery',
+      'assistant-web-owner',
+      'assistant-verifier',
+      'assistant-memory-learning',
+      'assistant-dreaming',
+      'assistant-growth-driver',
+    ], undefined)
+    const savedHome = process.env.HOME
+    const savedRayHome = process.env.RAY_HOME
+    process.env.HOME = fakeHome
+    delete process.env.RAY_HOME
+    try {
+      const compiled = compileWebOwnerAutonomyGrants(
+        {
+          dshHome: f.dshHome,
+          profile: 'web',
+          memoryLearning: true,
+          dreaming: 'enabled',
+          growth: true,
+          usageLearning: true,
+          dailyBudget: 5,
+        },
+        readFileSync(f.patchPath, 'utf8'),
+        effectiveWithoutRay,
+      )
+      expect(compiled.prerequisites.deliveryDatabasePath).toBe(join(f.dshHome, 'assistant-delivery', 'state.sqlite'))
+      expect(compiled.patch).toContain("dshHomePath('assistant-delivery/state.sqlite')")
+      expect(compiled.patch).toContain("dshHomePath('assistant-policy/policy.sqlite')")
+      expect(compiled.patch).toContain("dshHomePath('personal-memory/memory.sqlite')")
+      const validatedLearning = validateLearningConfig(rowConfig(compiled.patch, 'dsh-ray-assistant-memory-learning'))
+      const validatedDreaming = validateDreamingConfig(rowConfig(compiled.patch, 'dsh-ray-assistant-dreaming'))
+      expect(validatedLearning.databasePath).toBe(join(f.dshHome, 'assistant-memory-learning', 'web.sqlite'))
+      expect(validatedDreaming.databasePath).toBe(join(f.dshHome, 'assistant-dreaming', 'web.sqlite'))
+      expect(compiled.patch).not.toContain(join(fakeHome, '.ray', 'state', 'assistant-delivery'))
+
+      // Also verify - insert: wrapped personal-assistant with top-level config.rayHome: false overrides implicit ~/.ray
+      const insertDoc = parseDocument(readFileSync(f.patchPath, 'utf8'), {
+        customTags: [{ tag: 'tag:yaml.org,2002:js', resolve: (value: string) => value }],
+      })
+      if (isSeq(insertDoc.contents)) {
+        insertDoc.contents.items = insertDoc.contents.items.filter(
+          (item) => !(isMap(item) && (item.toJSON() as { id?: unknown } | null)?.id === 'dsh-ray-personal-assistant'),
+        )
+        insertDoc.add({
+          insert: [
+            {
+              id: 'dsh-ray-personal-assistant',
+              name: '@dsh-ray/personal-assistant',
+              config: {
+                rayHome: false,
+                assistantPolicy: { rules: [], budgets: [] },
+                personalMemory: {},
+                personalWiki: {},
+                assistantAutomations: {},
+              },
+            },
+          ],
+        })
+      }
+      const compiledInsert = compileWebOwnerAutonomyGrants(
+        { dshHome: f.dshHome, profile: 'web', memoryLearning: true, dreaming: 'enabled', growth: true, dailyBudget: 5 },
+        insertDoc.toString(),
+        effectiveWithoutRay,
+      )
+      expect(compiledInsert.patch).not.toContain(join(fakeHome, '.ray'))
+    } finally {
+      if (savedHome === undefined) delete process.env.HOME
+      else process.env.HOME = savedHome
+      if (savedRayHome === undefined) delete process.env.RAY_HOME
+      else process.env.RAY_HOME = savedRayHome
+    }
   })
 })

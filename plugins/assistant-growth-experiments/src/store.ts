@@ -218,7 +218,8 @@ export interface GrowthExperimentsStoreOptions {
 }
 
 export class GrowthExperimentsStore {
-  private readonly database: DatabaseSync
+  private database: DatabaseSync
+  private readonly path: string
   private readonly now: () => number
   private readonly minRepeatedSuccesses: number
   private closed = false
@@ -228,6 +229,7 @@ export class GrowthExperimentsStore {
       || options.minRepeatedSuccesses < 2 || options.minRepeatedSuccesses > 100) {
       throw new GrowthExperimentsStoreError('invalid-input', 'minRepeatedSuccesses must be between 2 and 100')
     }
+    this.path = options.path
     this.database = openGrowthExperimentsDatabase(options.path)
     this.minRepeatedSuccesses = options.minRepeatedSuccesses
     this.now = options.now ?? Date.now
@@ -705,6 +707,21 @@ export class GrowthExperimentsStore {
     if (this.closed) return
     this.closed = true
     this.database.close()
+  }
+
+  checkpoint(): void {
+    if (this.closed || this.path === ':memory:') return
+    this.database.exec('PRAGMA wal_checkpoint(TRUNCATE)')
+  }
+
+  closeForReload(): void {
+    this.close()
+  }
+
+  reopen(): void {
+    if (!this.closed) return
+    this.database = openGrowthExperimentsDatabase(this.path)
+    this.closed = false
   }
 
   private recomputeCandidate(

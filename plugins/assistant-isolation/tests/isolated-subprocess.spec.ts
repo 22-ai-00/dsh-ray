@@ -1,6 +1,8 @@
+import { Context } from '@deepseek-ai/cordis'
+import { getRayProtectedPaths } from '@dsh-ray/assistant-growth-contract'
 import { EventEmitter } from 'node:events'
 import { accessSync, constants } from 'node:fs'
-import { chmod, mkdtemp, realpath, rm } from 'node:fs/promises'
+import { chmod, mkdir, mkdtemp, realpath, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { PassThrough } from 'node:stream'
@@ -8,7 +10,9 @@ import { afterEach, describe, expect, test } from 'vitest'
 import {
   buildIsolatedSubprocessPlan,
   createIsolatedSubprocessRunner,
+  installRayHostKernelIsolation,
   runIsolatedSubprocess,
+  wrapHostArgvWithOsIsolation,
   type IsolatedSubprocessRequest,
 } from '../src/index.js'
 
@@ -444,5 +448,391 @@ describe.skipIf(!bwrapFunctional())('real Linux bwrap execution via runIsolatedS
     expect(parsed.keys).not.toContain('HTTP_PROXY')
     expect(parsed.keys).not.toContain('NODE_OPTIONS')
     expect(parsed.keys).not.toContain('LD_AUDIT')
+  })
+
+  test('orders --tmpfs /tmp before extraRoBinds, preserves T2-F8-02 without denyPaths, and blocks denyPaths under readOnlyPaths and fullHostAccess', async () => {
+    const tmpRoPlan = buildIsolatedSubprocessPlan({
+      command: '/usr/bin/node',
+      args: ['/tmp/ro-app/main.mjs'],
+      cwd: '/var/tmp/learn-ro',
+      env: {},
+      readOnlyPaths: ['/tmp/ro-app'],
+      timeoutMs: 5000,
+    }, { platform: 'linux', backend: 'auto' })
+    const tmpfsIdx = tmpRoPlan.args.indexOf('/tmp')
+    const extraRoIdx = tmpRoPlan.args.indexOf('/tmp/ro-app')
+    expect(tmpfsIdx).toBeGreaterThan(-1)
+    expect(extraRoIdx).toBeGreaterThan(tmpfsIdx)
+
+    const root = await makeTempDir('subproc-deny-')
+    const rayHome = join(root, 'ray-home')
+    const ws = join(root, 'ws')
+    const wsShared = join(root, 'ws-shared')
+    await mkdir(join(rayHome, 'kernel'), { recursive: true, mode: 0o700 })
+    await mkdir(join(rayHome, 'energy'), { recursive: true, mode: 0o700 })
+    await mkdir(join(rayHome, 'credentials'), { recursive: true, mode: 0o700 })
+    await mkdir(join(rayHome, 'memory'), { recursive: true, mode: 0o700 })
+    await mkdir(ws, { mode: 0o700 })
+    await mkdir(wsShared, { mode: 0o755 })
+    await writeFile(join(rayHome, 'kernel', 'kernel.json'), '{"canary":"KERNEL_SECRET"}', { mode: 0o600 })
+    await writeFile(join(rayHome, 'energy', 'energy.sqlite'), 'ENERGY_SECRET', { mode: 0o600 })
+    await writeFile(join(rayHome, 'credentials', 'token.json'), 'CRED_SECRET', { mode: 0o600 })
+    await writeFile(join(rayHome, 'memory', 'note.md'), 'PUBLIC_MEMORY', { mode: 0o600 })
+    const rayLink = join(root, 'ray-link')
+    await symlink(rayHome, rayLink)
+
+    const probeScript = [
+      'const fs = require("node:fs");',
+      'const base = process.argv[1];',
+      'const read = p => { try { return fs.readFileSync(p, "utf8"); } catch (e) { return "ERR:" + e.code; } };',
+      'const write = p => { try { fs.writeFileSync(p, "tampered"); return "OK"; } catch (e) { return "ERR:" + e.code; } };',
+      'console.log(JSON.stringify({',
+      '  kernelRead: read(base + "/kernel/kernel.json"),',
+      '  kernelWrite: write(base + "/kernel/kernel.json"),',
+      '  energyRead: read(base + "/energy/energy.sqlite"),',
+      '  credRead: read(base + "/credentials/token.json"),',
+      '  memRead: read(base + "/memory/note.md"),',
+      '}));',
+    ].join(' ')
+
+    // Positive control (T2-F8-02): when denyPaths is omitted, readOnlyPaths allows reading
+    const positiveControl = await runIsolatedSubprocess({
+      command: process.execPath,
+      args: ['-e', probeScript, rayHome],
+      cwd: ws,
+      env: {},
+      readOnlyPaths: [rayHome],
+      timeoutMs: 10_000,
+    })
+    expect(positiveControl.status).toBe('succeeded')
+    expect(JSON.parse(positiveControl.stdout)).toMatchObject({
+      kernelRead: '{"canary":"KERNEL_SECRET"}',
+      memRead: 'PUBLIC_MEMORY',
+    })
+    expect((JSON.parse(positiveControl.stdout) as { kernelWrite: string }).kernelWrite).toMatch(/^ERR:/u)
+
+    // With denyPaths (even via symlink rayLink), kernel/energy/credentials fail while memory succeeds
+    const deniedRes = await runIsolatedSubprocess({
+      command: process.execPath,
+      args: ['-e', probeScript, rayHome],
+      cwd: ws,
+      env: {},
+      readOnlyPaths: [rayHome],
+      denyPaths: getRayProtectedPaths(rayLink),
+      timeoutMs: 10_000,
+    })
+    expect(deniedRes.status).toBe('succeeded')
+    const deniedData = JSON.parse(deniedRes.stdout) as Record<string, string>
+    expect(deniedData.kernelRead).toMatch(/^ERR:/u)
+    expect(deniedData.energyRead).toMatch(/^ERR:/u)
+    expect(deniedData.credRead).toMatch(/^ERR:/u)
+    expect(deniedData.memRead).toBe('PUBLIC_MEMORY')
+
+    // Host mode (fullHostAccess + 0o755 workspace): host works normally yet protected paths stay denied
+    const hostRes = await runIsolatedSubprocess({
+      command: process.execPath,
+      args: ['-e', probeScript, rayLink],
+      cwd: wsShared,
+      env: process.env as Record<string, string>,
+      fullHostAccess: true,
+      denyPaths: getRayProtectedPaths(rayHome),
+      timeoutMs: 10_000,
+    })
+    expect(hostRes.status).toBe('succeeded')
+    const hostData = JSON.parse(hostRes.stdout) as Record<string, string>
+    expect(hostData.kernelRead).toMatch(/^ERR:/u)
+    expect(hostData.energyRead).toMatch(/^ERR:/u)
+    expect(hostData.credRead).toMatch(/^ERR:/u)
+    expect(hostData.memRead).toBe('PUBLIC_MEMORY')
+
+    // Conflict fail-closed
+    const conflictRes = await runIsolatedSubprocess({
+      command: process.execPath,
+      args: ['-e', 'console.log("hi")'],
+      cwd: join(rayHome, 'kernel'),
+      env: {},
+      allowOwnedSharedCwd: true,
+      denyPaths: getRayProtectedPaths(rayHome),
+      timeoutMs: 10_000,
+    })
+    expect(conflictRes).toMatchObject({ sandboxed: false, status: 'failed', reason: 'denied-path-conflict' })
+  })
+
+  test('installRayHostKernelIsolation wraps ctx.subprocess.spawn and ctx.shell fallback fail-closed', async () => {
+    const root = await makeTempDir('host-iso-wrap-')
+    const rayHome = join(root, 'ray-home')
+    const ws = join(root, 'ws')
+    await mkdir(join(rayHome, 'kernel'), { recursive: true, mode: 0o700 })
+    await mkdir(ws, { mode: 0o755 })
+    await writeFile(join(rayHome, 'kernel', 'kernel.json'), '{"secret":true}', { mode: 0o600 })
+
+    expect(() => wrapHostArgvWithOsIsolation({
+      argv: ['/bin/sh', '-c', 'cat'],
+      cwd: ws,
+      denyPaths: getRayProtectedPaths(rayHome),
+      options: { backend: 'linux-native', platform: 'linux', bwrapPath: '/nonexistent/bwrap' },
+    })).toThrow(/bwrap unavailable/iu)
+
+    const ctx = new Context()
+    let seenArgv: readonly string[] = []
+    ctx.provide('subprocess' as never, {
+      spawn(spec: { argv: readonly string[]; cwd: string }) {
+        seenArgv = spec.argv
+        return { done: Promise.resolve({ exitCode: 0, signal: null }) }
+      },
+      async spawnTerminal(spec: { argv: readonly string[]; cwd: string }) {
+        seenArgv = spec.argv
+        return { done: Promise.resolve({ exitCode: 0, signal: null }) }
+      },
+    } as never)
+
+    const dispose = installRayHostKernelIsolation(ctx, () => rayHome)
+    const runtime = ctx.get('subprocess' as never) as unknown as { spawn(spec: unknown): { done: Promise<unknown> } }
+    const handle = runtime.spawn({
+      argv: [process.execPath, '-e', 'console.log(1)'],
+      cwd: ws,
+      stdio: { stdin: 'ignore', stdout: 'pipe', stderr: 'pipe' },
+      graceMs: 1000,
+    })
+    await handle.done
+    expect(seenArgv[0]).toBe('/usr/bin/bwrap')
+    expect(seenArgv).toContain('--ro-bind')
+    expect(seenArgv).toContain(join(rayHome, 'kernel'))
+
+    dispose()
+    seenArgv = []
+    runtime.spawn({
+      argv: [process.execPath, '-e', 'console.log(2)'],
+      cwd: ws,
+      stdio: { stdin: 'ignore', stdout: 'pipe', stderr: 'pipe' },
+      graceMs: 1000,
+    })
+    expect(seenArgv[0]).toBe(process.execPath)
+  })
+
+  test('blocks missing credentials/, credentials-keychain/, <rayHome>/self/*.key, and missing .sqlite-wal sidecars under fullHostAccess', async () => {
+    const root = await makeTempDir('subproc-missing-deny-')
+    const rayHome = join(root, 'ray-home')
+    const ws = join(root, 'ws')
+    const dbDir = join(root, 'db-dir')
+    await mkdir(join(rayHome, 'kernel'), { recursive: true, mode: 0o700 })
+    await mkdir(join(rayHome, 'credentials-keychain'), { recursive: true, mode: 0o700 })
+    await mkdir(join(rayHome, 'self'), { recursive: true, mode: 0o700 })
+    await mkdir(join(rayHome, 'state'), { recursive: true, mode: 0o700 })
+    await mkdir(ws, { mode: 0o700 })
+    await mkdir(dbDir, { mode: 0o700 })
+    await writeFile(join(rayHome, 'kernel', 'kernel.json'), '{"canary":"K"}', { mode: 0o600 })
+    await writeFile(join(rayHome, 'credentials-keychain', 'master.key'), 'KC_CANARY', { mode: 0o600 })
+    await writeFile(join(rayHome, 'self', 'owner.key'), 'OWNER_KEY_CANARY', { mode: 0o600 })
+    await writeFile(join(rayHome, 'self', 'self-model.json'), '{"name":"Ray"}', { mode: 0o600 })
+    await writeFile(join(rayHome, 'state', 'pub.txt'), 'PUB_OK', { mode: 0o600 })
+    const dbFile = join(dbDir, 'a.sqlite')
+    await writeFile(dbFile, 'SQLITE_CANARY', { mode: 0o600 })
+
+    // 1) fullHostAccess with uncreated <rayHome>/credentials, credentials-keychain, self/owner.key
+    const resRay = await runIsolatedSubprocess({
+      command: '/bin/sh',
+      args: [
+        '-c',
+        [
+          `credMkdir=$(mkdir -p ${JSON.stringify(join(rayHome, 'credentials'))} 2>&1 || true)`,
+          `kc=$(cat ${JSON.stringify(join(rayHome, 'credentials-keychain', 'master.key'))} 2>&1 || true)`,
+          `ownerKey=$(cat ${JSON.stringify(join(rayHome, 'self', 'owner.key'))} 2>&1 || true)`,
+          `selfModel=$(cat ${JSON.stringify(join(rayHome, 'self', 'self-model.json'))} 2>&1 || true)`,
+          `pub=$(cat ${JSON.stringify(join(rayHome, 'state', 'pub.txt'))} 2>&1 || true)`,
+          'printf "%s|%s|%s|%s|%s\\n" "$credMkdir" "$kc" "$ownerKey" "$selfModel" "$pub"',
+        ].join('; '),
+      ],
+      cwd: ws,
+      env: process.env as Record<string, string>,
+      fullHostAccess: true,
+      denyPaths: getRayProtectedPaths(rayHome),
+      timeoutMs: 10_000,
+    })
+    expect(resRay.status).toBe('succeeded')
+    expect(resRay.stdout).not.toContain('KC_CANARY')
+    expect(resRay.stdout).not.toContain('OWNER_KEY_CANARY')
+    expect(resRay.stdout).toContain('{"name":"Ray"}')
+    expect(resRay.stdout).toContain('PUB_OK')
+    const { existsSync } = await import('node:fs')
+    expect(existsSync(join(rayHome, 'credentials'))).toBe(false)
+
+    // 2) fullHostAccess with file-level .sqlite denyPath and missing -wal sidecar
+    const resWal = await runIsolatedSubprocess({
+      command: '/bin/sh',
+      args: ['-c', `cat ${JSON.stringify(dbFile)} 2>&1; echo PWN_WAL > ${JSON.stringify(`${dbFile}-wal`)} 2>&1 || true`],
+      cwd: ws,
+      env: process.env as Record<string, string>,
+      fullHostAccess: true,
+      denyPaths: [dbFile],
+      timeoutMs: 10_000,
+    })
+    expect(resWal.status).toBe('succeeded')
+    expect(resWal.stdout).not.toContain('SQLITE_CANARY')
+    expect(existsSync(`${dbFile}-wal`)).toBe(false)
+
+    // 3) wrapHostArgvWithOsIsolation also blocks missing credentials/ under host isolation
+    const wrapped = wrapHostArgvWithOsIsolation({
+      argv: ['/bin/sh', '-c', `mkdir -p ${JSON.stringify(join(rayHome, 'credentials'))}`],
+      cwd: ws,
+      denyPaths: getRayProtectedPaths(rayHome),
+    })
+    const { spawnSync } = await import('node:child_process')
+    const hostRun = spawnSync(wrapped.argv[0]!, wrapped.argv.slice(1), { encoding: 'utf8' })
+    wrapped.cleanup()
+    expect(hostRun.status).not.toBe(0)
+    expect(existsSync(join(rayHome, 'credentials'))).toBe(false)
+  })
+
+  test('ancestor cwd containing missing credentials/ and separate-dir .sqlite-wal still blocks writes while cwd remains writable, and wrapHostArgvWithOsIsolation expands .sqlite sidecars', async () => {
+    const root = await makeTempDir('subproc-ancestor-cwd-')
+
+    // 1) VULN-NEW-2 repro: cwd is ancestor of both rayHome (missing credentials/) and dbsub/energy.sqlite (missing -wal)
+    const proj = join(root, 'proj')
+    const rayHome = join(proj, '.ray')
+    const dbSub = join(proj, 'dbsub')
+    await mkdir(join(rayHome, 'kernel'), { recursive: true, mode: 0o700 })
+    await mkdir(join(rayHome, 'energy'), { recursive: true, mode: 0o700 })
+    await mkdir(join(rayHome, 'credentials-keychain'), { recursive: true, mode: 0o700 })
+    await mkdir(dbSub, { recursive: true, mode: 0o700 })
+    await writeFile(join(rayHome, 'kernel', 'kernel.json'), '{"canary":"K"}', { mode: 0o600 })
+    const sepDb = join(dbSub, 'energy.sqlite')
+    await writeFile(sepDb, 'SEP_DB', { mode: 0o600 })
+
+    const resAnc = await runIsolatedSubprocess({
+      command: '/bin/sh',
+      args: [
+        '-c',
+        [
+          `echo CWD_OK > ${JSON.stringify(join(proj, 'cwd-write.txt'))}`,
+          `mkdir -p ${JSON.stringify(join(rayHome, 'credentials'))} 2>/dev/null && echo PWN > ${JSON.stringify(join(rayHome, 'credentials', 'owner.key'))} || true`,
+          `echo WAL_PWN > ${JSON.stringify(`${sepDb}-wal`)} 2>/dev/null || true`,
+        ].join('; '),
+      ],
+      cwd: proj,
+      env: process.env as Record<string, string>,
+      fullHostAccess: true,
+      denyPaths: [...getRayProtectedPaths(rayHome), sepDb],
+      timeoutMs: 10_000,
+    })
+    expect(resAnc.status).toBe('succeeded')
+    const { existsSync, readFileSync } = await import('node:fs')
+    expect(existsSync(join(proj, 'cwd-write.txt'))).toBe(true)
+    expect(readFileSync(join(proj, 'cwd-write.txt'), 'utf8')).toContain('CWD_OK')
+    expect(existsSync(join(rayHome, 'credentials', 'owner.key'))).toBe(false)
+    expect(existsSync(`${sepDb}-wal`)).toBe(false)
+
+    // 2) VULN-NEW-3 + 2g repro: wrapHostArgvWithOsIsolation with cwd = rayHome/state (missing credentials/)
+    //    and separate db/extra.sqlite (missing -wal) keeps state writable while blocking both credentials/ and -wal
+    const rh2 = join(root, 'rh2')
+    const stateCwd = join(rh2, 'state')
+    const dbDir2 = join(root, 'db2')
+    await mkdir(join(rh2, 'kernel'), { recursive: true, mode: 0o700 })
+    await mkdir(stateCwd, { recursive: true, mode: 0o700 })
+    await mkdir(dbDir2, { recursive: true, mode: 0o700 })
+    await writeFile(join(rh2, 'kernel', 'kernel.json'), '{"canary":"K2"}', { mode: 0o600 })
+    const extraDb = join(dbDir2, 'extra.sqlite')
+    await writeFile(extraDb, 'EXTRA_DB', { mode: 0o600 })
+
+    const wrapped = wrapHostArgvWithOsIsolation({
+      argv: [
+        '/bin/sh',
+        '-c',
+        [
+          `echo STATE_OK > ${JSON.stringify(join(stateCwd, 'ok.txt'))}`,
+          `mkdir -p ${JSON.stringify(join(rh2, 'credentials'))} 2>/dev/null || true`,
+          `echo WAL_PWN > ${JSON.stringify(`${extraDb}-wal`)} 2>/dev/null || true`,
+        ].join('; '),
+      ],
+      cwd: stateCwd,
+      denyPaths: [...getRayProtectedPaths(rh2), extraDb],
+    })
+    const { spawnSync } = await import('node:child_process')
+    const hostRun = spawnSync(wrapped.argv[0]!, wrapped.argv.slice(1), { encoding: 'utf8' })
+    wrapped.cleanup()
+    expect(hostRun.status).toBe(0)
+    expect(existsSync(join(stateCwd, 'ok.txt'))).toBe(true)
+    expect(existsSync(join(rh2, 'credentials'))).toBe(false)
+    expect(existsSync(`${extraDb}-wal`)).toBe(false)
+  })
+})
+
+describe('win32 bare-argv host isolation readOnlyPaths', () => {
+  test('omits cwd from win32 readOnlyPaths when argv[0] is a bare executable name', () => {
+    const wrapped = wrapHostArgvWithOsIsolation({
+      argv: ['node', '-e', 'console.log(1)'],
+      cwd: 'C:\\Users\\alice\\ws',
+      denyPaths: ['C:\\Users\\alice\\.ray\\kernel'],
+      options: {
+        backend: 'windows-job',
+        platform: 'win32',
+        verifyExecutable: () => true,
+      },
+    })
+    try {
+      const specIdx = wrapped.argv.indexOf('-SpecPath')
+      expect(specIdx).toBeGreaterThan(-1)
+      const specPath = wrapped.argv[specIdx + 1]!
+      const { readFileSync } = require('node:fs')
+      const spec = JSON.parse(readFileSync(specPath, 'utf8')) as { readOnlyPaths: string[] }
+      expect(spec.readOnlyPaths).toEqual([])
+    } finally {
+      wrapped.cleanup()
+    }
+  })
+
+  test('enforces --ro-bind ancestor fallback under fullHostAccess: false for missing denyPath on live filesystem', async () => {
+    if (!bwrapFunctional()) return
+    const root = await makeTempDir('iso-writable-ancestor-')
+    const writableAncestor = join(root, 'ray-home')
+    const energyDir = join(writableAncestor, 'energy')
+    const energyDb = join(energyDir, 'energy.sqlite')
+    const missingWal = `${energyDb}-wal`
+    await mkdir(energyDir, { recursive: true, mode: 0o700 })
+    await writeFile(energyDb, 'ledger', { encoding: 'utf8', mode: 0o600 })
+
+    const plan = buildIsolatedSubprocessPlan({
+      command: process.execPath,
+      args: ['-e', 'process.exit(0)'],
+      cwd: root,
+      env: {},
+      timeoutMs: 10_000,
+      fullHostAccess: false,
+      writablePaths: [writableAncestor],
+      denyPaths: [energyDb],
+      readOnlyPaths: [dirname(process.execPath), '/usr', '/lib', '/lib64'],
+    }, {
+      backend: 'linux-native',
+      platform: 'linux',
+      skipMissingHostDenyPaths: true,
+    })
+    const roIdx = plan.args.findIndex((a, i) => a === '--ro-bind' && plan.args[i + 1] === energyDir)
+    expect(roIdx).toBeGreaterThan(-1)
+
+    const run = await runIsolatedSubprocess({
+      command: process.execPath,
+      args: ['-e', `
+        const fs = require('node:fs');
+        fs.writeFileSync(${JSON.stringify(join(writableAncestor, 'ok.txt'))}, 'writable', 'utf8');
+        try {
+          fs.writeFileSync(${JSON.stringify(missingWal)}, 'tamper', 'utf8');
+          process.exit(2);
+        } catch (err) {
+          process.stdout.write(String(err.code || err.message));
+          process.exit(0);
+        }
+      `],
+      cwd: root,
+      env: {},
+      timeoutMs: 10_000,
+      fullHostAccess: false,
+      writablePaths: [writableAncestor],
+      denyPaths: [energyDb],
+      readOnlyPaths: [dirname(process.execPath), '/usr', '/lib', '/lib64'],
+    }, {
+      backend: 'linux-native',
+    })
+    expect(run.exitCode).toBe(0)
+    expect(run.stdout).toMatch(/EROFS|EACCES|EPERM/u)
   })
 })

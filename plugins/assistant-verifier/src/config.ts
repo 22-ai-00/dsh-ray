@@ -21,7 +21,7 @@ export interface AcceptanceProfile extends Omit<AcceptanceTask, 'task'> {
 }
 
 export interface Config {
-  databasePath: string
+  databasePath?: string
   authorities?: readonly VerifierAuthorityInput[]
   profiles?: readonly AcceptanceProfile[]
   tickIntervalMs?: number
@@ -34,7 +34,7 @@ export interface Config {
 }
 
 export const Config: Schema<Config> = Schema.object({
-  databasePath: Schema.string().required(),
+  databasePath: Schema.string(),
   authorities: Schema.array(Schema.any()).default([]),
   profiles: Schema.array(Schema.any()).default([]),
   tickIntervalMs: Schema.number().step(1).min(0).max(60_000).default(5_000),

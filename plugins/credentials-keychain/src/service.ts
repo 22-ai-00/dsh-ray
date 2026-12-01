@@ -1,3 +1,4 @@
+import { existsSync } from 'node:fs'
 import { isAbsolute } from 'node:path'
 import { Context, Service } from '@deepseek-ai/cordis'
 import type { AssistantPolicyService } from '@dsh-ray/assistant-policy'
@@ -169,6 +170,20 @@ export class CredentialsKeychainService extends Service {
       purposes: [...handle.purposes],
       maxLeaseMs: handle.maxLeaseMs,
     }))
+  }
+
+  has(handleId: string): boolean {
+    if (!this.active) return false
+    const handle = this.handles.get(handleId)
+    if (handle === undefined) return false
+    if (handle.provider === 'environment') {
+      const val = this.env[handle.environmentName]
+      return typeof val === 'string' && val.trim() !== ''
+    }
+    if (handle.provider === 'linux-protected-file' || handle.provider === 'windows-dpapi') {
+      return existsSync(handle.path)
+    }
+    return true
   }
 
   health(): { handles: number; activeLeases: number; failedLeases: number } {

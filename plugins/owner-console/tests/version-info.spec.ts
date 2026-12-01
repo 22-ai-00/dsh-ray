@@ -675,4 +675,98 @@ describe('collectOwnerConsoleVersionInfo & OwnerConsoleService.versionInfo', () 
     expect(populatedReport.selfIteration.candidatesAdopted).toBeNull()
     expect(populatedReport.selfIteration.rollbacks).toBeNull()
   })
+
+  it('accepts <rayHome>/state/* DB paths in cordis.patch.yml without out-of-bounds diagnostics and aggregates their counters', async () => {
+    const home = makeTempDir('oc-version-ray-home-')
+    const rayHome = makeTempDir('oc-version-ray-root-')
+    const profileDir = join(home, 'profiles', 'desktop')
+    mkdirSync(profileDir, { recursive: true })
+
+    const goalsDb = join(rayHome, 'state', 'assistant-goals', 'desktop.sqlite')
+    const dreamDb = join(rayHome, 'state', 'assistant-dreaming', 'desktop.sqlite')
+    const growthDb = join(rayHome, 'state', 'assistant-growth-driver', 'desktop-usage.sqlite')
+    createSqlite(goalsDb, "CREATE TABLE goals (id TEXT PRIMARY KEY, status TEXT); INSERT INTO goals VALUES ('g1', 'active');")
+    createSqlite(dreamDb, "CREATE TABLE dream_runs (id TEXT PRIMARY KEY, outcome TEXT); INSERT INTO dream_runs VALUES ('d1', 'completed');")
+    createSqlite(growthDb, "CREATE TABLE usage_jobs (id TEXT PRIMARY KEY, status TEXT); INSERT INTO usage_jobs VALUES ('u1', 'done');")
+
+    writeFileSync(join(profileDir, 'cordis.patch.yml'), [
+      '- id: dsh-ray-assistant-goals',
+      "  name: '@dsh-ray/assistant-goals'",
+      '  config:',
+      `    databasePath: ${goalsDb}`,
+      '- id: dsh-ray-assistant-dreaming',
+      "  name: '@dsh-ray/assistant-dreaming'",
+      '  config:',
+      `    databasePath: ${dreamDb}`,
+      '- id: dsh-ray-assistant-growth-driver',
+      "  name: '@dsh-ray/assistant-growth-driver'",
+      '  config:',
+      '    usageLearning:',
+      `      databasePath: ${growthDb}`,
+      '',
+    ].join('\n'), 'utf8')
+
+    const ctx = new Context()
+    ctx.provide('profileContext' as never, { home, dir: profileDir, name: 'desktop' } as never)
+    ctx.provide('assistantPolicy' as never, { rayHomeDir: () => rayHome } as never)
+
+    const report = await collectOwnerConsoleVersionInfo(ctx, { now: 1_700_000_000_800 })
+    expect(OwnerConsoleVersionReportSchema.safeParse(report).success).toBe(true)
+    expect((report.diagnostics ?? []).some(d => d.includes('skipped out-of-bounds ledger path'))).toBe(false)
+    expect(report.selfIteration.dreamingRuns).toBe(1)
+    expect(report.selfIteration.growthUsageJobsTotal).toBe(1)
+    expect(report.selfIteration.totalIterations).toBeGreaterThanOrEqual(2)
+  })
+
+  it('reads rayHome declared in cordis.patch.yml (- insert: and assistantPolicy.rayHome) offline when assistantPolicy is absent, while rejecting non-leaf ancestor symlinks', async () => {
+    const home = makeTempDir('oc-version-offline-ray-home-')
+    const customRay = makeTempDir('oc-version-custom-ray-')
+    const profileDir = join(home, 'profiles', 'desktop')
+    mkdirSync(profileDir, { recursive: true })
+
+    const goalsDb = join(customRay, 'state', 'assistant-goals', 'goals.sqlite')
+    createSqlite(goalsDb, "CREATE TABLE goals (id TEXT PRIMARY KEY, status TEXT); INSERT INTO goals VALUES ('g1', 'active');")
+
+    writeFileSync(join(profileDir, 'cordis.patch.yml'), [
+      '- insert:',
+      '    - id: dsh-ray-personal-assistant',
+      "      name: '@dsh-ray/personal-assistant'",
+      '      config:',
+      '        assistantPolicy:',
+      `          rayHome: ${customRay}`,
+      '- id: dsh-ray-assistant-goals',
+      "  name: '@dsh-ray/assistant-goals'",
+      '  config:',
+      `    databasePath: ${goalsDb}`,
+      '',
+    ].join('\n'), 'utf8')
+
+    const ctx = new Context()
+    ctx.provide('profileContext' as never, { home, dir: profileDir, name: 'desktop' } as never)
+
+    const report = await collectOwnerConsoleVersionInfo(ctx, { now: 1_700_000_000_900 })
+    expect(OwnerConsoleVersionReportSchema.safeParse(report).success).toBe(true)
+    expect((report.diagnostics ?? []).some(d => d.includes('skipped out-of-bounds ledger path'))).toBe(false)
+
+    // Non-leaf ancestor symlinked rayHome must be rejected
+    const outside = makeTempDir('oc-version-outside-')
+    const symSub = join(home, 'sym-sub')
+    symlinkSync(outside, symSub)
+    const symRay = join(symSub, '.ray')
+    const symGoalsDb = join(outside, '.ray', 'state', 'assistant-goals', 'goals.sqlite')
+    createSqlite(symGoalsDb, "CREATE TABLE goals (id TEXT PRIMARY KEY, status TEXT);")
+    writeFileSync(join(profileDir, 'cordis.patch.yml'), [
+      '- id: dsh-ray-assistant-policy',
+      "  name: '@dsh-ray/assistant-policy'",
+      '  config:',
+      `    rayHome: ${symRay}`,
+      '- id: dsh-ray-assistant-goals',
+      "  name: '@dsh-ray/assistant-goals'",
+      '  config:',
+      `    databasePath: ${symGoalsDb}`,
+      '',
+    ].join('\n'), 'utf8')
+    const symReport = await collectOwnerConsoleVersionInfo(ctx, { now: 1_700_000_000_901 })
+    expect((symReport.diagnostics ?? []).some(d => d.includes('skipped symlink') || d.includes('skipped out-of-bounds'))).toBe(true)
+  })
 })

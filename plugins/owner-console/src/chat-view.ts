@@ -23,6 +23,7 @@ import {
   parseOwnerSelfIterationCommand,
   parseOwnerUpdateSlashUsageError,
   parseOwnerVersionQuery,
+  parseOwnerVetoCommand,
 } from './nl-control.js'
 import type { AssistantChatContext, OwnerConsoleModelCatalog } from './typert.js'
 import {
@@ -1509,6 +1510,58 @@ export function OwnerConsoleChat({ runtime, onOpenSettings }: OwnerConsoleChatPr
   const submitPayload = (textValue: string, filesValue: readonly Blob[], clearDraftOnSuccess: boolean) => {
     if (binding === undefined || sending) return
     if (textValue.trim() === '' && filesValue.length === 0) return
+    const parsedVeto = parseOwnerVetoCommand(textValue)
+    if (parsedVeto !== undefined) {
+      if (filesValue.length > 0) {
+        setNotice({ tone: 'error', text: '/veto 命令不接受文件、图片或其他附件；本次未执行。' })
+        return
+      }
+      if (typeof runtime.vetoRaySelf === 'function') {
+        if (parsedVeto.targetEntryId.length > 200 || parsedVeto.targetCapabilityId.length > 200) {
+          setNotice({ tone: 'error', text: '/veto 目标标识过长（最多 200 字符）；本次未执行。' })
+          return
+        }
+        const boundedReason = parsedVeto.reason.slice(0, 600)
+        setSending(true)
+        setNotice(undefined)
+        void runtime.vetoRaySelf(parsedVeto.targetEntryId, parsedVeto.targetCapabilityId, boundedReason).then(result => {
+          if (!alive.current) return
+          setSending(false)
+          if (!result.ok) {
+            setNotice({ tone: 'error', text: remoteFailureSummary(result.error) })
+            return
+          }
+          const value = result.value
+          const seqBase = (messages.at(-1)?.seq ?? 0) + (++localSeqRef.current) * 2
+          const userMsg: ChatMessage = {
+            kind: 'user',
+            key: `local-veto-user-${seqBase}`,
+            seq: seqBase,
+            text: parsedVeto.sourceText,
+          }
+          const assistantMsg: ChatMessage = {
+            kind: 'assistant',
+            key: `local-veto-assistant-${seqBase + 1}`,
+            seq: seqBase + 1,
+            text: value.note,
+          }
+          setLocalMessages(prev => [...prev, userMsg, assistantMsg])
+          setNotice({ tone: value.applied ? 'info' : 'error', text: value.note })
+          stick.current = true
+          setAtBottom(true)
+          if (log.current !== null) log.current.scrollTop = log.current.scrollHeight
+          if (clearDraftOnSuccess) {
+            setDraft('')
+            setFiles([])
+          }
+        }, (error: unknown) => {
+          if (!alive.current) return
+          setSending(false)
+          setNotice({ tone: 'error', text: error instanceof Error ? error.message : '否决请求失败，稍后重试。' })
+        })
+        return
+      }
+    }
     const updateUsageError = filesValue.length === 0 ? parseOwnerUpdateSlashUsageError(textValue) : undefined
     if (updateUsageError !== undefined) {
       setNotice({ tone: 'error', text: updateUsageError })

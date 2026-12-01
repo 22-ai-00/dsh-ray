@@ -470,7 +470,7 @@ export function ownerProviderEditEquivalent({ yaml, signed, current }) {
 
 function ownerSnapshotIdentity(snapshot) {
   if (snapshot?.protocol !== 'assistant-delivery/active-lark-owner-bindings-snapshot/v1'
-    || ![23, 24, 25, 26, 27, 28, 29, 30, 31].includes(snapshot.schemaVersion)
+    || ![23, 24, 25, 26, 27, 28, 29, 30, 31, 32].includes(snapshot.schemaVersion)
     || !snapshot.scope || typeof snapshot.scope !== 'object' || Array.isArray(snapshot.scope)
     || !['account', 'tenant', 'workspace', 'agentPreset'].every(key => typeof snapshot.scope[key] === 'string')
     || !Array.isArray(snapshot.bindings) || snapshot.bindings.length !== 1

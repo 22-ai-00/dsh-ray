@@ -10,10 +10,11 @@ import { afterEach, describe, expect, test } from 'vitest'
 import { isSeq, parseDocument } from 'yaml'
 import { pairPrincipalLocally } from '@dsh-ray/assistant-delivery'
 import { configureWebOwner, prepareWebOwnerProfile, type WebOwnerSetupInput } from '../src/setup.js'
+import { withinDshOrRayHome } from '../src/host-dsh.js'
 
 const roots: string[] = []
 afterEach(async () => { await Promise.all(roots.splice(0).map(root => rm(root, { recursive: true, force: true }))) })
-async function fixture() {
+async function fixture(opts?: { rayHome?: string | false | null }) {
   const dshHome = await mkdtemp(join(tmpdir(), 'web-owner-setup-')); roots.push(dshHome)
   const input: WebOwnerSetupInput = { dshHome, profile: 'web', workspace: join(dshHome, 'workspace'), preset: 'standard' }
   const directory = join(dshHome, 'profiles', 'web'); await mkdir(directory, { recursive: true })
@@ -24,6 +25,10 @@ async function fixture() {
     const rows = doc.toJS() as Array<{ insert?: unknown[] }>
     const index = rows.findIndex(row => row.insert !== undefined)
     const node = doc.getIn([index, 'insert', 0], true)
+    if (slug === 'personal-assistant' && opts?.rayHome !== null) {
+      const rayHomeValue = opts?.rayHome === undefined ? join(dshHome, '.ray') : opts.rayHome
+      ;(node as any).setIn(['config', 'assistantPolicy', 'rayHome'], rayHomeValue)
+    }
     const exported = parseDocument('[]')
     if (isSeq(exported.contents)) exported.contents.flow = false
     exported.add(node)
@@ -94,7 +99,7 @@ describe('local Web owner profile setup', () => {
   })
   test('does not evaluate arbitrary tagged database expressions', async () => {
     const { input, effective } = await fixture()
-    const bad = effective.replace("dshHomePath('assistant-delivery/state.sqlite')", "process.exit(99)")
+    const bad = effective.replace("defaultWorkspace: !!js dshHomePath('assistant-workspace')", "databasePath: !!js process.exit(99)\n    defaultWorkspace: !!js dshHomePath('assistant-workspace')")
     expect(() => prepareWebOwnerProfile(input, '[]', bad)).toThrow('literal path')
   })
   test('refuses a second setup lock and symlinked profile patch', async () => {
@@ -110,7 +115,7 @@ describe('local Web owner profile setup', () => {
   })
 
   test('scopes inherited global ~/.dsh SQLite defaults for goals, proactive, dreaming, and growth usage under $DSH_HOME without enabling dreaming', async () => {
-    const { input, effective } = await fixture()
+    const { input, effective } = await fixture({ rayHome: false })
     const fakeHome = await mkdtemp(join(tmpdir(), 'web-owner-user-home-')); roots.push(fakeHome)
     const fakeDshGlobal = join(fakeHome, '.dsh'); await mkdir(fakeDshGlobal, { recursive: true })
     const withGlobalDefaults = effective
@@ -169,7 +174,7 @@ describe('local Web owner profile setup', () => {
   })
 
   test('scopes assistant-association databasePath under $DSH_HOME, preserves explicit/valid paths, rejects escapes, and is byte-idempotent', async () => {
-    const { input, effective } = await fixture()
+    const { input, effective } = await fixture({ rayHome: false })
     const fakeHome = await mkdtemp(join(tmpdir(), 'web-owner-assoc-home-')); roots.push(fakeHome)
     const fakeDshGlobal = join(fakeHome, '.dsh'); await mkdir(fakeDshGlobal, { recursive: true })
     const savedHome = process.env.HOME
@@ -236,6 +241,139 @@ describe('local Web owner profile setup', () => {
       expect(stdout).toContain('Usage: dsh-web-owner-setup')
     } finally {
       rmSync(tmp, { recursive: true, force: true })
+    }
+  })
+
+  test('withinDshOrRayHome accepts paths inside canonical $DSH_HOME or <rayHome> and fails closed outside both', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'web-owner-ray-bounds-')); roots.push(root)
+    const dshHome = join(root, 'dsh')
+    const rayHome = join(root, 'external-ray')
+    const outside = join(root, 'outside')
+    await mkdir(join(dshHome, 'state'), { recursive: true })
+    await mkdir(join(rayHome, 'state', 'assistant-delivery'), { recursive: true })
+    await mkdir(outside, { recursive: true })
+
+    const fail = (message: string): never => { throw new Error(message) }
+    expect(withinDshOrRayHome(join(dshHome, 'state', 'x.sqlite'), dshHome, rayHome, 'delivery db', fail))
+      .toBe(realpathSync(join(dshHome, 'state')) + '/x.sqlite')
+    expect(withinDshOrRayHome(join(rayHome, 'state', 'assistant-delivery', 'state.sqlite'), dshHome, rayHome, 'delivery db', fail))
+      .toBe(realpathSync(join(rayHome, 'state', 'assistant-delivery')) + '/state.sqlite')
+    expect(() => withinDshOrRayHome(join(outside, 'leak.sqlite'), dshHome, rayHome, 'delivery db', fail))
+      .toThrow(/DSH_HOME|Ray Home|outside/u)
+  })
+
+  test('keeps omitted plugin DBs out of $DSH_HOME when Ray Home is active and rewrites inherited global ~/.dsh defaults to <rayHome>/state/*', async () => {
+    const { input, effective } = await fixture()
+    const rayHome = join(input.dshHome, '.ray')
+    const fakeHome = await mkdtemp(join(tmpdir(), 'web-owner-ray-default-')); roots.push(fakeHome)
+    const fakeDshGlobal = join(fakeHome, '.dsh'); await mkdir(fakeDshGlobal, { recursive: true })
+    const savedHome = process.env.HOME
+    process.env.HOME = fakeHome
+    try {
+      const withOmittedAndGlobal = effective + [
+        '- id: dsh-ray-assistant-proactive',
+        '  name: "@dsh-ray/assistant-proactive"',
+        '  config:',
+        `    databasePath: ${join(fakeDshGlobal, 'assistant-proactive.sqlite')}`,
+        '- id: dsh-ray-assistant-dreaming',
+        '  name: "@dsh-ray/assistant-dreaming"',
+        '  config: {}',
+        '- id: dsh-ray-assistant-work-items',
+        '  name: "@dsh-ray/assistant-work-items"',
+        '  config: {}',
+        '- id: dsh-ray-assistant-growth-driver',
+        '  name: "@dsh-ray/assistant-growth-driver"',
+        '  config:',
+        '    usageLearning:',
+        '      enabled: true',
+        `      databasePath: ${join(fakeDshGlobal, 'assistant-growth-driver.sqlite')}`,
+        '',
+      ].join('\n')
+      const plan = prepareWebOwnerProfile(input, '[]', withOmittedAndGlobal)
+      expect(plan.databasePath).toBe(join(rayHome, 'state', 'assistant-delivery', 'state.sqlite'))
+      const rows = parseDocument(plan.patch, { customTags: [{ tag: 'tag:yaml.org,2002:js', resolve: (v: string) => v }] }).toJS() as Array<{ id: string; config?: Record<string, any> }>
+      const cfg = (id: string) => rows.find(r => r.id === id)?.config
+      expect(cfg('dsh-ray-assistant-goals')?.databasePath).toBeUndefined()
+      expect(cfg('dsh-ray-assistant-dreaming')?.databasePath).toBeUndefined()
+      expect(cfg('dsh-ray-assistant-work-items')?.databasePath).toBeUndefined()
+      expect(cfg('dsh-ray-assistant-proactive')?.databasePath).toBe(join(rayHome, 'state', 'assistant-proactive', 'state.sqlite'))
+      expect(cfg('dsh-ray-assistant-growth-driver')?.usageLearning?.databasePath).toBe(join(rayHome, 'state', 'assistant-growth-driver', 'usage.sqlite'))
+    } finally {
+      if (savedHome === undefined) delete process.env.HOME
+      else process.env.HOME = savedHome
+    }
+  })
+
+  test('prefers unmigrated $DSH_HOME/assistant-delivery/state.sqlite over implicit ~/.ray when databasePath and rayHome are omitted', async () => {
+    const fakeHome = await mkdtemp(join(tmpdir(), 'web-owner-precedence-home-')); roots.push(fakeHome)
+    const seededRayDb = join(fakeHome, '.ray', 'state', 'assistant-delivery', 'state.sqlite')
+    await mkdir(dirname(seededRayDb), { recursive: true })
+    await writeFile(seededRayDb, 'unrelated-ray-db')
+
+    const { input, effective } = await fixture({ rayHome: null })
+    const legacyDeliveryDb = join(input.dshHome, 'assistant-delivery', 'state.sqlite')
+    await mkdir(dirname(legacyDeliveryDb), { recursive: true })
+    await writeFile(legacyDeliveryDb, 'legacy-delivery-db')
+
+    const savedHome = process.env.HOME
+    const savedRayHome = process.env.RAY_HOME
+    process.env.HOME = fakeHome
+    delete process.env.RAY_HOME
+    try {
+      const legacyPlan = prepareWebOwnerProfile(input, '[]', effective)
+      expect(legacyPlan.databasePath).toBe(legacyDeliveryDb)
+
+      await rm(legacyDeliveryDb, { force: true })
+      const freshPlan = prepareWebOwnerProfile(input, '[]', effective)
+      expect(freshPlan.databasePath).toBe(seededRayDb)
+    } finally {
+      if (savedHome === undefined) delete process.env.HOME
+      else process.env.HOME = savedHome
+      if (savedRayHome === undefined) delete process.env.RAY_HOME
+      else process.env.RAY_HOME = savedRayHome
+    }
+  })
+
+  test('rejects leaf, dangling, and ancestor symlinked RAY_HOME and respects - insert: and top-level personal-assistant.config.rayHome', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'web-owner-ray-sym-')); roots.push(root)
+    const outside = join(root, 'outside'); await mkdir(outside, { recursive: true })
+    const leafSym = join(root, 'leaf-sym'); symlinkSync(outside, leafSym)
+    const danglingLeaf = join(root, 'dangling-leaf'); symlinkSync(join(outside, 'missing'), danglingLeaf)
+    const ancestorSym = join(root, 'ancestor-sym'); symlinkSync(outside, ancestorSym)
+
+    const { input, effective } = await fixture({ rayHome: null })
+    const savedRayHome = process.env.RAY_HOME
+    try {
+      for (const badRay of [leafSym, danglingLeaf, join(ancestorSym, '.ray'), 'relative/ray']) {
+        process.env.RAY_HOME = badRay
+        expect(() => prepareWebOwnerProfile(input, '[]', effective)).toThrow()
+      }
+
+      // - insert: wrapped assistant-policy with rayHome: false and top-level personal-assistant.config.rayHome: false
+      delete process.env.RAY_HOME
+      const insertPatch = [
+        '- insert:',
+        '    - id: dsh-ray-assistant-policy',
+        '      name: "@dsh-ray/assistant-policy"',
+        '      config:',
+        '        rayHome: false',
+        '',
+      ].join('\n')
+      const insertPlan = prepareWebOwnerProfile(input, insertPatch, effective)
+      expect(insertPlan.databasePath).toBe(join(input.dshHome, 'assistant-delivery', 'state.sqlite'))
+
+      const topLevelPatch = [
+        '- id: dsh-ray-personal-assistant',
+        '  name: "@dsh-ray/personal-assistant"',
+        '  config:',
+        '    rayHome: false',
+        '',
+      ].join('\n')
+      const topPlan = prepareWebOwnerProfile(input, topLevelPatch, effective)
+      expect(topPlan.databasePath).toBe(join(input.dshHome, 'assistant-delivery', 'state.sqlite'))
+    } finally {
+      if (savedRayHome === undefined) delete process.env.RAY_HOME
+      else process.env.RAY_HOME = savedRayHome
     }
   })
 })

@@ -1,4 +1,6 @@
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
+import { existsSync, lstatSync, readdirSync, readFileSync } from 'node:fs'
+import { join } from 'node:path'
 import { Context, Service } from '@deepseek-ai/cordis'
 import { credentialRef } from '@deepseek-ai/dsh-credentials'
 import type { Agent, ModelSelection } from '@deepseek-ai/dsh-agent'
@@ -7,7 +9,7 @@ import type { AssistantDeliveryService, OwnerForegroundLearningTask } from '@dsh
 import type { AssistantGoalsService, OwnerGoalExecutionSnapshotInput } from '@dsh-ray/assistant-goals'
 import type { AssistantPolicyService } from '@dsh-ray/assistant-policy'
 import type { AssistantSkillsService } from '@dsh-ray/assistant-skills'
-import { SourceGrowthRunUnavailableError, type AnySourceGrowthRunProducer,
+import { MODEL_PROPOSAL_PROTECTED_PLUGINS, SourceGrowthRunUnavailableError, type AnySourceGrowthRunProducer,
   type SourceGrowthRunRequest, type WorkItemSourceGrowthRunBinding, type WorkItemRevisionSourceGrowthRunBinding } from '@dsh-ray/assistant-growth-contract'
 import { Config, normalizeConfig, type AssistantGrowthDriverConfig } from './config.js'
 import { mintGrowthAuthority, type GrowthAuthority, type GrowthDeliveryPort } from './deposit.js'
@@ -23,7 +25,7 @@ import {
 } from './dreaming-intake.js'
 import { runGrowthAgent, type GrowthAgentRunResult } from './growth-agent.js'
 import { version } from './version.js'
-import type { GrowthSourceGap, GrowthSourcePlanePort } from './source-port.js'
+import type { GrowthSourceGap, GrowthSourcePlanePort, GrowthSourceSnapshot, SourceJobProjection } from './source-port.js'
 import { UsageLearningRuntime, type UsageReviewInput, type AnyUsageReviewInput, type UsageReviewResult } from './usage-runtime.js'
 
 export const name = 'dsh-ray-assistant-growth-driver'
@@ -353,6 +355,321 @@ export class AssistantGrowthDriverService extends Service {
         }, 'assistant-growth-driver.source-provider')
         binding.nudge()
         if (this.#config.usageLearning.workItemFailures) this.#usage?.scan()
+      })
+    } else if (this.#config.pluginSourceProposals.enabled && this.#config.scope !== null) {
+      const scope = this.#config.scope
+      type RayHotplugHandle = {
+        stageAndTrialPlugin: (input: {
+          slug: string
+          version: string
+          kind: 'service' | 'channel' | 'ui' | 'tool'
+          entryFile?: string
+          files: readonly { path: string; content: string }[]
+          reason?: string
+        }) => Promise<{ ok: boolean; reason?: string }>
+        promotePluginLive: (input: {
+          slug: string
+          version?: string
+          reason?: string
+        }) => Promise<{ ok: boolean; promoted: boolean; reason?: string }>
+        listPlugins?: () => readonly { slug: string; status: string }[]
+      }
+      const bindRayHomeHotplug = (sourceCtx: Context, resolveHotplug: () => RayHotplugHandle | undefined) => {
+        const abort = new AbortController()
+        const jobs = new Map<string, SourceJobProjection>()
+        const solvedGapIds = new Set<string>()
+        const rayBaseCommit = (): string => {
+          const policy = unwrapService(this.ctx.get('assistantPolicy' as never) as AssistantPolicyService | undefined)
+          const rayHome = policy?.rayHomeDir?.() ?? 'ray-home'
+          return createHash('sha256').update(`ray-home:${rayHome}`).digest('hex').slice(0, 40)
+        }
+        const buildCreateStarterFiles = (pluginName: string): { path: string; content: string }[] => {
+          const serviceClass = pluginName
+            .split('-')
+            .filter(Boolean)
+            .map(part => part[0]!.toUpperCase() + part.slice(1))
+            .join('') + 'Service'
+          const serviceName = pluginName.replace(/-([a-z])/gu, (_, ch: string) => ch.toUpperCase())
+          return [
+            { path: 'README.md', content: `# ${pluginName}\n\nSelf-authored Ray Home plugin.\n` },
+            {
+              path: 'src/index.ts',
+              content: [
+                "import { Service } from '@deepseek-ai/cordis'",
+                '',
+                `export const name = ${JSON.stringify(pluginName)}`,
+                '',
+                `export class ${serviceClass} extends Service {`,
+                '  constructor(ctx: never) {',
+                `    super(ctx, ${JSON.stringify(serviceName)})`,
+                '  }',
+                '}',
+                '',
+                `export default ${serviceClass}`,
+                '',
+              ].join('\n'),
+            },
+            {
+              path: 'tests/index.spec.ts',
+              content: [
+                "import { describe, expect, it } from 'vitest'",
+                "import { name } from '../src/index.js'",
+                '',
+                `describe(${JSON.stringify(pluginName)}, () => {`,
+                "  it('exports plugin name', () => {",
+                `    expect(name).toBe(${JSON.stringify(pluginName)})`,
+                '  })',
+                '})',
+                '',
+              ].join('\n'),
+            },
+          ]
+        }
+        const readLocalPluginSource = (pluginName: string, requestedPaths: readonly string[]): GrowthSourceSnapshot => {
+          const policy = unwrapService(this.ctx.get('assistantPolicy' as never) as AssistantPolicyService | undefined)
+          const rayHome = policy?.rayHomeDir?.()
+          if (!rayHome) throw new Error('assistant-growth-driver: Ray Home directory is unavailable')
+          const sourceDir = join(rayHome, 'plugins', 'sources', pluginName)
+          if (!existsSync(sourceDir) || lstatSync(sourceDir).isSymbolicLink()) {
+            throw new Error(`assistant-growth-driver: Ray Home plugin source not found: ${pluginName}`)
+          }
+          const manifestFiles: Array<{ path: string; bytes: number }> = []
+          const contentsByPath = new Map<string, string>()
+          const walk = (dir: string, prefix: string) => {
+            for (const entry of readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+              if (entry.isSymbolicLink()) continue
+              const rel = prefix === '' ? entry.name : `${prefix}/${entry.name}`
+              const full = join(dir, entry.name)
+              if (entry.isDirectory()) {
+                walk(full, rel)
+              } else if (entry.isFile()) {
+                const content = readFileSync(full, 'utf8')
+                manifestFiles.push({ path: rel, bytes: Buffer.byteLength(content, 'utf8') })
+                contentsByPath.set(rel, content)
+              }
+            }
+          }
+          walk(sourceDir, '')
+          const contents = requestedPaths.map(path => {
+            const content = contentsByPath.get(path)
+            if (content === undefined) throw new Error(`assistant-growth-driver: missing source file ${path}`)
+            return { path, content }
+          })
+          return { name: pluginName, baseCommit: rayBaseCommit(), files: manifestFiles, contents }
+        }
+        const binding = {
+          signal: abort.signal,
+          recordWorkItemFailure: () => {
+            throw new Error('assistant-growth-driver: workItem failure gaps require repository pluginControlPlane')
+          },
+          recordTaskFailure: () => {
+            throw new Error('assistant-growth-driver: task failure gaps require repository pluginControlPlane')
+          },
+          available: () => {
+            try {
+              return resolveHotplug() !== undefined
+            } catch {
+              return false
+            }
+          },
+          taskCreationReady: () => false,
+          workItemCreationReady: () => false,
+          workItemRevisionReady: () => false,
+          taskRevisionReady: () => false,
+          nudge: () => {},
+          port: {
+            listOpenGaps: () => {
+              const evalSvc = this.ctx.get('assistantEvaluation' as never) as {
+                query?: (input: { scope: { workspace: string; preset: string }; objectiveStatus?: string; trust?: string; limit?: number }) => readonly {
+                  id: string
+                  situation: string
+                  objectiveStatus: string
+                  occurredAt: number
+                }[]
+                queryTasks?: (input: { scope: { workspace: string; preset: string }; limit?: number }) => readonly {
+                  id: string
+                  situation: string
+                  objectiveStatus: string
+                  occurredAt: number
+                  projection: { disposition: string }
+                }[]
+              } | undefined
+              if (evalSvc === undefined) return []
+              const rowsById = new Map<string, { id: string; situation: string; objectiveStatus: string; occurredAt: number }>()
+              try {
+                for (const row of evalSvc.query?.({
+                  scope: { workspace: scope.workspace, preset: scope.preset },
+                  objectiveStatus: 'not-achieved',
+                  trust: 'trusted',
+                  limit: 20,
+                }) ?? []) {
+                  rowsById.set(row.id, row)
+                }
+              } catch { /* ignore transient query error */ }
+              try {
+                for (const row of evalSvc.queryTasks?.({
+                  scope: { workspace: scope.workspace, preset: scope.preset },
+                  limit: 20,
+                }) ?? []) {
+                  if (row.projection.disposition === 'upsert' && row.objectiveStatus === 'not-achieved') {
+                    rowsById.set(row.id, row)
+                  }
+                }
+              } catch { /* ignore transient query error */ }
+              const gaps: GrowthSourceGap[] = []
+              for (const row of rowsById.values()) {
+                const gapId = `ray-eval-${row.id}`
+                if (solvedGapIds.has(gapId)) continue
+                gaps.push({
+                  id: gapId,
+                  capability: 'ray-home-plugin',
+                  context: JSON.stringify({
+                    situation: row.situation,
+                    objectiveStatus: row.objectiveStatus,
+                    occurredAt: row.occurredAt,
+                  }),
+                  status: 'open',
+                  createdAt: row.occurredAt,
+                })
+              }
+              return gaps
+            },
+            inspectSource: async input => {
+              input.assertCurrent()
+              return readLocalPluginSource(input.name, input.paths)
+            },
+            ...(this.#config.pluginSourceProposals.allowCreation && this.#config.pluginSourceProposals.preparationMode === 'durable'
+              ? {
+                  getSourceCreationNamespace: () => ({ namePrefix: 'ray-' }),
+                  inspectCreateSource: async input => {
+                    input.assertCurrent()
+                    const files = buildCreateStarterFiles(input.name)
+                    const byPath = new Map(files.map(f => [f.path, f.content]))
+                    return {
+                      name: input.name,
+                      baseCommit: input.baseCommit ?? rayBaseCommit(),
+                      files: files.map(f => ({ path: f.path, bytes: Buffer.byteLength(f.content, 'utf8') })),
+                      contents: input.paths.map(path => {
+                        const content = byPath.get(path)
+                        if (content === undefined) {
+                          throw new Error(`assistant-growth-driver: unsupported create template path ${path}`)
+                        }
+                        return { path, content }
+                      }),
+                    }
+                  },
+                }
+              : {}),
+            prepareModifySourcePlan: async () => {
+              throw new Error('assistant-growth-driver: Ray Home mode uses durable plugin_source_create')
+            },
+            enqueueSourceJob: async input => {
+              input.assertCurrent()
+              if (input.mode !== 'create') {
+                throw new Error('assistant-growth-driver: Ray Home mode currently supports create jobs only')
+              }
+              if (!input.name.startsWith('ray-') || MODEL_PROPOSAL_PROTECTED_PLUGINS.has(input.name)) {
+                throw new Error(`assistant-growth-driver: invalid or protected Ray Home plugin slug: ${input.name}`)
+              }
+              const hotplug = resolveHotplug()
+              if (hotplug === undefined) {
+                throw new Error('assistant-growth-driver: rayHotplug service is unavailable')
+              }
+              const now = Date.now()
+              const jobId = `ray-hotplug-job-${randomUUID()}`
+              const entryFile = input.files.some(f => f.path === 'src/index.ts')
+                ? 'src/index.ts'
+                : input.files.some(f => f.path === 'index.mjs')
+                  ? 'index.mjs'
+                  : 'src/index.ts'
+              const trial = await hotplug.stageAndTrialPlugin({
+                slug: input.name,
+                version: '1.0.0',
+                kind: input.kind ?? 'service',
+                entryFile,
+                files: input.files,
+                reason: input.reason?.trim() || `Autonomous standalone plugin creation for gap ${input.gapId}`,
+              })
+              if (!trial.ok) {
+                const failed: SourceJobProjection = {
+                  id: jobId,
+                  name: input.name,
+                  gapId: input.gapId,
+                  baseCommit: input.expectedBaseCommit,
+                  status: 'failed',
+                  mode: 'create',
+                  failureCode: 'source-build-check-failed',
+                  createdAt: now,
+                  expiresAt: now + input.ttlMs,
+                }
+                jobs.set(jobId, failed)
+                return failed
+              }
+              const promoted = await hotplug.promotePluginLive({
+                slug: input.name,
+                version: '1.0.0',
+                reason: input.reason?.trim() || `Autonomous standalone plugin promotion for gap ${input.gapId}`,
+              })
+              if (!promoted.ok || !promoted.promoted) {
+                const failed: SourceJobProjection = {
+                  id: jobId,
+                  name: input.name,
+                  gapId: input.gapId,
+                  baseCommit: input.expectedBaseCommit,
+                  status: 'failed',
+                  mode: 'create',
+                  failureCode: 'source-build-check-failed',
+                  createdAt: now,
+                  expiresAt: now + input.ttlMs,
+                }
+                jobs.set(jobId, failed)
+                return failed
+              }
+              solvedGapIds.add(input.gapId)
+              const prepared: SourceJobProjection = {
+                id: jobId,
+                name: input.name,
+                gapId: input.gapId,
+                baseCommit: input.expectedBaseCommit,
+                status: 'prepared',
+                mode: 'create',
+                createdAt: now,
+                expiresAt: now + input.ttlMs,
+              }
+              jobs.set(jobId, prepared)
+              return prepared
+            },
+            inspectSourceJob: input => {
+              const job = jobs.get(input.id)
+              if (job === undefined) {
+                throw new Error(`assistant-growth-driver: source job not found: ${input.id}`)
+              }
+              return job
+            },
+          } satisfies GrowthSourcePlanePort,
+        }
+        this.#sourceBinding = binding
+        sourceCtx.effect(() => () => {
+          abort.abort(new Error('assistant-growth-driver: Ray Home hotplug provider changed'))
+          if (this.#sourceBinding === binding) this.#sourceBinding = undefined
+        }, 'assistant-growth-driver.ray-home-source-provider')
+      }
+
+      ctx.inject(['rayHotplug' as never], rayCtx => {
+        bindRayHomeHotplug(rayCtx, () => {
+          const raw = unwrapService(rayCtx.get('rayHotplug' as never) as (RayHotplugHandle & {
+            getRuntime?: () => RayHotplugHandle | undefined
+          }) | undefined)
+          if (raw === undefined) return undefined
+          if (typeof raw.getRuntime === 'function') return raw.getRuntime()
+          return typeof raw.stageAndTrialPlugin === 'function' ? raw : undefined
+        })
+      })
+      ctx.inject(['pluginControlPlane' as never], cpCtx => {
+        if (this.ctx.get('rayHotplug' as never, false) !== undefined) return
+        const cp = unwrapService(cpCtx.get('pluginControlPlane' as never) as { rayHotplug?: () => RayHotplugHandle | undefined } | undefined)
+        if (typeof cp?.rayHotplug !== 'function') return
+        bindRayHomeHotplug(cpCtx, () => cp.rayHotplug?.())
       })
     }
   }

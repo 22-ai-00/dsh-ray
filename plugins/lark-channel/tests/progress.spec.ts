@@ -175,4 +175,113 @@ describe('Lark durable progress presentation', () => {
     await restarted.publish(started)
     expect(createProgress).toHaveBeenCalledOnce()
   })
+
+  test('renders classified reload, ACP, runtime, and new-session progress cards while redacting secrets and host paths', async () => {
+    const cases: Array<{
+      code: string
+      expectedBody: string
+      expectedErrorCode: string
+      expectedErrorMsg?: string
+    }> = [
+      { code: 'service-reload-interrupted', expectedBody: '服务热更新/重载中断了本次等待', expectedErrorCode: 'SERVICE_RELOAD_INTERRUPTED' },
+      { code: 'config-reload-interrupted', expectedBody: '配置更新触发服务重载', expectedErrorCode: 'CONFIG_RELOAD_INTERRUPTED' },
+      { code: 'agent-turn-missing-credential', expectedBody: '模型凭据缺失或登录态失效', expectedErrorCode: 'MISSING_CREDENTIAL' },
+      { code: 'ACP_AUTH_REQUIRED', expectedBody: '模型凭据缺失或登录态失效', expectedErrorCode: 'MISSING_CREDENTIAL' },
+      { code: 'ACP_ENTITLEMENT_REQUIRED', expectedBody: '模型凭据缺失或登录态失效', expectedErrorCode: 'MISSING_CREDENTIAL' },
+      { code: 'agent-turn-prompt-limit', expectedBody: '上下文或提示词体积超出上限', expectedErrorCode: 'PROMPT_LIMIT' },
+      { code: 'ACP_OUTPUT_LIMIT', expectedBody: '上下文或提示词体积超出上限', expectedErrorCode: 'PROMPT_LIMIT' },
+      { code: 'CONTEXT_WINDOW_EXCEEDED', expectedBody: '上下文或提示词体积超出上限', expectedErrorCode: 'PROMPT_LIMIT' },
+      { code: 'agent-turn-rate-limited', expectedBody: '触发模型额度或频率限制', expectedErrorCode: 'RATE_LIMITED' },
+      { code: 'agent-turn-provider-aborted', expectedBody: '外部 ACP 运行器或模型流中断', expectedErrorCode: 'PROVIDER_ABORTED' },
+      { code: 'ACP_PROTOCOL_ERROR', expectedBody: '任务未完成', expectedErrorCode: 'ACP_PROTOCOL_ERROR', expectedErrorMsg: 'ACP_PROTOCOL_ERROR' },
+      { code: 'ACP_PROCESS_FAILED', expectedBody: '外部 ACP 运行器或模型流中断', expectedErrorCode: 'PROVIDER_ABORTED' },
+      { code: 'agent-turn-runtime-failed', expectedBody: '模型或运行环境发生异常', expectedErrorCode: 'AGENT_RUNTIME_FAILED' },
+      { code: 'new-session', expectedBody: '已开启新会话，结束本次等待', expectedErrorCode: 'TASK_STOPPED' },
+    ]
+
+    for (const item of cases) {
+      const createProgress = vi.fn(async () => ({ cotId: `cot-${item.code}`, messageId: `om-${item.code}` }))
+      const writeProgress = vi.fn(async () => {})
+      const transport = { createProgress, writeProgress } as unknown as LarkTransport
+      const presenter = new LarkProgressPresenter(transport, true, 'direct', vi.fn())
+      await presenter.publish({ ...base, eventId: `evt-${item.code}`, update: { kind: 'started' } })
+      await presenter.publish({ ...base, eventId: `evt-${item.code}`, update: { kind: 'failed', code: item.code } })
+
+      const serialized = JSON.stringify(writeProgress.mock.calls)
+      expect(serialized).toContain(item.expectedBody)
+      expect(serialized).toContain(item.expectedErrorCode)
+      if (item.expectedErrorMsg) expect(serialized).toContain(item.expectedErrorMsg)
+    }
+
+    // Secret & host filesystem path redaction across step, tool-started, tool-finished, todos, and unknown failure codes
+    const createProgress = vi.fn(async () => ({ cotId: 'cot-redact', messageId: 'om-redact' }))
+    const writeProgress = vi.fn(async () => {})
+    const transport = { createProgress, writeProgress } as unknown as LarkTransport
+    const presenter = new LarkProgressPresenter(transport, true, 'direct', vi.fn())
+    await presenter.publish({ ...base, eventId: 'evt-redact', update: { kind: 'started' } })
+    await presenter.publish({
+      ...base,
+      eventId: 'evt-redact',
+      update: {
+        kind: 'step',
+        text: 'Reading /data00/home/alice/.ray/kernel/kernel.json with Bearer secretToken123 and Bearer dGVzdDp0b2tlbg==',
+      },
+    })
+    await presenter.publish({
+      ...base,
+      eventId: 'evt-redact',
+      update: {
+        kind: 'tool-started',
+        callId: 'c-redact',
+        toolName: 'bash',
+        argumentsPreview: 'curl -H "Authorization: Bearer supersecret99" /Users/alice/.dsh/auth.yaml sk_live_abc1234567890xyz',
+      },
+    })
+    await presenter.publish({
+      ...base,
+      eventId: 'evt-redact',
+      update: {
+        kind: 'tool-finished',
+        callId: 'c-redact',
+        failed: true,
+        resultPreview: 'api_key=sk-live-secret123456789 sk_test_0987654321ab xoxb-123456789-987654321-abcdef123456 at C:\\Users\\alice\\.ray\\cred',
+        code: 'ERR_AT_/home/alice/.ray_sk-live-123456789',
+      },
+    })
+    await presenter.publish({
+      ...base,
+      eventId: 'evt-redact',
+      update: {
+        kind: 'todos',
+        todos: [{ content: 'Check ~/.ray/credentials with sk-proj-abcdef123456 and xoxp-111111111-222222222-token1234', status: 'in_progress' }],
+      },
+    })
+    await presenter.publish({
+      ...base,
+      eventId: 'evt-redact',
+      update: {
+        kind: 'failed',
+        code: 'FAIL_/data00/home/alice_sk-live-987654321',
+      },
+    })
+
+    const serialized = JSON.stringify(writeProgress.mock.calls)
+    expect(serialized).not.toContain('secretToken123')
+    expect(serialized).not.toContain('dGVzdDp0b2tlbg')
+    expect(serialized).not.toContain('==')
+    expect(serialized).not.toContain('supersecret99')
+    expect(serialized).not.toContain('sk-live-secret123456789')
+    expect(serialized).not.toContain('sk-live-123456789')
+    expect(serialized).not.toContain('sk-proj-abcdef123456')
+    expect(serialized).not.toContain('sk-live-987654321')
+    expect(serialized).not.toContain('sk_live_abc1234567890xyz')
+    expect(serialized).not.toContain('sk_test_0987654321ab')
+    expect(serialized).not.toContain('xoxb-123456789-987654321-abcdef123456')
+    expect(serialized).not.toContain('xoxp-111111111-222222222-token1234')
+    expect(serialized).not.toContain('/data00/home/alice')
+    expect(serialized).not.toContain('/Users/alice')
+    expect(serialized).not.toContain('/home/alice')
+    expect(serialized).not.toContain('~/.ray/credentials')
+    expect(serialized).not.toContain('C:\\\\Users\\\\alice')
+  })
 })

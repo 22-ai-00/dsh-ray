@@ -9,6 +9,7 @@ import { copyPackWorkspace, snapshotPackageLibraries } from './helpers/pack-work
 
 const repository = resolve(dirname(fileURLToPath(import.meta.url)), '../../..')
 const packedPackages = [
+  ['packages', 'assistant-growth-contract'],
   ['packages', 'task-acceptance-contract'],
   ['plugins', 'assistant-isolation'],
   ['plugins', 'assistant-verifier'],

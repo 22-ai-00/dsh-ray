@@ -31,6 +31,7 @@ import { captureCreationCapabilitySource } from './creation-capability-source.js
 import type { CreationCapabilityConfig, CreationCapabilityRecord } from './creation-capability-types.js'
 import { lstat, readFile, realpath } from 'node:fs/promises'
 import { existsSync, lstatSync, realpathSync } from 'node:fs'
+import { homedir } from 'node:os'
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { createHash, createPublicKey, randomBytes } from 'node:crypto'
 import type { AssistantDeliveryService, ForegroundTaskObservationRegistration, OwnerForegroundLearningTask } from '@dsh-ray/assistant-delivery'
@@ -47,7 +48,7 @@ import { isSourceOwnerContinuation, isPluginRevisionTaskSource, anySourceGrowthR
   type PluginCreationVerificationRequest, type PluginCreationVerificationResult,
   type AnySourceGrowthRunBinding as SourceGrowthRunBinding, type AnySourceGrowthRunProducer as SourceGrowthRunProducer, type WorkItemSourceGrowthRunBinding, type WorkItemGrowthAuthorityPins,
   type WorkItemRevisionSourceGrowthRunBinding, type WorkItemRevisionAuthorityPins, validateWorkItemRevisionAuthorityPins,
-  revisionBenefitContractDigest } from '@dsh-ray/assistant-growth-contract'
+  revisionBenefitContractDigest, resolveConfiguredRayHome, defaultRayPluginStatePath } from '@dsh-ray/assistant-growth-contract'
 import { TaskObservationRuntime, validateTaskObservationConfig } from './task-observation-runtime.js'
 import { LiveQualificationRuntime, validateLiveQualificationConfig, type LiveQualificationConfig } from './live-qualification-runtime.js'
 import type { TaskObservationConfig } from './task-observation-types.js'
@@ -104,9 +105,9 @@ import { installHostReadiness, onHostReady } from './host-readiness.js'
 import type { ForegroundDeploymentRecord } from './foreground-deployment.js'
 
 export interface Config {
-  catalogPath: string
-  statePath: string
-  trustPath: string
+  catalogPath?: string
+  statePath?: string
+  trustPath?: string
   proposalTtlMs?: number
   /** Optional for legacy deployments; required by prepareModifySourcePlan. */
   sourceBuild?: SourceBuildConfig
@@ -155,7 +156,7 @@ const CREATION_REJECTED_CODES = new Set(['case-mismatch', 'source-review-rejecte
 export type NormalizedControlPlaneConfig = Required<Omit<Config, 'sourceBuild' | 'sourceJobs' | 'creationVerifications' | 'revisionVerifications' | 'revisionRegressions' | 'creationCapabilities' | 'revisionCapabilities' | 'sourceApprovals' | 'sourceReleases' | 'sourceReleaseExecution' | 'sourceAdoptions' | 'adoptionCoordinator' | 'runtimeObserver' | 'foregroundDeployments' | 'taskObservations' | 'liveQualification' | 'replayEndpoint'>>
   & Pick<Config, 'sourceBuild' | 'sourceJobs' | 'creationVerifications' | 'revisionVerifications' | 'revisionRegressions' | 'creationCapabilities' | 'revisionCapabilities' | 'sourceApprovals' | 'sourceReleases' | 'sourceReleaseExecution' | 'sourceAdoptions' | 'adoptionCoordinator' | 'runtimeObserver' | 'foregroundDeployments' | 'taskObservations' | 'liveQualification' | 'replayEndpoint'>
 const schema = Schema.object({
-  catalogPath: Schema.string().required(), statePath: Schema.string().required(), trustPath: Schema.string().required(),
+  catalogPath: Schema.string(), statePath: Schema.string(), trustPath: Schema.string(),
   proposalTtlMs: Schema.number().step(1).min(60_000).max(86_400_000).default(900_000),
   sourceBuild: Schema.any(),
   sourceJobs: Schema.any(),
@@ -192,14 +193,35 @@ async function canonicalTarget(dshHome: string, profile: string): Promise<Plugin
   return Object.freeze({ dshHome, profile, profilePath })
 }
 
+function resolveDefaultControlPlanePath(ctx: Context | undefined, leaf: 'catalog.json' | 'plans' | 'trust.json'): string {
+  const policy = ctx?.get('assistantPolicy' as never) as { rayHomeDir?: () => string | undefined } | undefined
+  const rayHome = policy !== undefined
+    ? (typeof policy.rayHomeDir === 'function' ? policy.rayHomeDir() : undefined)
+    : resolveConfiguredRayHome(undefined)
+  if (rayHome !== undefined && rayHome.trim() !== '') {
+    return defaultRayPluginStatePath(rayHome, 'plugin-control-plane', leaf)
+  }
+  const envDsh = process.env['DSH_HOME']
+  const dshHome = typeof envDsh === 'string' && envDsh.trim() !== '' && isAbsolute(envDsh.trim())
+    ? resolve(envDsh.trim())
+    : join(homedir(), '.dsh')
+  return join(dshHome, 'plugin-control', leaf)
+}
+
 /**
  * Read-only deployment preflight for profile installers. It validates and clones
  * control-plane configuration without opening a ledger, mounting a service,
  * starting effects, or creating runtime resources. Existing path/key validators
  * may read deployment files.
  */
-export function normalizeControlPlaneConfig(input: Config): NormalizedControlPlaneConfig {
+export function normalizeControlPlaneConfig(input: Config, ctx?: Context): NormalizedControlPlaneConfig {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) {
+    throw new Error('plugin-control-plane: configuration object is required')
+  }
   const config = structuredClone(schema(input)) as NormalizedControlPlaneConfig
+  if (!config.catalogPath) config.catalogPath = resolveDefaultControlPlanePath(ctx, 'catalog.json')
+  if (!config.statePath) config.statePath = resolveDefaultControlPlanePath(ctx, 'plans')
+  if (!config.trustPath) config.trustPath = resolveDefaultControlPlanePath(ctx, 'trust.json')
   if (config.runtimeObserver !== undefined) validateRuntimeObserverConfig(config.runtimeObserver)
   if (config.foregroundDeployments !== undefined) {
     validateForegroundDeploymentConfig(config.foregroundDeployments)
@@ -416,10 +438,13 @@ export class PluginControlPlaneService extends Service {
   private workItemCreationFrame:{gapId:string;run:Readonly<WorkItemSourceGrowthRunBinding>;source:WorkItemEngineeringSource}|undefined
   private workItemRevisionFrame:{gapId:string;run:Readonly<WorkItemRevisionSourceGrowthRunBinding>;source:WorkItemEngineeringSource}|undefined
   private rayHotplugRuntime: RayStatefulHotplugRuntime | undefined
+  private readonly rayHotplugPolicyFiber: PromiseLike<unknown> | undefined
+  private rayHotplugReadyPromise: Promise<void> | undefined
+  private readonly rayHotplugPendingResolvers = new Set<() => void>()
 
   constructor(ctx: Context, input: Config) {
     super(ctx, 'pluginControlPlane')
-    this.config = normalizeControlPlaneConfig(input)
+    this.config = normalizeControlPlaneConfig(input, ctx)
     this.store = new ControlPlaneStore({ path: join(this.config.statePath, 'control.sqlite') })
     this.taskGaps = new OwnerTaskFailureGaps(this.store, () => {
       this.abort.signal.throwIfAborted()
@@ -431,6 +456,8 @@ export class PluginControlPlaneService extends Service {
     })
     ctx.effect(() => async () => {
       this.abort.abort()
+      for (const resolve of Array.from(this.rayHotplugPendingResolvers)) resolve()
+      this.rayHotplugPendingResolvers.clear()
       await Promise.allSettled([...this.sourceRuntimes].map(runtime => runtime.close()))
       await Promise.allSettled([...this.sourceBuilds, ...this.sourceInspections, ...this.sourceApprovalFlights, ...this.sourceReleaseFlights, ...this.sourceAdoptionFlights.values()])
       await Promise.allSettled(this.creationCapabilityFlights)
@@ -1165,27 +1192,92 @@ export class PluginControlPlaneService extends Service {
         }
       }, 'plugin-control-plane.source-jobs')
     })
-    ctx.inject(['assistantPolicy' as never], policyCtx => {
-      policyCtx.effect(async () => {
-        const policy = policyCtx.get('assistantPolicy' as never) as AssistantPolicyService | undefined
-        const raySelf = policy?.raySelf
-        if (policy === undefined || raySelf === undefined) return () => {}
-        await raySelf.whenReady()
-        this.abort.signal.throwIfAborted()
-        if (this.abort.signal.aborted) return () => {}
-        const hotplug = new RayStatefulHotplugRuntime({
-          hostCtx: ctx,
-          callerCtx: this.ctx,
-          policy,
-          raySelf,
-        })
-        this.rayHotplugRuntime = hotplug
-        return async () => {
-          if (this.rayHotplugRuntime === hotplug) this.rayHotplugRuntime = undefined
-          await hotplug.close()
+    this.rayHotplugPolicyFiber = ctx.inject(['assistantPolicy' as never], policyCtx => {
+      let settled = false
+      let resolveReady!: () => void
+      const readyPromise = new Promise<void>(resolve => {
+        resolveReady = () => {
+          if (settled) return
+          settled = true
+          this.rayHotplugPendingResolvers.delete(resolveReady)
+          resolve()
         }
-      }, 'plugin-control-plane.ray-hotplug')
-    })
+      })
+      this.rayHotplugPendingResolvers.add(resolveReady)
+      this.rayHotplugReadyPromise = readyPromise
+      try {
+        return policyCtx.effect(async () => {
+          try {
+            const policy = policyCtx.get('assistantPolicy' as never) as AssistantPolicyService | undefined
+            const raySelf = policy?.raySelf
+            if (policy === undefined || raySelf === undefined || this.abort.signal.aborted) return () => {}
+            const controlDbPath = join(this.config.statePath, 'control.sqlite')
+            const unregisterControlStore = typeof raySelf.registerDatabaseParticipant === 'function'
+              ? (() => {
+                  try { raySelf.registerDatabase('plugin-control-plane', controlDbPath) } catch {}
+                  return raySelf.registerDatabaseParticipant({
+                    id: 'plugin-control-plane:store',
+                    checkpoint: () => this.store.checkpoint(),
+                    beforeCloneImport: () => this.store.closeForReload(),
+                    afterCloneImport: () => this.store.reopen(),
+                  })
+                })()
+              : undefined
+            const hotplug = new RayStatefulHotplugRuntime({
+              hostCtx: ctx,
+              callerCtx: this.ctx,
+              policy,
+              raySelf,
+            })
+            this.rayHotplugRuntime = hotplug
+            try {
+              await hotplug.whenReady()
+            } catch {
+              // mountPersistedPlugins isolates per-plugin cold-restart failures.
+            }
+            if (this.abort.signal.aborted) {
+              unregisterControlStore?.()
+              if (this.rayHotplugRuntime === hotplug) this.rayHotplugRuntime = undefined
+              await hotplug.close()
+              return () => {}
+            }
+            return async () => {
+              unregisterControlStore?.()
+              if (this.rayHotplugRuntime === hotplug) this.rayHotplugRuntime = undefined
+              await hotplug.close()
+            }
+          } finally {
+            resolveReady()
+          }
+        }, 'plugin-control-plane.ray-hotplug')
+      } catch (error) {
+        resolveReady()
+        throw error
+      }
+    }) as unknown as PromiseLike<unknown>
+  }
+
+  whenRayHotplugReady(): Promise<void> {
+    if (this.abort.signal.aborted
+      || this.ctx.get('assistantPolicy' as never, true) === undefined
+      || this.rayHotplugPolicyFiber === undefined) {
+      return Promise.resolve()
+    }
+    return Promise.resolve(this.rayHotplugPolicyFiber)
+      .then(() => {
+        if (this.abort.signal.aborted || this.ctx.get('assistantPolicy' as never, true) === undefined) {
+          return undefined
+        }
+        return this.rayHotplugReadyPromise
+      })
+      .then(() => undefined, () => undefined)
+  }
+
+  [Service.init](): Promise<void> | undefined {
+    if (this.ctx.get('assistantPolicy' as never, true) !== undefined && this.rayHotplugPolicyFiber !== undefined) {
+      return this.whenRayHotplugReady()
+    }
+    return undefined
   }
 
   rayHotplug(): RayStatefulHotplugRuntime | undefined {

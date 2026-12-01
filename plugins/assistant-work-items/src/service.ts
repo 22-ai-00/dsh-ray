@@ -340,7 +340,11 @@ export class AssistantWorkItemsService extends Service {
 
   constructor(ctx: Context, input: Config) {
     super(ctx, 'assistantWorkItems')
-    this.workItemsConfig = Object.freeze(normalizeConfig(input, Date.now()))
+    const policy = ctx.get('assistantPolicy' as never) as { rayHomeDir?: () => string | undefined } | undefined
+    const policyRayHome = policy !== undefined
+      ? (typeof policy.rayHomeDir === 'function' ? policy.rayHomeDir() ?? null : null)
+      : undefined
+    this.workItemsConfig = Object.freeze(normalizeConfig(input, Date.now(), policyRayHome))
     const ownerDependencies = { config: this.workItemsConfig,
       store: () => this.workItemsClosed ? undefined : this.workItemsComponents?.store,
       delivery: () => this.workItemsDelivery(), policy: () => this.workItemsPolicy() }
@@ -418,7 +422,44 @@ export class AssistantWorkItemsService extends Service {
       now: () => Date.now(),
       warn: message => this.ctx.logger.warn(message),
     })
-    ctx.effect(() => () => this.close(), 'assistant-work-items.store')
+    const policyExt = ctx.get('assistantPolicy' as never) as {
+      rayHomeDir?: () => string | undefined
+      raySelf?: {
+        registerDatabase?: (plugin: string, dbPath: string, migratedFrom?: string) => void
+        registerDatabaseParticipant?: (p: {
+          id: string
+          checkpoint?: () => void
+          beforeCloneImport: () => void
+          afterCloneImport: () => void
+        }) => () => void
+      }
+    } | undefined
+    const wiRayHome = policyExt !== undefined && typeof policyExt.rayHomeDir === 'function'
+      ? policyExt.rayHomeDir()
+      : undefined
+    let unregisterDbParticipant: (() => void) | undefined
+    if (policyExt?.raySelf !== undefined && this.workItemsConfig.databasePath !== ':memory:'
+      && wiRayHome !== undefined && wiRayHome.trim() !== '') {
+      const normalizedDb = resolve(this.workItemsConfig.databasePath)
+      const normalizedRayHome = resolve(wiRayHome)
+      if (normalizedDb.startsWith(`${normalizedRayHome}/`) || normalizedDb.startsWith(`${normalizedRayHome}\\`)) {
+        try { policyExt.raySelf.registerDatabase?.('assistant-work-items', this.workItemsConfig.databasePath) } catch {}
+        if (typeof policyExt.raySelf.registerDatabaseParticipant === 'function') {
+          unregisterDbParticipant = policyExt.raySelf.registerDatabaseParticipant({
+            id: 'assistant-work-items',
+            checkpoint: () => this.workItemsComponents?.store.checkpoint(),
+            beforeCloneImport: () => this.workItemsComponents?.store.closeForReload(),
+            afterCloneImport: () => {
+              this.workItemsComponents?.store.reopen()
+            },
+          })
+        }
+      }
+    }
+    ctx.effect(() => () => {
+      unregisterDbParticipant?.()
+      this.close()
+    }, 'assistant-work-items.store')
     ctx.inject(['tools'], toolsCtx => {
       registerWorkItemTools(toolsCtx, this)
       if (this.workItemsConfig.ownerContinuation) {
@@ -2522,6 +2563,34 @@ export class AssistantWorkItemsService extends Service {
     return () => {
       dispose()
     }
+  }
+
+  /**
+   * Host-only projection of a persistent Ray worker ticket into `work_item` (`observed = 1`,
+   * `lease_until = NULL`, without creating a `work_item_dispatch` row so `wakePending()` never
+   * re-dispatches it). Active whenever `enabled: true`, including `mode: 'observe'` without `scope`.
+   */
+  syncRayWorkerTicket(ticket: {
+    readonly ticketId: string
+    readonly sessionId: string
+    readonly title: string
+    readonly objective: string
+    readonly scopeSummary?: string
+    readonly status: 'running' | 'completed' | 'handed_back' | 'failed'
+    readonly sourceBindingId?: string
+    readonly principalId: string
+    readonly workspace: string
+    readonly agentPreset: string
+    readonly usedTokens: number
+    readonly resultSummary?: string
+    readonly handbackReason?: string
+    readonly errorMessage?: string
+    readonly createdAt: number
+    readonly updatedAt: number
+  }): void {
+    if (this.workItemsClosed || !this.workItemsConfig.enabled || this.workItemsConfig.diagnosis) return
+    const components = this.workItemsOpen()
+    components.store.upsertRayWorkerTicket(ticket, components.workspace.root)
   }
 
   /**

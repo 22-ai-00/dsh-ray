@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto'
 import { existsSync, lstatSync, realpathSync } from 'node:fs'
-import { homedir } from 'node:os'
+import { homedir, userInfo } from 'node:os'
 import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import type { Context } from '@deepseek-ai/cordis'
@@ -73,6 +73,7 @@ interface SqlitePathBoundary {
   readonly rayHome?: string
   readonly canonicalRayHome?: string
   readonly explicitHome: boolean
+  readonly explicitRayHome: boolean
 }
 
 function cleanAbsoluteDir(raw: unknown): string | undefined {
@@ -88,6 +89,64 @@ function tryRealpath(dirPath: string): string {
     return realpathSync(dirPath)
   } catch {
     return dirPath
+  }
+}
+
+function safeOsUserHomeDir(): string | undefined {
+  try {
+    const dir = userInfo().homedir
+    return dir && isAbsolute(dir) ? resolve(dir) : undefined
+  } catch {
+    return undefined
+  }
+}
+
+function isAllowedAncestorSymlink(candidate: string, resolved: string): boolean {
+  if (candidate === resolved) return false
+  if (process.platform === 'darwin' && (candidate === '/tmp' || candidate === '/var' || candidate === '/etc')) {
+    return true
+  }
+  const osHome = safeOsUserHomeDir()
+  return osHome !== undefined && candidate === osHome
+}
+
+function canonicalRayHomeIfSafe(rayHome: string): string | undefined {
+  const resolved = resolve(rayHome)
+  let walk = resolved
+  for (;;) {
+    try {
+      const st = lstatSync(walk)
+      if (st.isSymbolicLink() && !isAllowedAncestorSymlink(walk, resolved)) {
+        return undefined
+      }
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') return undefined
+    }
+    const parent = dirname(walk)
+    if (parent === walk) break
+    walk = parent
+  }
+
+  let cursor = resolved
+  const suffix: string[] = []
+  for (;;) {
+    let st
+    try {
+      st = lstatSync(cursor)
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') return undefined
+      const parent = dirname(cursor)
+      if (parent === cursor) return undefined
+      suffix.unshift(basename(cursor))
+      cursor = parent
+      continue
+    }
+    if (suffix.length === 0 && (st.isSymbolicLink() || !st.isDirectory())) return undefined
+    try {
+      return resolve(realpathSync(cursor), ...suffix)
+    } catch {
+      return undefined
+    }
   }
 }
 
@@ -107,14 +166,31 @@ function resolveSqliteBoundary(host: Context): SqlitePathBoundary {
   }
   const envHome = cleanAbsoluteDir(process.env['DSH_HOME'])
   const dshHome = hostHome ?? envHome ?? resolve(homedir(), '.dsh')
-  const policyRayHome = cleanAbsoluteDir((host.get('assistantPolicy') as { rayHomeDir?: () => unknown } | undefined)?.rayHomeDir?.())
-  const envRayHome = cleanAbsoluteDir(process.env['RAY_HOME'])
-  const rayHome = policyRayHome ?? envRayHome
+  const policy = host.get('assistantPolicy') as { rayHomeDir?: () => unknown } | undefined
+  let rayHome: string | undefined
+  let explicitRayHome = false
+  if (policy !== undefined && typeof policy.rayHomeDir === 'function') {
+    rayHome = cleanAbsoluteDir(policy.rayHomeDir())
+    explicitRayHome = true
+  } else {
+    const rawEnvRay = process.env['RAY_HOME']
+    const lowerEnvRay = typeof rawEnvRay === 'string' ? rawEnvRay.trim().toLowerCase() : ''
+    if (lowerEnvRay === 'false' || lowerEnvRay === 'disabled' || lowerEnvRay === 'off') {
+      rayHome = undefined
+      explicitRayHome = true
+    } else {
+      const envRay = cleanAbsoluteDir(rawEnvRay)
+      explicitRayHome = envRay !== undefined
+      rayHome = envRay ?? resolve(process.env['HOME'] && isAbsolute(process.env['HOME']) ? process.env['HOME'] : homedir(), '.ray')
+    }
+  }
+  const canonicalRayHome = rayHome === undefined ? undefined : canonicalRayHomeIfSafe(rayHome)
   return {
     dshHome,
     canonicalDshHome: tryRealpath(dshHome),
-    ...(rayHome === undefined ? {} : { rayHome, canonicalRayHome: tryRealpath(rayHome) }),
-    explicitHome: Boolean(hostHome || envHome || rayHome),
+    ...(rayHome !== undefined && canonicalRayHome !== undefined ? { rayHome, canonicalRayHome } : {}),
+    explicitHome: Boolean(hostHome || envHome || (explicitRayHome && rayHome !== undefined)),
+    explicitRayHome,
   }
 }
 
@@ -174,6 +250,33 @@ function findLoaderDbPath(
   return findLoaderPathProp(host, boundary, moduleName, 'databasePath', nestedKey)
 }
 
+function findLoaderOrDefaultDbPath(
+  host: Context,
+  boundary: SqlitePathBoundary,
+  moduleName: string,
+  pluginSlug: string,
+  filename: string,
+  mounted: boolean,
+  nestedKey?: string,
+): string | undefined {
+  const fromLoader = findLoaderDbPath(host, boundary, moduleName, nestedKey)
+  if (fromLoader) return fromLoader
+  if (!boundary.explicitHome) return undefined
+  const rayCandidate = boundary.rayHome !== undefined ? join(boundary.rayHome, 'state', pluginSlug, filename) : undefined
+  const dshCandidate = join(boundary.dshHome, pluginSlug, filename)
+  if (boundary.explicitRayHome) {
+    if (rayCandidate !== undefined && existsSync(rayCandidate)) return rayCandidate
+    if (existsSync(dshCandidate)) return dshCandidate
+  } else {
+    if (existsSync(dshCandidate)) return dshCandidate
+    if (rayCandidate !== undefined && existsSync(rayCandidate)) return rayCandidate
+  }
+  if (mounted) {
+    return rayCandidate ?? dshCandidate
+  }
+  return undefined
+}
+
 function findControlPlaneDbPaths(
   host: Context,
   boundary: SqlitePathBoundary,
@@ -192,6 +295,11 @@ function findControlPlaneDbPaths(
   const hasCpConfig = findLoaderConfig(host, '@dsh-ray/plugin-control-plane') !== undefined
   if (boundary.explicitHome && (serviceMounted || hasCpConfig)) {
     const hostHome = boundary.dshHome
+    if (boundary.rayHome !== undefined) {
+      candidates.add(join(boundary.rayHome, 'state', 'plugin-control-plane', 'plans', 'control.sqlite'))
+      candidates.add(join(boundary.rayHome, 'state', 'plugin-control-plane', 'plans', 'creation-adoptions.sqlite'))
+      candidates.add(join(boundary.rayHome, 'state', 'plugin-control-plane', 'plans', 'revision-adoptions.sqlite'))
+    }
     candidates.add(join(hostHome, 'plugin-control-plane', 'state.sqlite'))
     candidates.add(join(hostHome, 'plugin-control-plane', 'control.sqlite'))
     if (profileName) {
@@ -419,8 +527,7 @@ export function readOwnerConsoleGrowthReport(
 
   // 1. Evaluation: Tasks, Owner Revisions, Suppliers, Notifications & Agreement
   const evaluation = host.get('assistantEvaluation' as never) as Record<string, unknown> | undefined
-  const evalDbPath = findLoaderDbPath(host, sqliteBoundary, '@dsh-ray/assistant-evaluation')
-    ?? (sqliteBoundary.explicitHome && evaluation ? join(sqliteBoundary.dshHome, 'assistant-evaluation', 'evaluation.sqlite') : undefined)
+  const evalDbPath = findLoaderOrDefaultDbPath(host, sqliteBoundary, '@dsh-ray/assistant-evaluation', 'assistant-evaluation', 'evaluation.sqlite', evaluation !== undefined)
   let tasksState: GrowthDataState = 'no-data'
   let totalTasks = 0
   let achieved = 0
@@ -989,7 +1096,7 @@ export function readOwnerConsoleGrowthReport(
 
   // Also check workItems intake evaluation ledger if Evaluation agreement table had 0 rows
   if (wouldAcceptTotal === 0) {
-    const wiCount = withReadOnlySqlite(findLoaderDbPath(host, sqliteBoundary, '@dsh-ray/assistant-work-items'), sqliteBoundary, db => {
+    const wiCount = withReadOnlySqlite(findLoaderOrDefaultDbPath(host, sqliteBoundary, '@dsh-ray/assistant-work-items', 'assistant-work-items', 'state.sqlite', false), sqliteBoundary, db => {
       if (!hasTable(db, 'work_item_intake_evaluation')) return undefined
       const row = db.prepare(`
         SELECT COUNT(*) AS n FROM work_item_intake_evaluation
@@ -1010,9 +1117,8 @@ export function readOwnerConsoleGrowthReport(
   const memLearning = host.get('assistantMemoryLearning' as never) as Record<string, unknown> | undefined
   const memDbPath = findLoaderDbPath(host, sqliteBoundary, '@dsh-ray/personal-memory')
     ?? findLoaderDbPath(host, sqliteBoundary, '@dsh-ray/personal-assistant', 'personalMemory')
-    ?? (sqliteBoundary.explicitHome && personalMemory ? join(sqliteBoundary.dshHome, 'personal-memory', 'memory.sqlite') : undefined)
-  const prefDbPath = findLoaderDbPath(host, sqliteBoundary, '@dsh-ray/preference-learning')
-    ?? (sqliteBoundary.explicitHome && prefLearning ? join(sqliteBoundary.dshHome, 'preference-learning', 'preferences.sqlite') : undefined)
+    ?? findLoaderOrDefaultDbPath(host, sqliteBoundary, '@dsh-ray/personal-memory', 'personal-memory', 'memory.sqlite', personalMemory !== undefined)
+  const prefDbPath = findLoaderOrDefaultDbPath(host, sqliteBoundary, '@dsh-ray/preference-learning', 'preference-learning', 'preferences.sqlite', prefLearning !== undefined)
 
   let memoryState: GrowthDataState = 'no-data'
   let activeMemoriesTotal = 0
@@ -1145,7 +1251,7 @@ export function readOwnerConsoleGrowthReport(
     let sawCandidateSource = Boolean(memLearning || growthDriver || controlPlane || skills || prefLearning || evolution || growthExperiments)
 
     // 3a. Memory Learning
-    const mlSqlite = withReadOnlySqlite(findLoaderDbPath(host, sqliteBoundary, '@dsh-ray/assistant-memory-learning'), sqliteBoundary, db => {
+    const mlSqlite = withReadOnlySqlite(findLoaderOrDefaultDbPath(host, sqliteBoundary, '@dsh-ray/assistant-memory-learning', 'assistant-memory-learning', 'learning.sqlite', memLearning !== undefined), sqliteBoundary, db => {
       if (!hasTable(db, 'jobs')) return undefined
       const rows = (hasColumn(db, 'jobs', 'intent_json')
         ? db.prepare('SELECT state, intent_json FROM jobs').all()
@@ -1182,7 +1288,7 @@ export function readOwnerConsoleGrowthReport(
     }
 
     // 3b. Growth Driver usage_jobs (valid states: queued, running, reviewed, failed, unknown, superseded)
-    const gdSqlite = withReadOnlySqlite(findLoaderDbPath(host, sqliteBoundary, '@dsh-ray/assistant-growth-driver', 'usageLearning'), sqliteBoundary, db => {
+    const gdSqlite = withReadOnlySqlite(findLoaderOrDefaultDbPath(host, sqliteBoundary, '@dsh-ray/assistant-growth-driver', 'assistant-growth-driver', 'usage.sqlite', growthDriver !== undefined, 'usageLearning'), sqliteBoundary, db => {
       if (!hasTable(db, 'usage_jobs')) return undefined
       const rows = (hasColumn(db, 'usage_jobs', 'intent_json')
         ? db.prepare('SELECT state, intent_json FROM usage_jobs').all()
@@ -1301,7 +1407,7 @@ export function readOwnerConsoleGrowthReport(
     }
 
     // 3d. Skills
-    const skSqlite = withReadOnlySqlite(findLoaderDbPath(host, sqliteBoundary, '@dsh-ray/assistant-skills'), sqliteBoundary, db => {
+    const skSqlite = withReadOnlySqlite(findLoaderOrDefaultDbPath(host, sqliteBoundary, '@dsh-ray/assistant-skills', 'assistant-skills', 'skills.sqlite', skills !== undefined), sqliteBoundary, db => {
       let saw = false, gen = 0, pass = 0, fail = 0, adopt = 0, rb = 0
       if (hasTable(db, 'skill_candidates')) {
         saw = true
@@ -1397,7 +1503,7 @@ export function readOwnerConsoleGrowthReport(
     }
 
     // 3f. Evolution & Growth Experiments
-    withReadOnlySqlite(findLoaderDbPath(host, sqliteBoundary, '@dsh-ray/assistant-evolution'), sqliteBoundary, db => {
+    withReadOnlySqlite(findLoaderOrDefaultDbPath(host, sqliteBoundary, '@dsh-ray/assistant-evolution', 'assistant-evolution', 'evolution.sqlite', evolution !== undefined), sqliteBoundary, db => {
       if (hasTable(db, 'evolution_proposals')) {
         sawCandidateSource = true
         for (const r of db.prepare('SELECT status FROM evolution_proposals WHERE updated_at >= ? AND updated_at <= ?')
@@ -1418,7 +1524,7 @@ export function readOwnerConsoleGrowthReport(
           .get(fromAt, toAt) as { n: number }).n
       }
     })
-    withReadOnlySqlite(findLoaderDbPath(host, sqliteBoundary, '@dsh-ray/assistant-growth-experiments'), sqliteBoundary, db => {
+    withReadOnlySqlite(findLoaderOrDefaultDbPath(host, sqliteBoundary, '@dsh-ray/assistant-growth-experiments', 'assistant-growth-experiments', 'growth.sqlite', growthExperiments !== undefined), sqliteBoundary, db => {
       if (hasTable(db, 'workflow_candidates')) {
         sawCandidateSource = true
         for (const r of db.prepare('SELECT state FROM workflow_candidates WHERE updated_at >= ? AND updated_at <= ?')

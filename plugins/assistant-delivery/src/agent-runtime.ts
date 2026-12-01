@@ -80,13 +80,20 @@ import {
   parseDeliveryCommand,
   parseOwnerSelfIterationCommand,
   parseOwnerVersionQuery,
+  parseOwnerVetoArgs,
   permissionDispatchRecoveryCode,
   type ParsedDeliveryCommand,
   type ParsedOwnerSelfIterationCommand,
   type ParsedOwnerVersionQuery,
   type PermissionDispatchRecovery,
 } from './session-commands.js'
-import { classifyMidTurnFailure } from './interrupted-notices.js'
+import {
+  classifyMidTurnFailure,
+  summarizeTurnToolMutations,
+  type InterruptedTurnMutationSummary,
+  type ReloadInterruptionFailureCode,
+} from './interrupted-notices.js'
+import { ReloadInterruptedError } from './coordinator.js'
 import {
   collectDeliveryVersionReport,
   formatAssistantVersionSummary,
@@ -96,7 +103,7 @@ import { DeliveryStoreError } from './store.js'
 import { SessionLeaseUnavailable } from './session-lease-runtime.js'
 import type { DeliverySessionLeases, SessionExecutionLease } from './session-lease-runtime.js'
 import { isDeliveryGoalWakeDeadline, type DeliveryGoalWakeInput, type DeliveryGoalWakeResult } from './goal-wake-types.js'
-import type { RayWorkerTicketRuntime } from './ray-worker-runtime.js'
+import type { RayWorkerTicketRuntime, RayWorkerTicketSnapshot } from './ray-worker-runtime.js'
 import {
   parseWorkflowCommand,
   workflowCommandUsage,
@@ -141,6 +148,8 @@ interface DshDeliveryRuntimeOptions {
   agentPreset: string
   getAgentPresets(): Pick<AgentPresets, 'mount' | 'resolve'> | undefined
   getWorkerTickets?(): RayWorkerTicketRuntime | undefined
+  ownsSession?(sessionId: string): boolean
+  isOwnerSessionAgent?(agent: Agent | undefined): boolean
   readOwnerApprovalStatus(agent: Agent): OwnerApprovalStatusRead | undefined
   policyRef: string
   provider: string
@@ -164,6 +173,7 @@ interface DshDeliveryRuntimeOptions {
   beginForegroundTaskExecution(binding: Readonly<ConversationBinding>, envelope: Readonly<InboundEnvelope>): string | undefined
   recordForegroundExecutionModelSelection(inboxId: string, input: { provider: string; model: string; reasoningEffort?: string }): void
   completeForegroundTaskExecution(inboxId: string, input: { status: 'succeeded' | 'unknown'; quiescent: boolean; termination?: Readonly<ForegroundTerminationObservation> }): void
+  recordInterruptedTurnSummary?(inboxId: string, failureCode: string, summary: InterruptedTurnMutationSummary): void
   permissionPickerTtlMs: number
   getModelSelection(conversation: ConversationRef): ConversationModelSelection | undefined
   /** Atomically remove a stale explicit effort without overwriting a newer model choice. */
@@ -1725,9 +1735,132 @@ export class DshDeliveryRuntime implements DeliveryInboundRuntime {
       if (!restart.authorize(record)) throw new Error('assistant-delivery: restart continuation authority changed')
     }, record)
   }
+
+  async wakeFrontForHandback(
+    binding: Readonly<ConversationBinding>,
+    ticket: Readonly<RayWorkerTicketSnapshot>,
+    outerSignal: AbortSignal,
+  ): Promise<void> {
+    if (outerSignal.aborted) return
+    const agents = this.ctx.get('agents')
+    const sessions = this.ctx.get('sessions')
+    if (agents === undefined || sessions === undefined) {
+      throw new Error('assistant-delivery: agent runtime unavailable for handback wakeup')
+    }
+    const persisted = this.options.getModelSelection(binding.conversation)
+    const requestedRoute = toModelRoute(persisted ?? { provider: this.options.provider, model: this.options.model })
+    const resolvedRoute = await this.resolveExecutionRoute(binding.conversation, persisted, requestedRoute, outerSignal)
+    if ('retry' in resolvedRoute) {
+      throw new Error('assistant-delivery: model selection changed before handback wakeup')
+    }
+    const selected = agentSelection(resolvedRoute.route)
+    const agentPresets = this.options.getAgentPresets()
+    const presetId = agentPresets === undefined
+      ? binding.agentPreset
+      : (await agentPresets.resolve(binding.agentPreset)).id
+    await requireWorkspace(binding.workspace)
+    outerSignal.throwIfAborted()
+
+    let lease: SessionExecutionLease
+    const maxLeaseAttempts = 20
+    for (let attempt = 1; ; attempt += 1) {
+      outerSignal.throwIfAborted()
+      try {
+        lease = this.sessionLeases.open({ kind: 'bound', binding }, outerSignal, { allowConcurrentOwner: true })
+        break
+      } catch (error) {
+        const retryable = error instanceof SessionLeaseUnavailable
+          && (error.kind === 'busy' || error.kind === 'unknown')
+        if (!retryable || attempt >= maxLeaseAttempts) throw error
+        await this.sessionLeases.waitForDrain(binding.sessionId)
+        await new Promise<void>((resolve, reject) => {
+          if (outerSignal.aborted) {
+            reject(outerSignal.reason)
+            return
+          }
+          const onAbort = () => {
+            clearTimeout(timer)
+            reject(outerSignal.reason)
+          }
+          const timer = setTimeout(() => {
+            outerSignal.removeEventListener('abort', onAbort)
+            resolve()
+          }, 15)
+          timer.unref?.()
+          outerSignal.addEventListener('abort', onAbort, { once: true })
+        })
+      }
+    }
+    let control: ActiveSessionControl | undefined
+    let handle: AgentHandle | undefined
+    let taskDeadline: ReturnType<typeof setTimeout> | undefined
+    try {
+      control = this.beginSessionControl(binding.sessionId, lease.signal, true)
+      taskDeadline = setTimeout(() => {
+        lease.cancel(new AgentTaskTimeoutError())
+      }, this.options.taskTimeoutMs)
+      taskDeadline.unref?.()
+      lease.dispatch()
+      handle = await this.sessionLeases.resume(this.ctx, {
+        resumeSessionId: SessionId(binding.sessionId),
+        signal: control.controller.signal,
+        agentOptions: {
+          provider: selected.provider,
+          model: selected.model,
+          maxTokens: this.options.maxOutputTokens,
+        },
+        setup: async (agentCtx, preparedAgent?: Agent) => {
+          await this.setupAgent(
+            agentCtx,
+            preparedAgent,
+            binding.workspace,
+            presetId,
+            externalPrincipalId(binding.principal),
+            selected,
+            agentPresets,
+          )
+        },
+      })
+      const agent = handle.agent
+      await this.reconcileNativeFullPermissionReviewer(agent.session)
+      control.controller.signal.throwIfAborted()
+      const wakeupLines = [
+        '持久后台 Worker 工单已交回前台协调（handback）：',
+        `- ticketId: ${ticket.ticketId}`,
+        `- title: ${ticket.title}`,
+        '- status: handed_back',
+        `- handbackReason: ${ticket.handbackReason ?? '需要前台协调或主人确认'}`,
+        ...(ticket.resultSummary ? [`- resultSummary: ${ticket.resultSummary}`] : []),
+        '请根据交回原因向主人同步并重路由处理：可直接答复、用 `ticket_followup` 补充指令或用 `ticket_dispatch` 派发后续工单。',
+      ]
+      const msg = createUserMessage({
+        content: [{ type: 'text', text: wakeupLines.join('\n') }],
+        source: { kind: 'ray-worker-handback', ticketId: ticket.ticketId },
+      })
+      await this.followupTurn(agent, msg, undefined, undefined, undefined, control.controller.signal)
+      await sessions.flush(agent.session)
+    } finally {
+      if (taskDeadline !== undefined) clearTimeout(taskDeadline)
+      try {
+        await this.disposeAfterReplyBoundary(
+          binding.sessionId,
+          handle,
+          undefined,
+          false,
+          10_000,
+          control,
+        )
+      } finally {
+        if (control !== undefined) this.endSessionControl(binding.sessionId, control)
+        lease.close()
+      }
+    }
+  }
   readonly dispatchControl = 'explicit' as const
-  private readonly activeSessionControls = new Map<string, ActiveSessionControl>()
+  private readonly activeSessionControls = new Map<string, Set<ActiveSessionControl>>()
+  private readonly configuredAgents = new WeakSet<Agent>()
   private readonly sessionLeases: DeliverySessionLeases
+  private disposingReloadCode: ReloadInterruptionFailureCode | undefined
 
   constructor(
     private readonly ctx: Context,
@@ -1735,39 +1868,50 @@ export class DshDeliveryRuntime implements DeliveryInboundRuntime {
     private readonly options: DshDeliveryRuntimeOptions,
   ) { this.sessionLeases = options.sessionLeases }
 
-  private async resumeAgent(options: Parameters<Context['agents']['resume']>[0]): Promise<AgentHandle> {
+  markDisposing(code: ReloadInterruptionFailureCode): void {
+    this.disposingReloadCode ??= code
+  }
+
+  private async resumeAgent(
+    options: Parameters<Context['agents']['resume']>[0],
+    internalOptions?: { allowDuringDrain?: boolean },
+  ): Promise<AgentHandle> {
     const id = String(options.resumeSessionId)
     this.sessionLeases.assert(id)
-    return this.sessionLeases.resume(this.ctx, options)
+    return this.sessionLeases.resume(this.ctx, options, internalOptions)
   }
 
   async cancelActive(binding: Readonly<ConversationBinding>, command: 'new' | 'stop'): Promise<boolean> {
     const sessionId = binding.sessionId
-    const control = this.activeSessionControls.get(sessionId)
+    const controls = this.activeSessionControls.get(sessionId)
     const agents = this.ctx.get('agents')
     const agent = agents?.get(SessionId(sessionId))
     const activeAgent = agent !== undefined && agent.status !== 'idle'
-    if (control === undefined && !activeAgent) return false
-    if (control !== undefined) {
-      // A generation boundary is stronger than a stop acknowledgement. Never
-      // let a later `/stop` downgrade an in-flight `/new` cancellation.
-      control.command = control.command === 'new' || command === 'new' ? 'new' : 'stop'
-      control.resolveCancelRequested()
-      if (!control.controller.signal.aborted) {
-        control.controller.abort(new UserSessionCancellation(control.command))
+    if ((controls === undefined || controls.size === 0) && !activeAgent) return false
+    if (controls !== undefined) {
+      for (const control of controls) {
+        // A generation boundary is stronger than a stop acknowledgement. Never
+        // let a later `/stop` downgrade an in-flight `/new` cancellation.
+        control.command = control.command === 'new' || command === 'new' ? 'new' : 'stop'
+        control.resolveCancelRequested()
+        if (!control.controller.signal.aborted) {
+          control.controller.abort(new UserSessionCancellation(control.command))
+        }
       }
-      this.sessionLeases.cancel(sessionId, new UserSessionCancellation(control.command))
+      const rootCommand = [...controls].some(c => c.command === 'new') ? 'new' : command
+      this.sessionLeases.cancel(sessionId, new UserSessionCancellation(rootCommand))
     }
     // `whenIdle()` follows every later wakeup. Waiting on it here lets an
     // unrelated followup keep `/stop` or `/new` alive forever. Clear pending
     // input and wait only for Delivery's exact reply-scheduling boundary.
     if (activeAgent) agent.cancel({ kind: 'user' })
-    if (control !== undefined) await control.replySafe
+    if (controls !== undefined && controls.size > 0) await Promise.all([...controls].map(c => c.replySafe))
     return true
   }
 
-  private beginSessionControl(sessionId: string, outer: AbortSignal): ActiveSessionControl {
-    if (this.activeSessionControls.has(sessionId)) {
+  private beginSessionControl(sessionId: string, outer: AbortSignal, allowConcurrent = false): ActiveSessionControl {
+    let controls = this.activeSessionControls.get(sessionId)
+    if (!allowConcurrent && controls !== undefined && controls.size > 0) {
       throw new Error(`assistant-delivery: session ${sessionFingerprint(sessionId)} is already processing an inbound`)
     }
     const controller = new AbortController()
@@ -1786,14 +1930,21 @@ export class DshDeliveryRuntime implements DeliveryInboundRuntime {
       resolveCancelRequested,
       resolveReplySafe,
     }
-    this.activeSessionControls.set(sessionId, control)
+    if (controls === undefined) {
+      controls = new Set()
+      this.activeSessionControls.set(sessionId, controls)
+    }
+    controls.add(control)
     return control
   }
 
   private endSessionControl(sessionId: string, control: ActiveSessionControl): void {
     control.removeOuterAbort()
     control.resolveReplySafe()
-    if (this.activeSessionControls.get(sessionId) === control) this.activeSessionControls.delete(sessionId)
+    const controls = this.activeSessionControls.get(sessionId)
+    if (controls === undefined) return
+    controls.delete(control)
+    if (controls.size === 0) this.activeSessionControls.delete(sessionId)
   }
 
   /**
@@ -2066,9 +2217,14 @@ export class DshDeliveryRuntime implements DeliveryInboundRuntime {
     afterDisposed?: () => void,
     abandonDisposal = false,
     timeoutMs?: number,
+    control?: ActiveSessionControl,
   ): Promise<boolean> {
-    const control = this.activeSessionControls.get(sessionId)
-    control?.resolveReplySafe()
+    if (control !== undefined) control.resolveReplySafe()
+    else {
+      for (const activeControl of this.activeSessionControls.get(sessionId) ?? []) {
+        activeControl.resolveReplySafe()
+      }
+    }
     if (handle === undefined) {
       afterDisposed?.()
       return true
@@ -2184,13 +2340,14 @@ export class DshDeliveryRuntime implements DeliveryInboundRuntime {
           ?? new Error('assistant-delivery: execution aborted')), 1_000)
         abortDeadline.unref?.()
       }
-      const removeClaimed = this.ctx.on('agent/inbox/claimed', event => {
+      const eventCtx = typeof agent.ctx?.on === 'function' ? agent.ctx : this.ctx
+      const removeClaimed = eventCtx.on('agent/inbox/claimed', event => {
         if (event.agent === agent && event.message.id === message.id) {
           claimedTurn = event.turn
           onClaimed?.(event.turn)
         }
       })
-      const removeDiscarded = this.ctx.on('agent/inbox/discarded', event => {
+      const removeDiscarded = eventCtx.on('agent/inbox/discarded', event => {
         if (event.agent !== agent || event.message.id !== message.id) return
         try {
           onSettled?.()
@@ -2200,7 +2357,7 @@ export class DshDeliveryRuntime implements DeliveryInboundRuntime {
         }
         settle(undefined)
       })
-      const removeSessionEvent = this.ctx.on('session/event', (session, event) => {
+      const removeSessionEvent = eventCtx.on('session/event', (session, event) => {
         if (session === agent.session && event.type === 'turn/end' && event.data.turn === claimedTurn) {
           try {
             onSettled?.()
@@ -2367,17 +2524,27 @@ export class DshDeliveryRuntime implements DeliveryInboundRuntime {
         'assistant-delivery: durable Agent identity does not match its conversation binding',
       )
     }
+    if (this.configuredAgents.has(agent)) {
+      agent.model.select(selected)
+      return
+    }
+    this.configuredAgents.add(agent)
     const unbind = this.policy.bindInitiator(agent, initiator, principal)
     agentCtx.effect(() => unbind, `assistant-delivery.${initiator}-initiator`)
     installModelSelection(agentCtx)
     agent.model.select(selected)
     const workerTickets = this.options.getWorkerTickets?.()
-    if (workerTickets !== undefined && !workerTickets.ownsWorkerSession(String(agent.session.id))) {
+    const isOwnerFront = this.options.isOwnerSessionAgent
+      ? this.options.isOwnerSessionAgent(agent)
+      : this.options.ownsSession?.(String(agent.session.id)) ?? true
+    if (workerTickets !== undefined && isOwnerFront && !workerTickets.ownsWorkerSession(String(agent.session.id))) {
       let pendingToMark: readonly string[] = []
       agentCtx.inject(['systemPrompt'], promptCtx => promptCtx.systemPrompt.context({
         name: 'ray:worker-tickets',
         order: 242,
         text: () => {
+          if (this.options.isOwnerSessionAgent && !this.options.isOwnerSessionAgent(agent)) return ''
+          if (this.options.ownsSession && !this.options.ownsSession(String(agent.session.id))) return ''
           pendingToMark = workerTickets.pendingFrontNarrationIds()
           return workerTickets.renderFrontPromptContext()
         },
@@ -2986,7 +3153,7 @@ export class DshDeliveryRuntime implements DeliveryInboundRuntime {
     const lease = this.sessionLeases.open({ kind: 'construction', sessionId: String(id),
       conversation: input.envelope.conversation, principal: input.envelope.principal,
       workspace, agentPreset: presetId, generation: input.generation,
-      ...(input.previous === undefined ? {} : { previous: input.previous }) }, input.signal)
+      ...(input.previous === undefined ? {} : { previous: input.previous }) }, input.signal, { allowDuringDrain: true })
     let handle: AgentHandle | undefined
     let adopted = false
     try {
@@ -3006,7 +3173,7 @@ export class DshDeliveryRuntime implements DeliveryInboundRuntime {
           agentOptions,
           signal: lease.signal,
           setup,
-        })
+        }, { allowDuringDrain: true })
         adopted = true
       }
       if (handle === undefined) {
@@ -3016,7 +3183,7 @@ export class DshDeliveryRuntime implements DeliveryInboundRuntime {
           agentOptions,
           signal: lease.signal,
           setup,
-        })
+        }, { allowDuringDrain: true })
       }
       const session = handle.agent.session
       if (adopted) assertAdoptableUnstartedSession(session, workspace, presetId)
@@ -3377,6 +3544,7 @@ export class DshDeliveryRuntime implements DeliveryInboundRuntime {
       .filter(attachment => attachment.resourceType === 'image').length
     if (envelope.kind === 'command') {
       return { outcome: 'prepared', message: {
+        inboxId: context.inboxId,
         imageAttachments: [],
         ...(context.permissionDispatchRecovery === undefined
           ? {}
@@ -3386,7 +3554,7 @@ export class DshDeliveryRuntime implements DeliveryInboundRuntime {
     const selected = toModelRoute(this.options.getModelSelection(envelope.conversation)
       ?? { provider: this.options.provider, model: this.options.model })
     if (imageCount === 0) {
-      return { outcome: 'prepared', message: { imageAttachments: [], modelRoute: selected } }
+      return { outcome: 'prepared', message: { inboxId: context.inboxId, imageAttachments: [], modelRoute: selected } }
     }
     if (!this.options.isInboundAuthorized(binding, envelope)) {
       return { outcome: 'not-processed', failureCode: 'image-authorization-revoked', retryable: false }
@@ -3418,7 +3586,7 @@ export class DshDeliveryRuntime implements DeliveryInboundRuntime {
       signal,
     })
     return result.outcome === 'ready'
-      ? { outcome: 'prepared', message: { imageAttachments: result.imageAttachments, modelRoute: selected } }
+      ? { outcome: 'prepared', message: { inboxId: context.inboxId, imageAttachments: result.imageAttachments, modelRoute: selected } }
       : { outcome: 'not-processed', failureCode: result.failureCode, retryable: result.retryable,
           ...(result.retryAfterMs === undefined ? {} : { retryAfterMs: result.retryAfterMs }) }
   }
@@ -3701,7 +3869,7 @@ export class DshDeliveryRuntime implements DeliveryInboundRuntime {
         ? 'Ray 独立成长度量报告：\n- 当前未启用 Ray Home 身体内核（assistant-policy.raySelf 未挂载）。'
         : [
             `Ray 独立成长度量报告（身体内核不可篡改口径 · ${report.energy.dayKey}）：`,
-            `【服务 Owner 指标】任务=${report.ownerService.totalOwnerTasks}｜纠正=${report.ownerService.correctionCount} (${(report.ownerService.correctionRate * 100).toFixed(1)}%)｜重复请求=${report.ownerService.repeatRequestCount}｜验收通过=${report.ownerService.verifiedPassCount}｜平均延迟=${report.ownerService.avgLatencyMs}ms`,
+            `【服务 Owner 指标】任务=${report.ownerService.totalOwnerTasks}｜纠正=${report.ownerService.correctionCount} (${(report.ownerService.correctionRate * 100).toFixed(1)}%)｜重复请求=${report.ownerService.repeatRequestCount} (${(report.ownerService.repeatRequestRate * 100).toFixed(1)}%)｜验收通过=${report.ownerService.verifiedPassCount}｜平均延迟=${report.ownerService.avgLatencyMs}ms`,
             `【退化与缺口】新伤退化 (newly_regressed)=${report.ownerService.newlyRegressedCount}｜固有缺口 (persistent_gap)=${report.ownerService.persistentGapCount}`,
             `【主动价值指标】提起=${report.proactiveValue.surfacedCount}｜采纳=${report.proactiveValue.acceptedCount} (${(report.proactiveValue.acceptanceRate * 100).toFixed(1)}%)｜嫌烦=${report.proactiveValue.annoyedCount} (${(report.proactiveValue.annoyanceRate * 100).toFixed(1)}%)｜自创能力调用=${report.proactiveValue.selfCapabilityInvocations}`,
             `【今日精力账本】Owner=${report.energy.ownerTokensUsed} tokens｜自由精力=${report.energy.freeTokensUsed}/${report.energy.freeAllowanceTokens} tokens｜每日上限=${report.energy.dailyTokenCap}${report.energy.windDown ? '（已进入休眠降噪 wind-down）' : ''}`,
@@ -3966,20 +4134,14 @@ export class DshDeliveryRuntime implements DeliveryInboundRuntime {
     markDispatching()
     signal.throwIfAborted()
 
-    const rawArgs = command.rawInput.trim()
-    const tokens = rawArgs === '' ? [] : rawArgs.split(/\s+/u)
-    const first = tokens[0] ?? ''
-    const isTargetToken = /^(?:evo-|boot-|autobiography-|cap:|skill:|tool:|plugin:)/u.test(first)
-    const targetCapabilityId = /^cap:|skill:|tool:|plugin:/u.test(first) ? first : undefined
-    const targetEntryId = isTargetToken && targetCapabilityId === undefined ? first : undefined
-    const reasonText = isTargetToken ? tokens.slice(1).join(' ').trim() : rawArgs
+    const { targetEntryId, targetCapabilityId, reason: reasonText } = parseOwnerVetoArgs(command.rawInput)
     const ownerProof = `owner:${envelope.conversation.channel}:${externalPrincipalId(binding.principal)}`
 
     try {
       const result = await policy.raySelf.vetoByOwner({
         ...(targetEntryId === undefined ? {} : { targetEntryId }),
         ...(targetCapabilityId === undefined ? {} : { targetCapabilityId }),
-        ...(reasonText === '' ? {} : { reason: reasonText }),
+        ...(reasonText === undefined ? {} : { reason: reasonText }),
         ownerProof,
       })
       this.options.replyCommand(binding, envelope.eventId, {
@@ -4103,6 +4265,12 @@ export class DshDeliveryRuntime implements DeliveryInboundRuntime {
         }, signal, markDispatching)
       }
       if (command.name === 'tickets') {
+        if (this.options.ownsSession?.(binding.sessionId) === false) {
+          return this.replySessionCommand(binding, envelope, {
+            text: '当前会话非 owner 绑定，无权查看 Ray 持久后台 Worker 票据。',
+            format: 'plain',
+          }, signal, markDispatching)
+        }
         const workerTickets = this.options.getWorkerTickets?.()
         return this.replySessionCommand(binding, envelope, {
           text: workerTickets === undefined
@@ -4114,6 +4282,7 @@ export class DshDeliveryRuntime implements DeliveryInboundRuntime {
       if (command.name === 'status' || command.name === 'session') {
         const messages = agent.session.deriveMessages().length
         const turns = agent.session.snapshotEvents().filter(event => event.type === 'turn/end').length
+        const ownsRay = this.options.ownsSession?.(binding.sessionId) !== false
         const rayPolicy = (this.ctx as { get?: (key: string) => unknown }).get?.('assistantPolicy') as {
           raySelf?: {
             snapshot?: (limit?: number) => {
@@ -4129,8 +4298,8 @@ export class DshDeliveryRuntime implements DeliveryInboundRuntime {
             }
           }
         } | undefined
-        const raySnap = typeof rayPolicy?.raySelf?.snapshot === 'function' ? rayPolicy.raySelf.snapshot(3) : undefined
-        const workerTickets = this.options.getWorkerTickets?.()
+        const raySnap = ownsRay && typeof rayPolicy?.raySelf?.snapshot === 'function' ? rayPolicy.raySelf.snapshot(3) : undefined
+        const workerTickets = ownsRay ? this.options.getWorkerTickets?.() : undefined
         const ticketList = workerTickets === undefined ? [] : workerTickets.listTickets({ limit: 5 })
         const workerLines = ticketList.length === 0 ? [] : [
           `- 持久 Worker：运行中 ${ticketList.filter(t => t.status === 'running').length} · 已完成 ${ticketList.filter(t => t.status === 'completed').length} · 交回 ${ticketList.filter(t => t.status === 'handed_back').length}`,
@@ -4288,8 +4457,16 @@ export class DshDeliveryRuntime implements DeliveryInboundRuntime {
         format: 'plain',
       }, outerSignal, markDispatching)
     }
+    let allowConcurrentOwner = false
+    if (restartContinuation === undefined && (envelope.kind === 'text' || sessionCommand?.name === 'veto')) {
+      try {
+        allowConcurrentOwner = this.options.ownsSession?.(binding.sessionId) === true
+      } catch {
+        allowConcurrentOwner = false
+      }
+    }
     let lease: SessionExecutionLease
-    try { lease = this.sessionLeases.open({ kind: 'bound', binding }, outerSignal) }
+    try { lease = this.sessionLeases.open({ kind: 'bound', binding }, outerSignal, { allowConcurrentOwner }) }
     catch (error) {
       if (error instanceof SessionLeaseUnavailable) {
         if (error.kind === 'unknown' && !outerSignal.aborted) {
@@ -4310,7 +4487,7 @@ export class DshDeliveryRuntime implements DeliveryInboundRuntime {
     let control: ActiveSessionControl | undefined
     let taskDeadline: ReturnType<typeof setTimeout> | undefined
     try {
-      control = this.beginSessionControl(binding.sessionId, lease.signal)
+      control = this.beginSessionControl(binding.sessionId, lease.signal, allowConcurrentOwner)
       taskDeadline = setTimeout(() => {
         // Cancel the durable lease as well as the local wait: late tools and
         // model requests must remain fenced until real teardown is observed.
@@ -4330,6 +4507,7 @@ export class DshDeliveryRuntime implements DeliveryInboundRuntime {
           lease.assert()
         },
         restartContinuation,
+        control,
       )
     } catch (error) {
       if (control?.command !== undefined && causedByUserCancellation(error)) {
@@ -4357,6 +4535,7 @@ export class DshDeliveryRuntime implements DeliveryInboundRuntime {
     prepared?: Readonly<PreparedInboundMessage>,
     markDispatching?: MarkInboundDispatching,
     restartContinuation?: RestartRecord,
+    activeControl?: ActiveSessionControl,
   ): Promise<InboundProcessResult> {
     if (sessionCommand?.name === 'feedback') {
       return await this.runFeedbackCommand(
@@ -4546,17 +4725,18 @@ export class DshDeliveryRuntime implements DeliveryInboundRuntime {
     let progressQueue = Promise.resolve()
     let progressTerminal = false
     const drainProgress = async (): Promise<void> => {
-      const control = this.activeSessionControls.get(binding.sessionId)
+      const control = activeControl ?? [...(this.activeSessionControls.get(binding.sessionId) ?? [])].find(c => c.command !== undefined)
       // `/new` and `/stop` abandon presentation follow-through so user-initiated
       // session resets do not stall on a wedged adapter progress stream.
       if (control?.command !== undefined) return
+      const maxProgressWaitMs = signal.reason instanceof ReloadInterruptedError ? 1_000 : 5_000
       let timeout: ReturnType<typeof setTimeout> | undefined
       try {
         await Promise.race([
           progressQueue,
           ...(control === undefined ? [] : [control.cancelRequested]),
           new Promise<void>(resolve => {
-            timeout = setTimeout(resolve, 5_000)
+            timeout = setTimeout(resolve, maxProgressWaitMs)
             timeout.unref?.()
           }),
         ])
@@ -4635,7 +4815,8 @@ export class DshDeliveryRuntime implements DeliveryInboundRuntime {
       const automaticCompletionTurns = new Map<number, AutomaticCompletionKind>()
       const automaticCompletionToolViolations = new Set<number>()
       const abort = () => {
-        const command = this.activeSessionControls.get(binding.sessionId)?.command
+        const command = activeControl?.command
+          ?? [...(this.activeSessionControls.get(binding.sessionId) ?? [])].find(c => c.command !== undefined)?.command
         agent.cancel(command === undefined
           ? { kind: 'hook', reason: 'assistant-delivery-signal' }
           : { kind: 'user' })
@@ -4670,8 +4851,11 @@ export class DshDeliveryRuntime implements DeliveryInboundRuntime {
         })
         this.restartRuns.set(agent, restartRun)
       }
-      if (acceptance !== undefined || foregroundExecution !== undefined) removeAcceptanceRequest = this.ctx.on('session/event', (session, event) => {
+      const agentEventCtx = typeof agent.ctx?.on === 'function' ? agent.ctx : this.ctx
+      if (acceptance !== undefined || foregroundExecution !== undefined) removeAcceptanceRequest = agentEventCtx.on('session/event', (session, event) => {
         if (session !== agent.session || event.type !== 'request/header') return
+        const eventTurn = (event.data as { turn?: number }).turn
+        if (eventTurn !== undefined && foregroundTurn !== undefined && eventTurn !== foregroundTurn) return
         // `agent/request` exposes the candidate route.  The native loop writes
         // this header only after `llm.prepareCall()` has applied adapter
         // defaults such as reasoning effort, which is the route actually sent
@@ -4683,7 +4867,7 @@ export class DshDeliveryRuntime implements DeliveryInboundRuntime {
       // Once the durable marker exists, even a synchronous followup failure is ambiguous:
       // implementations may enqueue before throwing, so no retry is safe.
       dispatched = true
-      removeProgress = this.ctx.on('session/event', (session, event) => {
+      removeProgress = agentEventCtx.on('session/event', (session, event) => {
         if (session !== agent.session) return
         const eventTurn = 'turn' in event.data && typeof event.data.turn === 'number' ? event.data.turn : undefined
         if (event.type === 'turn/start' || event.type === 'step/start') currentSessionTurn = eventTurn
@@ -4767,7 +4951,8 @@ export class DshDeliveryRuntime implements DeliveryInboundRuntime {
           return { outcome: 'not-processed', failureCode: 'session-flush-failed', retryable: false }
         }
         signal.throwIfAborted()
-        const cancelled = this.activeSessionControls.get(binding.sessionId)?.command
+        const cancelled = activeControl?.command
+          ?? [...(this.activeSessionControls.get(binding.sessionId) ?? [])].find(c => c.command !== undefined)?.command
         const automaticToolViolation = deliveryTurn !== undefined
           && automaticCompletionToolViolations.has(deliveryTurn)
         if (cancelled !== undefined || (output.stopped && !automaticToolViolation)) {
@@ -4831,7 +5016,8 @@ export class DshDeliveryRuntime implements DeliveryInboundRuntime {
             }
             if (!(error instanceof AutomaticCompletionUnavailableError)) throw error
             signal.throwIfAborted()
-            const cancellation = this.activeSessionControls.get(binding.sessionId)?.command
+            const cancellation = activeControl?.command
+              ?? [...(this.activeSessionControls.get(binding.sessionId) ?? [])].find(c => c.command !== undefined)?.command
             if (cancellation !== undefined) {
               terminationCause = cancellation === 'new' ? 'owner-new-session' : 'owner-stop'
               publishProgress({ kind: 'failed', code: cancellation === 'new' ? 'new-session' : 'user-stopped' })
@@ -4900,12 +5086,28 @@ export class DshDeliveryRuntime implements DeliveryInboundRuntime {
             })
             return { outcome: 'processed' }
           }
+          if (this.disposingReloadCode !== undefined && output.turnEndKind === 'aborted' && !output.stopped && output.failureCode === undefined) {
+            const reloadCode = this.disposingReloadCode
+            const recordId = prepared?.inboxId ?? foregroundExecution
+            if (recordId !== undefined) {
+              const summary = summarizeTurnToolMutations(agent.session.snapshotEvents(), turnFrom, deliveryTurn)
+              try { this.options.recordInterruptedTurnSummary?.(recordId, reloadCode, summary) } catch {}
+            }
+            terminationCause = 'host-disposed'
+            publishProgress({ kind: 'failed', code: reloadCode })
+            return { outcome: 'not-processed', failureCode: reloadCode, retryable: false }
+          }
           const classified = classifyMidTurnFailure({
             upstreamCode: output.failureCode,
             upstreamMessage: output.errorMessage,
             turnEndKind: output.turnEndKind,
             userCancelled: output.stopped,
           })
+          const recordId = prepared?.inboxId ?? foregroundExecution
+          if (recordId !== undefined) {
+            const summary = summarizeTurnToolMutations(agent.session.snapshotEvents(), turnFrom, deliveryTurn)
+            try { this.options.recordInterruptedTurnSummary?.(recordId, classified.code, summary) } catch {}
+          }
           terminationCause = classified.code === 'agent-turn-provider-aborted' ? 'execution-aborted' : 'runtime-error'
           publishProgress({ kind: 'failed', code: classified.code })
           return { outcome: 'not-processed', failureCode: classified.code, retryable: false }
@@ -4960,18 +5162,47 @@ export class DshDeliveryRuntime implements DeliveryInboundRuntime {
       return { outcome: 'processed' }
     } catch (error) {
       if (causedByUserCancellation(error)) {
-        terminationCause = this.activeSessionControls.get(binding.sessionId)?.command === 'new' ? 'owner-new-session' : 'owner-stop'
+        const userCommand = activeControl?.command
+          ?? [...(this.activeSessionControls.get(binding.sessionId) ?? [])].find(c => c.command !== undefined)?.command
+        terminationCause = userCommand === 'new' ? 'owner-new-session' : 'owner-stop'
         if (handle !== undefined && !await sessions.flush(handle.agent.session)) {
           return { outcome: 'not-processed', failureCode: 'session-flush-failed', retryable: false }
         }
-        const command = this.activeSessionControls.get(binding.sessionId)?.command
-        publishProgress({ kind: 'failed', code: command === 'new' ? 'new-session' : 'user-stopped' })
+        publishProgress({ kind: 'failed', code: userCommand === 'new' ? 'new-session' : 'user-stopped' })
         return { outcome: 'processed' }
+      }
+      const reloadFailureCode = error instanceof ReloadInterruptedError
+        ? error.code
+        : signal.reason instanceof ReloadInterruptedError
+          ? signal.reason.code
+          : undefined
+      if (reloadFailureCode !== undefined) {
+        if (!dispatched) {
+          return { outcome: 'not-processed', failureCode: reloadFailureCode, retryable: true }
+        }
+        terminationCause = 'host-disposed'
+        const events = handle !== undefined ? handle.agent.session.snapshotEvents() : []
+        const summary = summarizeTurnToolMutations(events, turnFrom, deliveryTurn)
+        const recordId = prepared?.inboxId ?? foregroundExecution
+        if (recordId !== undefined) {
+          try { this.options.recordInterruptedTurnSummary?.(recordId, reloadFailureCode, summary) } catch {}
+        }
+        if (handle !== undefined) {
+          await sessions.flush(handle.agent.session).catch(() => false)
+        }
+        publishProgress({ kind: 'failed', code: reloadFailureCode })
+        return { outcome: 'not-processed', failureCode: reloadFailureCode, retryable: false }
       }
       if (dispatched) {
         const timedOut = signal.reason instanceof AgentTaskTimeoutError
         terminationCause = timedOut ? 'execution-timeout' : 'runtime-error'
         if (timedOut) {
+          const events = handle !== undefined ? handle.agent.session.snapshotEvents() : []
+          const summary = summarizeTurnToolMutations(events, turnFrom, deliveryTurn)
+          const recordId = prepared?.inboxId ?? foregroundExecution
+          if (recordId !== undefined) {
+            try { this.options.recordInterruptedTurnSummary?.(recordId, 'agent-task-timeout', summary) } catch {}
+          }
           publishProgress({ kind: 'failed', code: 'agent-task-timeout' })
           // Preserve an exact durable diagnosis so the existing interruption
           // Outbox can notify the owner even when progress presentation failed.
@@ -4982,6 +5213,22 @@ export class DshDeliveryRuntime implements DeliveryInboundRuntime {
           const observedOutput = handle !== undefined
             ? finalAssistant(handle.agent.session.snapshotEvents(), turnFrom, deliveryTurn)
             : undefined
+          if (
+            this.disposingReloadCode !== undefined
+            && observedOutput?.turnEndKind === 'aborted'
+            && !observedOutput.stopped
+            && observedOutput.failureCode === undefined
+          ) {
+            const reloadCode = this.disposingReloadCode
+            const recordId = prepared?.inboxId ?? foregroundExecution
+            if (recordId !== undefined && handle !== undefined) {
+              const summary = summarizeTurnToolMutations(handle.agent.session.snapshotEvents(), turnFrom, deliveryTurn)
+              try { this.options.recordInterruptedTurnSummary?.(recordId, reloadCode, summary) } catch {}
+            }
+            terminationCause = 'host-disposed'
+            publishProgress({ kind: 'failed', code: reloadCode })
+            return { outcome: 'not-processed', failureCode: reloadCode, retryable: false }
+          }
           const classified = classifyMidTurnFailure({
             error,
             upstreamCode: observedOutput?.failureCode,
@@ -4992,6 +5239,11 @@ export class DshDeliveryRuntime implements DeliveryInboundRuntime {
           const turnEndedWithError = observedOutput?.turnEndKind === 'error'
             || (observedOutput?.turnEndKind === 'aborted' && !observedOutput.stopped)
           if (completionKind === undefined || classified.matchedSpecific || turnEndedWithError) {
+            const recordId = prepared?.inboxId ?? foregroundExecution
+            if (recordId !== undefined && handle !== undefined) {
+              const summary = summarizeTurnToolMutations(handle.agent.session.snapshotEvents(), turnFrom, deliveryTurn)
+              try { this.options.recordInterruptedTurnSummary?.(recordId, classified.code, summary) } catch {}
+            }
             terminationCause = classified.code === 'agent-turn-provider-aborted' ? 'execution-aborted' : 'runtime-error'
             publishProgress({ kind: 'failed', code: classified.code })
             return { outcome: 'not-processed', failureCode: classified.code, retryable: false }
@@ -5053,22 +5305,29 @@ export class DshDeliveryRuntime implements DeliveryInboundRuntime {
       let disposed = false
       let maintenanceReady = false
       try {
+        const baseTeardownTimeoutMs = restartCheckpoint === undefined && restartContinuation === undefined
+          ? goalContinuation?.teardownTimeoutMs() ?? 10_000 : 10_000
+        const teardownTimeoutMs = signal.reason instanceof ReloadInterruptedError
+          ? Math.min(1_500, baseTeardownTimeoutMs)
+          : baseTeardownTimeoutMs
         disposed = await this.disposeAfterReplyBoundary(
           binding.sessionId,
           handle,
           () => goalContinuation?.dispose(),
           !goalContinuationQuiescent,
-          restartCheckpoint === undefined && restartContinuation === undefined
-            ? goalContinuation?.teardownTimeoutMs() ?? 10_000 : 10_000,
+          teardownTimeoutMs,
+          activeControl,
         )
       } finally {
         acceptanceSucceeded = acceptanceSucceeded && disposed && !signal.aborted
           && (goalContinuation?.isQuiescent() ?? true)
         if (foregroundExecution !== undefined && restartCheckpoint === undefined) {
           try {
-            const command = this.activeSessionControls.get(binding.sessionId)?.command
+            const command = activeControl?.command
+              ?? [...(this.activeSessionControls.get(binding.sessionId) ?? [])].find(c => c.command !== undefined)?.command
             if (command !== undefined) terminationCause = command === 'new' ? 'owner-new-session' : 'owner-stop'
             else if (signal.reason instanceof AgentTaskTimeoutError) terminationCause = 'execution-timeout'
+            else if (signal.reason instanceof ReloadInterruptedError) terminationCause = 'host-disposed'
             else if (signal.aborted) terminationCause = 'execution-aborted'
             const terminal = foregroundTurn === undefined ? undefined : handle?.agent.session.snapshotEvents().findLast(event =>
               event.type === 'turn/end' && event.data.turn === foregroundTurn)
@@ -5113,10 +5372,13 @@ export class DshDeliveryRuntime implements DeliveryInboundRuntime {
         }
         // A provider-confirmed success cannot precede the durable execution
         // result: teardown can still fail after the final reply was queued.
+        const unknownCode = signal.reason instanceof ReloadInterruptedError
+          ? signal.reason.code
+          : 'INTERRUPTED_RESULT_UNKNOWN'
         if (restartCheckpoint !== undefined) publishProgress(maintenanceReady
-          ? { kind: 'paused' } : { kind: 'failed', code: 'INTERRUPTED_RESULT_UNKNOWN' })
+          ? { kind: 'paused' } : { kind: 'failed', code: unknownCode })
         else if (completionPending) publishProgress(acceptanceSucceeded
-          ? { kind: 'completed' } : { kind: 'failed', code: 'INTERRUPTED_RESULT_UNKNOWN' })
+          ? { kind: 'completed' } : { kind: 'failed', code: unknownCode })
         // Terminal journal admission precedes the bounded provider drain.
         await drainProgress()
       }

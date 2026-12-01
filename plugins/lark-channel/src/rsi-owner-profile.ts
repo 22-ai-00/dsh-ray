@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto'
-import { lstatSync, realpathSync } from 'node:fs'
+import { existsSync, lstatSync, realpathSync } from 'node:fs'
+import { homedir } from 'node:os'
 import { dirname, isAbsolute, join, resolve } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 import { externalPrincipalId, ownerRouteAuthorityHash, type ActiveLarkOwnerBinding } from '@dsh-ray/assistant-delivery'
@@ -96,9 +97,60 @@ function automations(effective: string): YAMLMap {
   if (!isMap(value)) fail('assistantAutomations config is required')
   return value
 }
+function resolveRayHomeFromEntriesWithSource(
+  entries: Map<string, YAMLMap>,
+  env: NodeJS.ProcessEnv = process.env,
+): Readonly<{ rayHome: string | undefined; explicit: boolean }> {
+  const isOff = (value: unknown): boolean => value === false || (typeof value === 'string' && ['false', 'disabled', 'off'].includes(value.trim().toLowerCase()))
+  const policyEntry = entries.get('dsh-ray-assistant-policy')
+  const policyCfg = policyEntry?.get('config', true)
+  if (isMap(policyCfg) && policyCfg.has('rayHome')) {
+    const val = policyCfg.get('rayHome')
+    if (isOff(val)) return { rayHome: undefined, explicit: true }
+    if (typeof val === 'string' && val.trim() !== '' && isAbsolute(val.trim())) return { rayHome: resolve(val.trim()), explicit: true }
+  }
+  const paEntry = entries.get('dsh-ray-personal-assistant')
+  const paCfg = paEntry?.get('config', true)
+  const nestedPol = isMap(paCfg) ? paCfg.get('assistantPolicy', true) : undefined
+  if (isMap(nestedPol) && nestedPol.has('rayHome')) {
+    const val = nestedPol.get('rayHome')
+    if (isOff(val)) return { rayHome: undefined, explicit: true }
+    if (typeof val === 'string' && val.trim() !== '' && isAbsolute(val.trim())) return { rayHome: resolve(val.trim()), explicit: true }
+  }
+  const envRay = env['RAY_HOME']
+  if (isOff(envRay)) return { rayHome: undefined, explicit: true }
+  if (typeof envRay === 'string' && envRay.trim() !== '' && isAbsolute(envRay.trim())) return { rayHome: resolve(envRay.trim()), explicit: true }
+  const home = env['HOME']
+  return { rayHome: resolve(home && isAbsolute(home) ? home : homedir(), '.ray'), explicit: false }
+}
+
+function defaultStateDbPath(entries: Map<string, YAMLMap>, home: string, pluginSlug: string, filename: string): string {
+  const { rayHome, explicit } = resolveRayHomeFromEntriesWithSource(entries)
+  const legacyDb = join(home, pluginSlug, filename)
+  if (rayHome === undefined) return legacyDb
+  const rayDb = join(rayHome, 'state', pluginSlug, filename)
+  if (explicit) {
+    if (existsSync(rayDb)) return rayDb
+    if (existsSync(legacyDb)) return legacyDb
+    return rayDb
+  }
+  if (existsSync(legacyDb)) return legacyDb
+  if (existsSync(rayDb)) return rayDb
+  return rayDb
+}
+
 export function rsiDatabasePaths(effective: string, home: string) {
-  return { deliveryDatabasePath: path(config(rows(effective), 'dsh-ray-assistant-delivery').get('databasePath'), home, 'Delivery database'),
-    automationsDatabasePath: path(automations(effective).get('databasePath'), home, 'Automations database') }
+  const entries = rows(effective)
+  const rawDeliveryDb = config(entries, 'dsh-ray-assistant-delivery').get('databasePath')
+  const rawAutoDb = automations(effective).get('databasePath')
+  return {
+    deliveryDatabasePath: rawDeliveryDb === undefined
+      ? defaultStateDbPath(entries, home, 'assistant-delivery', 'state.sqlite')
+      : path(rawDeliveryDb, home, 'Delivery database'),
+    automationsDatabasePath: rawAutoDb === undefined
+      ? defaultStateDbPath(entries, home, 'assistant-automations', 'state.sqlite')
+      : path(rawAutoDb, home, 'Automations database'),
+  }
 }
 export interface RsiAutomationInventory {
   databasePath: string
@@ -126,7 +178,12 @@ function missingPrivateDatabase(databasePath: string): boolean {
   }
 }
 export function rsiAutomationInventory(effective: string, home: string): RsiAutomationInventory {
-  const value = automations(effective), databasePath = path(value.get('databasePath'), home, 'Automations database')
+  const entries = rows(effective)
+  const value = automations(effective)
+  const rawDb = value.get('databasePath')
+  const databasePath = rawDb === undefined
+    ? defaultStateDbPath(entries, home, 'assistant-automations', 'state.sqlite')
+    : path(rawDb, home, 'Automations database')
   const enabled = value.get('schedulerEnabled')
   if (enabled !== undefined && typeof enabled !== 'boolean') fail('invalid schedulerEnabled')
   return { databasePath, schedulerEnabled: enabled === true,

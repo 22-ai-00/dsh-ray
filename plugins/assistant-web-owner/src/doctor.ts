@@ -6,7 +6,14 @@ import { DatabaseSync } from 'node:sqlite'
 import { isDeepStrictEqual } from 'node:util'
 import { isMap, isScalar, isSeq, parseDocument, YAMLMap, type YAMLSeq } from 'yaml'
 import { literalAutonomyLinux, validateAutonomyLinuxPaths, type AutonomyLinuxConfig } from './autonomy.js'
-import { dumpEffectiveProfile, globalDshDatabasePath, withinDshHome } from './host-dsh.js'
+import {
+  dumpEffectiveProfile,
+  globalDshDatabasePath,
+  resolveRayHomeFromYamlRows,
+  resolveRayHomeFromYamlRowsWithSource,
+  selectDefaultPluginDbPath,
+  withinDshOrRayHome,
+} from './host-dsh.js'
 import type { IsolationGrant } from '@dsh-ray/assistant-isolation'
 
 interface AutonomyDoctorBase {
@@ -72,8 +79,13 @@ export function inspectAutonomyProfile(source: string, profile: string, dshHome:
     || typeof grant.principalRecordId !== 'string' || grant.principalRecordId.length === 0
     || !['revision', 'principalVersion', 'expiresAt', 'maxRuns', 'maxTotalDurationMs'].every(key => Number.isSafeInteger(grant[key]) && (grant[key] as number) > 0)) fail('invalid managed grant or owner scope')
   const stateRoot = path(isolation.get('stateRoot', true), 'Isolation stateRoot')
+  const rayHomeInfo = resolveRayHomeFromYamlRowsWithSource([rows])
+  const rawDeliveryDb = delivery.get('databasePath', true)
+  const deliveryDb = rawDeliveryDb !== undefined
+    ? path(rawDeliveryDb, 'Delivery databasePath', dshHome)
+    : selectDefaultPluginDbPath(dshHome, rayHomeInfo, 'assistant-delivery', 'state.sqlite', 'assistant-delivery', 'state.sqlite')
   const common: AutonomyDoctorBase = { stateRoot,
-    databasePath: path(delivery.get('databasePath', true), 'Delivery databasePath', dshHome),
+    databasePath: deliveryDb,
     grant: { ...grant } as unknown as IsolationGrant, principal: { channel: 'web', account: profile, tenant: 'local', user: 'operator' } }
   const declaredBackend = isolation.has('backend') ? literal(isolation.get('backend', true), 'Isolation backend') : undefined
   // Docker profiles are never interpreted or rewritten here. Fail closed with a
@@ -96,11 +108,12 @@ export function inspectAutonomyOwner(profile: AutonomyDoctorProfile): { status: 
     // Deliberately pinned rather than imported: each Delivery schema must be
     // reviewed before this self-contained read-only gate accepts it. v25 adds
     // foreground completion sequencing, v26 restart fences, v27 progress
-    // handles, v28 foreground termination, v29 report/reply sidecars, v30 owner feedback and v31 attention audit.
+    // handles, v28 foreground termination, v29 report/reply sidecars, v30 owner feedback,
+    // v31 attention audit, and v32 canonical owner sessions.
     // Principal authority is unchanged from v24; reply state is not an owner receipt.
     // Unknown versions fail closed.
     const schemaVersion = (database.prepare('PRAGMA user_version').get() as { user_version: number }).user_version
-    if (![24, 25, 26, 27, 28, 29, 30, 31].includes(schemaVersion)) return { status: 'unavailable' }
+    if (![24, 25, 26, 27, 28, 29, 30, 31, 32].includes(schemaVersion)) return { status: 'unavailable' }
     const row = database.prepare('SELECT principal_json, role, status, version, linked_to_id FROM delivery_principals WHERE id = ?').get(profile.grant.principalRecordId)
     if (!row || row.role !== 'owner' || row.status !== 'active' || row.version !== profile.grant.principalVersion || row.linked_to_id !== null
       || typeof row.principal_json !== 'string' || !isDeepStrictEqual(JSON.parse(row.principal_json), profile.principal)) return { status: 'mismatch' }
@@ -219,9 +232,10 @@ function inspectDatabasePathScope(
   key: string,
   globalSlug: string,
   dshHome?: string,
+  rayHome?: string,
 ): { configured: boolean; scoped: boolean; issue?: 'invalid' | 'global-default' | 'outside-home' } {
   const node = readinessNode(rows, slug, key)
-  if (node === undefined) return { configured: false, scoped: true }
+  if (node === undefined) return { configured: rayHome !== undefined, scoped: true }
   if (!isScalar(node) || typeof node.value !== 'string') return { configured: true, scoped: false, issue: 'invalid' }
   let resolved = node.value
   if (node.tag === 'tag:yaml.org,2002:js') {
@@ -243,7 +257,7 @@ function inspectDatabasePathScope(
   }
   if (dshHome === undefined) return { configured: true, scoped: true }
   try {
-    withinDshHome(resolved, dshHome, slug, fail)
+    withinDshOrRayHome(resolved, dshHome, rayHome, slug, fail)
     return { configured: true, scoped: true }
   } catch {
     return { configured: true, scoped: false, issue: 'outside-home' }
@@ -278,6 +292,7 @@ export function inspectAutonomyReadiness(source: string, profile: string, dshHom
   const runtime = { observed: false as const,
     note: 'static composed profile only; runtime registration, model calls, external delivery and Policy readiness are not observed' }
   const rows = readinessRows(source)
+  const rayHome = rows ? resolveRayHomeFromYamlRows([rows]) : undefined
   if (rows === undefined) {
     const check: AutonomyReadinessCheck = { id: 'profile-composition', required: true, status: 'not-ready',
       summary: 'effective profile is not an unambiguous YAML sequence',
@@ -469,7 +484,7 @@ export function inspectAutonomyReadiness(source: string, profile: string, dshHom
   const dreamingEnabled = readinessValue(rows, 'assistant-dreaming', 'enabled') === true
   const dreamingRetired = readinessValue(rows, 'assistant-dreaming', 'retired') === true
   const dreamingDbScope = dreamingLoaded === true
-    ? inspectDatabasePathScope(rows, 'assistant-dreaming', 'databasePath', 'assistant-dreaming', dshHome)
+    ? inspectDatabasePathScope(rows, 'assistant-dreaming', 'databasePath', 'assistant-dreaming', dshHome, rayHome)
     : { configured: false, scoped: true }
   const dreamingScope = readinessValue(rows, 'assistant-dreaming', 'scope') as Record<string, unknown> | undefined
   const dreamingScopeValid = dreamingScope !== null && typeof dreamingScope === 'object' && !Array.isArray(dreamingScope)
@@ -537,7 +552,7 @@ export function inspectAutonomyReadiness(source: string, profile: string, dshHom
   // Optional ring: assistant-proactive opportunities & assistant-goals DB scoping and readiness.
   const proactiveActive = proactiveLoaded === true
   const proactiveDbScope = proactiveActive
-    ? inspectDatabasePathScope(rows, 'assistant-proactive', 'databasePath', 'assistant-proactive', dshHome)
+    ? inspectDatabasePathScope(rows, 'assistant-proactive', 'databasePath', 'assistant-proactive', dshHome, rayHome)
     : { configured: false, scoped: true }
   const proactiveProfilesRaw = readinessValue(rows, 'assistant-proactive', 'profiles')
   const proactiveProfiles = Array.isArray(proactiveProfilesRaw) ? proactiveProfilesRaw : []
@@ -549,7 +564,7 @@ export function inspectAutonomyReadiness(source: string, profile: string, dshHom
   })
   const goalsLoaded = readinessLoaded(rows, 'assistant-goals') === true
   const goalsDbScope = goalsLoaded
-    ? inspectDatabasePathScope(rows, 'assistant-goals', 'databasePath', 'assistant-goals', dshHome)
+    ? inspectDatabasePathScope(rows, 'assistant-goals', 'databasePath', 'assistant-goals', dshHome, rayHome)
     : { configured: false, scoped: true }
   const proactiveGoalsReasons: AutonomyReadinessReason[] = []
   if (proactiveActive && !proactiveDbScope.scoped) {
@@ -586,13 +601,13 @@ export function inspectAutonomyReadiness(source: string, profile: string, dshHom
 
   // Optional ring: DB scoping and extended autonomy flags for work-items, memory-learning, growth-driver and evaluation.
   const workItemsDbScope = readinessLoaded(rows, 'assistant-work-items') === true
-    ? inspectDatabasePathScope(rows, 'assistant-work-items', 'databasePath', 'assistant-work-items', dshHome)
+    ? inspectDatabasePathScope(rows, 'assistant-work-items', 'databasePath', 'assistant-work-items', dshHome, rayHome)
     : { configured: false, scoped: true }
   const memoryDbScope = readinessLoaded(rows, 'assistant-memory-learning') === true
-    ? inspectDatabasePathScope(rows, 'assistant-memory-learning', 'databasePath', 'assistant-memory-learning', dshHome)
+    ? inspectDatabasePathScope(rows, 'assistant-memory-learning', 'databasePath', 'assistant-memory-learning', dshHome, rayHome)
     : { configured: false, scoped: true }
   const growthUsageDbScope = readinessLoaded(rows, 'assistant-growth-driver') === true
-    ? inspectDatabasePathScope(rows, 'assistant-growth-driver', 'usageLearning.databasePath', 'assistant-growth-driver', dshHome)
+    ? inspectDatabasePathScope(rows, 'assistant-growth-driver', 'usageLearning.databasePath', 'assistant-growth-driver', dshHome, rayHome)
     : { configured: false, scoped: true }
   const subsystemReasons: AutonomyReadinessReason[] = []
   if (!workItemsDbScope.scoped) subsystemReasons.push({ code: 'work-items-database-not-scoped', message: 'assistant-work-items.databasePath leaks outside $DSH_HOME or uses global ~/.dsh' })

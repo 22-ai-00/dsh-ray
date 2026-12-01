@@ -1313,7 +1313,8 @@ function initialNext(schedule: AutomationSchedule, now: number): number | undefi
 }
 
 export class AutomationStore {
-  private readonly database: DatabaseSync
+  private database: DatabaseSync
+  private readonly path: string
   private readonly now: () => number
   private readonly maxPromptBytes: number
   private readonly maxAllowedTools: number
@@ -1322,6 +1323,7 @@ export class AutomationStore {
   private readonly definitionChangeListeners = new Set<(event: AutomationDefinitionChangeEvent) => void>()
 
   constructor(options: { path: string; now?: () => number; maxPromptBytes?: number; maxAllowedTools?: number }) {
+    this.path = options.path
     this.now = options.now ?? Date.now
     this.maxPromptBytes = options.maxPromptBytes ?? 16_384
     this.maxAllowedTools = options.maxAllowedTools ?? 100
@@ -1338,6 +1340,28 @@ export class AutomationStore {
     this.closed = true
     this.definitionChangeListeners.clear()
     this.database.close()
+  }
+
+  checkpoint(): void {
+    if (this.closed || this.path === ':memory:') return
+    this.database.exec('PRAGMA wal_checkpoint(TRUNCATE)')
+  }
+
+  closeForReload(): void {
+    if (this.closed) return
+    this.closed = true
+    this.database.close()
+  }
+
+  reopen(): void {
+    if (!this.closed) return
+    try {
+      this.database = openAutomationDatabase(this.path)
+      this.closed = false
+    } catch (error) {
+      if (error instanceof AutomationDatabaseError) throw new AutomationStoreError(error.code, error.message)
+      throw error
+    }
   }
 
   onDefinitionChange(listener: (event: AutomationDefinitionChangeEvent) => void): () => void {

@@ -4,8 +4,6 @@
       inject:
         - assistantPolicy
       config:
-        databasePath: !!js dshHomePath('assistant-delivery/state.sqlite')
-        spoolPath: !!js dshHomePath('assistant-delivery/spool')
         schedulerEnabled: true
         tickIntervalMs: 1000
         leaseMs: 30000

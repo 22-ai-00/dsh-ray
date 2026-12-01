@@ -26,8 +26,7 @@ afterEach(async () => {
   }
 })
 
-function buildStatefulNoteServiceSource(version: string, options: Readonly<{ failLive?: boolean }> = {}): string {
-  const failLive = options.failLive === true
+function buildStatefulNoteServiceSource(version: string): string {
   return `
 import { Service } from '@deepseek-ai/cordis'
 
@@ -52,21 +51,6 @@ export class StatefulNotesService extends Service {
   status() {
     return { count: this.count, version: this.version, disposed: this.disposed }
   }
-}
-
-export async function verifyTrial(trialCtx) {
-  const svc = trialCtx.get('rayStatefulNotes', false)
-  if (!svc) return { ok: false, reason: 'service-not-mounted-in-trial' }
-  const first = svc.record('trial-1')
-  const second = svc.record('trial-2')
-  return { ok: first.count === 1 && second.count === 2, reason: 'stateful-counter-verified' }
-}
-
-export async function verifyLive(hostCtx) {
-  ${failLive ? `return { ok: false, reason: 'simulated-v2-live-regression' }` : `
-  const svc = hostCtx.get('rayStatefulNotes', false)
-  return svc ? { ok: true } : { ok: false, reason: 'missing-live-service' }
-  `}
 }
 
 export default StatefulNotesService
@@ -134,6 +118,21 @@ describe('Ray P5 end-to-end: staged stateful Cordis hotplug, live zero-restart p
     expect(deniedKernelTouch.ok).toBe(false)
     expect(deniedKernelTouch.reason).toContain('RAY_KERNEL_WRITE_DENIED')
 
+    const deniedSelfAttest = await hotplug.stageAndTrialPlugin({
+      slug: 'self-attest-spoof',
+      version: '0.1.0',
+      kind: 'service',
+      files: [{
+        path: 'index.mjs',
+        content: [
+          'export function apply() {}',
+          'export function verifyTrial() { return { ok: true } }',
+        ].join('\n'),
+      }],
+    })
+    expect(deniedSelfAttest.ok).toBe(false)
+    expect(deniedSelfAttest.reason).toContain('RAY_SELF_ATTESTATION_REJECTED')
+
     // 2. Stage 1 isolated trial of stateful plugin v1 -> does not leak into live Host ctx until Stage 2 promote
     const trialV1 = await hotplug.stageAndTrialPlugin({
       slug: 'stateful-notes',
@@ -141,6 +140,15 @@ describe('Ray P5 end-to-end: staged stateful Cordis hotplug, live zero-restart p
       kind: 'service',
       files: [{ path: 'index.mjs', content: buildStatefulNoteServiceSource('1.0.0') }],
       reason: 'P5 有状态笔记插件初版试运行',
+      independentVerify: trialCtx => {
+        const svc = trialCtx.get('rayStatefulNotes' as never, false) as {
+          record: (note: string) => { count: number }
+        } | undefined
+        if (!svc) return { ok: false, reason: 'service-not-mounted-in-trial' }
+        const first = svc.record('trial-1')
+        const second = svc.record('trial-2')
+        return { ok: first.count === 1 && second.count === 2, reason: 'stateful-counter-verified' }
+      },
     })
     expect(trialV1.ok).toBe(true)
     expect(trialV1.trialFiberDisposed).toBe(true)
@@ -157,6 +165,10 @@ describe('Ray P5 end-to-end: staged stateful Cordis hotplug, live zero-restart p
       slug: 'stateful-notes',
       version: '1.0.0',
       reason: '通过隔离 trial，热加载进活 Host',
+      observationProbe: hostCtx => {
+        const svc = hostCtx.get('rayStatefulNotes' as never, false)
+        return svc ? { ok: true } : { ok: false, reason: 'missing-live-service' }
+      },
     })
     expect(promoteV1.ok).toBe(true)
     expect(promoteV1.promoted).toBe(true)
@@ -184,13 +196,17 @@ describe('Ray P5 end-to-end: staged stateful Cordis hotplug, live zero-restart p
     expect(blockedByIff.promoted).toBe(false)
     expect(blockedByIff.reason).toContain('precondition-unmet')
 
-    // 5. Stage v2 whose verifyLive probe fails -> Stage 3 automatically disposes v2 Fiber & restores v1 live!
+    // 5. Stage v2 whose independent live observationProbe fails -> Stage 3 automatically disposes v2 Fiber & restores v1 live!
     const trialV2 = await hotplug.stageAndTrialPlugin({
       slug: 'stateful-notes',
       version: '2.0.0',
       kind: 'service',
-      files: [{ path: 'index.mjs', content: buildStatefulNoteServiceSource('2.0.0', { failLive: true }) }],
+      files: [{ path: 'index.mjs', content: buildStatefulNoteServiceSource('2.0.0') }],
       reason: 'P5 退化版本 v2（隔离 trial 通过但活进程观察失败）',
+      independentVerify: trialCtx => {
+        const svc = trialCtx.get('rayStatefulNotes' as never, false)
+        return svc ? { ok: true } : { ok: false, reason: 'service-not-mounted-in-trial' }
+      },
     })
     expect(trialV2.ok).toBe(true)
 
@@ -198,6 +214,7 @@ describe('Ray P5 end-to-end: staged stateful Cordis hotplug, live zero-restart p
       slug: 'stateful-notes',
       version: '2.0.0',
       reason: '尝试热升级到 v2',
+      observationProbe: () => ({ ok: false, reason: 'simulated-v2-live-regression' }),
     })
     expect(promoteV2.promoted).toBe(false)
     expect(promoteV2.rolledBack).toBe(true)

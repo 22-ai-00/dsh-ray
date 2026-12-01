@@ -15,6 +15,7 @@ import {
   handleOwnerConsoleControlAction,
   parseOwnerSelfIterationCommand,
   parseOwnerUpdateSlashUsageError,
+  parseOwnerVetoCommand,
 } from '../src/index.js'
 import { OwnerConsoleService } from '../src/service.js'
 import type { SetupDoctorReport } from '../src/typert.js'
@@ -93,6 +94,44 @@ describe('parseOwnerSelfIterationCommand', () => {
     expect(parseOwnerSelfIterationCommand('今天北京天气怎么样？')).toBeUndefined()
     expect(parseOwnerSelfIterationCommand('开启自迭代是什么意思？')).toBeUndefined()
     expect(parseOwnerSelfIterationCommand('请帮我写一段代码')).toBeUndefined()
+  })
+})
+
+describe('parseOwnerVetoCommand', () => {
+  it('parses /veto capability/entry targets and reasons while ignoring non-command text', () => {
+    expect(parseOwnerVetoCommand('/veto')).toEqual({
+      targetEntryId: '',
+      targetCapabilityId: '',
+      reason: '',
+      sourceText: '/veto',
+    })
+    expect(parseOwnerVetoCommand('  /veto   plugin:stateful-notes   not helpful  ')).toEqual({
+      targetEntryId: '',
+      targetCapabilityId: 'plugin:stateful-notes',
+      reason: 'not helpful',
+      sourceText: '/veto   plugin:stateful-notes   not helpful',
+    })
+    expect(parseOwnerVetoCommand('/veto entry-123 bad rename')).toEqual({
+      targetEntryId: 'entry-123',
+      targetCapabilityId: '',
+      reason: 'bad rename',
+      sourceText: '/veto entry-123 bad rename',
+    })
+    expect(parseOwnerVetoCommand('/veto latest revert now')).toEqual({
+      targetEntryId: 'latest',
+      targetCapabilityId: '',
+      reason: 'revert now',
+      sourceText: '/veto latest revert now',
+    })
+    expect(parseOwnerVetoCommand('/veto just a reason')).toEqual({
+      targetEntryId: '',
+      targetCapabilityId: '',
+      reason: 'just a reason',
+      sourceText: '/veto just a reason',
+    })
+    expect(parseOwnerVetoCommand('/veto-other foo')).toBeUndefined()
+    expect(parseOwnerVetoCommand('please /veto plugin:foo')).toBeUndefined()
+    expect(parseOwnerVetoCommand('/VETO plugin:foo')).toBeUndefined()
   })
 })
 
@@ -496,7 +535,7 @@ describe('handleOwnerConsoleControlAction', () => {
   })
 
   it('upgrades & recovers minimal unbound fixture via doctor repair, delegates frozen-linux-systemd via out-of-cgroup updater, and fails closed on corrupt host metadata', async () => {
-    const { dshHome, profileDir, patchPath } = makeTempHome()
+    const { root, dshHome, profileDir, patchPath } = makeTempHome()
     mkdirSync(profileDir, { recursive: true, mode: 0o700 })
     writeFileSync(
       patchPath,
@@ -504,12 +543,13 @@ describe('handleOwnerConsoleControlAction', () => {
       'utf8',
     )
 
+    const isolatedEnv = { HOME: root, RAY_HOME: 'false' }
     const ctx = new Context()
     const minimalOk = await handleOwnerConsoleControlAction(ctx, {
       dshHome,
       ownerAuthorized: true,
       action: 'upgradeAssistantAndRecover',
-      env: {},
+      env: isolatedEnv,
     })
     expect(minimalOk.ok).toBe(true)
     expect(minimalOk.state).toBe('upgraded')
@@ -525,7 +565,7 @@ describe('handleOwnerConsoleControlAction', () => {
       dshHome,
       ownerAuthorized: true,
       action: 'upgradeAssistantAndRecover',
-      env: {},
+      env: isolatedEnv,
     })
     expect(corruptHost.ok).toBe(false)
     expect(corruptHost.error ?? corruptHost.reason).toBeTruthy()
@@ -540,7 +580,7 @@ describe('handleOwnerConsoleControlAction', () => {
       ownerAuthorized: false,
       action: 'upgradeAssistantAndRecover',
       platform: 'linux',
-      env: {},
+      env: isolatedEnv,
       deps: {
         launchAutoUpdate: async opts => {
           frozenCalls.push(opts as unknown as Record<string, unknown>)
@@ -556,7 +596,7 @@ describe('handleOwnerConsoleControlAction', () => {
       ownerAuthorized: true,
       action: 'upgradeAssistantAndRecover',
       platform: 'linux',
-      env: {},
+      env: isolatedEnv,
       deps: {
         launchAutoUpdate: async opts => {
           frozenCalls.push(opts as unknown as Record<string, unknown>)
@@ -584,7 +624,7 @@ describe('handleOwnerConsoleControlAction', () => {
       ownerAuthorized: true,
       action: 'upgradeAssistantAndRecover',
       platform: 'linux',
-      env: {},
+      env: isolatedEnv,
       deps: {
         launchAutoUpdate: async () => ({
           ok: false,
@@ -600,10 +640,11 @@ describe('handleOwnerConsoleControlAction', () => {
   })
 
   it('orchestrates bound upgrade -> doctor -> restart and fails closed if doctor remains unhealthy', async () => {
-    const { dshHome, profileDir, patchPath } = makeTempHome()
+    const { root, dshHome, profileDir, patchPath } = makeTempHome()
     mkdirSync(profileDir, { recursive: true, mode: 0o700 })
     writeFileSync(patchPath, '[]\n', 'utf8')
 
+    const isolatedEnv = { HOME: root, RAY_HOME: 'false' }
     const steps: string[] = []
     const ctx = new Context()
     const okRes = await handleOwnerConsoleControlAction(ctx, {
@@ -611,7 +652,7 @@ describe('handleOwnerConsoleControlAction', () => {
       ownerAuthorized: true,
       action: 'upgradeAssistantAndRecover',
       confirmDshHomeStopped: true,
-      env: {},
+      env: isolatedEnv,
       deps: {
         runUpgrade: async () => {
           steps.push('upgrade')
@@ -634,7 +675,7 @@ describe('handleOwnerConsoleControlAction', () => {
       dshHome,
       ownerAuthorized: true,
       action: 'upgradeAssistantAndRecover',
-      env: {},
+      env: isolatedEnv,
       deps: {
         runUpgrade: async () => ({ ok: true }),
         runDoctor: async () => ({

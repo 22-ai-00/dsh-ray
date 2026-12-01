@@ -1,6 +1,8 @@
 import { isIP } from 'node:net'
-import { isAbsolute, resolve } from 'node:path'
+import { homedir } from 'node:os'
+import { isAbsolute, join, resolve } from 'node:path'
 import Schema from '@deepseek-ai/schemastery'
+import { defaultRayPluginStatePath, resolveConfiguredRayHome } from '@dsh-ray/assistant-growth-contract'
 import {
   DEFAULT_CLUSTERING_CONFIG,
   normalizeClusteringConfig,
@@ -1140,16 +1142,27 @@ function validateCrossFieldConstraints(parsed: AssociationConfig): void {
   }
 }
 
-export function normalizeConfig(input?: AssociationConfig): NormalizedAssociationConfig {
+export function normalizeConfig(input?: AssociationConfig, defaultRayHome?: string | null): NormalizedAssociationConfig {
   const parsed = (Config(input ?? {}) ?? {}) as AssociationConfig
   const enabled = parsed.enabled ?? true
   const maxItems = parsed.maxItems ?? 8
   const minItems = parsed.minItems ?? 5
-  const databasePath = parsed.databasePath ?? null
+  let databasePath = parsed.databasePath ?? null
   const holdoutSeedPath = parsed.holdoutSeedPath ?? null
 
   if (enabled && databasePath === null) {
-    throw new Error('assistant-association: enabled requires databasePath')
+    const rayHome = defaultRayHome !== undefined
+      ? (defaultRayHome === null ? undefined : defaultRayHome)
+      : resolveConfiguredRayHome(undefined)
+    if (rayHome !== undefined && rayHome.trim() !== '') {
+      databasePath = defaultRayPluginStatePath(rayHome, 'assistant-association', 'state.sqlite')
+    } else {
+      const envDsh = process.env['DSH_HOME']
+      const dshHome = typeof envDsh === 'string' && envDsh.trim() !== '' && isAbsolute(envDsh.trim())
+        ? resolve(envDsh.trim())
+        : join(homedir(), '.dsh')
+      databasePath = join(dshHome, 'assistant-association', 'state.sqlite')
+    }
   }
 
   const heb = parsed.hebbian ?? {}

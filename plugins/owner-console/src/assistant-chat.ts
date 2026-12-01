@@ -204,6 +204,36 @@ export class AssistantChatRegistry {
     this.activeSessionId = nextActiveSessionId
     return Object.freeze({ persisted: filePath !== null, activeSessionId: this.activeSessionId })
   }
+
+  syncCanonicalSession(sessionId: string): Readonly<{ persisted: boolean; activeSessionId: string | null }> {
+    const clean = validSessionId(sessionId)
+    if (clean === undefined) return Object.freeze({ persisted: false, activeSessionId: this.activeSessionId })
+    const filePath = this.ensureLoaded()
+    const nextSessionIds = this.sessionSet.has(clean)
+      ? [...this.sessionIds]
+      : [...this.sessionIds, clean].slice(-MAX_KNOWN_SESSIONS)
+    if (this.sessionIds.length === nextSessionIds.length && this.activeSessionId === clean && this.sessionSet.has(clean)) {
+      return Object.freeze({ persisted: filePath !== null, activeSessionId: this.activeSessionId })
+    }
+    let persisted = false
+    if (filePath !== null) {
+      try {
+        atomicWritePrivateJson(filePath, {
+          schemaVersion: 1,
+          activeSessionId: clean,
+          sessionIds: nextSessionIds,
+        })
+        persisted = true
+      } catch {
+        persisted = false
+      }
+    }
+    this.sessionIds = nextSessionIds
+    this.sessionSet.clear()
+    for (const id of nextSessionIds) this.sessionSet.add(id)
+    this.activeSessionId = clean
+    return Object.freeze({ persisted, activeSessionId: this.activeSessionId })
+  }
 }
 
 export function readAssistantChatCapabilities(host: Context): AssistantChatCapabilities {
@@ -246,7 +276,7 @@ export function resolveAssistantWorkspace(host: Context, env: NodeJS.ProcessEnv 
       seq = undefined
     }
   }
-  const owner = inspectOwnerRoute(host, paths, seq, descriptors)
+  const owner = inspectOwnerRoute(host, paths, seq, descriptors, env)
   const fallbackWs = paths.canonicalHome !== null ? join(paths.canonicalHome, 'assistant-workspace') : ''
   const configuredWs = owner.configured && isAbsolute(owner.workspace) ? owner.workspace : ''
   const workspace = configuredWs !== '' ? configuredWs : fallbackWs
@@ -305,14 +335,40 @@ export function resolveAssistantChatContext(
   env: NodeJS.ProcessEnv = process.env,
 ): AssistantChatContext {
   const { workspace, agentPreset } = resolveAssistantWorkspace(host, env)
+  const delivery = host.get('assistantDelivery' as never) as {
+    canonicalOwnerSession?: (scope?: { workspace?: string; agentPreset?: string }) => { canonicalSessionId: string } | undefined
+    ownsSession?: (sessionId: string) => boolean
+    hasNonOwnerOrRevokedBinding?: (sessionId: string) => boolean
+    workerTicketsRuntime?: () => { ownsWorkerSession?: (id: string) => boolean } | undefined
+  } | undefined
+  const canonical = delivery?.canonicalOwnerSession?.({
+    ...(workspace !== '' ? { workspace } : {}),
+    ...(agentPreset !== undefined ? { agentPreset } : {}),
+  })
+  if (canonical !== undefined) {
+    registry.syncCanonicalSession(canonical.canonicalSessionId)
+  }
   const snap = registry.snapshot()
+  const isExcluded = (id: string): boolean => {
+    const clean = id.trim()
+    const lower = clean.toLowerCase()
+    if (clean === '' || lower.startsWith('memory-extract-') || lower.startsWith('memory-review-') || lower.startsWith('ray_worker_')) return true
+    if (delivery?.workerTicketsRuntime?.()?.ownsWorkerSession?.(clean) === true) return true
+    if (delivery?.hasNonOwnerOrRevokedBinding?.(clean) === true) return true
+    return false
+  }
+  const knownSessionIds = Object.freeze(snap.knownSessionIds.filter(id => !isExcluded(id)))
+  const rawActive = canonical?.canonicalSessionId ?? snap.activeSessionId
+  const activeSessionId = rawActive !== null && !isExcluded(rawActive) && (knownSessionIds.includes(rawActive) || delivery?.ownsSession?.(rawActive) === true)
+    ? rawActive
+    : (knownSessionIds.at(-1) ?? null)
   const capabilities = readAssistantChatCapabilities(host)
   return Object.freeze({
     protocol: 'owner-console/assistant-chat/v1',
     workspace,
     ...(agentPreset === undefined ? {} : { agentPreset }),
-    activeSessionId: snap.activeSessionId,
-    knownSessionIds: snap.knownSessionIds,
+    activeSessionId,
+    knownSessionIds,
     capabilities,
   })
 }

@@ -1,11 +1,18 @@
 import { createHash } from 'node:crypto'
-import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { homedir } from 'node:os'
-import { dirname, isAbsolute, join, resolve, sep } from 'node:path'
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
 import { isMap, isScalar, isSeq, parseDocument, Scalar, type Document, type YAMLMap } from 'yaml'
 import { parseSettingsDefaultModelRoute } from './settings-route.js'
-import { dumpEffectiveProfile, globalDshDatabasePath, withinDshHome } from './host-dsh.js'
+import {
+  defaultRayPluginStatePath,
+  dumpEffectiveProfile,
+  globalDshDatabasePath,
+  resolveConfiguredRayHomeWithSource,
+  selectDefaultPluginDbPath,
+  withinDshOrRayHome,
+} from './host-dsh.js'
 
 const DAY_MS = 86_400_000
 const DEFAULT_LEASE_DAYS = 30
@@ -320,14 +327,24 @@ function canonicalizePath(target: string): string {
   const resolved = resolve(target)
   const missing: string[] = []
   let probe = resolved
-  while (!existsSync(probe)) {
-    const parent = dirname(probe)
-    if (parent === probe) break
-    missing.unshift(probe.slice(parent.length + (parent === '/' ? 0 : 1)))
-    probe = parent
+  for (;;) {
+    let st
+    try {
+      st = lstatSync(probe)
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+      const parent = dirname(probe)
+      if (parent === probe) return resolved
+      missing.unshift(basename(probe))
+      probe = parent
+      continue
+    }
+    if (missing.length === 0 && st.isSymbolicLink()) {
+      throw new Error(`assistant-web-owner: path must not be a symbolic link: ${probe}`)
+    }
+    const base = realpathSync(probe)
+    return missing.length === 0 ? base : join(base, ...missing)
   }
-  const base = existsSync(probe) ? realpathSync(probe) : probe
-  return missing.length === 0 ? base : join(base, ...missing)
 }
 
 function parseYamlRows(source: string): ParsedRow[] {
@@ -360,9 +377,20 @@ function buildState(patchSource: string, effectiveSource: string): {
   const effectiveRows = parseYamlRows(effectiveSource || '[]')
   const indexRows = (rows: readonly ParsedRow[]) => {
     const map = new Map<string, ParsedRow>()
-    for (const row of rows) {
+    const visit = (item: unknown): void => {
+      if (Array.isArray(item)) {
+        for (const sub of item) visit(sub)
+        return
+      }
+      if (item === null || typeof item !== 'object') return
+      const row = item as ParsedRow & Record<string, unknown>
       if (typeof row.id === 'string') map.set(row.id, row)
+      for (const key of ['insert', 'update', 'entries', 'plugins'] as const) {
+        if (row[key] !== undefined) visit(row[key])
+      }
+      if (Array.isArray(row.config)) visit(row.config)
     }
+    visit(rows)
     return map
   }
   return {
@@ -530,26 +558,26 @@ export function resolveAutonomyValidators(
 
 const DSH_HOME_PATH_EXPR_RE = /^dshHomePath\(\s*['"]([A-Za-z0-9][A-Za-z0-9._/-]*)['"]\s*\)$/u
 
-function resolveRayHomeFromStates(
+function resolveRayHomeFromStatesWithSource(
   patchState: ProfileBundleState,
   effectiveState: ProfileBundleState,
   env: NodeJS.ProcessEnv = process.env,
-): string | undefined {
-  for (const rowId of ['dsh-ray-assistant-policy', 'dsh-ray-personal-assistant'] as const) {
-    const cfg = mergedRowConfig(patchState, effectiveState, rowId).config
-    if (typeof cfg.rayHome === 'string' && cfg.rayHome.trim() !== '' && isAbsolute(cfg.rayHome.trim()) && !CONTROL_CHAR_RE.test(cfg.rayHome)) {
-      return canonicalizePath(cfg.rayHome.trim())
+) {
+  const policyRow = mergedRowConfig(patchState, effectiveState, 'dsh-ray-assistant-policy')
+  if (!policyRow.disabled && Object.hasOwn(policyRow.config, 'rayHome')) {
+    return resolveConfiguredRayHomeWithSource(policyRow.config.rayHome, env)
+  }
+  const personalRow = mergedRowConfig(patchState, effectiveState, 'dsh-ray-personal-assistant')
+  if (!personalRow.disabled) {
+    const nestedPolicy = asPlainObject(personalRow.config.assistantPolicy)
+    if (nestedPolicy && Object.hasOwn(nestedPolicy, 'rayHome')) {
+      return resolveConfiguredRayHomeWithSource(nestedPolicy.rayHome, env)
+    }
+    if (Object.hasOwn(personalRow.config, 'rayHome')) {
+      return resolveConfiguredRayHomeWithSource(personalRow.config.rayHome, env)
     }
   }
-  const fromEnv = env.RAY_HOME
-  if (typeof fromEnv === 'string' && fromEnv.trim() !== '' && isAbsolute(fromEnv.trim()) && !CONTROL_CHAR_RE.test(fromEnv)) {
-    return canonicalizePath(fromEnv.trim())
-  }
-  return undefined
-}
-
-function isWithinDirectory(rootDir: string, candidatePath: string): boolean {
-  return candidatePath === rootDir || candidatePath.startsWith(`${rootDir}${sep}`)
+  return resolveConfiguredRayHomeWithSource(undefined, env)
 }
 
 function resolveConfiguredSqlitePath(
@@ -569,15 +597,11 @@ function resolveConfiguredSqlitePath(
       })()
     : pathValue
   if (!isAbsolute(candidate) || CONTROL_CHAR_RE.test(candidate)) {
-    throw new Error(`assistant-web-owner: ${label} must resolve to an explicit absolute path under $DSH_HOME`)
+    throw new Error(`assistant-web-owner: ${label} must resolve to an explicit absolute path under $DSH_HOME or $RAY_HOME`)
   }
-  const canonicalTarget = canonicalizePath(candidate)
-  const inRayHome = canonicalRayHome !== undefined && isWithinDirectory(canonicalRayHome, canonicalTarget)
-  if (!inRayHome) {
-    withinDshHome(canonicalTarget, canonicalHome, label, (message) => {
-      throw new Error(`assistant-web-owner: ${message}`)
-    })
-  }
+  const canonicalTarget = withinDshOrRayHome(candidate, canonicalHome, canonicalRayHome, label, (message) => {
+    throw new Error(`assistant-web-owner: ${message}`)
+  })
   const realUserDshHome = canonicalizePath(join(homedir(), '.dsh'))
   if (canonicalHome !== realUserDshHome) {
     const fileName = canonicalTarget.slice(canonicalTarget.lastIndexOf('/') + 1)
@@ -777,12 +801,12 @@ function resolveActiveWebOwnerInternal(
   if (!delivery.rowExists || delivery.disabled) {
     return { ok: false, workspace, preset, principalId, reason: 'dsh-ray-assistant-delivery must be enabled in the profile' }
   }
-  const rawDeliveryDb = typeof delivery.config.databasePath === 'string' ? delivery.config.databasePath : undefined
-  if (!rawDeliveryDb) {
-    return { ok: false, workspace, preset, principalId, reason: 'assistant-delivery.databasePath is not configured' }
-  }
+  const rayHomeInfo = resolveRayHomeFromStatesWithSource(patchState, effectiveState)
+  const canonicalRayHome = rayHomeInfo.rayHome
+  const rawDeliveryDb = typeof delivery.config.databasePath === 'string' && delivery.config.databasePath.trim() !== ''
+    ? delivery.config.databasePath
+    : selectDefaultPluginDbPath(canonicalHome, rayHomeInfo, 'assistant-delivery', 'state.sqlite', 'assistant-delivery', 'state.sqlite')
   let deliveryDatabasePath: string
-  const canonicalRayHome = resolveRayHomeFromStates(patchState, effectiveState)
   try {
     deliveryDatabasePath = resolveConfiguredSqlitePath(rawDeliveryDb, 'assistant-delivery.databasePath', canonicalHome, canonicalRayHome)
   } catch (error) {
@@ -1116,7 +1140,8 @@ export function compileWebOwnerAutonomyGrants(
     growth: growth || (input.growth === false && hasGrowthBundle),
   })
 
-  const canonicalRayHome = resolveRayHomeFromStates(patchState, effectiveState)
+  const rayHomeInfo = resolveRayHomeFromStatesWithSource(patchState, effectiveState)
+  const canonicalRayHome = rayHomeInfo.rayHome
   assertExistingPluginDbPathsScoped(patchState, effectiveState, canonicalHome, canonicalRayHome)
 
   const ownerCheck = resolveActiveWebOwnerInternal(input, patchState, effectiveState, canonicalHome, profile, validators)
@@ -1195,9 +1220,47 @@ export function compileWebOwnerAutonomyGrants(
     ownerRouteId: ownerCheck.ownerRoute.id,
   }
   const policyScope = { profile, ...scope }
-  const memoryDbPath = resolveConfiguredSqlitePath(join(canonicalHome, 'assistant-memory-learning', `${profile}.sqlite`), 'assistant-memory-learning.databasePath', canonicalHome)
-  const dreamingDbPath = resolveConfiguredSqlitePath(join(canonicalHome, 'assistant-dreaming', `${profile}.sqlite`), 'assistant-dreaming.databasePath', canonicalHome)
-  const growthUsageDbPath = resolveConfiguredSqlitePath(join(canonicalHome, 'assistant-growth-driver', `${profile}-usage.sqlite`), 'assistant-growth-driver.usageLearning.databasePath', canonicalHome)
+  const existingLearningDb = mergedRowConfig(patchState, effectiveState, 'dsh-ray-assistant-memory-learning').config.databasePath
+  const existingDreamingDb = mergedRowConfig(patchState, effectiveState, 'dsh-ray-assistant-dreaming').config.databasePath
+  const existingGrowthUsageDb = asPlainObject(mergedRowConfig(patchState, effectiveState, 'dsh-ray-assistant-growth-driver').config.usageLearning)?.databasePath
+  const pickPluginDb = (
+    existingRaw: unknown,
+    raySubdir: string,
+    rayFilename: string,
+    legacySubdir: string,
+    legacyFilename: string,
+    label: string,
+  ): string => {
+    if (typeof existingRaw === 'string' && existingRaw.trim() !== '') {
+      return resolveConfiguredSqlitePath(existingRaw, label, canonicalHome, canonicalRayHome)
+    }
+    const selected = selectDefaultPluginDbPath(canonicalHome, rayHomeInfo, raySubdir, rayFilename, legacySubdir, legacyFilename)
+    return resolveConfiguredSqlitePath(selected, label, canonicalHome, canonicalRayHome)
+  }
+  const memoryDbPath = pickPluginDb(
+    existingLearningDb,
+    'assistant-memory-learning',
+    'learning.sqlite',
+    'assistant-memory-learning',
+    `${profile}.sqlite`,
+    'assistant-memory-learning.databasePath',
+  )
+  const dreamingDbPath = pickPluginDb(
+    existingDreamingDb,
+    'assistant-dreaming',
+    'state.sqlite',
+    'assistant-dreaming',
+    `${profile}.sqlite`,
+    'assistant-dreaming.databasePath',
+  )
+  const growthUsageDbPath = pickPluginDb(
+    existingGrowthUsageDb,
+    'assistant-growth-driver',
+    'usage.sqlite',
+    'assistant-growth-driver',
+    `${profile}-usage.sqlite`,
+    'assistant-growth-driver.usageLearning.databasePath',
+  )
 
   const addRules: Record<string, unknown>[] = []
   const addBudgets: Record<string, unknown>[] = []
@@ -1385,6 +1448,14 @@ export function compileWebOwnerAutonomyGrants(
     return node
   }
 
+  const defaultPluginStateNode = (pluginSlug: string, filename: string, dshRelPath: string, legacySubdir = pluginSlug, legacyFilename = filename): Scalar => {
+    if (canonicalRayHome === undefined) return jsHomeScalar(dshRelPath)
+    const rayPath = defaultRayPluginStatePath(canonicalRayHome, pluginSlug, filename)
+    const legacyPath = join(canonicalHome, legacySubdir, legacyFilename)
+    const selected = selectDefaultPluginDbPath(canonicalHome, rayHomeInfo, pluginSlug, filename, legacySubdir, legacyFilename)
+    return selected === legacyPath ? jsHomeScalar(dshRelPath) : plainNode(rayPath) as Scalar
+  }
+
   // Update assistant-delivery ownerRoutes in-place preserving existing tags and unrelated routes,
   // while restating required paths so Cordis whole-value replacement never drops them on minimal patches.
   const deliveryRow = ensureRowMap(patchDoc, 'dsh-ray-assistant-delivery', '@dsh-ray/assistant-delivery')
@@ -1395,13 +1466,25 @@ export function compileWebOwnerAutonomyGrants(
     const effectiveDeliveryDb = typeof mergedDeliveryCfg.databasePath === 'string' && isAbsolute(mergedDeliveryCfg.databasePath.trim())
       ? mergedDeliveryCfg.databasePath.trim()
       : null
-    deliveryCfgMap.set('databasePath', effectiveDeliveryDb !== null ? plainNode(effectiveDeliveryDb) : jsHomeScalar('assistant-delivery/state.sqlite'))
+    if (effectiveDeliveryDb !== null) {
+      deliveryCfgMap.set('databasePath', plainNode(effectiveDeliveryDb))
+    } else if (ownerCheck.deliveryDatabasePath === join(canonicalHome, 'assistant-delivery', 'state.sqlite')) {
+      deliveryCfgMap.set('databasePath', jsHomeScalar('assistant-delivery/state.sqlite'))
+    } else {
+      deliveryCfgMap.set('databasePath', defaultPluginStateNode('assistant-delivery', 'state.sqlite', 'assistant-delivery/state.sqlite'))
+    }
   }
   if (!deliveryCfgMap.has('spoolPath')) {
     const effectiveSpool = typeof mergedDeliveryCfg.spoolPath === 'string' && isAbsolute(mergedDeliveryCfg.spoolPath.trim())
       ? mergedDeliveryCfg.spoolPath.trim()
       : null
-    deliveryCfgMap.set('spoolPath', effectiveSpool !== null ? plainNode(effectiveSpool) : jsHomeScalar('assistant-delivery/spool'))
+    if (effectiveSpool !== null) {
+      deliveryCfgMap.set('spoolPath', plainNode(effectiveSpool))
+    } else if (ownerCheck.deliveryDatabasePath === join(canonicalHome, 'assistant-delivery', 'state.sqlite')) {
+      deliveryCfgMap.set('spoolPath', jsHomeScalar('assistant-delivery/spool'))
+    } else {
+      deliveryCfgMap.set('spoolPath', defaultPluginStateNode('assistant-delivery', 'spool', 'assistant-delivery/spool'))
+    }
   }
   if (!deliveryCfgMap.has('defaultWorkspace')) {
     const effectiveWs = typeof mergedDeliveryCfg.defaultWorkspace === 'string' && isAbsolute(mergedDeliveryCfg.defaultWorkspace.trim())
@@ -1434,12 +1517,12 @@ export function compileWebOwnerAutonomyGrants(
     removeBudgetIds,
   })
   const policyMap = ensureChildMap(patchDoc, personalCfgMap, 'assistantPolicy')
-  if (!policyMap.has('databasePath')) policyMap.set('databasePath', jsHomeScalar('assistant-policy/policy.sqlite'))
+  if (!policyMap.has('databasePath')) policyMap.set('databasePath', defaultPluginStateNode('assistant-policy', 'policy.sqlite', 'assistant-policy/policy.sqlite'))
   policyMap.set('rules', plainNode(mergedPolicy.rules))
   policyMap.set('budgets', plainNode(mergedPolicy.budgets))
 
   const memoryMap = ensureChildMap(patchDoc, personalCfgMap, 'personalMemory')
-  if (!memoryMap.has('databasePath')) memoryMap.set('databasePath', jsHomeScalar('personal-memory/memory.sqlite'))
+  if (!memoryMap.has('databasePath')) memoryMap.set('databasePath', defaultPluginStateNode('personal-memory', 'memory.sqlite', 'personal-memory/memory.sqlite'))
   if (compiledAdoption) {
     memoryMap.set('automaticLearning', plainNode(compiledAdoption))
   } else if (input.memoryLearning === false) {
@@ -1447,15 +1530,25 @@ export function compileWebOwnerAutonomyGrants(
   }
 
   const wikiMap = ensureChildMap(patchDoc, personalCfgMap, 'personalWiki')
-  if (!wikiMap.has('vaultRoot')) wikiMap.set('vaultRoot', jsHomeScalar('personal-wiki/vault'))
-  if (!wikiMap.has('databasePath')) wikiMap.set('databasePath', jsHomeScalar('personal-wiki/state.sqlite'))
+  const wikiUsesLegacy = selectDefaultPluginDbPath(canonicalHome, rayHomeInfo, 'personal-wiki', 'state.sqlite', 'personal-wiki', 'state.sqlite') === join(canonicalHome, 'personal-wiki', 'state.sqlite')
+  if (!wikiMap.has('vaultRoot')) {
+    wikiMap.set('vaultRoot', wikiUsesLegacy ? jsHomeScalar('personal-wiki/vault') : defaultPluginStateNode('personal-wiki', 'vault', 'personal-wiki/vault'))
+  }
+  if (!wikiMap.has('databasePath')) {
+    wikiMap.set('databasePath', wikiUsesLegacy ? jsHomeScalar('personal-wiki/state.sqlite') : defaultPluginStateNode('personal-wiki', 'state.sqlite', 'personal-wiki/state.sqlite'))
+  }
 
   const anyBackgroundAutonomy = memoryLearning || dreaming !== 'disabled' || growth
   const existingAutomations = asPlainObject(mergedPersonalCfg.assistantAutomations) ?? {}
   const schedulerEnabled = anyBackgroundAutonomy ? true : (existingAutomations.schedulerEnabled === true)
   const automationsMap = ensureChildMap(patchDoc, personalCfgMap, 'assistantAutomations')
-  if (!automationsMap.has('databasePath')) automationsMap.set('databasePath', jsHomeScalar('assistant-automations/state.sqlite'))
-  if (!automationsMap.has('runsPath')) automationsMap.set('runsPath', jsHomeScalar('assistant-automations/runs'))
+  const automationsUsesLegacy = selectDefaultPluginDbPath(canonicalHome, rayHomeInfo, 'assistant-automations', 'state.sqlite', 'assistant-automations', 'state.sqlite') === join(canonicalHome, 'assistant-automations', 'state.sqlite')
+  if (!automationsMap.has('databasePath')) {
+    automationsMap.set('databasePath', automationsUsesLegacy ? jsHomeScalar('assistant-automations/state.sqlite') : defaultPluginStateNode('assistant-automations', 'state.sqlite', 'assistant-automations/state.sqlite'))
+  }
+  if (!automationsMap.has('runsPath')) {
+    automationsMap.set('runsPath', automationsUsesLegacy ? jsHomeScalar('assistant-automations/runs') : defaultPluginStateNode('assistant-automations', 'runs', 'assistant-automations/runs'))
+  }
   automationsMap.set('schedulerEnabled', schedulerEnabled)
   automationsMap.set('allowUnbudgetedExecution', false)
 
@@ -1470,7 +1563,7 @@ export function compileWebOwnerAutonomyGrants(
       const effectiveDb = typeof mergedVerifierCfg.databasePath === 'string' && isAbsolute(mergedVerifierCfg.databasePath.trim())
         ? mergedVerifierCfg.databasePath.trim()
         : null
-      verifierCfgMap.set('databasePath', effectiveDb !== null ? plainNode(effectiveDb) : jsHomeScalar('assistant-verifier/verification.sqlite'))
+      verifierCfgMap.set('databasePath', effectiveDb !== null ? plainNode(effectiveDb) : defaultPluginStateNode('assistant-verifier', 'verification.sqlite', 'assistant-verifier/verification.sqlite'))
     }
     for (const key of ['sourceReviews', 'creationReviews', 'revisionReviews', 'revisionRegressions'] as const) {
       if (!verifierCfgMap.has(key) && mergedVerifierCfg[key] !== undefined) {
@@ -1486,15 +1579,10 @@ export function compileWebOwnerAutonomyGrants(
     if (!verifierCfgMap.has('profiles')) {
       verifierCfgMap.set('profiles', plainNode(Array.isArray(mergedVerifierCfg.profiles) ? mergedVerifierCfg.profiles : []))
     }
-    const resolvedProfiles = verifierCfgMap.get('profiles', true)
-    const profilesValue = isSeq(resolvedProfiles) ? resolvedProfiles.toJSON() : resolvedProfiles
-    const hasProfiles = Array.isArray(profilesValue) && profilesValue.length > 0
     if (!verifierCfgMap.has('requireAcceptance')) {
-      const req = !hasProfiles
-        ? false
-        : typeof mergedVerifierCfg.requireAcceptance === 'boolean'
-          ? mergedVerifierCfg.requireAcceptance
-          : true
+      const req = typeof mergedVerifierCfg.requireAcceptance === 'boolean'
+        ? mergedVerifierCfg.requireAcceptance
+        : true
       verifierCfgMap.set('requireAcceptance', plainNode(req))
     }
     if (compiledReviews) {
@@ -1607,14 +1695,15 @@ export async function applyWebOwnerAutonomySetup(
   const dryRun = input.dryRun === true
 
   if (!dryRun) {
-    if (compiled.enabled.memoryLearning) {
-      mkdirSync(join(canonicalHome, 'assistant-memory-learning'), { recursive: true, mode: 0o700 })
+    if (compiled.enabled.memoryLearning && typeof compiled.memoryLearning?.databasePath === 'string') {
+      mkdirSync(dirname(compiled.memoryLearning.databasePath), { recursive: true, mode: 0o700 })
     }
-    if (compiled.enabled.dreaming !== 'disabled') {
-      mkdirSync(join(canonicalHome, 'assistant-dreaming'), { recursive: true, mode: 0o700 })
+    if (compiled.enabled.dreaming !== 'disabled' && typeof compiled.dreaming?.databasePath === 'string') {
+      mkdirSync(dirname(compiled.dreaming.databasePath), { recursive: true, mode: 0o700 })
     }
-    if (compiled.enabled.growth && compiled.enabled.usageLearning) {
-      mkdirSync(join(canonicalHome, 'assistant-growth-driver'), { recursive: true, mode: 0o700 })
+    const growthUsageDb = (compiled.growthDriver?.usageLearning as Record<string, unknown> | undefined)?.databasePath
+    if (compiled.enabled.growth && compiled.enabled.usageLearning && typeof growthUsageDb === 'string') {
+      mkdirSync(dirname(growthUsageDb), { recursive: true, mode: 0o700 })
     }
     writeAtomicPrivateFile(patchPath, compiled.patch)
   }

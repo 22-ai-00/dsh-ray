@@ -1,6 +1,10 @@
 import { createHash } from 'node:crypto'
-import type {
-  DeliveryProgressIntent, DeliveryProgressJournal, DeliveryProgressRecord, DeliveryProgressUpdate,
+import {
+  redactOwnerVisibleDiagnostic,
+  type DeliveryProgressIntent,
+  type DeliveryProgressJournal,
+  type DeliveryProgressRecord,
+  type DeliveryProgressUpdate,
 } from '@dsh-ray/assistant-delivery'
 import type { LarkProgressEvent, LarkProgressHandle, LarkTransport } from './types.js'
 
@@ -14,7 +18,7 @@ function bounded(value: string, limit = MAX_VISIBLE_TEXT_CHARS): string {
 }
 
 function boundedLabel(value: string, limit: number): string {
-  return bounded(value.replace(/[\p{Cc}\p{Cf}]/gu, '�'), limit)
+  return bounded(redactOwnerVisibleDiagnostic(value).replace(/[\p{Cc}\p{Cf}]/gu, '�'), limit)
 }
 
 /** Preserve ordinary provider ids while making truncation and control cleanup collision-resistant. */
@@ -96,9 +100,22 @@ function textEvents(messageId: string, text: string): LarkProgressEvent[] {
 function todoText(update: Extract<DeliveryProgressUpdate, { kind: 'todos' }>): string {
   const marker = { pending: '⏳', in_progress: '🔄', completed: '✅' } as const
   return update.todos.slice(0, 20)
-    .map(todo => `${marker[todo.status]} ${bounded(todo.content, 240)}`)
+    .map(todo => `${marker[todo.status]} ${bounded(redactOwnerVisibleDiagnostic(todo.content), 240)}`)
     .join('\n')
 }
+
+const ACP_PROVIDER_ERROR_CODES = new Set([
+  'ACP_PROTOCOL_ERROR',
+  'ACP_PROCESS_FAILED',
+  'ACP_TIMEOUT',
+  'ACP_MODEL_UNAVAILABLE',
+  'ACP_IMAGE_UNSUPPORTED',
+  'ACP_PROMPT_INVALID',
+  'ACP_ABORTED',
+  'CLI_NOT_FOUND',
+  'LOCAL_SESSION_CWD_REQUIRED',
+  'UNSUPPORTED_REASONING_EFFORT',
+])
 
 function updateEvents(
   update: DeliveryProgressUpdate,
@@ -115,7 +132,7 @@ function updateEvents(
     // A turn may produce no tool or todo event, so its neutral phase can be the only panel content.
     // Each step needs its own messageId: reusing one id would make every later step overwrite the
     // previous bubble instead of appending a new one.
-    return update.text === '' ? [] : textEvents(`step-${sequence}-${step}`, update.text)
+    return update.text === '' ? [] : textEvents(`step-${sequence}-${step}`, redactOwnerVisibleDiagnostic(update.text))
   }
   if (update.kind === 'tool-started') {
     const callId = progressIdentity(update.callId)
@@ -130,7 +147,7 @@ function updateEvents(
       ...(showDetails && update.argumentsPreview !== undefined
         ? [progressEvent('TOOL_CALL_ARGS', {
             toolCallId: callId,
-            delta: bounded(update.argumentsPreview),
+            delta: bounded(redactOwnerVisibleDiagnostic(update.argumentsPreview)),
           })]
         : []),
       progressEvent('TOOL_CALL_END', { toolCallId: callId }),
@@ -145,7 +162,7 @@ function updateEvents(
       content: {
         type: 'code',
         code: showDetails && update.resultPreview !== undefined
-          ? bounded(update.resultPreview)
+          ? bounded(redactOwnerVisibleDiagnostic(update.resultPreview))
           : (update.failed ? '执行失败' : '已完成'),
       },
       ...(update.failed ? { error: showDetails
@@ -174,13 +191,69 @@ function updateEvents(
     ...textEvents(`failed-${sequence}-${step}`, '执行被中断，已有操作的结果尚未确认。'),
     progressEvent('RUN_ERROR', { message: '执行被中断，结果尚未确认。', code: 'TASK_RESULT_UNKNOWN' }),
   ]
+  if (update.code === 'service-reload-interrupted') return [
+    ...textEvents(`failed-${sequence}-${step}`, '服务热更新/重载中断了本次等待，不会自动重跑；请查看最新状态通知。'),
+    progressEvent('RUN_ERROR', { message: '服务热更新/重载中断了本次等待。', code: 'SERVICE_RELOAD_INTERRUPTED' }),
+  ]
+  if (update.code === 'config-reload-interrupted') return [
+    ...textEvents(`failed-${sequence}-${step}`, '配置更新触发服务重载，已中断本次等待，不会自动重跑；请查看最新状态通知。'),
+    progressEvent('RUN_ERROR', { message: '配置更新触发服务重载，已中断本次等待。', code: 'CONFIG_RELOAD_INTERRUPTED' }),
+  ]
   if (update.code === 'user-stopped') return [
     ...textEvents(`failed-${sequence}-${step}`, '已响应停止请求，结束本次等待。'),
     progressEvent('RUN_ERROR', { message: '已结束本次等待。', code: 'TASK_STOPPED' }),
   ]
+  if (update.code === 'new-session') return [
+    ...textEvents(`failed-${sequence}-${step}`, '已开启新会话，结束本次等待。'),
+    progressEvent('RUN_ERROR', { message: '已开启新会话，结束本次等待。', code: 'TASK_STOPPED' }),
+  ]
   if (update.code === 'CONTENT_REFUSED' || update.code === 'ACP_REFUSAL') return [
     ...textEvents(`failed-${sequence}-${step}`, '模型提供方拒绝了本次请求。'),
     progressEvent('RUN_ERROR', { message: '模型提供方拒绝了本次请求。', code: 'CONTENT_REFUSED' }),
+  ]
+  if (
+    update.code === 'agent-turn-missing-credential'
+    || update.code === 'ACP_AUTH_REQUIRED'
+    || update.code === 'ACP_ENTITLEMENT_REQUIRED'
+  ) return [
+    ...textEvents(`failed-${sequence}-${step}`, '任务未完成：模型凭据缺失或登录态失效，不会自动重跑。请检查凭据或切换模型后重试。'),
+    progressEvent('RUN_ERROR', { message: '模型凭据缺失或登录态失效。', code: 'MISSING_CREDENTIAL' }),
+  ]
+  if (
+    update.code === 'agent-turn-prompt-limit'
+    || update.code === 'ACP_OUTPUT_LIMIT'
+    || update.code === 'CONTEXT_WINDOW_EXCEEDED'
+  ) return [
+    ...textEvents(`failed-${sequence}-${step}`, '任务未完成：上下文或提示词体积超出上限，不会自动重跑。可使用 /compact 或 /new 后重试。'),
+    progressEvent('RUN_ERROR', { message: '上下文或提示词体积超出上限。', code: 'PROMPT_LIMIT' }),
+  ]
+  if (update.code === 'agent-turn-rate-limited') return [
+    ...textEvents(`failed-${sequence}-${step}`, '任务未完成：触发模型额度或频率限制，不会自动重跑。请稍后重试或用 /model 切换模型。'),
+    progressEvent('RUN_ERROR', { message: '触发模型额度或频率限制。', code: 'RATE_LIMITED' }),
+  ]
+  if (
+    update.code === 'agent-turn-provider-aborted'
+    || (update.code !== undefined && ACP_PROVIDER_ERROR_CODES.has(update.code))
+  ) {
+    const safeCode = !showDetails || update.code === 'agent-turn-provider-aborted'
+      ? undefined
+      : boundedLabel(update.code, 80)
+    return [
+      ...textEvents(
+        `failed-${sequence}-${step}`,
+        safeCode === undefined
+          ? '任务未完成：外部 ACP 运行器或模型流中断，已停止等待。'
+          : `任务未完成：外部 ACP 运行器或模型流中断（${safeCode}）。`,
+      ),
+      progressEvent('RUN_ERROR', {
+        message: safeCode === undefined ? '外部 ACP 运行器或模型流中断。' : `任务未完成：${safeCode}`,
+        code: update.code === 'ACP_PROTOCOL_ERROR' && showDetails ? 'ACP_PROTOCOL_ERROR' : 'PROVIDER_ABORTED',
+      }),
+    ]
+  }
+  if (update.code === 'agent-turn-runtime-failed') return [
+    ...textEvents(`failed-${sequence}-${step}`, '任务未完成：模型或运行环境发生异常，已停止等待。请发送 /status 查看状态后重试。'),
+    progressEvent('RUN_ERROR', { message: '模型或运行环境异常。', code: 'AGENT_RUNTIME_FAILED' }),
   ]
   const code = !showDetails || update.code === undefined ? undefined : boundedLabel(update.code, 80)
   return [

@@ -32,7 +32,7 @@
     "prepack": "pnpm run build",
     "prepublishOnly": "node ../../scripts/require-pnpm-publish.mjs",
     "onboard": "node ./lib/setup.js",
-    "test": "vitest run",
+    "test": "vitest run --config ../../scripts/vitest-package.config.ts",
     "typecheck": "tsc -p tsconfig.json --noEmit"
   },
   "engines": {

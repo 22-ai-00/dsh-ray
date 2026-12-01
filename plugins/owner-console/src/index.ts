@@ -18,10 +18,12 @@ export {
   parseOwnerSelfIterationCommand,
   parseOwnerUpdateSlashUsageError,
   parseOwnerVersionQuery,
+  parseOwnerVetoCommand,
   type OwnerSelfIterationAction,
   type OwnerVersionQueryIntent,
   type ParsedOwnerSelfIterationCommand,
   type ParsedOwnerVersionQuery,
+  type ParsedOwnerVetoCommand,
 } from './nl-control.js'
 export {
   collectOwnerConsoleVersionInfo,

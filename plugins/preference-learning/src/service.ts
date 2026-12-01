@@ -1,4 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto'
+import { homedir } from 'node:os'
+import { isAbsolute, join, resolve } from 'node:path'
 import { Context, Service, symbols } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import Schema from '@deepseek-ai/schemastery'
@@ -9,6 +11,8 @@ import type {
 import {
   PREFERENCE_MEMORY_PROMOTION_PROTOCOL,
   brandPreferenceMemoryPromotionProducer,
+  defaultRayPluginStatePath,
+  resolveConfiguredRayHome,
   unbrandPreferenceMemoryPromotionProducer,
   validatePreferenceMemoryPromotionCancellationReceipt,
   validatePreferenceMemoryPromotionResult,
@@ -57,7 +61,7 @@ import type {
 
 export interface Config {
   enabled?: boolean
-  databasePath: string
+  databasePath?: string
   signalTtlMs?: number
   hypothesisTtlMs?: number
   minSignalsForActivation?: number
@@ -75,7 +79,7 @@ export interface Config {
 
 const configSchema = Schema.object({
   enabled: Schema.boolean().default(true),
-  databasePath: Schema.string().required(),
+  databasePath: Schema.string(),
   signalTtlMs: Schema.number().step(1).min(86_400_000).max(31_536_000_000).default(7_776_000_000),
   hypothesisTtlMs: Schema.number().step(1).min(3_600_000).max(2_592_000_000).default(2_592_000_000),
   minSignalsForActivation: Schema.number().step(1).min(2).max(20).default(2),
@@ -268,6 +272,9 @@ export class PreferenceLearningService extends Service {
   constructor(ctx: Context, input: Config, options: { now?: () => number } = {}) {
     super(ctx, 'assistantPreferenceLearning')
     brandPreferenceMemoryPromotionProducer(this)
+    if (!input || typeof input !== 'object' || Array.isArray(input)) {
+      throw new Error('preference-learning: invalid configuration: configuration object is required')
+    }
     try {
       this.config = configSchema(input) as Required<Config>
     } catch (error) {
@@ -279,6 +286,20 @@ export class PreferenceLearningService extends Service {
     const policy = ctx.get('assistantPolicy') as AssistantPolicyService | undefined
     if (policy === undefined) throw new Error('preference-learning: assistantPolicy service is required')
     this.policy = policy
+    if (!this.config.databasePath) {
+      const policyRayHome = typeof (policy as { rayHomeDir?: () => string | undefined }).rayHomeDir === 'function'
+        ? (policy as { rayHomeDir: () => string | undefined }).rayHomeDir()
+        : resolveConfiguredRayHome(undefined)
+      if (policyRayHome !== undefined && policyRayHome.trim() !== '') {
+        this.config.databasePath = defaultRayPluginStatePath(policyRayHome, 'preference-learning', 'preferences.sqlite')
+      } else {
+        const envDsh = process.env['DSH_HOME']
+        const dshHome = typeof envDsh === 'string' && envDsh.trim() !== '' && isAbsolute(envDsh.trim())
+          ? resolve(envDsh.trim())
+          : join(homedir(), '.dsh')
+        this.config.databasePath = join(dshHome, 'preference-learning', 'preferences.sqlite')
+      }
+    }
     this.store = new PreferenceStore({
       path: this.config.databasePath,
       ...(options.now === undefined ? {} : { now: options.now }),
@@ -354,8 +375,41 @@ export class PreferenceLearningService extends Service {
       }
     }, this.config.maintenanceIntervalMs)
     maintenanceTimer.unref()
+    let unregisterDbParticipant: (() => void) | undefined
+    const policyExt = this.policy as {
+      rayHomeDir?: () => string | undefined
+      raySelf?: {
+        registerDatabase?: (plugin: string, dbPath: string, migratedFrom?: string) => void
+        registerDatabaseParticipant?: (p: {
+          id: string
+          checkpoint?: () => void
+          beforeCloneImport: () => void
+          afterCloneImport: () => void
+        }) => () => void
+      }
+    }
+    const prefRayHome = typeof policyExt.rayHomeDir === 'function' ? policyExt.rayHomeDir() : undefined
+    if (policyExt.raySelf !== undefined && this.config.databasePath !== ':memory:'
+      && prefRayHome !== undefined && prefRayHome.trim() !== '') {
+      const normalizedDb = resolve(this.config.databasePath)
+      const normalizedRayHome = resolve(prefRayHome)
+      if (normalizedDb.startsWith(`${normalizedRayHome}/`) || normalizedDb.startsWith(`${normalizedRayHome}\\`)) {
+        try { policyExt.raySelf.registerDatabase?.('preference-learning', this.config.databasePath) } catch {}
+        if (typeof policyExt.raySelf.registerDatabaseParticipant === 'function') {
+          unregisterDbParticipant = policyExt.raySelf.registerDatabaseParticipant({
+            id: 'preference-learning',
+            checkpoint: () => this.store.checkpoint(),
+            beforeCloneImport: () => this.store.closeForReload(),
+            afterCloneImport: () => {
+              this.store.reopen()
+            },
+          })
+        }
+      }
+    }
     ctx.effect(() => () => {
       this.active = false
+      unregisterDbParticipant?.()
       unbrandPreferenceMemoryPromotionProducer(this)
       clearInterval(maintenanceTimer)
       this.deliveryBinding?.dispose()

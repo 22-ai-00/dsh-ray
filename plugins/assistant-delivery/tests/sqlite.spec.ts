@@ -804,4 +804,76 @@ describe('delivery SQLite boundary', () => {
     ]))
     migrated.close()
   })
+
+  test('migrates v31 conversation_bindings to v32 multi-endpoint schema with owner_canonical_sessions and clean foreign keys', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'assistant-delivery-v31-to-v32-'))
+    roots.push(root)
+    const path = join(root, 'delivery.sqlite')
+    const initial = openDeliveryDatabase(path)
+    initial.close()
+
+    const legacy = new DatabaseSync(path)
+    legacy.exec('PRAGMA foreign_keys = OFF;')
+    legacy.exec(`
+      DROP TABLE IF EXISTS owner_canonical_sessions;
+      DROP INDEX IF EXISTS conversation_bindings_session_id;
+      DROP INDEX IF EXISTS binding_one_active;
+      DROP TABLE conversation_bindings;
+      CREATE TABLE conversation_bindings (
+        id TEXT PRIMARY KEY,
+        conversation_hash TEXT NOT NULL,
+        conversation_json TEXT NOT NULL,
+        principal_id TEXT NOT NULL REFERENCES delivery_principals(id) ON DELETE RESTRICT,
+        principal_json TEXT NOT NULL,
+        workspace TEXT NOT NULL,
+        agent_preset TEXT NOT NULL,
+        session_id TEXT NOT NULL UNIQUE,
+        generation INTEGER NOT NULL,
+        policy_ref TEXT NOT NULL,
+        status TEXT NOT NULL CHECK (status IN ('active', 'revoked')),
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        version INTEGER NOT NULL,
+        UNIQUE(conversation_hash, generation)
+      ) STRICT;
+      CREATE UNIQUE INDEX binding_one_active ON conversation_bindings(conversation_hash) WHERE status = 'active';
+      INSERT INTO delivery_principals (id, key_hash, principal_json, role, status, linked_to_id, created_at, updated_at, version)
+      VALUES ('p-owner', 'k-owner', '{"channel":"lark","account":"a","tenant":"t","user":"u"}', 'owner', 'active', NULL, 1, 1, 1);
+      INSERT INTO delivery_principals (id, key_hash, principal_json, role, status, linked_to_id, created_at, updated_at, version)
+      VALUES ('p-web', 'k-web', '{"channel":"web","account":"w","tenant":"local","user":"web_u"}', 'linked', 'active', 'p-owner', 1, 1, 1);
+      INSERT INTO conversation_bindings (
+        id, conversation_hash, conversation_json, principal_id, principal_json, workspace, agent_preset,
+        session_id, generation, policy_ref, status, created_at, updated_at, version
+      ) VALUES (
+        'b-lark', 'ch-lark', '{"channel":"lark","account":"a","tenant":"t","kind":"dm","chat":"c"}',
+        'p-owner', '{"channel":"lark","account":"a","tenant":"t","user":"u"}',
+        '/work/alpha', 'standard', 'canon-sid-1', 1, 'owner-dm', 'active', 1, 1, 1
+      );
+      PRAGMA user_version = 31;
+    `)
+    legacy.close()
+
+    const migrated = openDeliveryDatabase(path)
+    expect(migrated.prepare('PRAGMA user_version').get()).toEqual({ user_version: deliverySchemaVersion })
+    expect(migrated.prepare('PRAGMA foreign_key_check').all()).toEqual([])
+    expect(migrated.prepare('SELECT session_id FROM conversation_bindings WHERE id = ?').get('b-lark')).toEqual({
+      session_id: 'canon-sid-1',
+    })
+    expect(migrated.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'owner_canonical_sessions'").get()).toEqual({
+      name: 'owner_canonical_sessions',
+    })
+    // v32 permits multiple endpoint bindings sharing the same canonical session_id.
+    migrated.prepare(`
+      INSERT INTO conversation_bindings (
+        id, conversation_hash, conversation_json, principal_id, principal_json, workspace, agent_preset,
+        session_id, generation, policy_ref, status, created_at, updated_at, version
+      ) VALUES (
+        'b-web', 'ch-web', '{"channel":"web","account":"w","tenant":"local","kind":"dm","chat":"canon-sid-1"}',
+        'p-web', '{"channel":"web","account":"w","tenant":"local","user":"web_u"}',
+        '/work/alpha', 'standard', 'canon-sid-1', 1, 'owner-dm', 'active', 2, 2, 1
+      )
+    `).run()
+    expect(migrated.prepare('SELECT count(*) AS n FROM conversation_bindings WHERE session_id = ?').get('canon-sid-1')).toEqual({ n: 2 })
+    migrated.close()
+  })
 })

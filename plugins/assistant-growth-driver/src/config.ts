@@ -51,7 +51,9 @@ export interface PluginSourceProposalsConfig {
   allowRevision?: boolean
   /** Inline builds during the model wake; durable queues Host-owned work. */
   preparationMode?: 'inline' | 'durable'
-  /** Canonical absolute path of the dsh-ray repository the patches target. Required when enabled. */
+  /** Evolution target: standalone `<rayHome>/plugins` (default) or monorepo `repository`. */
+  target?: 'ray-home' | 'repository'
+  /** Canonical absolute path of the dsh-ray repository when targeting `repository`. */
   repository?: string
   /** Hard cap on prepared modify plans in one wake (rate limit); idempotent replays are cheap. */
   maxPlansPerWake?: number
@@ -124,6 +126,7 @@ export interface NormalizedPluginSourceProposalsConfig {
   readonly allowModification: boolean
   readonly allowRevision: boolean
   readonly preparationMode: 'inline' | 'durable'
+  readonly target: 'ray-home' | 'repository'
   readonly repository: string | null
   readonly maxPlansPerWake: number
   readonly isolatedBuildTimeoutMs: number
@@ -229,6 +232,7 @@ const pluginSourceProposalsObjectSchema = Schema.object({
   allowModification: Schema.boolean().default(true),
   allowRevision: Schema.boolean().default(true),
   preparationMode: Schema.union(['inline', 'durable']).default('durable'),
+  target: Schema.union(['ray-home', 'repository']),
   repository: boundedText(4_096),
   maxPlansPerWake: Schema.natural().min(1).max(5).default(1),
   // Security root: the isolated build gate must finish well inside the 300000 ms
@@ -368,13 +372,13 @@ export function normalizeConfig(input?: AssistantGrowthDriverConfig): Readonly<N
   const explicitCreation = rawInput?.pluginSourceProposals?.allowCreation
   const explicitRevision = rawInput?.pluginSourceProposals?.allowRevision
   const explicitPrepMode = rawInput?.pluginSourceProposals?.preparationMode
+  const explicitTarget = rawInput?.pluginSourceProposals?.target
   const explicitDreaming = rawInput?.dreamingIdeas?.enabled
   const explicitAssociation = rawInput?.associationCandidates?.enabled
   const explicitUsage = rawInput?.usageLearning?.enabled
   const explicitWorkItemFailures = rawInput?.usageLearning?.workItemFailures
   const explicitRepositoryProvided = rawInput?.pluginSourceProposals !== undefined
     && Object.hasOwn(rawInput.pluginSourceProposals, 'repository')
-    && rawInput.pluginSourceProposals.repository !== undefined
   const explicitUsageFieldsProvided = rawInput?.usageLearning !== undefined
     && (rawInput.usageLearning.databasePath !== undefined
       || rawInput.usageLearning.scanBudgetId !== undefined
@@ -423,6 +427,11 @@ export function normalizeConfig(input?: AssistantGrowthDriverConfig): Readonly<N
   const workItemFailuresEnabled = usageEnabled && sourceEnabled && prepMode === 'durable' && allowCreation
     ? (explicitWorkItemFailures ?? true) : false
 
+  const normalizedRepository = config.pluginSourceProposals?.repository?.normalize('NFC').trim() ?? null
+  const sourceTarget: 'ray-home' | 'repository' = config.pluginSourceProposals?.target
+    ?? explicitTarget
+    ?? (normalizedRepository === null ? 'ray-home' : 'repository')
+
   const normalized: NormalizedGrowthDriverConfig = Object.freeze({
     enabled: driverEnabled,
     intervalMs: config.intervalMs ?? 0,
@@ -452,7 +461,8 @@ export function normalizeConfig(input?: AssistantGrowthDriverConfig): Readonly<N
       allowModification: config.pluginSourceProposals?.allowModification ?? true,
       allowRevision,
       preparationMode: prepMode,
-      repository: config.pluginSourceProposals?.repository?.normalize('NFC').trim() ?? null,
+      target: sourceTarget,
+      repository: normalizedRepository,
       maxPlansPerWake: config.pluginSourceProposals?.maxPlansPerWake ?? 1,
       isolatedBuildTimeoutMs: config.pluginSourceProposals?.isolatedBuildTimeoutMs ?? 180_000,
       offline: config.pluginSourceProposals?.offline ?? true,
@@ -511,8 +521,11 @@ export function normalizeConfig(input?: AssistantGrowthDriverConfig): Readonly<N
     if (repository !== null && (!isAbsolute(repository) || resolve(repository) !== repository)) {
       throw new Error('assistant-growth-driver: pluginSourceProposals.repository must be a canonical absolute path when enabled')
     }
-    if ((explicitSource === true || explicitRepositoryProvided) && repository === null) {
+    if ((explicitRepositoryProvided || normalized.pluginSourceProposals.target === 'repository') && repository === null) {
       throw new Error('assistant-growth-driver: pluginSourceProposals.repository must be a canonical absolute path when enabled')
+    }
+    if (normalized.pluginSourceProposals.target === 'ray-home' && repository !== null) {
+      throw new Error('assistant-growth-driver: pluginSourceProposals.target "ray-home" cannot be combined with repository')
     }
   }
   if (explicitCreation === true

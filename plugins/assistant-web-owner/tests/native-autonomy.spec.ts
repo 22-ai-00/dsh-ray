@@ -33,7 +33,10 @@ async function fixture() {
     if (!isSeq(published.contents)) throw new Error('fixture expected patch')
     for (const holder of published.contents.items) if (isMap(holder) && holder.has('insert')) {
       const rows = holder.get('insert', true); if (!isSeq(rows)) throw new Error('fixture expected inserts')
-      for (const row of rows.items) document.add(row)
+      for (const row of rows.items) {
+        if (slug === 'personal-assistant' && isMap(row)) row.setIn(['config', 'assistantPolicy', 'rayHome'], join(dshHome, '.ray'))
+        document.add(row)
+      }
     }
   }
   const effective = document.toString(), plan = prepareWebOwnerProfile(input, '[]', effective)

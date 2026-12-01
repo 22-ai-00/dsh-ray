@@ -7,7 +7,8 @@ import type { TrustedWorkItemOwnerFeedbackProof } from '@dsh-ray/assistant-evalu
 import { workItemReplyCanonical, workItemReplyDigest, type WorkItemReportTarget, type WorkItemReplySource, type WorkItemReplyConsumerRegistration, type WorkItemReplyReadInput, type WorkItemReplyListInput } from './work-item-replies.js'
 import type { StoredWorkItemReport } from './work-item-replies-store.js'
 import { chmodSync, mkdirSync, readFileSync } from 'node:fs'
-import { isAbsolute } from 'node:path'
+import { homedir } from 'node:os'
+import { isAbsolute, join, resolve } from 'node:path'
 import { isProxy } from 'node:util/types'
 import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import { Context, Service, symbols } from '@deepseek-ai/cordis'
@@ -15,7 +16,7 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { GenerateOptions, StreamChunk } from '@deepseek-ai/dsh-llm'
 import type { ToolDefinition, ToolExecution } from '@deepseek-ai/dsh-tools'
 import type {} from '@deepseek-ai/dsh-tool-executor-ptc/types'
-import type { SessionEvent } from '@deepseek-ai/dsh-session'
+import { SessionId, type SessionEvent } from '@deepseek-ai/dsh-session'
 import type { ApprovalOutcome, ApprovalRequest } from '@deepseek-ai/dsh-user-approval'
 import type { AskUserQuestionAnswer, AskUserQuestionRequest } from '@deepseek-ai/dsh-user-questions'
 import Schema from '@deepseek-ai/schemastery'
@@ -45,8 +46,10 @@ const TRUSTED_EVALUATION_PRODUCER_PROTOCOL = 'assistant-evaluation/trusted-produ
 
 import {
   ASSISTANT_GROWTH_CONTRACT_VERSION,
+  defaultRayPluginStatePath,
   growthObjectDigest,
   isSourceOwnerContinuation,
+  resolveConfiguredRayHome,
   validateResolvedWorkflowAutomationTemplate,
   validateWorkflowAutomationTemplate,
   validateWorkflowScope,
@@ -68,12 +71,14 @@ import {
   DeliveryStore,
   DeliveryStoreError,
   type CommitOwnerAnchoredWorkflowTraceResult,
+  type OwnerCanonicalSession,
   type OwnerRouteDispatchGuard,
 } from './store.js'
 import { DshDeliveryRuntime, redactOwnerLearningReply } from './agent-runtime.js'
+import { parseOwnerVetoArgs } from './session-commands.js'
 import { RayWorkerTicketRuntime, type RayWorkerTicketSnapshot } from './ray-worker-runtime.js'
 import type { OwnerApprovalStatusRead } from './approval-status-context.js'
-import { DeliverySessionLeases } from './session-lease-runtime.js'
+import { DeliverySessionLeases, SessionLeaseUnavailable } from './session-lease-runtime.js'
 import { NativeWebOwner, type NativeWebOwnerConfig, type NativeWebOwnerAccess } from './native-web-owner.js'
 import {
   validateOwnerGoalOutcomeFeedbackLocator,
@@ -120,6 +125,7 @@ import {
 import {
   interruptedTurnNoticeForFailureCode,
   isNotifiableInterruptedFailureCode,
+  type ReloadInterruptionFailureCode,
 } from './interrupted-notices.js'
 import {
   collectDeliveryVersionReport,
@@ -134,6 +140,7 @@ import {
 } from './reply-replay.js'
 import {
   feedbackSignalInput,
+  naturalOwnerReplyWithoutQuotes,
   parseFeedbackCommand,
   parseNaturalObjectiveFeedback,
   parseNaturalOwnerReply,
@@ -511,14 +518,16 @@ export interface PeerAgentAuthority {
 }
 
 export interface Config {
-  databasePath: string
-  spoolPath: string
+  databasePath?: string
+  spoolPath?: string
   /** Explicit owner-scoped, finite same-code maintenance authority. Disabled when absent. */
   restart?: RestartConfig
   schedulerEnabled?: boolean
   tickIntervalMs?: number
   /** Upper bound for one ordinary foreground task, including silent model/tool waits. */
   agentTaskTimeoutMs?: number
+  /** Bounded grace window (ms) for in-flight turns to finish on non-user-cancelled Cordis reload/dispose. */
+  shutdownGraceMs?: number
   leaseMs?: number
   maxAttempts?: number
   maxConcurrency?: number
@@ -606,6 +615,11 @@ export interface DeliveryInboundRuntime extends InboundMessageProcessor {
   canRequestRestart?(agent: Agent): boolean
   requestRestart?(agent: Agent, reason: string): { id: string; status: string }
   resumeRestart?(record: RestartRecord, binding: Readonly<ConversationBinding>, envelope: Readonly<InboundEnvelope>, signal: AbortSignal): Promise<unknown>
+  wakeFrontForHandback?(
+    binding: Readonly<ConversationBinding>,
+    ticket: Readonly<RayWorkerTicketSnapshot>,
+    signal: AbortSignal,
+  ): Promise<void>
   createSession(input: {
     envelope: Readonly<InboundEnvelope>
     generation: number
@@ -882,8 +896,8 @@ function isOwnerGoalSnapshotLocator(value: unknown): value is OwnerGoalExecution
 }
 
 const configSchema = Schema.object({
-  databasePath: Schema.string().required(),
-  spoolPath: Schema.string().required(),
+  databasePath: Schema.string(),
+  spoolPath: Schema.string(),
   inProcessReload: Schema.object({
     enabled: Schema.boolean().default(true),
     profilePath: Schema.string().min(1),
@@ -904,6 +918,7 @@ const configSchema = Schema.object({
   schedulerEnabled: Schema.boolean().default(true),
   tickIntervalMs: Schema.number().step(1).min(100).default(1_000),
   agentTaskTimeoutMs: Schema.number().step(1).min(1_000).max(86_400_000).default(1_800_000),
+  shutdownGraceMs: Schema.number().step(1).min(0).max(10_000).default(1_500),
   leaseMs: Schema.number().step(1).min(1_000).default(30_000),
   maxAttempts: Schema.number().step(1).min(1).max(100).default(5),
   maxConcurrency: Schema.number().step(1).min(1).max(100).default(4),
@@ -960,11 +975,95 @@ const configSchema = Schema.object({
   })).default([]),
 }) as Schema<Config>
 
+export type CanonicalOwnerSession = OwnerCanonicalSession
+
 declare module '@deepseek-ai/cordis' {
   interface Context {
     assistantDelivery: AssistantDeliveryService
     inProcessReload?: InProcessReloadRuntime
   }
+  interface Events {
+    'assistant-delivery/canonical-session-updated'(session: CanonicalOwnerSession): void
+  }
+}
+
+/**
+ * Narrow structural interface for mirroring worker ticket lifecycle into optional
+ * `@dsh-ray/assistant-work-items` and `@dsh-ray/assistant-goals` without importing
+ * their public type surfaces (avoiding TS5055 circular emit).
+ */
+function isSubagentHeader(
+  header: { origin?: unknown; delegationDepth?: unknown } | undefined,
+): boolean {
+  if (header === undefined) return false
+  if (header.origin === 'subagent') return true
+  const depth = header.delegationDepth
+  if (depth === undefined) return false
+  return typeof depth !== 'number' || !Number.isSafeInteger(depth) || depth !== 0
+}
+
+interface WorkerTicketSyncMirror {
+  syncRayWorkerTicket?: (ticket: RayWorkerTicketSnapshot) => void
+}
+
+const NON_MIRROR_SOURCE_KINDS = new Set([
+  'delivery',
+  'goal',
+  'assistant-goals',
+  'assistant-delivery',
+  'assistant-delivery-test',
+  'assistant-dreaming',
+  'assistant-proactive',
+  'assistant-growth-driver',
+  'assistant-automations',
+  'assistant-memory-learning',
+  'assistant-verifier',
+  'assistant-evaluation',
+  'assistant-policy',
+  'assistant-evolution',
+  'ray-worker',
+  'ray-worker-handback',
+  'ray-dreaming',
+  'memory',
+  'personal-memory',
+  'ray-episodic',
+  'subagent',
+  'system',
+  'runtime-context',
+  'retry',
+])
+
+const CONTEXT_INJECTION_SOURCE_KINDS = new Set([
+  'personal-memory',
+  'ray-episodic',
+  'model-selection',
+  'user-approval',
+  'skill-catalog',
+  'skill-invocation',
+  'compact-checkpoint',
+  'ptc-mode',
+  'runtime-context',
+])
+
+function extractSessionMessageText(data: unknown): string {
+  if (typeof data !== 'object' || data === null) return ''
+  const record = data as { content?: unknown; message?: unknown }
+  const nested = typeof record.message === 'object' && record.message !== null
+    ? (record.message as { content?: unknown }).content
+    : undefined
+  const content = nested !== undefined ? nested : record.content
+  if (typeof content === 'string') return content.trim()
+  if (!Array.isArray(content)) return ''
+  return content
+    .map(part => {
+      if (typeof part !== 'object' || part === null) return ''
+      if ((part as { type?: unknown }).type === 'text' && typeof (part as { text?: unknown }).text === 'string') {
+        return (part as { text: string }).text
+      }
+      return ''
+    })
+    .join('')
+    .trim()
 }
 
 function policyDenied(decision: PolicyDecision): AssistantDeliveryError {
@@ -1428,6 +1527,9 @@ export class AssistantDeliveryService extends Service {
   private nativeWebRuntime: { ctx: Context; leases: DeliverySessionLeases } | undefined
   private readonly ownerId = `assistant-delivery-${randomUUID()}`
   private readonly bindingFlights = new Map<string, Promise<ConversationBinding>>()
+  private readonly convergeFlights = new Map<string, Promise<CanonicalOwnerSession | undefined>>()
+  private convergeController = new AbortController()
+  private readonly convergedEpisodicImports = new WeakMap<object, Set<string>>()
   private readonly conversationTransitions = new Map<string, Promise<void>>()
   private readonly agentApprovalBindings = new WeakMap<Agent, { bindingId: string; token: symbol }>()
   private readonly toolApprovalControllers = new Set<AbortController>()
@@ -1498,12 +1600,31 @@ export class AssistantDeliveryService extends Service {
   private preferenceProjectionRetryTimer: ReturnType<typeof setTimeout> | undefined
   private modelSelectionRetryTimer: ReturnType<typeof setTimeout> | undefined
   private runtime: DeliveryInboundRuntime | undefined
+  private drainingRuntime: DeliveryInboundRuntime | undefined
   private readonly workerTickets: RayWorkerTicketRuntime | undefined
+  private workItemsMirror: WorkerTicketSyncMirror | undefined
+  private goalsMirror: WorkerTicketSyncMirror | undefined
+  private readonly dispatchedHandbackKeys = new Set<string>()
+  private readonly inFlightHandbackKeys = new Set<string>()
+  private readonly handbackRetryCounts = new Map<string, number>()
+  private readonly pendingHandbackWakes = new Map<string, RayWorkerTicketSnapshot>()
+  private readonly handbackWakeFlights = new Set<Promise<void>>()
+  private readonly handbackWakeController = new AbortController()
   private timer: ReturnType<typeof setInterval> | undefined
   private active = true
+  private acceptingAdmissions = true
+  private readonly midShutdownCommandTransitions = new Set<Promise<void>>()
+  private readonly activeBindingRotations = new Set<Promise<unknown>>()
+  private reloadInterruptionCode: ReloadInterruptionFailureCode | undefined
+  private readonly runtimeDrainPromise: Promise<void>
+  private resolveRuntimeDrain: (() => void) | undefined
+  private sessionLeases: DeliverySessionLeases | undefined
 
   constructor(ctx: Context, input: Config) {
     super(ctx, 'assistantDelivery')
+    this.runtimeDrainPromise = new Promise<void>(resolve => {
+      this.resolveRuntimeDrain = resolve
+    })
     trustedDeliveryPreferenceProducers.add(this)
     Object.defineProperty(this, deliveryPreferenceProducerProbe, {
       value: () => this,
@@ -1512,17 +1633,40 @@ export class AssistantDeliveryService extends Service {
       writable: false,
     })
     this.context = ctx
+    if (input === undefined || input === null || typeof input !== 'object' || Array.isArray(input)) {
+      throw new Error('assistant-delivery: invalid configuration: configuration object is required')
+    }
     let config: Required<Config>
     try {
       config = AssistantDeliveryService.Config(input) as Required<Config>
     } catch (error) {
       throw new Error(`assistant-delivery: invalid configuration: ${String(error)}`, { cause: error })
     }
+    const policy = ctx.get('assistantPolicy') as AssistantPolicyService | undefined
+    if (policy === undefined) throw new Error('assistant-delivery: assistantPolicy service is required')
+    const configuredRayHome = typeof policy.rayHomeDir === 'function' ? policy.rayHomeDir() : resolveConfiguredRayHome(undefined)
+    const envDsh = process.env['DSH_HOME']
+    const dshHome = typeof envDsh === 'string' && envDsh.trim() !== '' && isAbsolute(envDsh.trim())
+      ? resolve(envDsh.trim())
+      : join(homedir(), '.dsh')
+    if (config.databasePath === undefined || config.spoolPath === undefined) {
+      config = {
+        ...config,
+        databasePath: config.databasePath ?? (
+          configuredRayHome !== undefined && configuredRayHome.trim() !== ''
+            ? defaultRayPluginStatePath(configuredRayHome, 'assistant-delivery', 'state.sqlite')
+            : join(dshHome, 'assistant-delivery', 'state.sqlite')
+        ),
+        spoolPath: config.spoolPath ?? (
+          configuredRayHome !== undefined && configuredRayHome.trim() !== ''
+            ? defaultRayPluginStatePath(configuredRayHome, 'assistant-delivery', 'spool')
+            : join(dshHome, 'assistant-delivery', 'spool')
+        ),
+      }
+    }
     if (!isAbsolute(config.databasePath) || !isAbsolute(config.spoolPath) || !isAbsolute(config.defaultWorkspace)) {
       throw new Error('assistant-delivery: databasePath, spoolPath, and defaultWorkspace must be absolute paths')
     }
-    const policy = ctx.get('assistantPolicy') as AssistantPolicyService | undefined
-    if (policy === undefined) throw new Error('assistant-delivery: assistantPolicy service is required')
     mkdirSync(config.spoolPath, { recursive: true, mode: 0o700 })
     chmodSync(config.spoolPath, 0o700)
     let ownerRoutes: OwnerRouteAuthority[]
@@ -1549,7 +1693,16 @@ export class AssistantDeliveryService extends Service {
     }
     this.ownerRouteGuard = Object.freeze(ownerRouteGuard)
     this.deliveryStore = new DeliveryStore({ path: config.databasePath, maxTextBytes: config.maxTextBytes })
-    const configuredRayHome = typeof policy.rayHomeDir === 'function' ? policy.rayHomeDir() : undefined
+    const deliveryDbParticipants: Array<() => void> = []
+    if (policy.raySelf !== undefined && config.databasePath !== ':memory:' && typeof policy.raySelf.registerDatabaseParticipant === 'function') {
+      try { policy.raySelf.registerDatabase('assistant-delivery', config.databasePath) } catch {}
+      deliveryDbParticipants.push(policy.raySelf.registerDatabaseParticipant({
+        id: 'assistant-delivery:store',
+        checkpoint: () => this.deliveryStore.checkpoint(),
+        beforeCloneImport: () => this.deliveryStore.closeForReload(),
+        afterCloneImport: () => this.deliveryStore.reopen(),
+      }))
+    }
     this.workerTickets = configuredRayHome === undefined || configuredRayHome.trim() === ''
       ? undefined
       : new RayWorkerTicketRuntime({
@@ -1566,8 +1719,27 @@ export class AssistantDeliveryService extends Service {
           isOwnerSessionAgent: agent => this.isOwnerSessionAgent(agent),
           getRaySelf: () => this.raySelfRuntime(),
           publishNarration: ticket => this.publishWorkerTicketNarration(ticket),
+          wakeFrontOnHandback: ticket => this.scheduleHandbackFrontWake(ticket),
+          onTicketUpdated: ticket => this.syncWorkerTicketToMirrors(ticket),
           warn: message => this.context.logger.warn(message),
         })
+    if (this.workerTickets !== undefined) {
+      const ticketsRuntime = this.workerTickets
+      ctx.inject(['assistantPolicy'], policyCtx => {
+        if (!this.active) return
+        const injectedPolicy = policyCtx.get('assistantPolicy') as AssistantPolicyService | undefined
+        ticketsRuntime.hydratePersistedSessionRoles(injectedPolicy?.raySelf)
+      })
+    }
+    if (this.workerTickets !== undefined && policy.raySelf !== undefined && typeof policy.raySelf.registerDatabaseParticipant === 'function') {
+      const ticketsRuntime = this.workerTickets
+      deliveryDbParticipants.push(policy.raySelf.registerDatabaseParticipant({
+        id: 'assistant-delivery:worker-tickets',
+        checkpoint: () => ticketsRuntime.checkpoint(),
+        beforeCloneImport: () => ticketsRuntime.closeForReload(),
+        afterCloneImport: () => ticketsRuntime.reopen(),
+      }))
+    }
     if (config.restart !== undefined && (!isAbsolute(config.restart.databasePath)
       || config.restart.databasePath === config.databasePath || !this.ownerRoutes.has(config.restart.ownerRouteId))) {
       throw new Error('assistant-delivery: restart requires a separate absolute journal and an exact configured owner route')
@@ -1630,6 +1802,36 @@ export class AssistantDeliveryService extends Service {
         this.aliasTurns.delete(agent)
       }
     })
+    ctx.on('session/event', (session, event) => {
+      if (event.type !== 'turn/end') return
+      this.mirrorCanonicalTurnEndReply(session, event)
+    })
+    ctx.inject(['personalMemory' as never], () => {
+      if (!this.active || !this.acceptingAdmissions || this.convergeController.signal.aborted) return
+      void this.convergeOwnerSessions().catch(() => {})
+    })
+    ctx.inject(['sessionPersistence' as never], () => {
+      if (!this.active || !this.acceptingAdmissions || this.convergeController.signal.aborted) return
+      void this.convergeOwnerSessions().catch(() => {})
+    })
+    ctx.inject(['assistantWorkItems' as never], wiCtx => {
+      const mirror = wiCtx.get('assistantWorkItems' as never) as WorkerTicketSyncMirror | undefined
+      if (mirror === undefined || typeof mirror.syncRayWorkerTicket !== 'function') return
+      this.workItemsMirror = mirror
+      this.backfillWorkerTicketsToMirror(mirror)
+      return () => {
+        if (this.workItemsMirror === mirror) this.workItemsMirror = undefined
+      }
+    })
+    ctx.inject(['assistantGoals' as never], goalsCtx => {
+      const mirror = goalsCtx.get('assistantGoals' as never) as WorkerTicketSyncMirror | undefined
+      if (mirror === undefined || typeof mirror.syncRayWorkerTicket !== 'function') return
+      this.goalsMirror = mirror
+      this.backfillWorkerTicketsToMirror(mirror)
+      return () => {
+        if (this.goalsMirror === mirror) this.goalsMirror = undefined
+      }
+    })
     this.registry = new DeliveryAdapterRegistry({
       accept: async envelope => {
         const result = await this.acceptInbound(envelope)
@@ -1672,26 +1874,63 @@ export class AssistantDeliveryService extends Service {
       notificationGuard: record => this.#notificationGuard(record),
     })
     this.inbound = new InboundCoordinator({ store: this.deliveryStore, processor: () => this.runtime,
-      ownerId: this.ownerId, leaseMs: config.leaseMs, maxAttempts: config.maxAttempts,
-      maxConcurrency: config.maxConcurrency, retryBaseMs: config.retryBaseMs, retryMaxMs: config.retryMaxMs })
+      ownerId: this.ownerId, leaseMs: config.leaseMs, shutdownGraceMs: config.shutdownGraceMs,
+      maxAttempts: config.maxAttempts, maxConcurrency: config.maxConcurrency,
+      retryBaseMs: config.retryBaseMs, retryMaxMs: config.retryMaxMs,
+      blockedSessions: () => {
+        const blocked = new Set<string>()
+        if (this.restartStore === undefined) return blocked
+        for (const req of this.restartStore.listRequests({ statuses: ['resuming'], limit: 100 })) {
+          const task = this.restartStore.getTask(req.inboxId)
+          if (task?.binding.sessionId) blocked.add(task.binding.sessionId)
+        }
+        return blocked
+      } })
+    ctx.on('internal/update', (_nextConfig, next) => {
+      this.reloadInterruptionCode = 'config-reload-interrupted'
+      return next()
+    })
     ctx.inject(['agents', 'sessions', 'llm'], runtimeCtx => {
+      let deliveryRuntime: DshDeliveryRuntime | undefined
       const sessionLeases = new DeliverySessionLeases(runtimeCtx, {
         requiresLease: sessionId => this.deliveryStore.requiresSessionLease(sessionId),
+        isActiveOwnerSession: sessionId => this.deliveryStore.isActiveOwnerSession(sessionId),
         leaseMs: Math.min(config.leaseMs, 300_000),
         claim: (target, holderId, leaseMs) => this.deliveryStore.claimSessionLease(target, holderId, leaseMs),
         dispatch: lease => this.deliveryStore.markSessionLeaseDispatched(lease),
         valid: lease => this.deliveryStore.hasSessionLease(lease),
         renew: (lease, leaseMs) => this.deliveryStore.renewSessionLease(lease, leaseMs),
         finish: (lease, input) => this.deliveryStore.finishSessionLease(lease, input),
+        serviceFiber: ctx.fiber,
+        hasActiveInboundDrain: () => this.inbound.hasActive(),
+        onInboundDisposeDrain: async () => {
+          if (!this.acceptingAdmissions) {
+            await this.runtimeDrainPromise
+            return
+          }
+          const reloadCode = this.reloadInterruptionCode ?? 'service-reload-interrupted'
+          deliveryRuntime?.markDisposing(reloadCode)
+          await this.inbound.stop(reloadCode, { immediate: true })
+        },
+        hasActiveNativeDrain: () => {
+          const owner = this.nativeWebOwner as { hasPendingDrain?: () => boolean; hasActiveInputs?: () => boolean } | undefined
+          return owner?.hasPendingDrain?.() ?? owner?.hasActiveInputs?.() ?? false
+        },
+        onNativeDisposeDrain: async () => {
+          await this.nativeWebOwner?.dispose()
+        },
       })
+      this.sessionLeases = sessionLeases
       const webRuntime = { ctx: runtimeCtx, leases: sessionLeases }
       this.nativeWebRuntime = webRuntime
       this.workerTickets?.attachRuntime(runtimeCtx)
       runtimeCtx.effect(() => () => {
+        deliveryRuntime?.markDisposing(this.reloadInterruptionCode ?? 'service-reload-interrupted')
         if (this.nativeWebRuntime === webRuntime) this.nativeWebRuntime = undefined
+        if (this.sessionLeases === sessionLeases) this.sessionLeases = undefined
         this.workerTickets?.detachRuntime(runtimeCtx)
       })
-      const unregister = this.registerInboundRuntime(new DshDeliveryRuntime(runtimeCtx, policy, {
+      deliveryRuntime = new DshDeliveryRuntime(runtimeCtx, policy, {
         ...(this.restartStore === undefined ? {} : { restart: { store: this.restartStore, config: config.restart,
           invocationId: this.restartInvocationId,
           authorize: (record: RestartRecord) => this.restartAuthorized(record),
@@ -1705,6 +1944,8 @@ export class AssistantDeliveryService extends Service {
         workspace: config.defaultWorkspace, agentPreset: config.defaultAgentPreset, policyRef: config.policyRef,
         getAgentPresets: () => runtimeCtx.get('agentPresets'),
         getWorkerTickets: () => this.workerTickets,
+        ownsSession: sessionId => this.ownsSession(sessionId),
+        isOwnerSessionAgent: agent => this.isOwnerSessionAgent(agent),
         readOwnerApprovalStatus: agent => this.readOwnerApprovalStatus(agent),
         provider: config.agentProvider, model: config.agentModel, maxOutputTokens: config.agentMaxOutputTokens,
         maxAutoContinuationTurns: config.agentMaxAutoContinuationTurns,
@@ -1725,6 +1966,8 @@ export class AssistantDeliveryService extends Service {
           }
         },
         completeForegroundTaskExecution: (inboxId, input) => this.completeForegroundTaskExecution(inboxId, input),
+        recordInterruptedTurnSummary: (inboxId, failureCode, summary) =>
+          this.deliveryStore.recordInterruptedTurnSummary({ inboxId, failureCode, summary }),
         modelPickerTtlMs: config.modelPickerTtlMs,
         permissionPickerTtlMs: config.permissionPickerTtlMs,
         getModelSelection: conversation => this.deliveryStore.getModelSelection(conversation),
@@ -1778,7 +2021,8 @@ export class AssistantDeliveryService extends Service {
           ...(reply.modelPicker === undefined ? {} : { modelPicker: reply.modelPicker }),
           ...(reply.permissionPicker === undefined ? {} : { permissionPicker: reply.permissionPicker }),
         }) },
-      }))
+      })
+      const unregister = this.registerInboundRuntime(deliveryRuntime)
       void this.drainModelSelectionSettlements().catch(() => {})
       void this.workerTickets?.recoverUnfinishedTickets().catch(error => {
         this.context.logger.warn(`assistant-delivery: worker ticket recovery failed: ${String(error)}`)
@@ -1828,14 +2072,43 @@ export class AssistantDeliveryService extends Service {
     })
     if (config.schedulerEnabled) this.start()
     ctx.effect(() => async () => {
-      this.active = false
+      const leases = this.sessionLeases
+      this.acceptingAdmissions = false
+      this.drainingRuntime ??= this.runtime
+      leases?.beginShutdown()
       // Disarm the scheduler before the first await: the Web owner drain can
       // take seconds, and an armed tick must not run against a disposed service.
       this.clearSchedulerTimers()
-      // The isolated Web owner may already be unwinding concurrently. Await
-      // its memoized drain while the delivery Store is still available so a
-      // successfully disposed Agent can record its quiescent lease release.
-      await this.nativeWebOwner?.dispose()
+      try {
+        // The isolated Web owner may already be unwinding concurrently. Await
+        // its memoized drain while the delivery Store is still available so a
+        // successfully disposed Agent can record its quiescent lease release.
+        await this.nativeWebOwner?.dispose()
+        await this.stopInternal()
+        await Promise.resolve()
+        const pendingCommandWork = [
+          ...this.midShutdownCommandTransitions,
+          ...this.activeBindingRotations,
+        ]
+        if (pendingCommandWork.length > 0) {
+          let transitionTimeout: ReturnType<typeof setTimeout> | undefined
+          try {
+            await Promise.race([
+              Promise.allSettled(pendingCommandWork),
+              new Promise<void>(resolve => {
+                transitionTimeout = setTimeout(resolve, 2_500)
+                transitionTimeout.unref?.()
+              }),
+            ])
+          } finally {
+            if (transitionTimeout !== undefined) clearTimeout(transitionTimeout)
+          }
+        }
+      } finally {
+        this.active = false
+        this.drainingRuntime = undefined
+        this.resolveRuntimeDrain?.()
+      }
       trustedDeliveryPreferenceProducers.delete(this)
       this.preferenceFeedbackSink = undefined
       this.acceptanceSink = undefined
@@ -1852,7 +2125,10 @@ export class AssistantDeliveryService extends Service {
       for (const controller of this.toolApprovalControllers) {
         controller.abort(new Error('assistant-delivery is stopping'))
       }
-      await this.stopInternal()
+      await leases?.finishTeardown()
+      for (const unreg of deliveryDbParticipants.splice(0).reverse()) {
+        try { unreg() } catch {}
+      }
       await this.workerTickets?.dispose()
       await this.registry.stop()
       this.restartStore?.close()
@@ -2372,11 +2648,19 @@ export class AssistantDeliveryService extends Service {
     this.assertActive()
     if (this.runtime !== undefined) throw new AssistantDeliveryError('runtime-conflict', 'inbound runtime is already registered')
     this.runtime = runtime
+    this.drainingRuntime = undefined
+    if (this.acceptingAdmissions) {
+      this.inbound.resume()
+      if (this.config.schedulerEnabled) void this.tick().catch(() => {})
+    }
     let active = true
     return () => {
       if (!active) return
       active = false
-      if (this.runtime === runtime) this.runtime = undefined
+      if (this.runtime === runtime) {
+        this.drainingRuntime = runtime
+        this.runtime = undefined
+      }
     }
   }
 
@@ -2644,7 +2928,61 @@ export class AssistantDeliveryService extends Service {
       sessionId: binding.sessionId, scope: Object.freeze({ workspace: binding.workspace, preset: binding.agentPreset }),
       owner: Object.freeze({ principalRecordId: owner.principalRecordId, principalVersion: owner.principalVersion }),
       binding: Object.freeze({ id: binding.id, version: binding.version, generation: binding.generation }), dispatchedAt }))
+    this.recordInboundOwnerSignals(binding, envelope, inbox.id)
     return inbox.id
+  }
+
+  private recordInboundOwnerSignals(
+    binding: Readonly<ConversationBinding>,
+    envelope: Readonly<InboundEnvelope>,
+    inboxId: string,
+  ): void {
+    if (envelope.kind !== 'text') return
+    const trimmed = envelope.text.trim()
+    if (trimmed === '' || trimmed.startsWith('/')) return
+    const raySelf = this.raySelfRuntime()
+    if (!raySelf?.recordGrowthEvent) return
+    try {
+      const normalized = trimmed
+        .normalize('NFC')
+        .toLowerCase()
+        .replace(/\s+/gu, ' ')
+        .replace(/[。？！?!.,，；;：:]+$/gu, '')
+        .trim()
+      if (normalized.length > 2 && !['ok', 'yes', 'no', '好的', '收到', '谢谢'].includes(normalized)) {
+        const recent = this.deliveryStore.listRecentOwnerInboxTexts({ binding, beforeInboxId: inboxId, limit: 20 })
+        const matchedRepeat = recent.some(item => {
+          const prevNorm = item.text
+            .normalize('NFC')
+            .toLowerCase()
+            .replace(/\s+/gu, ' ')
+            .replace(/[。？！?!.,，；;：:]+$/gu, '')
+            .trim()
+          return prevNorm === normalized
+        })
+        if (matchedRepeat && this.deliveryStore.markGrowthEventEmitted(inboxId, 'repeat-request')) {
+          raySelf.recordGrowthEvent({
+            category: 'repeat-request',
+            metricKey: 'owner-inbound',
+            subjectId: inboxId,
+          })
+        }
+      }
+      const unquoted = naturalOwnerReplyWithoutQuotes(trimmed).trim()
+      const looksLikeNaturalCorrection = (
+        /^(?:不对|错了|不是这样|你理解错了|你搞错了|理解错了|搞错了|我说的是|我让你|我刚才让你|不是让你|重来|重新)|(?:不对[，,。！!]|理解错了|搞错了|不是[^。！!？?]{1,20}而是)/iu.test(unquoted)
+        || /(?:^|\b)(?:that'?s\s+wrong|you\s+misunderstood|no,\s*i\s*(?:meant|asked)|not\s+what\s+i\s+asked)\b/iu.test(unquoted)
+      ) && !/[?？]\s*$/u.test(unquoted)
+      if (looksLikeNaturalCorrection && this.deliveryStore.markGrowthEventEmitted(inboxId, 'owner-correction')) {
+        raySelf.recordGrowthEvent({
+          category: 'owner-correction',
+          metricKey: 'natural-correction',
+          subjectId: inboxId,
+        })
+      }
+    } catch {
+      // Best-effort growth telemetry must never block foreground execution.
+    }
   }
 
   registerForegroundTaskObserver(registration: ForegroundTaskObservationRegistration): () => void {
@@ -2686,6 +3024,31 @@ export class AssistantDeliveryService extends Service {
 
   private completeForegroundTaskExecution(inboxId: string, input: { status: ForegroundExecution['status']; quiescent: boolean; termination?: Readonly<ForegroundTerminationObservation> }): void {
     this.deliveryStore.finishForegroundTaskExecution({ inboxId, ...input, completedAt: Date.now() })
+    try {
+      const raySelf = this.raySelfRuntime()
+      const timing = raySelf?.recordGrowthEvent ? this.deliveryStore.getForegroundExecutionTiming(inboxId) : undefined
+      if (raySelf?.recordGrowthEvent && timing !== undefined) {
+        const elapsedMs = Math.max(1, timing.completedAt - timing.dispatchedAt)
+        if (this.deliveryStore.markGrowthEventEmitted(inboxId, 'owner-task')) {
+          raySelf.recordGrowthEvent({
+            category: 'owner-task',
+            metricKey: 'foreground-turn',
+            subjectId: inboxId,
+            detail: { status: timing.status },
+          })
+        }
+        if (this.deliveryStore.markGrowthEventEmitted(inboxId, 'latency-ms')) {
+          raySelf.recordGrowthEvent({
+            category: 'latency-ms',
+            metricKey: 'foreground-turn',
+            value: elapsedMs,
+            subjectId: inboxId,
+          })
+        }
+      }
+    } catch {
+      // Telemetry must not break foreground completion.
+    }
     try {
       const sink = this.foregroundObserver; const observed = sink?.handles.get(inboxId)
       if (sink === undefined || observed === undefined) return
@@ -2873,7 +3236,7 @@ export class AssistantDeliveryService extends Service {
       // 0.2.2 removed AgentRegistry.roots(): creation ownership is implicit in the
       // creating fiber, so a subagent child is identified by its durable session
       // lineage instead of a registry ownership query.
-      if (agent.session.header.origin === 'subagent' || agent.session.header.delegationDepth !== undefined) {
+      if (isSubagentHeader(agent.session.header)) {
         return { state: 'invalid' }
       }
     }
@@ -2920,6 +3283,10 @@ export class AssistantDeliveryService extends Service {
       released: () => { if (this.nativeWebOwner === access) { this.nativeWebOwner = undefined; this.nativeWebNoticeAdapter = undefined; this.nativeWebBound = false } },
       policyRef: this.config.policyRef,
       leaseMs: this.config.leaseMs,
+      shutdownGraceMs: this.config.shutdownGraceMs,
+      getReloadInterruptionCode: () => this.reloadInterruptionCode ?? 'service-reload-interrupted',
+      recordInterruptedTurnSummary: (inboxId, failureCode, summary) =>
+        this.deliveryStore.recordInterruptedTurnSummary({ inboxId, failureCode, summary }),
       prepare: (binding, envelope) => this.prepareForegroundTaskAcceptance(binding, envelope),
       complete: (handle, input) => this.completeForegroundTaskAcceptance(handle, input),
       beginExecution: (binding, envelope) => this.beginForegroundTaskExecution(binding, envelope),
@@ -2927,11 +3294,97 @@ export class AssistantDeliveryService extends Service {
       recordExecutionModelSelection: (inboxId, input) => this.deliveryStore.recordForegroundExecutionModelSelection({ inboxId, ...input }),
       claimed: (agent, envelope, turn) => this.capturePreferenceTurn(agent,
         { kind: 'delivery', channel: envelope.channel, account: envelope.account, eventId: envelope.eventId }, turn),
-      notifications: binding => this.deliveryStore.listOutbox({ bindingId: binding.id, limit: 50 }).filter(record =>
-        (record.status === 'accepted' || record.status === 'delivered')
-        // Acknowledged notices stay listed until read; withdrawal only gates the send attempt.
-        && record.intent.metadata?.['dsh.native-notice'] === 'v1' && this.#notificationGuard(record, { withdrawal: false }) === undefined)
-        .map(record => ({
+      executeOwnerVeto: async (binding, envelope, command) => {
+        const principalRecord = this.deliveryStore.getPrincipal(binding.principal)
+        const ownerRootId = this.deliveryStore.resolveCanonicalOwnerRoot(principalRecord)
+        if (principalRecord?.status !== 'active' || ownerRootId === undefined) {
+          throw new AssistantDeliveryError('policy-denied', 'only active owner principal may execute /veto')
+        }
+        const policyExt = this.policy as unknown as {
+          raySelf?: {
+            vetoByOwner?: (input: {
+              targetEntryId?: string
+              targetCapabilityId?: string
+              reason?: string
+              ownerProof: string
+            }) => Promise<{
+              ok: boolean
+              vetoedEntryId?: string
+              revertedCapabilityId?: string
+              autobiographyEntry: { summary: string }
+              selfModel: { name: string; version: number }
+            }>
+          }
+        }
+        if (policyExt.raySelf?.vetoByOwner === undefined) {
+          throw new AssistantDeliveryError('runtime-conflict', 'Ray Home self runtime is unavailable for /veto')
+        }
+        const parsed = parseOwnerVetoArgs(command.rawInput)
+        const vetoResult = await policyExt.raySelf.vetoByOwner({
+          ...(parsed.targetEntryId === undefined ? {} : { targetEntryId: parsed.targetEntryId }),
+          ...(parsed.targetCapabilityId === undefined ? {} : { targetCapabilityId: parsed.targetCapabilityId }),
+          ...(parsed.reason === undefined ? {} : { reason: parsed.reason }),
+          ownerProof: `owner:${envelope.conversation.channel}:${externalPrincipalId(binding.principal)}`,
+        })
+        const replyText = vetoResult.ok
+          ? [
+              '✅ Owner 否决已在当前轮次生效（下一轮即按新状态执行）：',
+              `- 回滚记录：${vetoResult.autobiographyEntry.summary}`,
+              `- 当前自我模型：${vetoResult.selfModel.name}（v${vetoResult.selfModel.version}）`,
+              ...(vetoResult.revertedCapabilityId ? [`- 已回退能力：${vetoResult.revertedCapabilityId}`] : []),
+            ].join('\n')
+          : '⚠️ 未找到匹配的近期自主演化或能力记录；已在自传中记录本次 owner 反对意见。'
+        const ownerRoute = this.config.ownerRoutes?.find(r =>
+          r.workspace === binding.workspace
+          && r.agentPreset === binding.agentPreset
+          && externalPrincipalId(r.principal) === externalPrincipalId(binding.principal))
+        if (ownerRoute !== undefined) {
+          try {
+            this.enqueueOwnerNotification({
+              sourceId: 'proactive-engine',
+              ownerRouteId: ownerRoute.id,
+              scope: {
+                principalId: externalPrincipalId(binding.principal),
+                principalRecordId: principalRecord.id,
+                principalVersion: principalRecord.version,
+                workspace: binding.workspace,
+                preset: binding.agentPreset,
+              },
+              sessionId: binding.sessionId,
+              idempotencyKey: `native-veto:${envelope.eventId}`,
+              text: replyText,
+              expiresAt: Date.now() + 300_000,
+              attention: { purpose: 'result' },
+            })
+          } catch {
+            // Best-effort notice emission when proactive send rule is not configured.
+          }
+        }
+        return { ok: vetoResult.ok, replyText }
+      },
+      onCanonicalSessionCreated: sessionId => {
+        this.pinCanonicalFrontConsciousness(sessionId)
+        const canonical = this.deliveryStore.getCanonicalOwnerSessionBySessionId(sessionId)
+        if (canonical !== undefined) {
+          this.emitCanonicalSessionUpdated(canonical)
+        }
+      },
+      notifications: binding => {
+        const seenIds = new Set<string>()
+        const records = []
+        for (const candidate of this.webBindingsForSession(binding)) {
+          for (const record of this.deliveryStore.listOutbox({ bindingId: candidate.id, limit: 50 })) {
+            if (seenIds.has(record.id)) continue
+            seenIds.add(record.id)
+            if ((record.status === 'accepted' || record.status === 'delivered')
+              // Acknowledged notices stay listed until read; withdrawal only gates the send attempt.
+              && record.intent.metadata?.['dsh.native-notice'] === 'v1'
+              && this.#notificationGuard(record, { withdrawal: false }) === undefined) {
+              records.push(record)
+            }
+          }
+        }
+        return records.map(record => ({
           id: record.id,
           text: record.intent.text,
           createdAt: record.createdAt,
@@ -2945,13 +3398,19 @@ export class AssistantDeliveryService extends Service {
               sha256: record.intent.attachment.sha256,
             }),
           }),
-        })),
+        }))
+      },
       acknowledgeNotices: (binding, ids, status) => {
         // Validate the whole batch against this binding and the exact send-path
         // guard before writing anything: one foreign/forged/expired id, drifted
         // owner/binding/route/policy or withdrawn notice rejects the batch with
         // zero receipts.
-        const byId = new Map(this.deliveryStore.listOutbox({ bindingId: binding.id, limit: 100 }).map(record => [record.id, record]))
+        const byId = new Map<string, OutboxRecord>()
+        for (const candidate of this.webBindingsForSession(binding)) {
+          for (const record of this.deliveryStore.listOutbox({ bindingId: candidate.id, limit: 100 })) {
+            byId.set(record.id, record)
+          }
+        }
         const targets = ids.map(id => {
           const record = byId.get(id)
           if (record === undefined || record.intent.metadata?.['dsh.native-notice'] !== 'v1'
@@ -2973,7 +3432,7 @@ export class AssistantDeliveryService extends Service {
           // after read/delivered nor downgrade the outbox state.
           if (rank[status] <= rank[record.status as keyof typeof rank]) continue
           try {
-            this.deliveryStore.recordReceipt({ channel: binding.conversation.channel, account: binding.conversation.account,
+            this.deliveryStore.recordReceipt({ channel: record.intent.target.conversation.channel, account: record.intent.target.conversation.account,
               providerMessageId: record.providerMessageId!, status, occurredAt: Date.now() })
           } catch (error) {
             // The web client re-acks every rendered notice. A repeat with a new
@@ -4710,6 +5169,20 @@ export class AssistantDeliveryService extends Service {
           ...(parsed.kind === 'objective-revision' ? { command: parsed } : {}),
         })
         void this.drainWorkflowTraces().catch(() => { /* durable trace projection retries on tick */ })
+        if ((parsed.kind === 'objective-revision' && parsed.action === 'correct')
+          || objectiveStatus === 'not-achieved' || objectiveStatus === 'partial') {
+          try {
+            const raySelf = this.raySelfRuntime()
+            if (raySelf?.recordGrowthEvent && this.deliveryStore.markGrowthEventEmitted(inbox.id, 'owner-correction')) {
+              raySelf.recordGrowthEvent({
+                category: 'owner-correction',
+                metricKey: 'objective-feedback',
+                subjectId: inbox.id,
+                detail: { objectiveStatus },
+              })
+            }
+          } catch { /* ignore */ }
+        }
         return canonical ?? result.ownerFeedbackState ?? 'recorded'
       } catch (error) {
         if (error instanceof DeliveryStoreError) {
@@ -4815,6 +5288,20 @@ export class AssistantDeliveryService extends Service {
       if (typeof receipt !== 'object' || receipt === null
         || typeof (receipt as Partial<{ idempotencyKey: string }>).idempotencyKey !== 'string') {
         return 'unknown'
+      }
+      if ((parsed.kind === 'objective-revision' && parsed.action === 'correct')
+        || objectiveStatus === 'not-achieved' || objectiveStatus === 'partial') {
+        try {
+          const raySelf = this.raySelfRuntime()
+          if (raySelf?.recordGrowthEvent && this.deliveryStore.markGrowthEventEmitted(inbox.id, 'owner-correction')) {
+            raySelf.recordGrowthEvent({
+              category: 'owner-correction',
+              metricKey: 'objective-feedback',
+              subjectId: inbox.id,
+              detail: { objectiveStatus },
+            })
+          }
+        } catch { /* ignore */ }
       }
       return receipt.ownerFeedbackState ?? 'recorded'
     } catch (error) {
@@ -5308,6 +5795,12 @@ export class AssistantDeliveryService extends Service {
     status: InboxRecord['status']
   }> {
     this.assertActive()
+    if (!this.acceptingAdmissions) {
+      const parsed = parseDeliveryCommand(envelope)
+      if (!isExactDeliveryCommand(parsed, 'stop', 'new', 'clear')) {
+        throw new AssistantDeliveryError('disposed', 'assistant-delivery service is shutting down')
+      }
+    }
     const accepted = this.deliveryStore.acceptInbound(envelope)
     let record = accepted.record
     if (!['received', 'authorized'].includes(record.status)) {
@@ -5381,18 +5874,27 @@ export class AssistantDeliveryService extends Service {
         })
         this.notifyWorkItemReplyCancellation(fence.replyChildItemIds ?? [])
         this.restartStore?.cancelForBinding(binding.id)
-        await this.runtime?.cancelActive?.(binding, 'new')
-        await this.inbound.cancelUndispatchedClaims(fence.claimedInboxIds, 'new')
-        const rotated = await this.rotateBinding(envelope, binding, record.id, recoverySignal)
-        record = this.deliveryStore.getInbox(record.id)!
-        if (record.status !== 'queued' || record.bindingId !== rotated.id) {
-          throw new AssistantDeliveryError(
-            'runtime-conflict',
-            'new-session binding committed without its command Inbox',
-          )
+        const activeRuntime = this.runtime ?? (!this.acceptingAdmissions ? this.drainingRuntime : undefined)
+        await activeRuntime?.cancelActive?.(binding, 'new')
+        let resolveTail!: () => void
+        const tail = new Promise<void>(resolve => { resolveTail = resolve })
+        this.midShutdownCommandTransitions.add(tail)
+        try {
+          await this.inbound.cancelUndispatchedClaims(fence.claimedInboxIds, 'new')
+          const rotated = await this.rotateBinding(envelope, binding, record.id, recoverySignal)
+          record = this.deliveryStore.getInbox(record.id)!
+          if (record.status !== 'queued' || record.bindingId !== rotated.id) {
+            throw new AssistantDeliveryError(
+              'runtime-conflict',
+              'new-session binding committed without its command Inbox',
+            )
+          }
+          return { duplicate: accepted.duplicate, inboxId: record.id, status: record.status }
+        } finally {
+          resolveTail()
+          this.midShutdownCommandTransitions.delete(tail)
         }
-        return { duplicate: accepted.duplicate, inboxId: record.id, status: record.status }
-      })
+      }, !this.acceptingAdmissions)
     }
     if (isExactDeliveryCommand(sessionCommand, 'stop')) {
       return await this.runConversationTransition(envelope.conversation, async () => {
@@ -5420,11 +5922,20 @@ export class AssistantDeliveryService extends Service {
         // message from overtaking the durable stop acknowledgement.
         this.notifyWorkItemReplyCancellation(fence.replyChildItemIds ?? [])
         this.restartStore?.cancelForBinding(binding.id)
-        await this.runtime?.cancelActive?.(binding, 'stop')
-        await this.inbound.cancelUndispatchedClaims(fence.claimedInboxIds, 'stop')
-        record = this.deliveryStore.queueInbox(record.id, binding.id)
-        return { duplicate: accepted.duplicate, inboxId: record.id, status: record.status }
-      })
+        const activeRuntime = this.runtime ?? (!this.acceptingAdmissions ? this.drainingRuntime : undefined)
+        await activeRuntime?.cancelActive?.(binding, 'stop')
+        let resolveTail!: () => void
+        const tail = new Promise<void>(resolve => { resolveTail = resolve })
+        this.midShutdownCommandTransitions.add(tail)
+        try {
+          await this.inbound.cancelUndispatchedClaims(fence.claimedInboxIds, 'stop')
+          record = this.deliveryStore.queueInbox(record.id, binding.id)
+          return { duplicate: accepted.duplicate, inboxId: record.id, status: record.status }
+        } finally {
+          resolveTail()
+          this.midShutdownCommandTransitions.delete(tail)
+        }
+      }, !this.acceptingAdmissions)
     }
 
     // All accept-side binding decisions join this short conversation lock.
@@ -5681,6 +6192,15 @@ export class AssistantDeliveryService extends Service {
         if(this.evaluationSink?.token!==sink.token || !outcome.ownerFeedbackState || settled?.state!=='recorded'
           || settled.canonical?.outcomeId!==outcome.id)continue
         this.workItemFeedbackFence(settled)
+        if((command.kind==='objective-revision' && command.action==='correct')
+          || command.objectiveStatus==='not-achieved' || command.objectiveStatus==='partial'){
+          try{
+            const raySelf=this.raySelfRuntime()
+            if(raySelf?.recordGrowthEvent && this.deliveryStore.markGrowthEventEmitted(source.inboxId,'owner-correction')){
+              raySelf.recordGrowthEvent({category:'owner-correction',metricKey:'work-item-feedback',subjectId:source.inboxId,detail:{objectiveStatus:command.objectiveStatus}})
+            }
+          }catch{}
+        }
       }catch(error){
         if(typeof error==='object' && error!==null && 'code' in error && ['version-conflict','idempotency-conflict'].includes(String(error.code))){
           this.deliveryStore.workItemFeedback.settle(intent.source.inboxId,'conflict',undefined,()=>{this.workItemFeedbackFence(intent)})
@@ -6588,7 +7108,8 @@ export class AssistantDeliveryService extends Service {
         const inboxId = key.slice('inbound:'.length, -':interrupted'.length)
         const inbox = this.deliveryStore.getInbox(inboxId)
         const binding = this.deliveryStore.getBinding(record.intent.bindingId)
-        const expectedNotice = interruptedTurnNoticeForFailureCode(inbox?.failureCode)
+        const summary = inbox === undefined ? undefined : this.deliveryStore.getInterruptedTurnSummary(inbox.id)
+        const expectedNotice = interruptedTurnNoticeForFailureCode(inbox?.failureCode, summary)
         if (record.intent.text !== expectedNotice || inbox === undefined || binding === undefined
           || !this.deliveryStore.canSendInterruptedInboxNotice(record)
           || !this.isInboundAuthorized(binding, inbox.envelope)) {
@@ -6679,13 +7200,24 @@ export class AssistantDeliveryService extends Service {
     }
     const expiresAt = Number(metadata['dsh.native-notice.expiresAt']); const binding = this.deliveryStore.getBinding(intent.bindingId)
     const owner = binding === undefined ? undefined : this.deliveryStore.getPrincipal(binding.principal)
-    if (!Number.isSafeInteger(expiresAt) || Date.now() >= expiresAt || binding?.status !== 'active' || owner?.status !== 'active' || owner.role !== 'owner'
+    const isWorkerWebNotice = binding?.conversation.channel === 'web'
+      && metadata['dsh.native-notice.sourceId'] === 'assistant-delivery/worker-tickets'
+    const ownerAuthorized = owner?.status === 'active'
+      && (owner.role === 'owner'
+        || (isWorkerWebNotice && owner.principal.channel === 'web' && owner.role === 'linked'
+          && this.deliveryStore.resolveCanonicalOwnerRoot(owner) !== undefined))
+    if (!Number.isSafeInteger(expiresAt) || Date.now() >= expiresAt || binding?.status !== 'active' || !ownerAuthorized
       || owner.id !== metadata['dsh.native-notice.ownerRecordId'] || String(owner.version) !== metadata['dsh.native-notice.ownerVersion']
       || String(binding.version) !== metadata['dsh.native-notice.bindingVersion'] || String(binding.generation) !== metadata['dsh.native-notice.bindingGeneration'] || binding.sessionId !== metadata['dsh.native-notice.sessionId']) return { outcome: 'not-sent', failureCode: 'native-notice-authority-expired', retryable: false }
     try {
       const sourceId = canonicalBackgroundSourceId(metadata['dsh.native-notice.sourceId']!)
-      const current = this.resolveOwnerRoute(metadata['dsh.native-notice.ownerRouteId']!).binding
-      if (current.id !== binding.id || current.version !== binding.version || current.generation !== binding.generation || current.sessionId !== binding.sessionId) throw new Error('route changed')
+      const ownerRouteId = metadata['dsh.native-notice.ownerRouteId']
+      if (ownerRouteId !== undefined) {
+        const current = this.resolveOwnerRoute(ownerRouteId).binding
+        if (current.id !== binding.id || current.version !== binding.version || current.generation !== binding.generation || current.sessionId !== binding.sessionId) throw new Error('route changed')
+      } else if (!isWorkerWebNotice) {
+        throw new Error('owner route missing')
+      }
       const permission = this.policy.evaluate({ subject: { kind: 'background', id: sourceId, workspace: binding.workspace, principal: externalPrincipalId(binding.principal) }, action: 'send', resource: { kind: 'message', id: binding.id }, context: { initiator: 'background' } })
       if (permission.effect !== 'allow') throw new Error('send denied')
     } catch { return { outcome: 'not-sent', failureCode: 'native-notice-policy-revoked', retryable: false } }
@@ -7049,6 +7581,99 @@ export class AssistantDeliveryService extends Service {
       }))
     }
     return Object.freeze(scopes)
+  }
+
+  /** Host-only enumeration of active owner binding scopes even without configured ownerRoutes. */
+  listActiveOwnerBindingScopes(): readonly {
+    principalId: string
+    principalRecordId: string
+    principalVersion: number
+    workspace: string
+    agentPreset: string
+  }[] {
+    this.assertActive()
+    return Object.freeze(this.deliveryStore.listActiveOwnerBindingScopes())
+  }
+
+  /** Host-only check whether any delivery bindings or principals exist in the store. */
+  hasAnyBindings(): boolean {
+    this.assertActive()
+    return this.deliveryStore.hasAnyBindings()
+  }
+
+  /** Host-only metadata lookup for a principal record id without exposing external PII. */
+  getPrincipalByRecordId(id: string): Readonly<{
+    id: string
+    version: number
+    role: 'owner' | 'linked'
+    status: 'active' | 'revoked'
+  }> | undefined {
+    this.assertActive()
+    const record = this.deliveryStore.getPrincipalByRecordId(id)
+    if (record === undefined) return undefined
+    return Object.freeze({
+      id: record.id,
+      version: record.version,
+      role: record.role,
+      status: record.status,
+    })
+  }
+
+  /** Read-only Host hint for out-of-the-box assistant-dreaming provisioning. */
+  defaultDreamingScopeHint(): Readonly<{
+    workspace: string
+    preset: string
+    principalId: string
+    ownerRouteId: string
+    activeRoute: boolean
+  }> {
+    this.assertActive()
+    const active = this.listActiveOwnerRouteScopes()[0]
+    if (active !== undefined) {
+      return Object.freeze({
+        workspace: active.workspace,
+        preset: active.agentPreset,
+        principalId: active.principalId,
+        ownerRouteId: active.authorityId,
+        activeRoute: true,
+      })
+    }
+    const configured = [...this.ownerRoutes.values()][0]
+    if (configured !== undefined) {
+      return Object.freeze({
+        workspace: configured.workspace,
+        preset: configured.agentPreset,
+        principalId: externalPrincipalId(configured.principal),
+        ownerRouteId: configured.id,
+        activeRoute: false,
+      })
+    }
+    const bound = this.deliveryStore.listActiveOwnerBindingScopes()[0]
+    if (bound !== undefined) {
+      return Object.freeze({
+        workspace: bound.workspace,
+        preset: bound.agentPreset,
+        principalId: bound.principalId,
+        ownerRouteId: 'default-owner-route',
+        activeRoute: false,
+      })
+    }
+    return Object.freeze({
+      workspace: resolve(this.config.defaultWorkspace),
+      preset: this.config.defaultAgentPreset,
+      principalId: 'owner:default',
+      ownerRouteId: 'default-owner-route',
+      activeRoute: false,
+    })
+  }
+
+  /** Read-only Host default model selection configured on Delivery. */
+  defaultModelSelection(): Readonly<{ provider: string; model: string }> {
+    this.assertActive()
+    return Object.freeze({
+      provider: this.config.agentProvider,
+      model: this.config.agentModel,
+    })
   }
 
   /**
@@ -8300,9 +8925,417 @@ export class AssistantDeliveryService extends Service {
 
   get supportsPlannedRestart(): boolean { return this.restartStore !== undefined }
 
+  private isInternalNonOwnerSessionId(sessionId: string): boolean {
+    const clean = sessionId.trim().toLowerCase()
+    return clean === ''
+      || clean.startsWith('memory-extract-')
+      || clean.startsWith('memory-review-')
+      || clean.startsWith('ray_worker_')
+  }
+
   ownsSession(sessionId: string): boolean {
     const clean = sessionId.trim()
-    return clean !== '' && this.active && this.deliveryStore.getBindingBySession(clean) !== undefined
+    if (!this.active || this.isInternalNonOwnerSessionId(clean)) return false
+    if (this.workerTickets?.ownsWorkerSession(clean) === true) return false
+    if (this.deliveryStore.isActiveOwnerSession(clean)) return true
+    const binding = this.deliveryStore.getBindingBySession(clean)
+    if (binding?.status !== 'active' || binding.sessionId !== clean) return false
+    const active = this.deliveryStore.getActiveBinding(binding.conversation)
+    const principal = this.deliveryStore.getPrincipal(binding.principal)
+    return active?.id === binding.id
+      && principal?.status === 'active'
+      && principal.role === 'owner'
+      && JSON.stringify(principal.principal) === JSON.stringify(binding.principal)
+  }
+
+  hasNonOwnerOrRevokedBinding(sessionId: string): boolean {
+    const clean = sessionId.trim()
+    if (clean === '' || !this.active) return false
+    return this.deliveryStore.listBindingsBySession(clean).length > 0 && !this.ownsSession(clean)
+  }
+
+  canonicalOwnerSession(scope?: { workspace?: string; agentPreset?: string }): CanonicalOwnerSession | undefined {
+    if (!this.active) return undefined
+    const requestedWorkspace = scope?.workspace ?? this.config.defaultWorkspace
+    const requestedPreset = scope?.agentPreset ?? this.config.defaultAgentPreset
+    const findForScope = (workspace: string, agentPreset: string): CanonicalOwnerSession | undefined => {
+      const owner = this.deliveryStore.activeOwnerPrincipal()
+      if (owner !== undefined) {
+        const exact = this.deliveryStore.getCanonicalOwnerSession({ rootOwnerId: owner.id, workspace, agentPreset })
+        if (exact !== undefined) return exact
+      }
+      return this.deliveryStore.listCanonicalOwnerSessions().find(row => {
+        if (row.workspace !== workspace || row.agentPreset !== agentPreset) return false
+        return this.deliveryStore.getPrincipalByRecordId(row.rootOwnerId)?.status === 'active'
+          || this.ownsSession(row.canonicalSessionId)
+      })
+    }
+    return findForScope(requestedWorkspace, requestedPreset)
+      ?? (requestedWorkspace !== this.config.defaultWorkspace || requestedPreset !== this.config.defaultAgentPreset
+        ? findForScope(this.config.defaultWorkspace, this.config.defaultAgentPreset)
+        : undefined)
+  }
+
+  async convergeOwnerSessions(input?: {
+    workspace?: string
+    agentPreset?: string
+    extraSessionIds?: readonly string[]
+  }): Promise<CanonicalOwnerSession | undefined> {
+    const signal = this.convergeController.signal
+    if (!this.active || !this.acceptingAdmissions || signal.aborted) return undefined
+    let workspace = input?.workspace ?? this.config.defaultWorkspace
+    let agentPreset = input?.agentPreset ?? this.config.defaultAgentPreset
+    if (workspace !== this.config.defaultWorkspace || agentPreset !== this.config.defaultAgentPreset) {
+      const owner = this.deliveryStore.activeOwnerPrincipal()
+      const hasBindingsInRequested = owner !== undefined && this.deliveryStore.listActiveBindings().some(b =>
+        b.workspace === workspace
+        && b.agentPreset === agentPreset
+        && this.deliveryStore.resolveCanonicalOwnerRoot(this.deliveryStore.getPrincipal(b.principal)) === owner.id)
+      const hasCanonicalInRequested = owner !== undefined
+        && this.deliveryStore.getCanonicalOwnerSession({ rootOwnerId: owner.id, workspace, agentPreset }) !== undefined
+      if (!hasBindingsInRequested && !hasCanonicalInRequested) {
+        workspace = this.config.defaultWorkspace
+        agentPreset = this.config.defaultAgentPreset
+      }
+    }
+    const flightKey = `${workspace}::${agentPreset}`
+    const prev = this.convergeFlights.get(flightKey)
+    const run = (prev ?? Promise.resolve()).then(() =>
+      this.runConvergeOwnerSessions(workspace, agentPreset, input?.extraSessionIds ?? []),
+    )
+    const tracked = run.finally(() => {
+      if (this.convergeFlights.get(flightKey) === tracked) this.convergeFlights.delete(flightKey)
+    })
+    this.convergeFlights.set(flightKey, tracked)
+    return tracked
+  }
+
+  private async runConvergeOwnerSessions(
+    workspace: string,
+    agentPreset: string,
+    extraSessionIds: readonly string[],
+  ): Promise<CanonicalOwnerSession | undefined> {
+    const signal = this.convergeController.signal
+    if (!this.active || !this.acceptingAdmissions || signal.aborted) return undefined
+    const owner = this.deliveryStore.activeOwnerPrincipal()
+    if (owner === undefined) return undefined
+
+    const activeOwnerBindings = this.deliveryStore.listActiveBindings().filter(binding => {
+      if (binding.workspace !== workspace || binding.agentPreset !== agentPreset) return false
+      if (this.isInternalNonOwnerSessionId(binding.sessionId)) return false
+      if (this.workerTickets?.ownsWorkerSession(binding.sessionId) === true) return false
+      const principal = this.deliveryStore.getPrincipal(binding.principal)
+      return this.deliveryStore.resolveCanonicalOwnerRoot(principal) === owner.id
+    })
+
+    let canonical = this.deliveryStore.getCanonicalOwnerSession({ rootOwnerId: owner.id, workspace, agentPreset })
+    if (canonical === undefined) {
+      if (activeOwnerBindings.length === 0) return undefined
+      const sorted = [...activeOwnerBindings].sort((a, b) => {
+        const aPrincipal = this.deliveryStore.getPrincipal(a.principal)
+        const bPrincipal = this.deliveryStore.getPrincipal(b.principal)
+        const aRank = aPrincipal?.role === 'owner' && a.conversation.channel !== 'web' ? 0
+          : aPrincipal?.role === 'owner' ? 1 : 2
+        const bRank = bPrincipal?.role === 'owner' && b.conversation.channel !== 'web' ? 0
+          : bPrincipal?.role === 'owner' ? 1 : 2
+        if (aRank !== bRank) return aRank - bRank
+        if (a.createdAt !== b.createdAt) return a.createdAt - b.createdAt
+        return a.id.localeCompare(b.id)
+      })
+      const primary = sorted[0]!
+      canonical = this.deliveryStore.ensureCanonicalOwnerSession({
+        rootOwnerId: owner.id,
+        workspace,
+        agentPreset,
+        canonicalSessionId: primary.sessionId,
+        primaryBindingId: primary.id,
+      })
+    }
+
+    const canonicalSid = canonical.canonicalSessionId
+    this.pinCanonicalFrontConsciousness(canonicalSid)
+
+    const sourceChannels = new Map<string, string>()
+    const convergedBindings: string[] = []
+    for (const binding of activeOwnerBindings) {
+      if (binding.sessionId === canonicalSid) {
+        if (!sourceChannels.has(canonicalSid)) sourceChannels.set(canonicalSid, binding.conversation.channel)
+        continue
+      }
+      const oldSid = binding.sessionId
+      this.deliveryStore.convergeBindingSessionId(binding.id, canonicalSid)
+      if (!sourceChannels.has(oldSid)) sourceChannels.set(oldSid, binding.conversation.channel)
+      convergedBindings.push(oldSid)
+    }
+
+    const raySelf = this.raySelfRuntime() as { getSessionRole?: (id: string) => string } | undefined
+    for (const rawSid of extraSessionIds) {
+      const sid = rawSid.trim()
+      if (sid === '' || sid === canonicalSid || this.isInternalNonOwnerSessionId(sid)) continue
+      if (this.workerTickets?.ownsWorkerSession(sid) === true) continue
+      if (this.hasNonOwnerOrRevokedBinding(sid)) continue
+      const role = raySelf?.getSessionRole?.(sid)
+      if (role === 'reflection' || role === 'worker' || role === 'worker-free') continue
+      if (!sourceChannels.has(sid)) sourceChannels.set(sid, 'desktop')
+    }
+    if (!sourceChannels.has(canonicalSid)) sourceChannels.set(canonicalSid, 'lark')
+    for (const prevSid of canonical.convergedFromSessions) {
+      if (prevSid !== canonicalSid && !sourceChannels.has(prevSid)) {
+        sourceChannels.set(prevSid, prevSid.startsWith('web-') ? 'web' : 'desktop')
+      }
+    }
+
+    const persistence = this.context.get('sessionPersistence' as never) as {
+      list?: (options?: { signal?: AbortSignal }) => Promise<readonly {
+        header: { id: unknown; cwd?: string; agentPreset?: string; origin?: string; delegationDepth?: number }
+        events?: readonly SessionEvent[]
+      }[]>
+      open?: (id: SessionId, access: 'read' | 'write', options?: { signal?: AbortSignal }) => Promise<{
+        header: { id: unknown; cwd?: string; agentPreset?: string; origin?: string; delegationDepth?: number }
+        read: (offset?: number, length?: number, options?: { signal?: AbortSignal }) => Promise<{ events: readonly SessionEvent[] }>
+        close: () => Promise<void>
+      }>
+    } | undefined
+    const sessions = this.context.get('sessions' as never) as {
+      get?: (id: SessionId) => {
+        header: { id: unknown; cwd?: string; agentPreset?: string; origin?: string; delegationDepth?: number }
+        snapshotEvents: () => readonly SessionEvent[]
+      } | undefined
+    } | undefined
+    const personalMemory = this.context.get('personalMemory' as never) as {
+      importEpisodicSessionEvents?: (input: {
+        sessionId: string
+        channel: string
+        events: readonly SessionEvent[]
+        origin?: string
+        delegationDepth?: number
+      }) => { importedTurns: number; episodeIds: readonly string[] }
+    } | undefined
+
+    const persistedHeaderById = new Map<string, {
+      header: { id: unknown; cwd?: string; agentPreset?: string; origin?: string; delegationDepth?: number }
+      events?: readonly SessionEvent[]
+    }>()
+    if (typeof persistence?.list === 'function') {
+      try {
+        for (const snap of await persistence.list({ signal })) {
+          persistedHeaderById.set(String(snap.header.id), snap)
+        }
+      } catch {
+        // Persistence list unavailable; rely on live sessions if present.
+      }
+    }
+    if (!this.active || !this.acceptingAdmissions || signal.aborted) return undefined
+
+    let importedForMemory = personalMemory === undefined ? undefined : this.convergedEpisodicImports.get(personalMemory)
+    if (personalMemory !== undefined && importedForMemory === undefined) {
+      importedForMemory = new Set<string>()
+      this.convergedEpisodicImports.set(personalMemory, importedForMemory)
+    }
+
+    const newlyConverged = new Set<string>(convergedBindings)
+    for (const [sid, channel] of sourceChannels) {
+      if (!this.active || !this.acceptingAdmissions || signal.aborted) return undefined
+      if (this.isInternalNonOwnerSessionId(sid) || this.workerTickets?.ownsWorkerSession(sid) === true) continue
+      const role = raySelf?.getSessionRole?.(sid)
+      if (role === 'reflection' || role === 'worker' || role === 'worker-free') continue
+      const live = sessions?.get?.(SessionId(sid))
+      const persistedMeta = persistedHeaderById.get(sid)
+      const header = live?.header ?? persistedMeta?.header
+      if (header === undefined) continue
+      if (header.cwd !== workspace || header.agentPreset !== agentPreset) continue
+      if (isSubagentHeader(header)) continue
+      if (sid !== canonicalSid) newlyConverged.add(sid)
+
+      if (typeof personalMemory?.importEpisodicSessionEvents !== 'function') continue
+      if (importedForMemory?.has(sid) === true) continue
+
+      let events = live?.snapshotEvents() ?? persistedMeta?.events
+      if (events === undefined && typeof persistence?.open === 'function') {
+        if (!this.active || !this.acceptingAdmissions || signal.aborted) return undefined
+        try {
+          const handle = await persistence.open(SessionId(sid), 'read', { signal })
+          try {
+            const readRes = await handle.read(0, undefined, { signal })
+            events = readRes.events
+          } finally {
+            await handle.close()
+          }
+        } catch {
+          events = undefined
+        }
+      }
+      if (!this.active || !this.acceptingAdmissions || signal.aborted) return undefined
+      if (events === undefined) continue
+
+      try {
+        personalMemory.importEpisodicSessionEvents({
+          sessionId: sid,
+          channel,
+          events,
+          ...(header.origin === undefined ? {} : { origin: header.origin }),
+          ...(header.delegationDepth === undefined ? {} : { delegationDepth: header.delegationDepth }),
+        })
+        importedForMemory?.add(sid)
+      } catch {
+        // Best-effort historical import when episodic store is closed/unavailable.
+      }
+    }
+
+    if (!this.active || !this.acceptingAdmissions || signal.aborted) return undefined
+    const unrecorded = [...newlyConverged].filter(sid => !canonical!.convergedFromSessions.includes(sid))
+    if (unrecorded.length > 0) {
+      const updated = this.deliveryStore.addConvergedCanonicalSessions({
+        rootOwnerId: owner.id,
+        workspace,
+        agentPreset,
+        sessionIds: unrecorded,
+      })
+      if (updated !== undefined) {
+        canonical = updated
+        this.emitCanonicalSessionUpdated(updated)
+      }
+    }
+    return canonical
+  }
+
+  private pinCanonicalFrontConsciousness(sessionId: string): void {
+    try {
+      this.raySelfRuntime()?.setSessionRole?.(sessionId, 'front-consciousness')
+    } catch {
+      // Ignore if raySelf is unavailable.
+    }
+  }
+
+  private emitCanonicalSessionUpdated(canonical: CanonicalOwnerSession): void {
+    try {
+      this.context.emit('assistant-delivery/canonical-session-updated', canonical)
+    } catch {
+      // Ignore listener errors.
+    }
+  }
+
+  private webBindingsForSession(binding: Readonly<ConversationBinding>): ConversationBinding[] {
+    const result: ConversationBinding[] = []
+    const seen = new Set<string>()
+    if (binding.conversation.channel === 'web' && binding.status === 'active') {
+      seen.add(binding.id)
+      result.push(binding)
+    }
+    for (const sibling of this.deliveryStore.listBindingsBySession(binding.sessionId)) {
+      if (sibling.status !== 'active' || sibling.conversation.channel !== 'web' || seen.has(sibling.id)) continue
+      const principal = this.deliveryStore.getPrincipal(sibling.principal)
+      if (this.deliveryStore.resolveCanonicalOwnerRoot(principal) === undefined) continue
+      seen.add(sibling.id)
+      result.push(sibling)
+    }
+    return result
+  }
+
+  private mirrorCanonicalTurnEndReply(
+    session: { id: unknown; snapshotEvents: () => readonly SessionEvent[] },
+    event: Extract<SessionEvent, { type: 'turn/end' }>,
+  ): void {
+    if (!this.active || event.data.reason.kind !== 'completed') return
+    const sessionId = String(session.id)
+    if (!this.ownsSession(sessionId)) return
+    const canonical = this.deliveryStore.getCanonicalOwnerSessionBySessionId(sessionId)
+    if (canonical === undefined) return
+    const events = session.snapshotEvents()
+    const turn = event.data.turn
+    let endIdx = -1
+    for (let i = events.length - 1; i >= 0; i -= 1) {
+      const ev = events[i]!
+      if (ev.type === 'turn/end' && ev.data.turn === turn) { endIdx = i; break }
+    }
+    if (endIdx < 0) return
+    let startIdx = -1
+    for (let i = endIdx - 1; i >= 0; i -= 1) {
+      const ev = events[i]!
+      if (ev.type === 'turn/start' && ev.data.turn === turn) { startIdx = i; break }
+    }
+    if (startIdx < 0) return
+
+    let triggerSourceKind: string | undefined
+    let sawContextInjection = false
+    const assistantTexts: string[] = []
+    for (let i = startIdx + 1; i < endIdx; i += 1) {
+      const ev = events[i]!
+      const surfaceOp = (ev as { surfaceOp?: unknown }).surfaceOp
+      if (surfaceOp !== undefined && surfaceOp !== 'append') continue
+      if (ev.type === 'user/message' && triggerSourceKind === undefined) {
+        const src = (ev.data as { source?: { kind?: unknown } }).source
+        const kind = typeof src?.kind === 'string' ? src.kind : undefined
+        if (kind !== undefined) {
+          if (CONTEXT_INJECTION_SOURCE_KINDS.has(kind)) {
+            sawContextInjection = true
+          } else {
+            triggerSourceKind = kind
+          }
+        }
+      }
+      if (ev.type === 'assistant/message') {
+        const text = extractSessionMessageText(ev.data)
+        if (text !== '') assistantTexts.push(text)
+      }
+    }
+    if (triggerSourceKind === undefined) {
+      for (let i = startIdx - 1; i >= 0; i -= 1) {
+        const ev = events[i]!
+        if (ev.type === 'turn/end') break
+        const surfaceOp = (ev as { surfaceOp?: unknown }).surfaceOp
+        if (surfaceOp !== undefined && surfaceOp !== 'append') continue
+        if (ev.type === 'user/message') {
+          const src = (ev.data as { source?: { kind?: unknown } }).source
+          const kind = typeof src?.kind === 'string' ? src.kind : undefined
+          if (kind !== undefined) {
+            if (CONTEXT_INJECTION_SOURCE_KINDS.has(kind)) {
+              sawContextInjection = true
+            } else {
+              triggerSourceKind = kind
+              break
+            }
+          }
+        }
+      }
+    }
+    if (triggerSourceKind === undefined && sawContextInjection) return
+    if (triggerSourceKind !== undefined && NON_MIRROR_SOURCE_KINDS.has(triggerSourceKind)) return
+    const replyText = assistantTexts.join('\n\n').trim()
+    if (replyText === '') return
+
+    for (const binding of this.deliveryStore.listCanonicalOwnerBindings(canonical)) {
+      if (binding.status !== 'active' || binding.conversation.channel === 'web') continue
+      const principal = this.deliveryStore.getPrincipal(binding.principal)
+      if (principal?.status !== 'active' || principal.role !== 'owner') continue
+      if (this.registry.get(binding.conversation.channel, binding.conversation.account) === undefined) continue
+      const idempotencyKey = `canonical-reply:${sessionId}:${turn}:${binding.id}`
+      if (this.deliveryStore.getOutboxByIdempotencyKey(idempotencyKey) !== undefined) continue
+      try {
+        const decision = this.policy.authorize({
+          subject: {
+            kind: 'agent',
+            id: binding.agentPreset,
+            workspace: binding.workspace,
+            principal: externalPrincipalId(binding.principal),
+          },
+          action: 'reply',
+          resource: { kind: 'message', id: binding.id },
+          context: { initiator: 'external' },
+        }, { idempotencyKey: `message-reply:${idempotencyKey}` })
+        if (decision.effect !== 'allow') continue
+        if (!this.hasActivePrincipal(binding)) continue
+        this.deliveryStore.enqueue({
+          idempotencyKey,
+          bindingId: binding.id,
+          target: { conversation: binding.conversation, principal: binding.principal },
+          text: replyText,
+          format: this.replyFormat(binding.conversation, 'markdown') ?? 'plain',
+        })
+      } catch {
+        // Best-effort outbound cross-endpoint sync.
+      }
+    }
   }
 
   raySelfRuntime(): {
@@ -8371,18 +9404,53 @@ export class AssistantDeliveryService extends Service {
       importedEpisodes: number
       importedReflections: number
     }>
-    setSessionRole?: (sessionId: string, role: 'front' | 'worker') => void
+    setSessionRole?: (sessionId: string, role: 'front' | 'front-consciousness' | 'worker' | 'worker-free' | 'reflection') => void
     registerDatabase?: (plugin: string, dbPath: string, migratedFrom?: string) => void
+    recordGrowthEvent?: (input: {
+      category:
+        | 'owner-task'
+        | 'owner-correction'
+        | 'repeat-request'
+        | 'verified-pass'
+        | 'latency-ms'
+        | 'newly-regressed'
+        | 'persistent-gap'
+        | 'proactive-surfaced'
+        | 'proactive-accepted'
+        | 'proactive-annoyed'
+        | 'capability-invocation'
+      metricKey: string
+      value?: number
+      subjectId?: string
+      detail?: Readonly<Record<string, unknown>>
+    }) => void
     energySnapshot?: () => {
       dayKey: string
       dailyTokenCap: number
       freeEnergyRatioBp: number
+      maxConcurrentWorkers: number
       ownerTokensUsed: number
       freeTokensUsed: number
       remainingDailyTokens: number
       freeAllowanceTokens: number
       freeRemainingTokens: number
       windDown: boolean
+    }
+    checkOwnerEnergyBudget?: (requestedTokens: number) => {
+      allowed: boolean
+      reason: string
+      lane: 'owner' | 'free'
+      windDown: boolean
+      freeRemainingTokens: number
+      remainingDailyTokens: number
+    }
+    checkFreeEnergyBudget?: (requestedTokens: number) => {
+      allowed: boolean
+      reason: string
+      lane: 'owner' | 'free'
+      windDown: boolean
+      freeRemainingTokens: number
+      remainingDailyTokens: number
     }
     growthReport?: () => {
       rayHome: string
@@ -8391,6 +9459,7 @@ export class AssistantDeliveryService extends Service {
         dayKey: string
         dailyTokenCap: number
         freeEnergyRatioBp: number
+        maxConcurrentWorkers: number
         ownerTokensUsed: number
         freeTokensUsed: number
         remainingDailyTokens: number
@@ -8428,9 +9497,9 @@ export class AssistantDeliveryService extends Service {
   } | undefined {
     try {
       const policy = (this.context as { get?: (key: string) => unknown }).get?.('assistantPolicy') as { raySelf?: unknown } | undefined
-      return policy?.raySelf as ReturnType<AssistantDeliveryService['raySelfRuntime']>
+      return (policy?.raySelf ?? (this.active ? this.policy?.raySelf : undefined)) as ReturnType<AssistantDeliveryService['raySelfRuntime']>
     } catch {
-      return undefined
+      return (this.active ? this.policy?.raySelf : undefined) as ReturnType<AssistantDeliveryService['raySelfRuntime']>
     }
   }
 
@@ -8469,6 +9538,7 @@ export class AssistantDeliveryService extends Service {
 
   ownsWorkerSessionAgent(agent: Agent | undefined): boolean {
     if (!this.active || this.workerTickets === undefined || agent === undefined || agent.session === undefined) return false
+    if (isSubagentHeader(agent.session.header)) return false
     return this.workerTickets.ownsWorkerSession(String(agent.session.id))
   }
 
@@ -8481,84 +9551,326 @@ export class AssistantDeliveryService extends Service {
     return undefined
   }
 
-  private publishWorkerTicketNarration(ticket: Readonly<RayWorkerTicketSnapshot>): boolean {
-    if (!this.active || !ticket.narrationText) return false
-    const binding = ticket.sourceBindingId === undefined
-      ? undefined
-      : this.deliveryStore.getBinding(ticket.sourceBindingId)
-    if (binding === undefined || binding.status !== 'active' || !this.hasActivePrincipal(binding)) {
-      return false
-    }
-    const idempotencyKey = `ray-worker:${ticket.ticketId}:${ticket.status}:${ticket.updatedAt}`
-    const attention = { purpose: 'result' as const }
-    for (const route of this.ownerRoutes.values()) {
-      if (!bindingMatchesOwnerRoute(binding, route)) continue
+  private backfillWorkerTicketsToMirror(mirror: WorkerTicketSyncMirror): void {
+    if (!this.active || this.workerTickets === undefined || typeof mirror.syncRayWorkerTicket !== 'function') return
+    for (const ticket of this.workerTickets.iterateTickets(200)) {
       try {
-        if (binding.conversation.channel === 'web') {
-          const owner = this.deliveryStore.getPrincipal(binding.principal)
-          if (owner === undefined) continue
-          this.enqueueOwnerNotification({
-            sourceId: 'assistant-delivery/worker-tickets',
-            ownerRouteId: route.id,
-            scope: {
-              principalId: externalPrincipalId(binding.principal),
-              principalRecordId: owner.id,
-              principalVersion: owner.version,
-              workspace: binding.workspace,
-              preset: binding.agentPreset,
-            },
-            sessionId: binding.sessionId,
-            idempotencyKey,
-            text: ticket.narrationText,
-            expiresAt: Date.now() + 86_400_000,
-            attention,
-          })
-          return true
-        }
-        this.enqueueBackgroundRoute({
-          sourceId: 'assistant-delivery/worker-tickets',
-          authorityId: route.id,
-          idempotencyKey,
-          text: ticket.narrationText,
-          format: 'plain',
-          attention,
-        })
-        return true
+        mirror.syncRayWorkerTicket(ticket)
       } catch {
-        // Fallback below if route notification is disallowed in this runtime configuration.
+        // Best-effort backfill of existing worker tickets.
       }
     }
-    if (binding.conversation.channel !== 'web') {
+  }
+
+  private syncWorkerTicketToMirrors(ticket: Readonly<RayWorkerTicketSnapshot>): void {
+    if (!this.active) return
+    for (const mirror of [this.workItemsMirror, this.goalsMirror]) {
+      if (mirror === undefined || typeof mirror.syncRayWorkerTicket !== 'function') continue
+      try {
+        mirror.syncRayWorkerTicket(ticket)
+      } catch {
+        // Mirror sync failures must never disrupt worker ticket persistence or narration.
+      }
+    }
+  }
+
+  private resolveWakeBindingForTicket(ticket: Readonly<RayWorkerTicketSnapshot>): ConversationBinding | undefined {
+    const sourceBinding = ticket.sourceBindingId === undefined
+      ? undefined
+      : this.deliveryStore.getBinding(ticket.sourceBindingId)
+    if (sourceBinding === undefined || sourceBinding.status !== 'active' || !this.hasActivePrincipal(sourceBinding)) {
+      return undefined
+    }
+    const sourcePrincipal = this.deliveryStore.getPrincipal(sourceBinding.principal)
+    const rootOwnerId = this.deliveryStore.resolveCanonicalOwnerRoot(sourcePrincipal)
+    if (rootOwnerId === undefined) return undefined
+    const canonical = this.deliveryStore.getCanonicalOwnerSession({
+      rootOwnerId,
+      workspace: sourceBinding.workspace,
+      agentPreset: sourceBinding.agentPreset,
+    })
+    const targetSessionId = canonical?.canonicalSessionId ?? sourceBinding.sessionId
+    if (!this.ownsSession(targetSessionId)) return undefined
+    if (sourceBinding.sessionId === targetSessionId) return sourceBinding
+    const candidates = canonical === undefined
+      ? this.deliveryStore.listBindingsBySession(targetSessionId)
+      : this.deliveryStore.listCanonicalOwnerBindings(canonical)
+    for (const candidate of candidates) {
+      if (candidate.status !== 'active' || candidate.sessionId !== targetSessionId || !this.hasActivePrincipal(candidate)) {
+        continue
+      }
+      const principal = this.deliveryStore.getPrincipal(candidate.principal)
+      if (this.deliveryStore.resolveCanonicalOwnerRoot(principal) === rootOwnerId) {
+        return candidate
+      }
+    }
+    return undefined
+  }
+
+  private handbackDedupKey(ticket: Readonly<RayWorkerTicketSnapshot>): string {
+    return ticket.handbackCount !== undefined
+      ? `${ticket.ticketId}:hb:${ticket.handbackCount}`
+      : `${ticket.ticketId}:${ticket.updatedAt}`
+  }
+
+  private recordDispatchedHandbackKey(dedupKey: string): void {
+    if (this.dispatchedHandbackKeys.size >= 512) {
+      const oldest = this.dispatchedHandbackKeys.values().next().value
+      if (oldest !== undefined) this.dispatchedHandbackKeys.delete(oldest)
+    }
+    this.dispatchedHandbackKeys.add(dedupKey)
+  }
+
+  private scheduleHandbackFrontWake(ticket: Readonly<RayWorkerTicketSnapshot>): void {
+    if (!this.active || ticket.status !== 'handed_back') return
+    const dedupKey = this.handbackDedupKey(ticket)
+    if (
+      this.dispatchedHandbackKeys.has(dedupKey)
+      || this.inFlightHandbackKeys.has(dedupKey)
+      || this.pendingHandbackWakes.has(dedupKey)
+    ) {
+      return
+    }
+    if (this.runtime?.wakeFrontForHandback === undefined) {
+      this.pendingHandbackWakes.set(dedupKey, ticket)
+      return
+    }
+    this.inFlightHandbackKeys.add(dedupKey)
+    this.launchHandbackFrontWake(dedupKey, ticket)
+  }
+
+  private launchHandbackFrontWake(dedupKey: string, ticket: Readonly<RayWorkerTicketSnapshot>): void {
+    const flight = this.runHandbackFrontWake(dedupKey, ticket).finally(() => {
+      this.handbackWakeFlights.delete(flight)
+    })
+    this.handbackWakeFlights.add(flight)
+  }
+
+  private async drainHandbackWakes(): Promise<void> {
+    if (!this.active || this.runtime?.wakeFrontForHandback === undefined || this.pendingHandbackWakes.size === 0) return
+    const queued = [...this.pendingHandbackWakes.entries()]
+    this.pendingHandbackWakes.clear()
+    for (const [dedupKey, ticket] of queued) {
+      if (!this.active) break
+      if (this.dispatchedHandbackKeys.has(dedupKey) || this.inFlightHandbackKeys.has(dedupKey)) continue
+      this.inFlightHandbackKeys.add(dedupKey)
+      this.launchHandbackFrontWake(dedupKey, ticket)
+    }
+    if (this.handbackWakeFlights.size > 0) {
+      await Promise.all(this.handbackWakeFlights)
+    }
+  }
+
+  private async runHandbackFrontWake(dedupKey: string, ticket: Readonly<RayWorkerTicketSnapshot>): Promise<void> {
+    try {
+      if (!this.active || this.handbackWakeController.signal.aborted) return
+      const runtime = this.runtime
+      if (runtime?.wakeFrontForHandback === undefined) {
+        this.pendingHandbackWakes.set(dedupKey, ticket)
+        return
+      }
+      const latest = this.workerTickets?.getTicket(ticket.ticketId) ?? ticket
+      if (latest.status !== 'handed_back') return
+      const wakeBinding = this.resolveWakeBindingForTicket(latest)
+      if (wakeBinding === undefined) return
+      try {
+        await runtime.wakeFrontForHandback(wakeBinding, latest, this.handbackWakeController.signal)
+        this.recordDispatchedHandbackKey(dedupKey)
+        this.handbackRetryCounts.delete(dedupKey)
+      } catch (error) {
+        if (!this.active || this.handbackWakeController.signal.aborted) return
+        const retryable = (error instanceof SessionLeaseUnavailable && (error.kind === 'busy' || error.kind === 'unknown'))
+          || this.runtime?.wakeFrontForHandback === undefined
+        const retries = this.handbackRetryCounts.get(dedupKey) ?? 0
+        const current = this.workerTickets?.getTicket(latest.ticketId) ?? latest
+        if (retryable && current.status === 'handed_back' && retries < 5) {
+          this.handbackRetryCounts.set(dedupKey, retries + 1)
+          await new Promise<void>(resolve => {
+            const signal = this.handbackWakeController.signal
+            if (signal.aborted) {
+              resolve()
+              return
+            }
+            const onAbort = () => {
+              clearTimeout(timer)
+              resolve()
+            }
+            const timer = setTimeout(() => {
+              signal.removeEventListener('abort', onAbort)
+              resolve()
+            }, 15)
+            timer.unref?.()
+            signal.addEventListener('abort', onAbort, { once: true })
+          })
+          if (this.active && !this.handbackWakeController.signal.aborted) {
+            this.pendingHandbackWakes.set(dedupKey, current)
+          }
+          return
+        }
+        this.handbackRetryCounts.delete(dedupKey)
+        this.context.logger.warn(
+          `assistant-delivery: handback front wakeup failed for ${latest.ticketId}: ${error instanceof Error ? error.message : String(error)}`,
+        )
+      }
+    } finally {
+      this.inFlightHandbackKeys.delete(dedupKey)
+    }
+  }
+
+  private publishWorkerTicketNarration(ticket: Readonly<RayWorkerTicketSnapshot>): boolean {
+    if (!this.active || !ticket.narrationText) return false
+    const sourceBinding = ticket.sourceBindingId === undefined
+      ? undefined
+      : this.deliveryStore.getBinding(ticket.sourceBindingId)
+    if (sourceBinding === undefined || sourceBinding.status !== 'active' || !this.hasActivePrincipal(sourceBinding)) {
+      return false
+    }
+    const sourcePrincipal = this.deliveryStore.getPrincipal(sourceBinding.principal)
+    const rootOwnerId = this.deliveryStore.resolveCanonicalOwnerRoot(sourcePrincipal)
+    if (rootOwnerId === undefined) return false
+
+    const canonical = this.deliveryStore.getCanonicalOwnerSession({
+      rootOwnerId,
+      workspace: sourceBinding.workspace,
+      agentPreset: sourceBinding.agentPreset,
+    })
+    const candidates = new Map<string, ConversationBinding>()
+    candidates.set(sourceBinding.id, sourceBinding)
+    if (canonical !== undefined) {
+      for (const b of this.deliveryStore.listCanonicalOwnerBindings(canonical)) {
+        candidates.set(b.id, b)
+      }
+    }
+    // Ensure linked Web owner surfaces also receive worker narrations even if Web hasn't opened yet.
+    for (const webPrincipal of this.deliveryStore.listActiveCanonicalWebPrincipals(rootOwnerId)) {
+      const hasWebBinding = [...candidates.values()].some(b =>
+        b.conversation.channel === 'web'
+        && b.workspace === sourceBinding.workspace
+        && b.agentPreset === sourceBinding.agentPreset
+        && externalPrincipalId(b.principal) === externalPrincipalId(webPrincipal.principal))
+      if (!hasWebBinding) {
+        try {
+          const createdWeb = this.deliveryStore.createBinding({
+            conversation: {
+              channel: 'web',
+              account: webPrincipal.principal.account,
+              tenant: webPrincipal.principal.tenant,
+              kind: 'dm',
+              chat: sourceBinding.sessionId,
+            },
+            principal: webPrincipal.principal,
+            workspace: sourceBinding.workspace,
+            agentPreset: sourceBinding.agentPreset,
+            sessionId: sourceBinding.sessionId,
+            policyRef: this.config.policyRef,
+          })
+          candidates.set(createdWeb.id, createdWeb)
+        } catch {
+          // Ignore binding creation conflicts and proceed with existing targets.
+        }
+      }
+    }
+
+    const baseIdempotencyKey = `ray-worker:${ticket.ticketId}:${ticket.status}:${ticket.revision ?? ticket.updatedAt}`
+    const attention = { purpose: 'result' as const }
+    let emitted = false
+
+    for (const target of candidates.values()) {
+      if (target.status !== 'active' || !this.hasActivePrincipal(target)) continue
+      const targetPrincipal = this.deliveryStore.getPrincipal(target.principal)
+      if (targetPrincipal === undefined) continue
+      const targetKey = target.id === sourceBinding.id ? baseIdempotencyKey : `${baseIdempotencyKey}:${target.id}`
+      const matchingRoute = [...this.ownerRoutes.values()].find(route => bindingMatchesOwnerRoute(target, route))
+
+      if (target.conversation.channel === 'web') {
+        if (this.deliveryStore.resolveCanonicalOwnerRoot(targetPrincipal) !== rootOwnerId) continue
+        try {
+          if (matchingRoute !== undefined && targetPrincipal.role === 'owner') {
+            this.enqueueOwnerNotification({
+              sourceId: 'assistant-delivery/worker-tickets',
+              ownerRouteId: matchingRoute.id,
+              scope: {
+                principalId: externalPrincipalId(target.principal),
+                principalRecordId: targetPrincipal.id,
+                principalVersion: targetPrincipal.version,
+                workspace: target.workspace,
+                preset: target.agentPreset,
+              },
+              sessionId: target.sessionId,
+              idempotencyKey: targetKey,
+              text: ticket.narrationText,
+              expiresAt: Date.now() + 86_400_000,
+              attention,
+            })
+            emitted = true
+            continue
+          }
+          const webKey = `${baseIdempotencyKey}:web:${target.id}`
+          const expiresAt = Date.now() + 86_400_000
+          this.enqueueBackgroundAuthorized({
+            sourceId: 'assistant-delivery/worker-tickets',
+            workspace: target.workspace,
+            bindingId: target.id,
+            idempotencyKey: webKey,
+            text: ticket.narrationText,
+            format: 'plain',
+            metadata: {
+              'dsh.native-notice': 'v1',
+              'dsh.native-notice.sourceId': 'assistant-delivery/worker-tickets',
+              'dsh.native-notice.expiresAt': String(expiresAt),
+              'dsh.native-notice.ownerRecordId': targetPrincipal.id,
+              'dsh.native-notice.ownerVersion': String(targetPrincipal.version),
+              'dsh.native-notice.bindingVersion': String(target.version),
+              'dsh.native-notice.bindingGeneration': String(target.generation),
+              'dsh.native-notice.sessionId': target.sessionId,
+            },
+          }, undefined, { lane: 'owner-notification', envelope: attention })
+          emitted = true
+        } catch {
+          // Best-effort per-surface narration; policy denial on one endpoint does not block others.
+        }
+        continue
+      }
+
+      if (targetPrincipal.role !== 'owner') continue
+      if (matchingRoute !== undefined) {
+        try {
+          this.enqueueBackgroundRoute({
+            sourceId: 'assistant-delivery/worker-tickets',
+            authorityId: matchingRoute.id,
+            idempotencyKey: targetKey,
+            text: ticket.narrationText,
+            format: 'plain',
+            attention,
+          })
+          emitted = true
+          continue
+        } catch {
+          // Fallback to direct background enqueue below.
+        }
+      }
       try {
         this.enqueueBackground({
           sourceId: 'assistant-delivery/worker-tickets',
-          workspace: binding.workspace,
-          bindingId: binding.id,
-          idempotencyKey,
+          workspace: target.workspace,
+          bindingId: target.id,
+          idempotencyKey: targetKey,
           text: ticket.narrationText,
           format: 'plain',
           attention,
         })
-        return true
+        emitted = true
       } catch {
-        return false
+        // Ignore unavailable endpoint/policy.
       }
     }
-    return false
+    return emitted
   }
 
   isOwnerSessionAgent(agent: Agent | undefined): boolean {
     if (!this.active || agent === undefined || agent.session === undefined) return false
-    if (agent.session.header.origin === 'subagent' || agent.session.header.delegationDepth !== undefined) return false
-    const sessionId = String(agent.session.id)
-    const binding = this.deliveryStore.getBindingBySession(sessionId)
-    if (binding?.status !== 'active' || binding.sessionId !== sessionId) return false
-    const active = this.deliveryStore.getActiveBinding(binding.conversation)
-    const principal = this.deliveryStore.getPrincipal(binding.principal)
-    return active?.id === binding.id
-      && principal?.status === 'active'
-      && principal.role === 'owner'
-      && JSON.stringify(principal.principal) === JSON.stringify(binding.principal)
+    if (isSubagentHeader(agent.session.header)) return false
+    return this.ownsSession(String(agent.session.id))
   }
 
   /** Host-side registration of an exact, currently mounted read-only definition. */
@@ -8671,7 +9983,7 @@ export class AssistantDeliveryService extends Service {
 
   async tick(): Promise<void> {
     // Timer-driven entry: a tick that fires after dispose is a no-op, not an error.
-    if (!this.active) return
+    if (!this.active || !this.acceptingAdmissions) return
     if (this.tickFlight !== undefined) return await this.tickFlight
     const flight = this.runTick().finally(() => {
       if (this.tickFlight === flight) this.tickFlight = undefined
@@ -8681,7 +9993,7 @@ export class AssistantDeliveryService extends Service {
   }
 
   private async runTick(): Promise<void> {
-    if (!this.active) return
+    if (!this.active || !this.acceptingAdmissions) return
     await this.drainInboundAdmissions()
     if (!this.active) return
     this.drainRestartContinuations()
@@ -8715,6 +10027,8 @@ export class AssistantDeliveryService extends Service {
     await this.drainWorkItemFeedback()
     if (!this.active) return
     await this.drainWorkflowTraces()
+    if (!this.active) return
+    await this.drainHandbackWakes()
   }
 
   async whenIdle(): Promise<void> {
@@ -8732,11 +10046,26 @@ export class AssistantDeliveryService extends Service {
       this.inboundAdmissionRecoveryFlight,
       this.interruptedInboxNoticeFlight,
       this.restartFlight,
+      Promise.allSettled(this.convergeFlights.values()),
+      this.drainHandbackWakes(),
     ])
+    while (this.active && (this.handbackWakeFlights.size > 0 || this.pendingHandbackWakes.size > 0 || this.convergeFlights.size > 0)) {
+      await this.drainHandbackWakes()
+      if (this.handbackWakeFlights.size > 0) {
+        await Promise.all(this.handbackWakeFlights)
+      }
+      if (this.convergeFlights.size > 0) {
+        await Promise.allSettled(this.convergeFlights.values())
+      }
+    }
   }
 
   start(): void {
     this.assertActive()
+    if (!this.acceptingAdmissions) return
+    if (this.convergeController.signal.aborted) {
+      this.convergeController = new AbortController()
+    }
     if (this.timer !== undefined) return
     this.timer = setInterval(() => void this.tick().catch(() => {}), this.config.tickIntervalMs)
     this.timer.unref?.()
@@ -8752,21 +10081,71 @@ export class AssistantDeliveryService extends Service {
     const key = JSON.stringify(envelope.conversation)
     const existing = this.bindingFlights.get(key)
     if (existing !== undefined) return existing
-    const runtime = this.runtime
+    const runtime = this.runtime ?? (!this.acceptingAdmissions ? this.drainingRuntime : undefined)
     if (runtime === undefined) throw new AssistantDeliveryError('runtime-unavailable', 'inbound runtime is unavailable')
     const promise = (async () => {
       signal?.throwIfAborted()
+      const principalRecord = this.deliveryStore.getPrincipal(envelope.principal)
       const current = this.deliveryStore.getActiveBinding(envelope.conversation)
-      if (current !== undefined) return current
+      if (current !== undefined) {
+        if (principalRecord?.status === 'active' && principalRecord.role === 'owner') {
+          const canonical = this.deliveryStore.ensureCanonicalOwnerSession({
+            rootOwnerId: principalRecord.id,
+            workspace: current.workspace,
+            agentPreset: current.agentPreset,
+            canonicalSessionId: current.sessionId,
+            primaryBindingId: current.id,
+          })
+          this.pinCanonicalFrontConsciousness(canonical.canonicalSessionId)
+          if (canonical.canonicalSessionId !== current.sessionId) {
+            return this.deliveryStore.convergeBindingSessionId(current.id, canonical.canonicalSessionId)
+          }
+        }
+        return current
+      }
       const generation = this.deliveryStore.nextBindingGeneration(envelope.conversation)
+      if (principalRecord?.status === 'active' && principalRecord.role === 'owner') {
+        const existingCanonical = this.deliveryStore.getCanonicalOwnerSession({
+          rootOwnerId: principalRecord.id,
+          workspace: this.config.defaultWorkspace,
+          agentPreset: this.config.defaultAgentPreset,
+        })
+        if (existingCanonical !== undefined) {
+          this.pinCanonicalFrontConsciousness(existingCanonical.canonicalSessionId)
+          return this.deliveryStore.createBinding({
+            conversation: envelope.conversation,
+            principal: envelope.principal,
+            workspace: existingCanonical.workspace,
+            agentPreset: existingCanonical.agentPreset,
+            sessionId: existingCanonical.canonicalSessionId,
+            policyRef: this.config.policyRef,
+            expectedGeneration: generation,
+          })
+        }
+      }
       const created = await runtime.createSession({
         envelope, generation, signal: signal ?? new AbortController().signal,
       })
       signal?.throwIfAborted()
       this.assertActive()
-      return this.deliveryStore.createBinding({ conversation: envelope.conversation, principal: envelope.principal,
+      let binding = this.deliveryStore.createBinding({ conversation: envelope.conversation, principal: envelope.principal,
         workspace: created.workspace, agentPreset: created.agentPreset, sessionId: created.sessionId,
         policyRef: created.policyRef, expectedGeneration: generation })
+      if (principalRecord?.status === 'active' && principalRecord.role === 'owner') {
+        const canonical = this.deliveryStore.ensureCanonicalOwnerSession({
+          rootOwnerId: principalRecord.id,
+          workspace: binding.workspace,
+          agentPreset: binding.agentPreset,
+          canonicalSessionId: binding.sessionId,
+          primaryBindingId: binding.id,
+        })
+        this.pinCanonicalFrontConsciousness(canonical.canonicalSessionId)
+        if (canonical.canonicalSessionId !== binding.sessionId) {
+          binding = this.deliveryStore.convergeBindingSessionId(binding.id, canonical.canonicalSessionId)
+        }
+        this.emitCanonicalSessionUpdated(canonical)
+      }
+      return binding
     })().finally(() => this.bindingFlights.delete(key))
     this.bindingFlights.set(key, promise)
     return promise
@@ -8815,9 +10194,10 @@ export class AssistantDeliveryService extends Service {
           || this.deliveryStore.getPrincipal(binding.principal)?.role !== 'owner'
           || !this.isInboundAuthorized(binding, current.envelope)
           || this.registry.get(binding.conversation.channel, binding.conversation.account) === undefined) continue
+        const summary = this.deliveryStore.getInterruptedTurnSummary(current.id)
         this.replyCommand(binding, { idempotencyKey: `inbound:${current.id}:interrupted`,
           interruptedInboxId: current.id, replyToEventId: current.eventId,
-          text: interruptedTurnNoticeForFailureCode(current.failureCode) })
+          text: interruptedTurnNoticeForFailureCode(current.failureCode, summary) })
       } catch (error) {
         if (!this.active) return
         if ((error instanceof AssistantDeliveryError && (error.code === 'policy-denied' || error.code === 'missing-binding'))
@@ -8945,7 +10325,8 @@ export class AssistantDeliveryService extends Service {
         failureCode: reset ? 'new-session-before-dispatch' : 'user-stopped-before-dispatch',
       })
       const cancellationCommand = reset ? 'new' : 'stop'
-      await this.runtime?.cancelActive?.(binding, cancellationCommand)
+      const activeRuntime = this.runtime ?? (!this.acceptingAdmissions ? this.drainingRuntime : undefined)
+      await activeRuntime?.cancelActive?.(binding, cancellationCommand)
       signal?.throwIfAborted()
       await this.inbound.cancelUndispatchedClaims(fence.claimedInboxIds, cancellationCommand)
       signal?.throwIfAborted()
@@ -8960,6 +10341,7 @@ export class AssistantDeliveryService extends Service {
   private async runConversationTransition<T>(
     conversation: ConversationRef,
     task: () => Promise<T>,
+    trackDuringShutdown = false,
   ): Promise<T> {
     const key = JSON.stringify(canonicalConversation(conversation))
     const previous = this.conversationTransitions.get(key) ?? Promise.resolve()
@@ -8967,12 +10349,18 @@ export class AssistantDeliveryService extends Service {
     const own = new Promise<void>(resolve => { release = resolve })
     const fence = previous.catch(() => {}).then(() => own)
     this.conversationTransitions.set(key, fence)
+    let tracked: Promise<void> | undefined
+    if (trackDuringShutdown) {
+      tracked = fence.catch(() => {})
+      this.midShutdownCommandTransitions.add(tracked)
+    }
     await previous.catch(() => {})
     try {
       return await task()
     } finally {
       release()
       if (this.conversationTransitions.get(key) === fence) this.conversationTransitions.delete(key)
+      if (tracked !== undefined) this.midShutdownCommandTransitions.delete(tracked)
     }
   }
 
@@ -8985,7 +10373,7 @@ export class AssistantDeliveryService extends Service {
     const key = `${JSON.stringify(envelope.conversation)}:/new:${envelope.eventId}`
     const existing = this.bindingFlights.get(key)
     if (existing !== undefined) return existing
-    const runtime = this.runtime
+    const runtime = this.runtime ?? (!this.acceptingAdmissions ? this.drainingRuntime : undefined)
     if (runtime === undefined) throw new AssistantDeliveryError('runtime-unavailable', 'inbound runtime is unavailable')
     const promise = (async () => {
       signal?.throwIfAborted()
@@ -9000,14 +10388,24 @@ export class AssistantDeliveryService extends Service {
         previous: current, signal: signal ?? new AbortController().signal })
       signal?.throwIfAborted()
       this.assertActive()
-      return this.deliveryStore.rotateBindingAndQueueCommand({
+      const rotated = this.deliveryStore.rotateBindingAndQueueCommand({
         bindingId: current.id,
         expectedVersion: current.version,
         sessionId: created.sessionId,
         inboxId: commandInboxId,
       }).binding
-    })().finally(() => this.bindingFlights.delete(key))
+      if (this.ownsSession(rotated.sessionId)) {
+        this.pinCanonicalFrontConsciousness(rotated.sessionId)
+        const canonical = this.deliveryStore.getCanonicalOwnerSessionBySessionId(rotated.sessionId)
+        if (canonical !== undefined) this.emitCanonicalSessionUpdated(canonical)
+      }
+      return rotated
+    })().finally(() => {
+      this.bindingFlights.delete(key)
+      this.activeBindingRotations.delete(promise)
+    })
     this.bindingFlights.set(key, promise)
+    this.activeBindingRotations.add(promise)
     return promise
   }
 
@@ -9027,6 +10425,10 @@ export class AssistantDeliveryService extends Service {
     this.cancelModelSelectionWaiters()
     this.inboundAdmissionRecoveryController.abort(new Error('assistant-delivery is stopping'))
     this.restartController.abort(new Error('assistant-delivery is stopping'))
+    this.handbackWakeController.abort(new Error('assistant-delivery is stopping'))
+    this.convergeController.abort(new Error('assistant-delivery is stopping'))
+    this.pendingHandbackWakes.clear()
+    this.handbackRetryCounts.clear()
     const admissionRecovery = this.inboundAdmissionRecoveryFlight === undefined
       ? undefined
       : Promise.race([
@@ -9045,9 +10447,30 @@ export class AssistantDeliveryService extends Service {
             timeout.unref?.()
           }),
         ])
+    const handbackDrain = this.handbackWakeFlights.size === 0
+      ? undefined
+      : Promise.race([
+          Promise.allSettled(this.handbackWakeFlights).then(() => {}),
+          new Promise<void>(resolve => {
+            const timeout = setTimeout(resolve, Math.max(1, Math.floor(this.config.leaseMs / 3)))
+            timeout.unref?.()
+          }),
+        ])
+    const convergeDrain = this.convergeFlights.size === 0
+      ? undefined
+      : Promise.race([
+          Promise.allSettled(this.convergeFlights.values()).then(() => {}),
+          new Promise<void>(resolve => {
+            const timeout = setTimeout(resolve, Math.max(1, Math.floor(this.config.leaseMs / 3)))
+            timeout.unref?.()
+          }),
+        ])
+    const reloadCode = this.reloadInterruptionCode ?? 'service-reload-interrupted'
     await Promise.all([
       tickDrain,
-      this.inbound.stop(),
+      handbackDrain,
+      convergeDrain,
+      this.inbound.stop(reloadCode),
       this.outbound.stop(),
       admissionRecovery,
       this.modelSelectionFlight,

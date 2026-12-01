@@ -12,6 +12,10 @@ import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { afterEach, describe, expect, test } from 'vitest'
 import { AssistantPolicyService } from '@dsh-ray/assistant-policy'
+import { PersonalMemoryService } from '../plugins/personal-memory/src/index.ts'
+import { PersonalWikiService } from '../plugins/personal-wiki/src/index.ts'
+import { AssistantAutomationsService } from '../plugins/assistant-automations/src/index.ts'
+import { PluginControlPlaneService } from '../plugins/plugin-control-plane/src/index.ts'
 import { OwnerConsoleService } from '../plugins/owner-console/src/service.ts'
 import { tryBuildLarkCommandCard } from '../plugins/lark-channel/src/command-card.ts'
 import { renderLarkMessage } from '../plugins/lark-channel/src/sdk.ts'
@@ -228,5 +232,53 @@ describe('Ray Home P1 end-to-end acceptance', () => {
     expect(policyB.raySelf!.snapshot().selfModel.name).toBe('文鳐')
     expect(readFileSync(join(machineBHome, 'self', 'autobiography.jsonl'), 'utf8')).toContain('mig-')
     await ctxB.fiber.restart()
+  })
+
+  test('core plugins default omitted state/DB paths into <rayHome>/state/<plugin>/ without touching $HOME/.ray when rayHome is isolated', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'ray-p1-defaults-'))
+    dirs.push(root)
+    const fakeHome = join(root, 'home')
+    const dshHome = join(root, 'dsh-home')
+    const expectedRayHome = join(fakeHome, '.ray')
+    mkdirSync(fakeHome, { recursive: true })
+    mkdirSync(dshHome, { recursive: true })
+
+    const origHome = process.env['HOME']
+    const origDshHome = process.env['DSH_HOME']
+    const origRayHome = process.env['RAY_HOME']
+    process.env['HOME'] = fakeHome
+    process.env['DSH_HOME'] = dshHome
+    delete process.env['RAY_HOME']
+
+    const ctx = new Context()
+    try {
+      await ctx.plugin(SystemPrompt)
+      await ctx.plugin(ToolRuntime)
+      await ctx.plugin(NativeToolExecutor)
+      await ctx.plugin(ApprovalService, { policy: 'never' })
+      await ctx.plugin(AssistantPolicyService, { proposalMaintenanceIntervalMs: 0 })
+      const policy = ctx.get('assistantPolicy' as never) as AssistantPolicyService
+      expect(policy.rayHomeDir()).toBe(expectedRayHome)
+
+      await ctx.plugin(PersonalMemoryService, { reconcileIntervalMs: 0 })
+      await ctx.plugin(PersonalWikiService, {})
+      await ctx.plugin(AssistantAutomationsService, { schedulerEnabled: false })
+      await ctx.plugin(PluginControlPlaneService, {})
+
+      expect(existsSync(join(expectedRayHome, 'state', 'assistant-policy', 'policy.sqlite'))).toBe(true)
+      expect(existsSync(join(expectedRayHome, 'state', 'personal-memory', 'memory.sqlite'))).toBe(true)
+      expect(existsSync(join(expectedRayHome, 'state', 'personal-wiki', 'state.sqlite'))).toBe(true)
+      expect(existsSync(join(expectedRayHome, 'state', 'personal-wiki', 'vault'))).toBe(true)
+      expect(existsSync(join(expectedRayHome, 'state', 'assistant-automations', 'state.sqlite'))).toBe(true)
+      expect(existsSync(join(expectedRayHome, 'state', 'plugin-control-plane'))).toBe(true)
+    } finally {
+      await ctx.fiber.dispose()
+      if (origHome === undefined) delete process.env['HOME']
+      else process.env['HOME'] = origHome
+      if (origDshHome === undefined) delete process.env['DSH_HOME']
+      else process.env['DSH_HOME'] = origDshHome
+      if (origRayHome === undefined) delete process.env['RAY_HOME']
+      else process.env['RAY_HOME'] = origRayHome
+    }
   })
 })

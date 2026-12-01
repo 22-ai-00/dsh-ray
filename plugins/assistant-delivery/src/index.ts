@@ -6,6 +6,7 @@ import { version } from './version.js'
 export const name = 'dsh-ray-assistant-delivery'
 export { AssistantDeliveryService, Config, DeliveryAdapterRegistryStoppedError, isTrustedDeliveryPreferenceProducer, normalizeForegroundToolArguments, ownerNotificationReplyProtocol, ownerNotificationWithdrawalProtocol, version }
 export type {
+  CanonicalOwnerSession,
   CommitOwnerAnchoredWorkflowTraceServiceResult,
   DeliveryInboundRuntime,
   OwnerForegroundLearningTask,
@@ -100,3 +101,20 @@ export type {
   OwnerSelfIterationControlRequest,
   OwnerSelfIterationControlResult,
 } from './service.js'
+export {
+  CLASSIFIED_AGENT_TURN_FAILURE_CODES,
+  INTERRUPTED_INBOX_NOTICE_FAILURE_CODES,
+  RELOAD_INTERRUPTION_FAILURE_CODES,
+  classifyMidTurnFailure,
+  interruptedTurnNoticeForFailureCode,
+  isClassifiedAgentTurnFailureCode,
+  isNotifiableInterruptedFailureCode,
+  isReloadInterruptionFailureCode,
+  redactOwnerVisibleDiagnostic,
+  summarizeTurnToolMutations,
+  type ClassifiedAgentTurnFailureCode,
+  type InterruptedInboxNoticeFailureCode,
+  type InterruptedTurnMutationState,
+  type InterruptedTurnMutationSummary,
+  type ReloadInterruptionFailureCode,
+} from './interrupted-notices.js'

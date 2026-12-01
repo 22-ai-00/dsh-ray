@@ -214,7 +214,53 @@ async function wrapController(ctx: Context, config: Config, access: NativeWebOwn
     const current = ctx.workspaceRegistry.get(workspace.id)
     if (current?.path !== config.workspace) fail('the configured workspaceId is no longer available')
     if (request.agentPreset !== undefined && request.agentPreset !== config.preset) fail('the configured preset is required')
-    if (request.sessionId !== undefined && !access.ownsSession(request.sessionId)) fail('cannot adopt a session outside this Web owner')
+    if (request.sessionId !== undefined) {
+      const requestedId = String(request.sessionId).trim()
+      const lower = requestedId.toLowerCase()
+      const delivery = ctx.get('assistantDelivery' as never) as {
+        hasNonOwnerOrRevokedBinding?: (id: string) => boolean
+        workerTicketsRuntime?: () => {
+          ownsWorkerSession?: (id: string) => boolean
+          getTicketBySession?: (id: string) => { lane?: string } | undefined
+        } | undefined
+        raySelfRuntime?: () => { getSessionRole?: (id: string) => string } | undefined
+      } | undefined
+      const sessionRole = delivery?.raySelfRuntime?.()?.getSessionRole?.(requestedId)
+      if (requestedId === ''
+        || lower.startsWith('ray_worker_')
+        || lower.startsWith('memory-extract-')
+        || lower.startsWith('memory-review-')
+        || lower.startsWith('reflection-')
+        || lower.startsWith('ray-reflection-')
+        || sessionRole === 'reflection'
+        || sessionRole === 'worker'
+        || sessionRole === 'worker-free'
+        || delivery?.workerTicketsRuntime?.()?.ownsWorkerSession?.(requestedId) === true
+        || delivery?.workerTicketsRuntime?.()?.getTicketBySession?.(requestedId)?.lane === 'free'
+        || delivery?.hasNonOwnerOrRevokedBinding?.(requestedId) === true
+        || (originalRegistry.get?.(requestedId as SessionId) !== undefined && !access.ownsSession(requestedId as SessionId))) {
+        fail('cannot adopt a session outside this Web owner')
+      }
+      if (!access.ownsSession(requestedId as SessionId)) {
+        const sessionQuery = controllerCtx.get('sessionQuery' as never, false) as {
+          observeSession?: (id: SessionId) => Promise<{ [Symbol.dispose]?: () => void } | undefined>
+        } | undefined
+        if (typeof sessionQuery?.observeSession === 'function') {
+          let observed: { [Symbol.dispose]?: () => void } | undefined
+          try {
+            observed = await sessionQuery.observeSession(requestedId as SessionId)
+          } catch (error) {
+            if (!(error instanceof Error) || !('code' in error) || (error as { code?: unknown }).code !== 'SESSION_QUERY_SESSION_NOT_FOUND') {
+              throw error
+            }
+          }
+          if (observed !== undefined) {
+            try { observed[Symbol.dispose]?.() } catch {}
+            fail('cannot adopt a session outside this Web owner')
+          }
+        }
+      }
+    }
     creating += 1
     try {
       const value = await call('create', [{ sessionId: request.sessionId, workspaceId: workspace.id, agentPreset: config.preset }]) as { sessionId: SessionId }

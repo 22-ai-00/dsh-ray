@@ -2630,4 +2630,24 @@ describe('opt-in plugin source proposals', () => {
       expect(typeof (imported.PtcRuntimeNode ?? imported.default)).toBe('function')
     })
   })
+
+  it('M3.1: defaults pluginSourceProposals with omitted repository to target=ray-home, rejects target=repository without repository, and exposes Ray Home plugin_source_create tool', () => {
+    const rayCfg = normalizeConfig(driverConfig('/tmp', {
+      pluginSourceProposals: { enabled: true, allowCreation: true },
+    }))
+    expect(rayCfg.pluginSourceProposals).toMatchObject({
+      enabled: true,
+      target: 'ray-home',
+      repository: null,
+      allowCreation: true,
+    })
+
+    expect(() => normalizeConfig(driverConfig('/tmp', {
+      pluginSourceProposals: { enabled: true, target: 'repository' },
+    }))).toThrow(/repository/)
+
+    expect(() => normalizeConfig(driverConfig('/tmp', {
+      pluginSourceProposals: { enabled: true, target: 'ray-home', repository: '/abs/repo' },
+    }))).toThrow(/repository|target/)
+  })
 })

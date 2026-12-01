@@ -104,6 +104,7 @@ describe('Web owner notice plain-text attachments', () => {
     await ctx.plugin(TypertGatewayService, {})
     await ctx.plugin(AssistantPolicyService, {
       databasePath: join(root, 'policy.sqlite'),
+      rayHome: false,
       rules: [{
         id: 'web-owner-send',
         effect: 'allow',

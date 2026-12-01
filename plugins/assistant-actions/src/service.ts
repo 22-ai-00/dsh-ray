@@ -5,6 +5,7 @@ import type {} from '@dsh-ray/assistant-delivery'
 import type {} from '@dsh-ray/assistant-policy'
 import type {} from '@dsh-ray/credentials-keychain'
 import type { GoalExecutionRun } from '@dsh-ray/assistant-goals'
+import { getRayProtectedPaths } from '@dsh-ray/assistant-growth-contract'
 import type { RepositoryOutcomeAuthority } from '@dsh-ray/assistant-verifier'
 import { validateTaskAcceptanceContract, validateTaskVerificationReceipt, type TaskAcceptanceContract } from '@dsh-ray/task-acceptance-contract'
 import { createHash, createPrivateKey, createPublicKey, randomUUID, type KeyObject } from 'node:crypto'
@@ -1874,12 +1875,15 @@ export class AssistantActionsService extends Service {
           recordSettledDigest()
           out = { actionId, status: 'succeeded', domain: 'calendar', operation: input.operation, result }
         } else if (input.domain === 'shell') {
+          const rayHome = this.ctx.get('assistantPolicy')?.rayHomeDir?.()
+          const denyPaths = rayHome ? getRayProtectedPaths(rayHome) : undefined
           const result = await executeShellGuardedAction({
             grantDestination: grant.destination as ShellGrantDestination,
             requestDestination: input.destination as ShellRequestDestination,
             payload: input.payload as ShellExecPayload,
             remainingLeaseMs: remainingMs,
             signal,
+            ...(denyPaths && denyPaths.length > 0 ? { deps: { denyPaths } } : {}),
           })
           recordSettledDigest()
           out = { actionId, status: 'succeeded', domain: 'shell', operation: input.operation, result }

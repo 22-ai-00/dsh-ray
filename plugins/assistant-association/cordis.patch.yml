@@ -6,7 +6,6 @@
       config:
         enabled: true
         localOnly: true
-        databasePath: !!js dshHomePath('assistant-association/state.sqlite')
         hotPathBudgetMs: 4.5
         maxItems: 8
         minItems: 5

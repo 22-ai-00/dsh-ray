@@ -414,6 +414,28 @@ describe('owner console chat session handling', () => {
     expect(retain.mock.calls.map(call => call[0])).toEqual(['old', 's1'])
     expect(storage.value()).toBe('s1')
   })
+
+  it('prefers preferredSessionId over a stale storedChatSession when converging Desktop onto the canonical session', async () => {
+    const bind = binding()
+    const fake = fakeSessions(bind)
+    const storage = (() => {
+      let value: string | undefined = 'stale-local-storage-session'
+      return {
+        getItem: () => value ?? null,
+        setItem: (_key: string, next: string) => { value = next },
+        removeItem: () => { value = undefined },
+        value: () => value,
+      }
+    })()
+    const reference = await openDedicatedChatSession(fake.sessions, storage, undefined, undefined, undefined, {
+      preferredSessionId: 'canonical-owner-session',
+    })
+    expect(reference.binding).toBe(bind)
+    expect(fake.retain).toHaveBeenCalledTimes(1)
+    expect(fake.retain).toHaveBeenCalledWith('canonical-owner-session', expect.objectContaining({ source: 'ownerConsoleChat' }))
+    expect(fake.create).not.toHaveBeenCalled()
+    expect(storage.value()).toBe('canonical-owner-session')
+  })
 })
 
 describe('owner console chat sending and permissions', () => {

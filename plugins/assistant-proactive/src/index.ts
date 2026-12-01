@@ -7,7 +7,7 @@ import type { AssistantPolicyService } from '@dsh-ray/assistant-policy'
 import Schema from '@deepseek-ai/schemastery'
 import { acceptanceDigest } from '@dsh-ray/task-acceptance-contract'
 import { homedir } from 'node:os'
-import { join } from 'node:path'
+import { isAbsolute, join, resolve } from 'node:path'
 import {
   ACTIVE_IDLE_THRESHOLD_MS, computeDynamicUtility, IDLE_DISCOUNT_FULL_MS, IDLE_DISCOUNT_START_MS,
   MAX_ACCEPTANCE_BONUS, MAX_ACCEPTANCE_PENALTY, MAX_ACTIVITY_PENALTY, MAX_FREQUENCY_PENALTY,
@@ -50,6 +50,8 @@ import {
   RayCognitiveLoopRuntime,
   type RayCognitiveSummary,
   type RayReflectionCadence,
+  type RayReflectionSchedulerConfig,
+  type RaySchedulerStatus,
 } from './ray-cognitive-loop.js'
 import { version } from './version.js'
 
@@ -114,6 +116,7 @@ export * from './intake-routing.js'
 export type * from './types.js'
 export {
   RayCognitiveLoopRuntime,
+  isHumanUserMessage,
   type RayCandidateDisposition,
   type RayCandidateOutcomeRecord,
   type RayCognitiveSummary,
@@ -124,6 +127,11 @@ export {
   type RayIdeaTuning,
   type RayReflectionCadence,
   type RayReflectionRecord,
+  type RayReflectionSchedulerConfig,
+  type RaySchedulerStatus,
+  type RayTaughtMemoryRecord,
+  type RayTaughtProvenance,
+  type RayTaughtReflectionRecord,
 } from './ray-cognitive-loop.js'
 /** `attention` is ignored by Delivery releases before the WP19 audit; it never changes how the notice is sent. */
 interface NotificationPort { enqueueOwnerNotification(input: { sourceId: string; ownerRouteId: string; scope: OpportunityScope; sessionId: string; idempotencyKey: string; text: string; expiresAt: number; attention: { purpose: 'result' } }): unknown }
@@ -156,10 +164,40 @@ export interface Config {
   profiles?: OpportunityProfile[]
   /** WP20 stage 3 producer: absent or disabled keeps the plugin behavior identical. */
   intakeEvaluation?: IntakeEvaluationConfig
+  reflection?: RayReflectionSchedulerConfig
 }
+function resolveDefaultRayStatePath(ctx: Context | undefined, pluginSlug: string, filename: string): string {
+  const policy = ctx?.get('assistantPolicy' as never) as { rayHomeDir?: () => string | undefined } | undefined
+  let rayHome: string | undefined
+  if (policy !== undefined) {
+    rayHome = typeof policy.rayHomeDir === 'function' ? policy.rayHomeDir() : undefined
+  } else {
+    const envRay = process.env['RAY_HOME']
+    if (typeof envRay === 'string' && envRay.trim() !== '') {
+      const trimmed = envRay.trim()
+      const lower = trimmed.toLowerCase()
+      if (lower !== 'false' && lower !== 'disabled' && lower !== 'off' && isAbsolute(trimmed)) {
+        rayHome = resolve(trimmed)
+      }
+    } else {
+      const home = process.env['HOME']
+      rayHome = resolve(home && isAbsolute(home) ? home : homedir(), '.ray')
+    }
+  }
+  if (rayHome !== undefined && rayHome.trim() !== '') {
+    return join(rayHome, 'state', pluginSlug, filename)
+  }
+  const envDsh = process.env['DSH_HOME']
+  const dshHome = typeof envDsh === 'string' && envDsh.trim() !== '' && isAbsolute(envDsh.trim())
+    ? resolve(envDsh.trim())
+    : join(homedir(), '.dsh')
+  return join(dshHome, pluginSlug, filename)
+}
+
+const DEFAULT_PROACTIVE_DB_PATH = resolveDefaultRayStatePath(undefined, 'assistant-proactive', 'state.sqlite')
 const integer = (max = 1_000_000_000) => Schema.number().step(1).min(0).max(max).required()
 export const Config: Schema<Config> = Schema.object({
-  databasePath: Schema.string().default(join(homedir(), '.dsh', 'assistant-proactive.sqlite')),
+  databasePath: Schema.string().default(DEFAULT_PROACTIVE_DB_PATH),
   // WP20 stage 3 / R3 producer: enabled by default. Without a configured
   // provider/model it remains cleanly unavailable without failing startup;
   // assistant-work-items must also enable its own intakeLedger.evaluation.
@@ -185,6 +223,14 @@ export const Config: Schema<Config> = Schema.object({
     quietHours: Schema.union([Schema.object({ timezone: Schema.string().required(), startMinute: integer(1439), endMinute: integer(1439) })]),
     maxDecisionsPerGoal: integer(), maxExecutionsPerGoal: integer(), maxRemindersPerGoal: integer(),
   })).default(DEFAULT_PROACTIVE_PROFILES.map(profile => ({ ...profile }))),
+  reflection: Schema.union([Schema.object({
+    provider: Schema.string(),
+    model: Schema.string(),
+    schedulerIntervalMs: Schema.number().min(0),
+    dailyIntervalMs: Schema.number().min(1),
+    weeklyIntervalMs: Schema.number().min(1),
+    stageIntervalMs: Schema.number().min(1),
+  })]),
 })
 declare module '@deepseek-ai/cordis' { interface Context { assistantProactive: AssistantProactiveService } }
 
@@ -214,11 +260,14 @@ export class AssistantProactiveService extends Service {
       if (this.#profiles.has(profile.id)) throw new Error('assistant-proactive: duplicate profile')
       this.#profiles.set(profile.id, profile)
     }
-    this.#engine = new OpportunityEngine(config.databasePath ?? join(homedir(), '.dsh', 'assistant-proactive.sqlite'), [...this.#profiles.values()])
+    const resolvedDbPath = config.databasePath === undefined || config.databasePath === DEFAULT_PROACTIVE_DB_PATH
+      ? resolveDefaultRayStatePath(ctx, 'assistant-proactive', 'state.sqlite')
+      : config.databasePath
+    this.#engine = new OpportunityEngine(resolvedDbPath, [...this.#profiles.values()])
     const unsubGoalChanged = (ctx as unknown as {
       on?: (event: string, listener: (payload?: unknown) => void) => (() => void) | undefined
     }).on?.('goal/changed', payload => { this.#onGoalChanged(payload) })
-    ctx.effect(() => () => {
+    ctx.effect(() => async () => {
       this.#active = false
       if (typeof unsubGoalChanged === 'function') {
         try { unsubGoalChanged() } catch {}
@@ -226,10 +275,15 @@ export class AssistantProactiveService extends Service {
       this.#pendingGoalChanges.clear()
       this.#goalUnsubscribeHooks.clear()
       this.#emittedGoalUnsubscribes.clear()
-      this.#rayCognitive?.dispose()
+      const pending = this.#rayCognitive?.dispose()
       this.#rayCognitive = undefined
+      if (pending !== undefined) await pending
       this.#engine.close()
     }, 'assistant-proactive.store')
+    const preparationPath = resolvedDbPath === ':memory:' ? ':memory:' : `${resolvedDbPath}.preparations`
+    const preparationStore = new PreparationStore(preparationPath)
+    const hasPrepareProfiles = [...this.#profiles.values()].some(profile => profile.mode === 'prepare' && profile.preparation !== undefined)
+    this.#preparations = new PreparationRuntime(ctx, preparationStore, { active: hasPrepareProfiles })
     try {
       const inject = ctx.inject as unknown as (
         deps: readonly string[],
@@ -239,20 +293,36 @@ export class AssistantProactiveService extends Service {
         const policy = policyCtx.get('assistantPolicy' as never) as AssistantPolicyService | undefined
         const raySelf = policy?.raySelf
         if (!this.#active || policy === undefined || raySelf === undefined) return
-        const runtime = new RayCognitiveLoopRuntime(ctx, policy, raySelf)
+        const unregs: Array<() => void> = []
+        if (resolvedDbPath !== ':memory:' && typeof raySelf.registerDatabaseParticipant === 'function') {
+          try { raySelf.registerDatabase('assistant-proactive', resolvedDbPath) } catch {}
+          unregs.push(raySelf.registerDatabaseParticipant({
+            id: 'assistant-proactive:engine',
+            checkpoint: () => this.#engine.checkpoint(),
+            beforeCloneImport: () => this.#engine.closeForReload(),
+            afterCloneImport: () => this.#engine.reopen(),
+          }))
+          unregs.push(raySelf.registerDatabaseParticipant({
+            id: 'assistant-proactive:preparations',
+            checkpoint: () => preparationStore.checkpoint(),
+            beforeCloneImport: () => preparationStore.closeForReload(),
+            afterCloneImport: () => preparationStore.reopen(),
+          }))
+        }
+        const runtime = new RayCognitiveLoopRuntime(ctx, policy, raySelf, config.reflection)
         this.#rayCognitive = runtime
         return () => {
+          for (const unreg of unregs.splice(0).reverse()) {
+            try { unreg() } catch {}
+          }
           if (this.#rayCognitive === runtime) this.#rayCognitive = undefined
-          runtime.dispose()
+          return runtime.dispose()
         }
       })
-      ctx.effect(() => () => { void rayHandle.dispose() }, 'assistant-proactive.ray-cognitive')
+      ctx.effect(() => () => rayHandle.dispose(), 'assistant-proactive.ray-cognitive')
     } catch {
       // Ignore if host context lacks inject() or assistantPolicy.
     }
-    const preparationPath = config.databasePath === ':memory:' ? ':memory:' : `${config.databasePath ?? join(homedir(), '.dsh', 'assistant-proactive.sqlite')}.preparations`
-    const hasPrepareProfiles = [...this.#profiles.values()].some(profile => profile.mode === 'prepare' && profile.preparation !== undefined)
-    this.#preparations = new PreparationRuntime(ctx, new PreparationStore(preparationPath), { active: hasPrepareProfiles })
     ctx.inject(['tools', 'agents', 'assistantDelivery', 'assistantPolicy'], runtime => {
       const output = {
         schema: { type: 'object' as const, additionalProperties: false, properties: { context: { type: 'string' as const, required: true } } },
@@ -1120,6 +1190,8 @@ export class AssistantProactiveService extends Service {
   reconcilePreparations = (): Promise<void> => this.#preparations.tick()
   rayCognitiveRuntime = (): RayCognitiveLoopRuntime | undefined => (this.#active ? this.#rayCognitive : undefined)
   rayCognitiveSummary = (): RayCognitiveSummary | undefined => (this.#active ? this.#rayCognitive?.summary() : undefined)
+  raySchedulerStatus = (): RaySchedulerStatus | undefined => (this.#active ? this.#rayCognitive?.schedulerStatus() : undefined)
+  rayTickReflections = (nowMs?: number) => (this.#active ? this.#rayCognitive?.tickReflections(nowMs) : undefined)
   rayIngestIdea = (input: Parameters<RayCognitiveLoopRuntime['ingestSignal']>[0]) => {
     if (!this.#active || this.#rayCognitive === undefined) return undefined
     return this.#rayCognitive.ingestSignal(input)

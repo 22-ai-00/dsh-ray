@@ -1,6 +1,7 @@
 import { HostAgentExecutions } from './host-agent-execution.js'
 import type { HostAgentAuthorizationFence, HostAgentExecutionContract, HostAgentExecutionResult, HostAutomationExecutorInput } from './types.js'
-import { isAbsolute, resolve } from 'node:path'
+import { homedir } from 'node:os'
+import { isAbsolute, join, resolve } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { Context, Service } from '@deepseek-ai/cordis'
 import { validateTaskAcceptanceContract } from '@dsh-ray/task-acceptance-contract'
@@ -22,7 +23,9 @@ import type {
 import type { AssistantPolicyService, PolicyDecision } from '@dsh-ray/assistant-policy'
 import {
   canonicalGrowthJson,
+  defaultRayPluginStatePath,
   growthObjectDigest,
+  resolveConfiguredRayHome,
   WORKFLOW_MODEL_TURN_CATALOG_ID,
   validateGrowthAutomationApprovalReceipt,
   validateGrowthAutomationApprovalRequest,
@@ -130,8 +133,8 @@ export type AutomationProposalMutation =
   | Exclude<AutomationMutation, { op: 'create' }>
 
 export interface Config {
-  databasePath: string
-  runsPath: string
+  databasePath?: string
+  runsPath?: string
   schedulerEnabled?: boolean
   tickIntervalMs?: number
   dutyLeaseMs?: number
@@ -287,8 +290,8 @@ const proposalDefaultsSchema = Schema.object({
 }).default(proposalDefaults)
 
 const configSchema = Schema.object({
-  databasePath: Schema.string().required(),
-  runsPath: Schema.string().required(),
+  databasePath: Schema.string(),
+  runsPath: Schema.string(),
   schedulerEnabled: Schema.boolean().default(false),
   tickIntervalMs: Schema.number().step(1).min(1_000).default(5_000),
   dutyLeaseMs: Schema.number().step(1).min(3_000).default(15_000),
@@ -429,11 +432,36 @@ export class AssistantAutomationsService extends Service implements
 
   constructor(ctx: Context, input: Config) {
     super(ctx, 'assistantAutomations')
+    if (input === undefined || input === null || typeof input !== 'object' || Array.isArray(input)) {
+      throw new Error('assistant-automations: invalid configuration: configuration object is required')
+    }
     let config: Required<Config>
     try {
       config = AssistantAutomationsService.Config(input) as Required<Config>
     } catch (error) {
       throw new Error(`assistant-automations: invalid configuration: ${String(error)}`, { cause: error })
+    }
+    const policy = ctx.get('assistantPolicy') as AssistantPolicyService | undefined
+    if (policy === undefined) throw new Error('assistant-automations: assistantPolicy service is required')
+    const configuredRayHome = typeof policy.rayHomeDir === 'function' ? policy.rayHomeDir() : resolveConfiguredRayHome(undefined)
+    const envDsh = process.env['DSH_HOME']
+    const dshHome = typeof envDsh === 'string' && envDsh.trim() !== '' && isAbsolute(envDsh.trim())
+      ? resolve(envDsh.trim())
+      : join(homedir(), '.dsh')
+    if (config.databasePath === undefined || config.runsPath === undefined) {
+      config = {
+        ...config,
+        databasePath: config.databasePath ?? (
+          configuredRayHome !== undefined && configuredRayHome.trim() !== ''
+            ? defaultRayPluginStatePath(configuredRayHome, 'assistant-automations', 'state.sqlite')
+            : join(dshHome, 'assistant-automations', 'state.sqlite')
+        ),
+        runsPath: config.runsPath ?? (
+          configuredRayHome !== undefined && configuredRayHome.trim() !== ''
+            ? defaultRayPluginStatePath(configuredRayHome, 'assistant-automations', 'runs')
+            : join(dshHome, 'assistant-automations', 'runs')
+        ),
+      }
     }
     if (!isAbsolute(config.databasePath) || !isAbsolute(config.runsPath)) {
       throw new Error('assistant-automations: databasePath and runsPath must be absolute paths')
@@ -441,8 +469,6 @@ export class AssistantAutomationsService extends Service implements
     if (new Set(config.proposalDefaults.allowedTools).size !== config.proposalDefaults.allowedTools.length) {
       throw new Error('assistant-automations: invalid configuration: proposalDefaults.allowedTools contains a duplicate')
     }
-    const policy = ctx.get('assistantPolicy') as AssistantPolicyService | undefined
-    if (policy === undefined) throw new Error('assistant-automations: assistantPolicy service is required')
     this.config = config
     this.policy = policy
     this.#hostAgents = new HostAgentExecutions(ctx, policy, input => this.prepareTaskAcceptance(input))
@@ -552,7 +578,50 @@ export class AssistantAutomationsService extends Service implements
     ctx.on('internal/status', fiber => {
       if (fiber === ctx.fiber && (fiber.state === 5 || fiber.state === 4)) this.beginDispose()
     })
+    let unregisterDbParticipant: (() => void) | undefined
+    const policyExt = this.policy as {
+      rayHomeDir?: () => string | undefined
+      raySelf?: {
+        registerDatabase?: (plugin: string, dbPath: string, migratedFrom?: string) => void
+        registerDatabaseParticipant?: (p: {
+          id: string
+          checkpoint?: () => void
+          beforeCloneImport: () => void
+          afterCloneImport: () => void
+        }) => () => void
+      }
+    }
+    const autoRayHome = typeof policyExt.rayHomeDir === 'function' ? policyExt.rayHomeDir() : configuredRayHome
+    if (policyExt.raySelf !== undefined && config.databasePath !== ':memory:'
+      && autoRayHome !== undefined && autoRayHome.trim() !== '') {
+      const normalizedDb = resolve(config.databasePath)
+      const normalizedRayHome = resolve(autoRayHome)
+      if (normalizedDb.startsWith(`${normalizedRayHome}/`) || normalizedDb.startsWith(`${normalizedRayHome}\\`)) {
+        try { policyExt.raySelf.registerDatabase?.('assistant-automations', config.databasePath) } catch {}
+        if (typeof policyExt.raySelf.registerDatabaseParticipant === 'function') {
+          unregisterDbParticipant = policyExt.raySelf.registerDatabaseParticipant({
+            id: 'assistant-automations',
+            checkpoint: () => {
+              this.store.checkpoint()
+              this.proposalStore.checkpoint()
+              this.growthStore.checkpoint()
+            },
+            beforeCloneImport: () => {
+              this.proposalStore.closeForReload()
+              this.growthStore.closeForReload()
+              this.store.closeForReload()
+            },
+            afterCloneImport: () => {
+              this.store.reopen()
+              this.proposalStore.reopen()
+              this.growthStore.reopen()
+            },
+          })
+        }
+      }
+    }
     ctx.effect(() => async () => {
+      unregisterDbParticipant?.()
       this.beginDispose()
       try {
         const stopped = await Promise.allSettled([...this.hostShutdowns].map(stop => stop()))

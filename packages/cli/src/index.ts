@@ -748,6 +748,8 @@ install / reinstall：
   npm 形态（默认）    下载与本 dsh-ray 同版本（v${VERSION}）的 install-npm.sh 到临时目录执行，
                       脚本内部自校验 common.sh 等资产的 SHA-256
   --local <dir>       local 形态：直接执行 <dir>/scripts/install/install-local.sh（checkout 安装）
+  --ray-home <dir>    指定独立 Ray Home 目录（默认取 $RAY_HOME，否则 ~/.ray，包含记忆/技能/自创插件）
+  --legacy-rsi-source 显式启用旧版 $DSH_HOME/rsi-sources 源码演进与 dual-UID 通道（默认关闭，改用 <rayHome> 开放演进）
   其它参数            原样透传给安装器，例如 --scenario core、--workspace、--model-route、--yes 等；
                       install --help 会展示安装器完整参数清单（也见 scripts/install/README.md）
 

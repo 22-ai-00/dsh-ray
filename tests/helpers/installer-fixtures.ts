@@ -131,7 +131,7 @@ interface LifecycleRunOptions {
   supervisedMockFailure?: 'active' | 'host-exit' | 'post-swap' | 'preview'
   supervisedProofDrift?: boolean
   supervisedUnmanagedAutomationDrift?: boolean
-  deliverySnapshotSchema?: 23 | 24 | 25 | 26 | 27 | 28 | 29 | 30
+  deliverySnapshotSchema?: 23 | 24 | 25 | 26 | 27 | 28 | 29 | 30 | 31 | 32
 }
 
 interface LifecycleSystemdState {
@@ -1953,7 +1953,7 @@ export async function verifyScannerRetirementPersistence({plan,completion}){awai
     // This fixture's bwrap substitute maps argv paths to the staged directory.
     // Map literals during path validation too, matching the real mount namespace.
     const validatorPath = join(f.fixtureInstallDirectory, 'lifecycle-config.mjs')
-    const validationEntry = 'export async function validateLifecycleConfig(source, { dshHome, dshExecutable } = {}) {\n'
+    const validationEntry = 'export async function validateLifecycleConfig(source, { dshHome, rayHome, dshExecutable } = {}) {\n'
     const validator = await readFile(validatorPath, 'utf8')
     expect(validator).toContain(validationEntry)
     await writeFile(validatorPath, validator.replace(validationEntry,

@@ -1,0 +1,476 @@
+import { Context } from '@deepseek-ai/cordis'
+import type { Agent } from '@deepseek-ai/dsh-agent'
+import type { StreamChunk } from '@deepseek-ai/dsh-llm'
+import { AssistantPolicyService } from '@dsh-ray/assistant-policy'
+import { existsSync, readFileSync, writeFileSync } from 'node:fs'
+import { mkdtemp, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
+import { afterEach, describe, expect, test } from 'vitest'
+import { AssistantProactiveService, Config as ProactiveConfig } from '../src/index.ts'
+import { isHumanUserMessage } from '../src/ray-cognitive-loop.ts'
+
+const roots: string[] = []
+const contexts: Context[] = []
+
+afterEach(async () => {
+  await Promise.all(contexts.splice(0).map(ctx => ctx.fiber.dispose()))
+  await Promise.all(roots.splice(0).map(root => rm(root, { recursive: true, force: true })))
+})
+
+function makeTextStream(text: string, tokens = 24): AsyncIterable<StreamChunk> {
+  return (async function* () {
+    yield { type: 'block-start', index: 0, blockType: 'text' }
+    yield { type: 'text-delta', index: 0, text }
+    yield { type: 'block-end', index: 0, block: { type: 'text', text } }
+    yield { type: 'usage', usage: { inputTokens: Math.floor(tokens / 2), outputTokens: tokens - Math.floor(tokens / 2), totalTokens: tokens } }
+    yield { type: 'finish', reason: { kind: 'stop' } }
+  })()
+}
+
+describe('RayCognitiveLoopRuntime M3.2 scheduler, human-message filter, LLM exploration & tuning', () => {
+  test('isHumanUserMessage filters out synthetic runtime-context user messages on Turn 2+', async () => {
+    expect(isHumanUserMessage({ role: 'user', source: { kind: 'user' } })).toBe(true)
+    expect(isHumanUserMessage({ role: 'user', source: { kind: 'delivery' } })).toBe(true)
+    expect(isHumanUserMessage({ role: 'user' })).toBe(true)
+    expect(isHumanUserMessage({ role: 'user', source: { kind: 'runtime-context' } })).toBe(false)
+    expect(isHumanUserMessage({ role: 'user', source: { kind: 'system-prompt' } })).toBe(false)
+    expect(isHumanUserMessage({ role: 'user', source: { kind: 'ray-episodic' } })).toBe(false)
+    expect(isHumanUserMessage({ role: 'user', source: { kind: 'goal' } })).toBe(false)
+    expect(isHumanUserMessage({ role: 'assistant', source: { kind: 'user' } })).toBe(false)
+
+    const root = await mkdtemp(join(tmpdir(), 'proactive-human-filter-'))
+    roots.push(root)
+    const rayHome = join(root, 'ray-home')
+    const workspace = join(root, 'ws')
+    const ctx = new Context()
+    contexts.push(ctx)
+
+    const promptContexts: Array<{
+      name: string
+      text: (input: { agent?: Agent }) => string
+    }> = []
+    ctx.provide('systemPrompt' as never, {
+      context: (opts: { name: string; text: (input: { agent?: Agent }) => string }) => {
+        promptContexts.push(opts)
+        return () => {}
+      },
+    } as never)
+    ctx.provide('tools' as never, { register: () => () => {} } as never)
+    ctx.provide('assistantDelivery' as never, {
+      ownsSession: (id: string) => id === 'owner-turn2',
+      isOwnerSessionAgent: (a: { session?: { id?: unknown } }) => String(a?.session?.id ?? '') === 'owner-turn2',
+    } as never)
+
+    await ctx.plugin(AssistantPolicyService, {
+      databasePath: join(root, 'policy.sqlite'),
+      rayHome,
+      proposalMaintenanceIntervalMs: 0,
+    })
+    await ctx.assistantPolicy.raySelf!.whenReady()
+
+    await ctx.plugin(AssistantProactiveService, {
+      databasePath: join(root, 'proactive.sqlite'),
+      profiles: [],
+    })
+    const loop = ctx.assistantProactive.rayCognitiveRuntime()!
+    loop.ingestSignal({
+      ideaId: 'idea-rust-uring',
+      source: 'conversation',
+      title: 'rust-io-uring 注册缓冲对比',
+      summary: '探讨零拷贝注册缓冲的异步测试方法',
+      topic: 'rust-io-uring',
+      interestHint: 0.65,
+      ownerValueHint: 0.65,
+      autoExplore: false,
+    })
+
+    const mentionsCtx = promptContexts.find(p => p.name === 'ray:proactive-mentions')!
+    const agent = {
+      id: 'lead',
+      session: {
+        id: 'owner-turn2',
+        header: { cwd: workspace, agentPreset: 'standard' },
+        deriveMessages: () => [
+          {
+            role: 'user',
+            source: { kind: 'user' },
+            content: [{ type: 'text', text: '继续分析 rust-io-uring 注册缓冲' }],
+          },
+          {
+            role: 'user',
+            source: { kind: 'runtime-context' },
+            content: [{ type: 'text', text: '<system-reminder>unrelated snapshot</system-reminder>' }],
+          },
+          {
+            role: 'user',
+            source: { kind: 'goal' },
+            content: [{ type: 'text', text: '<goal_round>unrelated autonomous round</goal_round>' }],
+          },
+        ],
+      },
+    } as unknown as Agent
+
+    const injected = mentionsCtx.text({ agent })
+    expect(injected).toContain('rust-io-uring 注册缓冲对比')
+  })
+
+  test('scheduler anchors on bootedAt (no t=0 catchup), runs turn/end aftertaste, drains LLM tasks, reconciles weekly outcomes, and skips on windDown', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'proactive-scheduler-'))
+    roots.push(root)
+    const rayHome = join(root, 'ray-home')
+    const workspace = join(root, 'ws')
+    const ctx = new Context()
+    contexts.push(ctx)
+
+    const llmCalls: string[] = []
+    const recordedMemories: Array<{ content: string; reflectionId: string }> = []
+    let releaseLlmGate: (() => void) | undefined
+    const llmGate = new Promise<void>(resolve => { releaseLlmGate = resolve })
+    let resolveExploreStarted: (() => void) | undefined
+    const exploreStarted = new Promise<void>(resolve => { resolveExploreStarted = resolve })
+
+    ctx.provide('systemPrompt' as never, { context: () => () => {} } as never)
+    ctx.provide('tools' as never, { register: () => () => {} } as never)
+    ctx.provide('assistantDelivery' as never, {
+      ownsSession: (id: string) => id === 'owner-main',
+      isOwnerSessionAgent: (a: { session?: { id?: unknown } }) => String(a?.session?.id ?? '') === 'owner-main',
+    } as never)
+    ctx.provide('personalMemory' as never, {
+      recordReflectionMemory: (input: { content: string; reflectionId: string }) => {
+        recordedMemories.push(input)
+      },
+    } as never)
+    ctx.provide('llm' as never, {
+      listProviders: () => [{ id: 'mock' }],
+      listModels: async () => [{ id: 'ray-fast' }],
+      stream: (opts: { messages?: Array<{ content?: Array<{ text?: string }> }> }) => {
+        const text = (opts.messages ?? [])
+          .flatMap(m => m.content ?? [])
+          .map(b => b.text ?? '')
+          .join('\n')
+        llmCalls.push(text)
+        if (text.includes('silent_explore')) {
+          resolveExploreStarted?.()
+          return (async function* () {
+            await llmGate
+            yield* makeTextStream('Real exploration insight for internal topic', 30)
+          })()
+        }
+        return makeTextStream(JSON.stringify({
+          summary: 'LLM synthesized reflection insight',
+          memories: [{ content: 'Prefer explicit idempotency checks' }],
+          ideas: [{ title: 'Reflection derived follow-up', summary: 'Check cache invalidation timing', topic: 'cache-invalidation' }],
+        }), 24)
+      },
+    } as never)
+
+    await ctx.plugin(AssistantPolicyService, {
+      databasePath: join(root, 'policy.sqlite'),
+      rayHome,
+      proposalMaintenanceIntervalMs: 0,
+    })
+    const raySelf = ctx.assistantPolicy.raySelf!
+    await raySelf.whenReady()
+
+    // Seed stale (>7d) and fresh interests plus stage goals before proactive boots
+    raySelf.evolveSelfModel({
+      interests: [
+        { id: 'stale-1', topic: 'old-topic', weight: 0.5, lastActiveAt: Date.now() - 8 * 86_400_000, source: 'conversation' },
+        { id: 'stale-drop', topic: 'floor-topic', weight: 0.1, lastActiveAt: Date.now() - 8 * 86_400_000, source: 'conversation' },
+        { id: 'fresh-1', topic: 'active-topic', weight: 0.8, lastActiveAt: Date.now(), source: 'conversation' },
+      ],
+      reason: 'seed interests for scheduler decay check',
+    })
+    const initialIdeals = [...raySelf.snapshot(0).selfModel.ideals]
+
+    await ctx.plugin(AssistantProactiveService, {
+      databasePath: join(root, 'proactive.sqlite'),
+      profiles: [],
+    })
+    const loop = ctx.assistantProactive.rayCognitiveRuntime()!
+    const status = loop.schedulerStatus()
+    expect(status.active).toBe(true)
+
+    // No immediate catch-up tick at t = bootedAt
+    expect(loop.tickReflections(status.bootedAt).triggered).toEqual([])
+
+    // Record candidate outcomes and regression telemetry for weekly-review reconciliation
+    raySelf.recordGrowthEvent({ category: 'newly-regressed', metricKey: 'plugin-a', value: 1 })
+    raySelf.recordGrowthEvent({ category: 'persistent-gap', metricKey: 'gap-b', value: 2 })
+    loop.recordCandidateOutcome({
+      candidateId: 'cand-1',
+      kind: 'plugin',
+      rootCause: 'stale cache',
+      predictedImpact: 'reduce latency',
+      observedOutcome: 'rolled back on regression',
+      supplier: 'mock/ray-fast',
+      disposition: 'rolled_back',
+    })
+
+    // Advance beyond 30d to trigger daily-diary, weekly-review, and stage-review
+    const futureRes = loop.tickReflections(status.bootedAt + 31 * 86_400_000)
+    expect(futureRes.triggered).toEqual(['daily-diary', 'weekly-review', 'stage-review'])
+
+    // Trigger automatic post-turn aftertaste via session/event
+    const ownerSession = {
+      id: 'owner-main',
+      header: { cwd: workspace, agentPreset: 'standard' },
+      snapshotEvents: () => [
+        { seq: 1, type: 'turn/start', data: { turn: 1 } },
+        { seq: 2, type: 'user/message', data: { source: { kind: 'user' } } },
+      ],
+      deriveMessages: () => [
+        { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '优化 SQLite WAL 检查点策略' }] },
+      ],
+    }
+    ;(ctx.emit as (ev: string, ...args: unknown[]) => void)('session/event', ownerSession, {
+      type: 'turn/end',
+      data: { turn: 1, reason: { kind: 'completed' } },
+    })
+
+    // Trigger real silent_explore backed by gated llm stream
+    const exploreRes = loop.ingestSignal({
+      ideaId: 'idea-wal-explore',
+      source: 'dreaming',
+      title: 'SQLite WAL checkpoint frequency',
+      summary: 'Analyze WAL autocheckpoint tradeoffs internally',
+      internalOnly: true,
+      autoExplore: true,
+    })
+    expect(exploreRes.idea.tier).toBe('silent_explore')
+    expect(exploreRes.explorationConsumed).toBe(true)
+    expect(loop.schedulerStatus().inFlightTasks).toBeGreaterThanOrEqual(1)
+
+    await exploreStarted
+    releaseLlmGate!()
+    // Allow async streams and JSONL writes to finish before calling dispose() (which aborts in-flight tasks).
+    for (let i = 0; i < 40 && loop.schedulerStatus().inFlightTasks > 0; i += 1) {
+      await new Promise(resolve => setTimeout(resolve, 10))
+    }
+    // Dispose is idempotent and awaits all in-flight tasks + JSONL locks cleanly
+    await Promise.all([loop.dispose(), loop.dispose()])
+
+    expect(llmCalls.length).toBeGreaterThanOrEqual(2)
+    expect(recordedMemories.length).toBeGreaterThanOrEqual(1)
+
+    const weeklyJsonl = readFileSync(join(rayHome, 'reflections', 'weekly-review.jsonl'), 'utf8')
+    expect(weeklyJsonl).toContain('LLM synthesized reflection insight')
+
+    const afterSnap = raySelf.snapshot(0).selfModel
+    expect(afterSnap.ideals).toEqual(initialIdeals)
+    const activeGoals = afterSnap.stageGoals.filter(g => g.status === 'active')
+    expect(activeGoals.length).toBeGreaterThanOrEqual(2)
+    expect(activeGoals.length).toBeLessThanOrEqual(4)
+    expect(afterSnap.interests.find(i => i.id === 'stale-1')!.weight).toBeLessThan(0.5)
+    expect(afterSnap.interests.find(i => i.id === 'stale-drop')).toBeUndefined()
+    expect(afterSnap.interests.find(i => i.id === 'fresh-1')!.weight).toBe(0.8)
+
+    // Verify exploration_note & tuning persistence by reopening runtime in a fresh Context
+    const ctx2 = new Context()
+    contexts.push(ctx2)
+    ctx2.provide('systemPrompt' as never, { context: () => () => {} } as never)
+    ctx2.provide('tools' as never, { register: () => () => {} } as never)
+    await ctx2.plugin(AssistantPolicyService, {
+      databasePath: join(root, 'policy2.sqlite'),
+      rayHome,
+      proposalMaintenanceIntervalMs: 0,
+    })
+    await ctx2.assistantPolicy.raySelf!.whenReady()
+    await ctx2.plugin(AssistantProactiveService, {
+      databasePath: join(root, 'proactive2.sqlite'),
+      profiles: [],
+    })
+    const loop2 = ctx2.assistantProactive.rayCognitiveRuntime()!
+    const exploredIdea = loop2.listIdeas({ limit: 20 }).find(i => i.ideaId === 'idea-wal-explore')
+    expect(exploredIdea?.status).toBe('explored')
+    expect(exploredIdea?.explorationNote).toContain('Real exploration insight')
+    expect(loop2.listIdeas({ limit: 30 }).some(i => i.source === 'conversation')).toBe(true)
+    expect(loop2.listIdeas({ limit: 30 }).some(i => i.source === 'reflection')).toBe(true)
+
+    // Dynamic tuning.json feedback loop
+    const mentionIdea = loop2.ingestSignal({
+      ideaId: 'idea-tune',
+      source: 'event',
+      title: 'Tunable mention',
+      summary: 'Check threshold update',
+      interestHint: 0.7,
+      ownerValueHint: 0.7,
+      autoExplore: false,
+    })
+    const reactAnnoyed = loop2.recordReaction(mentionIdea.idea.ideaId, 'annoyed')
+    expect(reactAnnoyed.tuning.naturalMentionThreshold).toBeGreaterThan(0.55)
+    expect(existsSync(loop2.tuningPath)).toBe(true)
+
+    // windDown blocks new reflections
+    const cap = ctx2.assistantPolicy.raySelf!.energySnapshot().dailyTokenCap
+    ctx2.assistantPolicy.raySelf!.energy.consumeOwnerEnergy(Math.ceil(cap * 0.9), 'heavy-turn')
+    expect(ctx2.assistantPolicy.raySelf!.energySnapshot().windDown).toBe(true)
+    const skipped = loop2.runReflection('daily-diary', { tokens: 100 })
+    expect(skipped).toMatchObject({ ok: false, skipped: true, reason: 'daily-energy-wind-down' })
+  })
+
+  test('turn/end skips <goal_round> (source.kind === goal), prunes all >7d interests when decayed is empty, triggers stage-review on empty stageGoals, tracks last_mentioned_at, and validates Config.reflection', async () => {
+    const validatedConfig = ProactiveConfig({
+      databasePath: ':memory:',
+      profiles: [],
+      reflection: {
+        provider: 'mock',
+        model: 'ray-fast',
+        schedulerIntervalMs: 0,
+        dailyIntervalMs: 100,
+        weeklyIntervalMs: 200,
+        stageIntervalMs: 300,
+      },
+    })
+    expect(validatedConfig.reflection).toEqual({
+      provider: 'mock',
+      model: 'ray-fast',
+      schedulerIntervalMs: 0,
+      dailyIntervalMs: 100,
+      weeklyIntervalMs: 200,
+      stageIntervalMs: 300,
+    })
+    expect(() => ProactiveConfig({
+      databasePath: ':memory:',
+      profiles: [],
+      reflection: { dailyIntervalMs: 0 },
+    })).toThrow()
+
+    const root = await mkdtemp(join(tmpdir(), 'proactive-r2-fixes-'))
+    roots.push(root)
+    const rayHome = join(root, 'ray-home')
+    const workspace = join(root, 'ws')
+    const ctx = new Context()
+    contexts.push(ctx)
+
+    let llmCalls = 0
+    ctx.provide('systemPrompt' as never, { context: () => () => {} } as never)
+    ctx.provide('tools' as never, { register: () => () => {} } as never)
+    ctx.provide('assistantDelivery' as never, {
+      ownsSession: (id: string) => id === 'owner-goal-skip',
+      isOwnerSessionAgent: (a: { session?: { id?: unknown } }) => String(a?.session?.id ?? '') === 'owner-goal-skip',
+    } as never)
+    ctx.provide('llm' as never, {
+      listProviders: () => [{ id: 'mock' }],
+      listModels: async () => [{ id: 'ray-fast' }],
+      stream: () => {
+        llmCalls += 1
+        return makeTextStream('unexpected reflection call', 16)
+      },
+    } as never)
+
+    // Seed single stale interest at weight 0.10 (decays to 0.095 < 0.1 -> total prune to []) and empty stageGoals on disk
+    const initCtx = new Context()
+    await initCtx.plugin(AssistantPolicyService, {
+      databasePath: join(root, 'policy-init.sqlite'),
+      rayHome,
+      proposalMaintenanceIntervalMs: 0,
+    })
+    await initCtx.assistantPolicy.raySelf!.whenReady()
+    await initCtx.fiber.dispose()
+    const selfModelPath = join(rayHome, 'self', 'self-model.json')
+    const rawModel = JSON.parse(readFileSync(selfModelPath, 'utf8')) as Record<string, unknown>
+    rawModel['interests'] = [
+      { id: 'stale-only', topic: 'obsolete-topic', weight: 0.1, lastActiveAt: Date.now() - 8 * 86_400_000, source: 'conversation' },
+    ]
+    rawModel['stageGoals'] = []
+    writeFileSync(selfModelPath, `${JSON.stringify(rawModel, null, 2)}\n`, 'utf8')
+
+    await ctx.plugin(AssistantPolicyService, {
+      databasePath: join(root, 'policy.sqlite'),
+      rayHome,
+      proposalMaintenanceIntervalMs: 0,
+    })
+    const raySelf = ctx.assistantPolicy.raySelf!
+    await raySelf.whenReady()
+    expect(raySelf.snapshot(0).selfModel.stageGoals).toEqual([])
+
+    await ctx.plugin(AssistantProactiveService, {
+      databasePath: join(root, 'proactive.sqlite'),
+      profiles: [],
+      reflection: { schedulerIntervalMs: 0 },
+    })
+    const loop = ctx.assistantProactive.rayCognitiveRuntime()!
+
+    // 1. turn/end on <goal_round> (source.kind === 'goal') must skip idea ingestion and aftertaste free-energy spend
+    const freeBefore = raySelf.energySnapshot().freeTokensUsed
+    const goalSession = {
+      id: 'owner-goal-skip',
+      header: { cwd: workspace, agentPreset: 'standard' },
+      snapshotEvents: () => [
+        { seq: 1, type: 'turn/start', data: { turn: 1 } },
+        { seq: 2, type: 'user/message', data: { source: { kind: 'goal', goalId: 'g-1', revision: 1, round: 1 } } },
+      ],
+      deriveMessages: () => [
+        { role: 'user', source: { kind: 'goal' }, content: [{ type: 'text', text: '<goal_round>Objective: check</goal_round>' }] },
+      ],
+    }
+    ;(ctx.emit as (ev: string, ...args: unknown[]) => void)('session/event', goalSession, {
+      type: 'turn/end',
+      data: { turn: 1, reason: { kind: 'completed' } },
+    })
+    await new Promise(resolve => setTimeout(resolve, 30))
+    expect(raySelf.energySnapshot().freeTokensUsed).toBe(freeBefore)
+    expect(loop.listIdeas({ limit: 20 })).toHaveLength(0)
+    expect(llmCalls).toBe(0)
+
+    // 2. Total >7d interest pruning persists empty interests list ([])
+    const pruneRes = loop.runReflection('aftertaste', { tokens: 50, nowMs: Date.now() })
+    expect(pruneRes.ok).toBe(true)
+    expect(raySelf.snapshot(0).selfModel.interests).toEqual([])
+    await new Promise(resolve => setTimeout(resolve, 30))
+
+    // 3. Empty stageGoals triggers stage-review on tickReflections(bootedAt + 1000), not at t=bootedAt, and not twice
+    const bootedAt = loop.schedulerStatus().bootedAt
+    expect(loop.tickReflections(bootedAt).triggered).toEqual([])
+    expect(loop.tickReflections(bootedAt + 1000).triggered).toEqual(['stage-review'])
+    expect(raySelf.snapshot(0).selfModel.stageGoals.filter(g => g.status === 'active').length).toBeGreaterThanOrEqual(2)
+    expect(loop.tickReflections(bootedAt + 2000).triggered).toEqual([])
+    await new Promise(resolve => setTimeout(resolve, 30))
+
+    // 4. mentionsTodayCount does NOT count today's reaction to an earlier day's mention, while counting today's mention even after reaction
+    const oldMention = loop.ingestSignal({
+      ideaId: 'idea-old-mention',
+      source: 'event',
+      title: 'Two-day-old mention',
+      summary: 'Old mention surfaced two days ago',
+      topic: 'old-mention',
+      interestHint: 0.65,
+      ownerValueHint: 0.65,
+      autoExplore: false,
+    })
+    expect(oldMention.idea.tier).toBe('natural_mention')
+    expect(loop.surfaceNaturalMention('old-mention', 'idea-old-mention').surfaced).toBe(true)
+    expect(loop.mentionsTodayCount()).toBe(1)
+
+    const twoDaysAgo = Date.now() - 2 * 86_400_000
+    const ideasDb = new DatabaseSync(loop.databasePath)
+    try {
+      ideasDb.prepare('UPDATE ray_ideas SET last_mentioned_at = ?, updated_at = ? WHERE idea_id = ?')
+        .run(twoDaysAgo, twoDaysAgo, 'idea-old-mention')
+    } finally {
+      ideasDb.close()
+    }
+    expect(loop.mentionsTodayCount()).toBe(0)
+    loop.recordReaction('idea-old-mention', 'ignored')
+    expect(loop.mentionsTodayCount()).toBe(0)
+
+    const todayMention = loop.ingestSignal({
+      ideaId: 'idea-today-mention',
+      source: 'event',
+      title: 'Today mention',
+      summary: 'Mention surfaced today',
+      topic: 'today-mention',
+      interestHint: 0.65,
+      ownerValueHint: 0.65,
+      autoExplore: false,
+    })
+    expect(todayMention.idea.tier).toBe('natural_mention')
+    expect(loop.surfaceNaturalMention('today-mention', 'idea-today-mention').surfaced).toBe(true)
+    expect(loop.mentionsTodayCount()).toBe(1)
+    loop.recordReaction('idea-today-mention', 'accepted')
+    expect(loop.mentionsTodayCount()).toBe(1)
+  })
+})

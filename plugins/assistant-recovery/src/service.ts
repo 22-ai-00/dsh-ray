@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto'
+import { resolve } from 'node:path'
 import { Context, Service } from '@deepseek-ai/cordis'
 import type {
   AssistantAutomationsService,
@@ -246,7 +247,11 @@ export class AssistantRecoveryService extends Service {
 
   constructor(ctx: Context, input: RecoveryConfig) {
     super(ctx, 'assistantRecovery')
-    this.config = normalizeRecoveryConfig(input)
+    const policy = ctx.get('assistantPolicy' as never) as { rayHomeDir?: () => string | undefined } | undefined
+    const policyRayHome = policy !== undefined
+      ? (typeof policy.rayHomeDir === 'function' ? policy.rayHomeDir() ?? null : null)
+      : undefined
+    this.config = normalizeRecoveryConfig(input, policyRayHome)
     this.store = new RecoveryStore({
       path: this.config.databasePath,
       maxStepDurationMs: this.config.maxStepDurationMs,
@@ -431,8 +436,44 @@ export class AssistantRecoveryService extends Service {
     })
     ctx.reflect.provide('assistantCompensation', compensationPort, () => this.active)
 
+    const policyExt = ctx.get('assistantPolicy' as never) as {
+      rayHomeDir?: () => string | undefined
+      raySelf?: {
+        registerDatabase?: (plugin: string, dbPath: string, migratedFrom?: string) => void
+        registerDatabaseParticipant?: (p: {
+          id: string
+          checkpoint?: () => void
+          beforeCloneImport: () => void
+          afterCloneImport: () => void
+        }) => () => void
+      }
+    } | undefined
+    const recRayHome = policyExt !== undefined && typeof policyExt.rayHomeDir === 'function'
+      ? policyExt.rayHomeDir()
+      : undefined
+    let unregisterDbParticipant: (() => void) | undefined
+    if (policyExt?.raySelf !== undefined && this.config.databasePath !== ':memory:'
+      && recRayHome !== undefined && recRayHome.trim() !== '') {
+      const normalizedDb = resolve(this.config.databasePath)
+      const normalizedRayHome = resolve(recRayHome)
+      if (normalizedDb.startsWith(`${normalizedRayHome}/`) || normalizedDb.startsWith(`${normalizedRayHome}\\`)) {
+        try { policyExt.raySelf.registerDatabase?.('assistant-recovery', this.config.databasePath) } catch {}
+        if (typeof policyExt.raySelf.registerDatabaseParticipant === 'function') {
+          unregisterDbParticipant = policyExt.raySelf.registerDatabaseParticipant({
+            id: 'assistant-recovery',
+            checkpoint: () => this.store.checkpoint(),
+            beforeCloneImport: () => this.store.closeForReload(),
+            afterCloneImport: () => {
+              this.store.reopen()
+              this.compensationLedger.setDatabase(this.store.compensationDatabase())
+            },
+          })
+        }
+      }
+    }
     ctx.effect(() => async () => {
       this.active = false
+      unregisterDbParticipant?.()
       this.unregisterExecutor()
       await Promise.allSettled([this.bootstrap])
       await this.automationExecutor.whenIdle()

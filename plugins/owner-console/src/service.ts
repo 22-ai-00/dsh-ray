@@ -102,10 +102,84 @@ export class OwnerConsoleService extends TypertRemoteService {
     this.installSelfIterationControlTool()
     this.installVersionInfoTool()
     this.installModelCatalogInvalidation()
+    this.installCanonicalSessionListener()
     this.installFeishuQrDisposal()
   }
 
+  private isInternalNonOwnerSessionId(sessionId: string): boolean {
+    const clean = sessionId.trim().toLowerCase()
+    return clean === ''
+      || clean.startsWith('memory-extract-')
+      || clean.startsWith('memory-review-')
+      || clean.startsWith('ray_worker_')
+  }
+
+  private isWorkerDeliverySession(sessionId: string): boolean {
+    const delivery = this.host.get('assistantDelivery' as never) as {
+      workerTicketsRuntime?: () => { ownsWorkerSession?: (id: string) => boolean } | undefined
+    } | undefined
+    try {
+      return delivery?.workerTicketsRuntime?.()?.ownsWorkerSession?.(sessionId) === true
+    } catch {
+      return false
+    }
+  }
+
+  private ownsCanonicalDeliverySession(sessionId: string): boolean {
+    const delivery = this.host.get('assistantDelivery' as never) as {
+      ownsSession?: (id: string) => boolean
+    } | undefined
+    try {
+      return delivery?.ownsSession?.(sessionId) === true
+    } catch {
+      return false
+    }
+  }
+
+  private installCanonicalSessionListener(): void {
+    try {
+      if (typeof (this.host as { on?: unknown }).on !== 'function') return
+      this.host.on('assistant-delivery/canonical-session-updated' as never, ((payload?: { canonicalSessionId?: unknown }) => {
+        if (typeof payload?.canonicalSessionId === 'string' && payload.canonicalSessionId.trim() !== '') {
+          this.assistantChat.syncCanonicalSession(payload.canonicalSessionId)
+        }
+      }) as never)
+    } catch {
+      // Ignore if test Context stub lacks on().
+    }
+  }
+
+  private hasNonOwnerOrRevokedDeliveryBinding(sessionId: string): boolean {
+    const delivery = this.host.get('assistantDelivery' as never) as {
+      hasNonOwnerOrRevokedBinding?: (id: string) => boolean
+    } | undefined
+    try {
+      return delivery?.hasNonOwnerOrRevokedBinding?.(sessionId) === true
+    } catch {
+      return false
+    }
+  }
+
+  private isSubagentHeader(header: { origin?: unknown; delegationDepth?: unknown } | undefined): boolean {
+    if (header === undefined) return false
+    if (header.origin === 'subagent') return true
+    const depth = header.delegationDepth
+    if (depth === undefined) return false
+    return typeof depth !== 'number' || !Number.isSafeInteger(depth) || depth !== 0
+  }
+
   private isAuthorizedOwnerAgent(agent: unknown): boolean {
+    if (agent === null || typeof agent !== 'object') return false
+    const rec = agent as { id?: unknown; session?: { id?: unknown; header?: { origin?: unknown; delegationDepth?: unknown } } }
+    if (this.isSubagentHeader(rec.session?.header)) return false
+    const rawId = typeof rec.session?.id === 'string' && rec.session.id !== ''
+      ? rec.session.id
+      : typeof rec.id === 'string' && rec.id !== ''
+        ? rec.id
+        : ''
+    if (rawId !== '' && (this.isInternalNonOwnerSessionId(rawId) || this.hasNonOwnerOrRevokedDeliveryBinding(rawId.trim()))) {
+      return false
+    }
     if (this.resolveWenyaoSessionId(agent) !== '') return true
     const delivery = this.host.get('assistantDelivery' as never) as { canRequestRestart?: (agent: unknown) => boolean } | undefined
     try {
@@ -371,19 +445,23 @@ export class OwnerConsoleService extends TypertRemoteService {
 
   private resolveWenyaoSessionId(agent: unknown): string {
     if (agent === null || typeof agent !== 'object') return ''
-    const rec = agent as { id?: unknown; session?: { id?: unknown } }
+    const rec = agent as { id?: unknown; session?: { id?: unknown; header?: { origin?: unknown; delegationDepth?: unknown } } }
+    if (this.isSubagentHeader(rec.session?.header)) return ''
     const sessionId = typeof rec.session?.id === 'string' && rec.session.id !== ''
       ? rec.session.id
       : typeof rec.id === 'string' && rec.id !== ''
         ? rec.id
         : ''
-    if (sessionId === '' || !this.assistantChat.hasSession(sessionId)) return ''
-    return sessionId
+    const clean = sessionId.trim()
+    if (this.isInternalNonOwnerSessionId(clean) || this.isWorkerDeliverySession(clean) || this.hasNonOwnerOrRevokedDeliveryBinding(clean)) return ''
+    if (!this.assistantChat.hasSession(clean) && !this.ownsCanonicalDeliverySession(clean)) return ''
+    return clean
   }
 
   ownsAssistantSession(sessionId: string): boolean {
     const clean = sessionId.trim()
-    return clean !== '' && this.assistantChat.hasSession(clean)
+    if (this.isInternalNonOwnerSessionId(clean) || this.isWorkerDeliverySession(clean) || this.hasNonOwnerOrRevokedDeliveryBinding(clean)) return false
+    return this.assistantChat.hasSession(clean) || this.ownsCanonicalDeliverySession(clean)
   }
 
   private getRaySelf(): {
@@ -1288,6 +1366,22 @@ export class OwnerConsoleService extends TypertRemoteService {
 
   /** Resolve dedicated 文鳐 workspace, preset, known sessions, and live Host capabilities. */
   async assistantChatContext(): Promise<AssistantChatContext> {
+    const delivery = this.host.get('assistantDelivery' as never) as {
+      convergeOwnerSessions?: (input?: {
+        workspace?: string
+        agentPreset?: string
+        extraSessionIds?: readonly string[]
+      }) => Promise<{ canonicalSessionId: string } | undefined>
+    } | undefined
+    if (typeof delivery?.convergeOwnerSessions === 'function') {
+      const preSnap = this.assistantChat.snapshot()
+      const scope = resolveAssistantWorkspace(this.host)
+      await delivery.convergeOwnerSessions({
+        ...(scope.workspace !== '' ? { workspace: scope.workspace } : {}),
+        ...(scope.agentPreset !== undefined ? { agentPreset: scope.agentPreset } : {}),
+        extraSessionIds: preSnap.knownSessionIds,
+      }).catch(() => undefined)
+    }
     return resolveAssistantChatContext(this.host, this.assistantChat)
   }
 
@@ -1296,6 +1390,9 @@ export class OwnerConsoleService extends TypertRemoteService {
     const clean = sessionId.trim()
     if (clean === '' || clean.length > 200 || hasControlChars(clean)) {
       return refuse('owner-console', '会话 ID 无效')
+    }
+    if (this.isInternalNonOwnerSessionId(clean) || this.isWorkerDeliverySession(clean) || this.hasNonOwnerOrRevokedDeliveryBinding(clean)) {
+      return refuse('owner-console', '该会话不是有效的 owner 主流会话，不能绑定至文鳐助手上下文')
     }
     try {
       const saved = this.assistantChat.registerSession(clean, makeActive)
@@ -1608,6 +1705,7 @@ export class OwnerConsoleService extends TypertRemoteService {
           correctionCount: number
           correctionRate: number
           repeatRequestCount: number
+          repeatRequestRate: number
           verifiedPassCount: number
           totalTokens: number
           avgLatencyMs: number
@@ -1670,6 +1768,7 @@ export class OwnerConsoleService extends TypertRemoteService {
         correctionCount: report.ownerService.correctionCount,
         correctionRate: report.ownerService.correctionRate,
         repeatRequestCount: report.ownerService.repeatRequestCount,
+        repeatRequestRate: report.ownerService.repeatRequestRate,
         verifiedPassCount: report.ownerService.verifiedPassCount,
         totalTokens: report.ownerService.totalTokens,
         avgLatencyMs: report.ownerService.avgLatencyMs,

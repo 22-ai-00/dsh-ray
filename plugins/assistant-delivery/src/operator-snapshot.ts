@@ -119,8 +119,9 @@ export function inspectActiveWebOwnerBindingLocally(input: ActiveWebOwnerBinding
       JOIN delivery_principals AS owner ON owner.id = binding.principal_id
       LEFT JOIN delivery_session_leases AS lease ON lease.session_id = binding.session_id
       WHERE binding.session_id = ?
+        AND binding.principal_json = ?
       LIMIT 2
-    `).all(input.sessionId) as Row[]
+    `).all(input.sessionId, JSON.stringify(expected)) as Row[]
     if (rows.length !== 1) return mismatch()
     const row = rows[0]!
     return inspectRow(input, expected, row)
@@ -207,7 +208,7 @@ export interface ActiveLarkOwnerBinding extends Readonly<ConversationBinding> {
 
 export interface ActiveLarkOwnerBindingsSnapshot {
   readonly protocol: typeof activeLarkOwnerBindingsSnapshotProtocol
-  readonly schemaVersion: 23 | 24 | 25 | 26 | 27 | 28 | 29 | 30 | 31
+  readonly schemaVersion: 23 | 24 | 25 | 26 | 27 | 28 | 29 | 30 | 31 | 32
   readonly scope: Readonly<Omit<ActiveLarkOwnerBindingsQuery, 'databasePath'>>
   readonly database: DeliveryOperatorFileIdentity
   readonly sidecars: Readonly<{
@@ -815,10 +816,10 @@ function operatorInspectDatabase<T>(databasePath: string, inspect: (database: Da
     const version = (database.prepare('PRAGMA user_version').get() as { user_version?: unknown }).user_version
     // A staged upgrade reads owner identity before starting the new Host.
     // v24 adds natural feedback, v25 foreground completion ordering, v26
-    // restart fences, v27 progress handles, v28 foreground termination, v29 WorkItems reply sidecars, v30 owner feedback and v31 attention audit.
-    // The owner tables read here are unchanged in these six reviewed schemas. Do not accept future versions.
-    if (version !== 23 && version !== 24 && version !== 25 && version !== 26 && version !== 27 && version !== 28 && version !== 29 && version !== 30 && version !== 31) {
-      operatorFail('schema-unsupported', 'expected schema 23, 24, 25, 26, 27, 28, 29, 30 or 31')
+    // restart fences, v27 progress handles, v28 foreground termination, v29 WorkItems reply sidecars, v30 owner feedback, v31 attention audit and v32 canonical single-live owner sessions.
+    // The owner tables read here are unchanged in these reviewed schemas. Do not accept future versions.
+    if (version !== 23 && version !== 24 && version !== 25 && version !== 26 && version !== 27 && version !== 28 && version !== 29 && version !== 30 && version !== 31 && version !== 32) {
+      operatorFail('schema-unsupported', 'expected schema 23, 24, 25, 26, 27, 28, 29, 30, 31 or 32')
     }
     const quick = database.prepare('PRAGMA quick_check').all() as unknown as Array<{ quick_check?: unknown }>
     if (quick.length !== 1 || quick[0]?.quick_check !== 'ok') operatorFail('database-corrupt', 'SQLite quick_check failed')

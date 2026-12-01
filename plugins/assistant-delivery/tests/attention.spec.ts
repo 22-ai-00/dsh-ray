@@ -346,7 +346,7 @@ describe('attention audit persistence', () => {
     store.close()
     const check = new DatabaseSync(path)
     expect(check.prepare('PRAGMA user_version').get()).toEqual({ user_version: deliverySchemaVersion })
-    expect(deliverySchemaVersion).toBe(31)
+    expect(deliverySchemaVersion).toBe(32)
     check.exec('DROP TRIGGER delivery_attention_audit_no_delete')
     check.close()
     expect(() => new DeliveryStore({ path })).toThrow()

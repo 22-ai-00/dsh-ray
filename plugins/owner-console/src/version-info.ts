@@ -1,5 +1,6 @@
 import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync } from 'node:fs'
 import { createRequire } from 'node:module'
+import { homedir, userInfo } from 'node:os'
 import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { pathToFileURL } from 'node:url'
@@ -126,20 +127,255 @@ function resolveDshHomeAndProfile(
   }
 }
 
-function resolveRayHomeDir(host: Pick<Context, 'get'>): string | null {
+function extractRayHomeFromPatchFile(
+  patchPath: string,
+  canonicalDshHome: string,
+  diagnostics: string[],
+): { found: boolean; rayHome: string | null } {
+  let st
+  try {
+    st = lstatSync(patchPath)
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { found: false, rayHome: null }
+    diagnostics.push(`failed to stat config ${patchPath}: ${error instanceof Error ? error.message : String(error)}`)
+    return { found: false, rayHome: null }
+  }
+  if (!st.isFile() || st.isSymbolicLink() || st.nlink !== 1) {
+    diagnostics.push(`skipped non-regular, symlink, or hardlink config: ${patchPath}`)
+    return { found: false, rayHome: null }
+  }
+  let realPatch: string
+  try {
+    realPatch = realpathSync(patchPath)
+  } catch {
+    diagnostics.push(`skipped unresolvable config: ${patchPath}`)
+    return { found: false, rayHome: null }
+  }
+  if (realPatch !== canonicalDshHome && !realPatch.startsWith(`${canonicalDshHome}${sep}`)) {
+    diagnostics.push(`skipped out-of-bounds config: ${patchPath}`)
+    return { found: false, rayHome: null }
+  }
+  let source: string
+  try {
+    source = readFileSync(realPatch, 'utf8')
+  } catch (error) {
+    diagnostics.push(`failed to read config ${patchPath}: ${error instanceof Error ? error.message : String(error)}`)
+    return { found: false, rayHome: null }
+  }
+  const doc = parseDocument(source, {
+    customTags: [
+      { tag: '!js', resolve: (val: string) => val },
+      { tag: 'tag:yaml.org,2002:js', resolve: (val: string) => val },
+    ],
+  })
+  if (doc.errors.length > 0) return { found: false, rayHome: null }
+  const root = doc.toJS()
+
+  let result: { found: boolean; rayHome: string | null } = { found: false, rayHome: null }
+  const inspectRawRayHome = (rawVal: unknown) => {
+    if (rawVal === undefined) return
+    if (rawVal === false) {
+      result = { found: true, rayHome: null }
+      return
+    }
+    if (typeof rawVal === 'string') {
+      const trimmed = rawVal.trim()
+      const lower = trimmed.toLowerCase()
+      if (lower === 'false' || lower === 'disabled' || lower === 'off') {
+        result = { found: true, rayHome: null }
+        return
+      }
+      if (trimmed !== '' && isAbsolute(trimmed) && !/[\p{Cc}*]/u.test(rawVal)) {
+        result = { found: true, rayHome: resolve(trimmed) }
+        return
+      }
+      diagnostics.push(`skipped invalid rayHome in config (${patchPath}): ${rawVal}`)
+      result = { found: true, rayHome: null }
+      return
+    }
+    diagnostics.push(`skipped invalid rayHome in config (${patchPath}): ${String(rawVal)}`)
+    result = { found: true, rayHome: null }
+  }
+
+  const walkRows = (items: unknown) => {
+    if (!Array.isArray(items) || result.found) return
+    for (const entry of items) {
+      if (result.found) return
+      if (!entry || typeof entry !== 'object') continue
+      const row = entry as Record<string, unknown>
+      if (row['disabled'] !== true) {
+        const id = typeof row['id'] === 'string' ? row['id'] : ''
+        const name = typeof row['name'] === 'string' ? row['name'] : ''
+        const cfg = rec(row['config'])
+        if (id === 'dsh-ray-assistant-policy' || name === '@dsh-ray/assistant-policy') {
+          if (Object.hasOwn(cfg, 'rayHome')) {
+            inspectRawRayHome(cfg['rayHome'])
+            if (result.found) return
+          }
+        }
+        if (id === 'dsh-ray-personal-assistant' || name === '@dsh-ray/personal-assistant') {
+          const ap = rec(cfg['assistantPolicy'])
+          if (Object.hasOwn(ap, 'rayHome')) {
+            inspectRawRayHome(ap['rayHome'])
+            if (result.found) return
+          }
+          if (Object.hasOwn(cfg, 'rayHome')) {
+            inspectRawRayHome(cfg['rayHome'])
+            if (result.found) return
+          }
+        }
+      }
+      if (Array.isArray(row['insert'])) walkRows(row['insert'])
+      else if (row['insert'] && typeof row['insert'] === 'object') walkRows([row['insert']])
+      if (Array.isArray(row['update'])) walkRows(row['update'])
+      else if (row['update'] && typeof row['update'] === 'object') walkRows([row['update']])
+      if (Array.isArray(row['entries'])) walkRows(row['entries'])
+      if (Array.isArray(row['config'])) walkRows(row['config'])
+      if (Array.isArray(row['plugins'])) walkRows(row['plugins'])
+    }
+  }
+  if (Array.isArray(root)) {
+    walkRows(root)
+  } else if (root && typeof root === 'object' && Array.isArray((root as Record<string, unknown>)['plugins'])) {
+    walkRows((root as Record<string, unknown>)['plugins'])
+  }
+  return result
+}
+
+function resolveRayHomeDir(
+  host: Pick<Context, 'get'>,
+  dshHome: string | null,
+  profileName: string | null,
+  profileDir: string | null,
+  diagnostics: string[],
+): string | null {
   try {
     const policy = host.get('assistantPolicy' as never) as { rayHomeDir?: () => unknown } | undefined
-    const live = policy?.rayHomeDir?.()
-    if (typeof live === 'string' && live.trim() !== '' && isAbsolute(live.trim())) {
-      return resolve(live.trim())
+    if (policy !== undefined && typeof policy.rayHomeDir === 'function') {
+      const live = policy.rayHomeDir()
+      if (typeof live === 'string' && live.trim() !== '' && isAbsolute(live.trim())) {
+        return resolve(live.trim())
+      }
+      if (live === undefined) {
+        return null
+      }
     }
   } catch {
     // Ignore when assistantPolicy is not loaded.
   }
+  if (dshHome !== null && existsSync(dshHome)) {
+    try {
+      const dst = lstatSync(dshHome)
+      if (!dst.isSymbolicLink() && dst.isDirectory()) {
+        const canonicalDshHome = realpathSync(dshHome)
+        const patchCandidates: string[] = []
+        if (profileDir !== null) {
+          patchCandidates.push(join(profileDir, 'cordis.patch.yml'), join(profileDir, 'cordis.yml'))
+        } else if (profileName !== null) {
+          patchCandidates.push(
+            join(dshHome, 'profiles', profileName, 'cordis.patch.yml'),
+            join(dshHome, 'profiles', profileName, 'cordis.yml'),
+          )
+        } else {
+          patchCandidates.push(join(dshHome, 'cordis.patch.yml'), join(dshHome, 'cordis.yml'))
+          const profilesRoot = join(canonicalDshHome, 'profiles')
+          try {
+            if (existsSync(profilesRoot) && !lstatSync(profilesRoot).isSymbolicLink()) {
+              const entries = readdirSync(profilesRoot, { withFileTypes: true })
+                .filter(e => e.isDirectory() && !e.isSymbolicLink() && VALID_PROFILE_NAME_RE.test(e.name))
+                .map(e => e.name)
+                .sort()
+              for (const prof of entries) {
+                patchCandidates.push(
+                  join(dshHome, 'profiles', prof, 'cordis.patch.yml'),
+                  join(dshHome, 'profiles', prof, 'cordis.yml'),
+                )
+              }
+            }
+          } catch {
+            // Ignore profile enumeration error.
+          }
+        }
+        for (const candidate of patchCandidates) {
+          const res = extractRayHomeFromPatchFile(candidate, canonicalDshHome, diagnostics)
+          if (res.found) return res.rayHome
+        }
+      }
+    } catch {
+      // Ignore offline YAML probe error.
+    }
+  }
   const envRay = process.env['RAY_HOME']
-  return typeof envRay === 'string' && envRay.trim() !== '' && isAbsolute(envRay.trim())
-    ? resolve(envRay.trim())
-    : null
+  if (typeof envRay === 'string' && envRay.trim() !== '') {
+    const trimmed = envRay.trim()
+    const lower = trimmed.toLowerCase()
+    if (lower === 'false' || lower === 'disabled' || lower === 'off') return null
+    if (isAbsolute(trimmed)) return resolve(trimmed)
+    diagnostics.push(`skipped invalid RAY_HOME env: ${envRay}`)
+    return null
+  }
+  const home = process.env['HOME']
+  return resolve(home && isAbsolute(home) ? home : homedir(), '.ray')
+}
+
+function safeOsUserHomeDir(): string | undefined {
+  try {
+    const dir = userInfo().homedir
+    return dir && isAbsolute(dir) ? resolve(dir) : undefined
+  } catch {
+    return undefined
+  }
+}
+
+function isAllowedAncestorSymlink(candidate: string, resolved: string): boolean {
+  if (candidate === resolved) return false
+  if (process.platform === 'darwin' && (candidate === '/tmp' || candidate === '/var' || candidate === '/etc')) {
+    return true
+  }
+  const osHome = safeOsUserHomeDir()
+  return osHome !== undefined && candidate === osHome
+}
+
+function canonicalPathAllowMissingLeaf(targetPath: string, rejectLeafSymlink = true): string | null {
+  const resolved = resolve(targetPath)
+  if (rejectLeafSymlink) {
+    let cursor = resolved
+    for (;;) {
+      try {
+        const st = lstatSync(cursor)
+        if (st.isSymbolicLink() && !isAllowedAncestorSymlink(cursor, resolved)) {
+          return null
+        }
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') return null
+      }
+      const parent = dirname(cursor)
+      if (parent === cursor) break
+      cursor = parent
+    }
+  }
+
+  let canonCursor = resolved
+  const suffix: string[] = []
+  for (;;) {
+    let st
+    try {
+      st = lstatSync(canonCursor)
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') return null
+      const parent = dirname(canonCursor)
+      if (parent === canonCursor) return null
+      suffix.unshift(basename(canonCursor))
+      canonCursor = parent
+      continue
+    }
+    if (rejectLeafSymlink && suffix.length === 0 && st.isSymbolicLink()) return null
+    try {
+      return resolve(realpathSync(canonCursor), ...suffix)
+    } catch {
+      return null
+    }
+  }
 }
 
 function resolveSqliteBoundary(
@@ -158,11 +394,24 @@ function resolveSqliteBoundary(
     const canonicalDshHome = realpathSync(dshHome)
     let canonicalRayHome: string | undefined
     let normalizedRayHome: string | undefined
-    if (rayHome !== null && existsSync(rayHome)) {
-      const rst = lstatSync(rayHome)
-      if (!rst.isSymbolicLink() && rst.isDirectory()) {
-        normalizedRayHome = resolve(rayHome)
-        canonicalRayHome = realpathSync(rayHome)
+    if (rayHome !== null) {
+      const canonicalRay = canonicalPathAllowMissingLeaf(rayHome, true)
+      if (canonicalRay !== null) {
+        let validDirOrMissing = true
+        try {
+          const rst = lstatSync(rayHome)
+          if (rst.isSymbolicLink() || !rst.isDirectory()) validDirOrMissing = false
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException).code !== 'ENOENT') validDirOrMissing = false
+        }
+        if (validDirOrMissing) {
+          normalizedRayHome = resolve(rayHome)
+          canonicalRayHome = canonicalRay
+        } else {
+          diagnostics.push(`skipped non-directory or symlink RAY_HOME: ${rayHome}`)
+        }
+      } else {
+        diagnostics.push(`skipped symlink or unresolved RAY_HOME: ${rayHome}`)
       }
     }
     return {
@@ -231,8 +480,7 @@ function parseDshHomePathArgs(rawArgs: string): string[] | undefined {
 
 function resolvePathCandidate(
   rawValue: unknown,
-  dshHome: string,
-  canonicalHome?: string,
+  boundary: Pick<SqlitePathBoundary, 'dshHome' | 'canonicalDshHome' | 'rayHome' | 'canonicalRayHome'>,
   diagnostics?: string[],
 ): string | undefined {
   let trimmed: string | undefined
@@ -253,12 +501,11 @@ function resolvePathCandidate(
       diagnostics?.push(`skipped unparseable dshHomePath ledger path: ${trimmed}`)
       return undefined
     }
-    const resolved = resolve(dshHome, ...args)
-    const canon = canonicalHome ?? dshHome
-    const within = resolved === dshHome
-      || resolved.startsWith(`${dshHome}${sep}`)
-      || resolved === canon
-      || resolved.startsWith(`${canon}${sep}`)
+    const resolved = resolve(boundary.dshHome, ...args)
+    const within = resolved === boundary.dshHome
+      || resolved.startsWith(`${boundary.dshHome}${sep}`)
+      || resolved === boundary.canonicalDshHome
+      || resolved.startsWith(`${boundary.canonicalDshHome}${sep}`)
     if (!within) {
       diagnostics?.push(`skipped out-of-bounds dshHomePath ledger path: ${trimmed}`)
       return undefined
@@ -267,12 +514,13 @@ function resolvePathCandidate(
   }
   if (isAbsolute(trimmed)) {
     const resolved = resolve(trimmed)
-    const canon = canonicalHome ?? dshHome
-    const within = resolved === dshHome
-      || resolved.startsWith(`${dshHome}${sep}`)
-      || resolved === canon
-      || resolved.startsWith(`${canon}${sep}`)
-    if (!within) {
+    const withinDsh = resolved === boundary.dshHome
+      || resolved.startsWith(`${boundary.dshHome}${sep}`)
+      || resolved === boundary.canonicalDshHome
+      || resolved.startsWith(`${boundary.canonicalDshHome}${sep}`)
+    const withinRay = (boundary.rayHome !== undefined && (resolved === boundary.rayHome || resolved.startsWith(`${boundary.rayHome}${sep}`)))
+      || (boundary.canonicalRayHome !== undefined && (resolved === boundary.canonicalRayHome || resolved.startsWith(`${boundary.canonicalRayHome}${sep}`)))
+    if (!withinDsh && !withinRay) {
       diagnostics?.push(`skipped out-of-bounds ledger path: ${trimmed}`)
       return undefined
     }
@@ -383,35 +631,35 @@ function collectPatchDbPaths(
       const fam = classifyPluginFamily(id) ?? classifyPluginFamily(name)
       if (fam) {
         if (fam === 'growthDriver') {
-          const usagePath = resolvePathCandidate(rec(cfg['usageLearning'])['databasePath'], boundary.dshHome, boundary.canonicalDshHome, diagnostics)
+          const usagePath = resolvePathCandidate(rec(cfg['usageLearning'])['databasePath'], boundary, diagnostics)
           if (usagePath) into.growthDriver.add(usagePath)
-          const dbPath = resolvePathCandidate(cfg['databasePath'], boundary.dshHome, boundary.canonicalDshHome, diagnostics)
+          const dbPath = resolvePathCandidate(cfg['databasePath'], boundary, diagnostics)
           if (dbPath) into.growthDriver.add(dbPath)
         } else if (fam === 'controlPlane') {
-          const dbPath = resolvePathCandidate(cfg['databasePath'], boundary.dshHome, boundary.canonicalDshHome, diagnostics)
+          const dbPath = resolvePathCandidate(cfg['databasePath'], boundary, diagnostics)
           if (dbPath) into.controlPlane.add(dbPath)
-          const stateDir = resolvePathCandidate(cfg['statePath'], boundary.dshHome, boundary.canonicalDshHome, diagnostics)
+          const stateDir = resolvePathCandidate(cfg['statePath'], boundary, diagnostics)
           if (stateDir) {
             into.controlPlane.add(join(stateDir, 'control.sqlite'))
             into.controlPlane.add(join(stateDir, 'creation-adoptions.sqlite'))
             into.controlPlane.add(join(stateDir, 'revision-adoptions.sqlite'))
           }
         } else if (fam === 'goals') {
-          const dbPath = resolvePathCandidate(cfg['databasePath'], boundary.dshHome, boundary.canonicalDshHome, diagnostics)
+          const dbPath = resolvePathCandidate(cfg['databasePath'], boundary, diagnostics)
           if (dbPath) {
             into.goals.add(`${dbPath}.strategies`)
             into.goals.add(dbPath)
           }
         } else if (fam === 'verifier') {
-          const dbPath = resolvePathCandidate(cfg['databasePath'], boundary.dshHome, boundary.canonicalDshHome, diagnostics)
+          const dbPath = resolvePathCandidate(cfg['databasePath'], boundary, diagnostics)
           if (dbPath) addVerifierVariants(into.verifier, dbPath)
         } else {
-          const dbPath = resolvePathCandidate(cfg['databasePath'], boundary.dshHome, boundary.canonicalDshHome, diagnostics)
+          const dbPath = resolvePathCandidate(cfg['databasePath'], boundary, diagnostics)
           if (dbPath) into[fam].add(dbPath)
         }
       }
       if (id.includes('personal-assistant') || name.endsWith('/personal-assistant')) {
-        const pmPath = resolvePathCandidate(rec(cfg['personalMemory'])['databasePath'], boundary.dshHome, boundary.canonicalDshHome, diagnostics)
+        const pmPath = resolvePathCandidate(rec(cfg['personalMemory'])['databasePath'], boundary, diagnostics)
         if (pmPath) into.memory.add(pmPath)
       }
       if (Array.isArray(row['insert'])) walkRows(row['insert'])
@@ -437,7 +685,7 @@ function findLoaderPathProp(
   if (!configs) return undefined
   for (const cfg of [configs.effective, configs.raw]) {
     const target = nestedKey ? rec(cfg[nestedKey])[prop] : cfg[prop]
-    const resolved = resolvePathCandidate(target, boundary.dshHome)
+    const resolved = resolvePathCandidate(target, boundary)
     if (resolved) return resolved
   }
   return undefined
@@ -806,6 +1054,12 @@ function candidateDbPaths(
     if (boundary.dshHome !== boundary.canonicalDshHome) {
       out.add(join(boundary.dshHome, subDirName, base))
     }
+    if (boundary.canonicalRayHome) {
+      out.add(join(boundary.canonicalRayHome, 'state', subDirName, base))
+    }
+    if (boundary.rayHome && boundary.rayHome !== boundary.canonicalRayHome) {
+      out.add(join(boundary.rayHome, 'state', subDirName, base))
+    }
   }
   for (const prof of targetProfiles) {
     out.add(join(boundary.canonicalDshHome, subDirName, `${prof}.sqlite`))
@@ -843,7 +1097,8 @@ export async function collectOwnerConsoleVersionInfo(
   const countedTables = new Set<string>()
 
   const resolved = resolveDshHomeAndProfile(host, options)
-  const boundary = resolveSqliteBoundary(resolved.dshHome, diagnostics, resolveRayHomeDir(host))
+  const rayHomeDir = resolveRayHomeDir(host, resolved.dshHome, resolved.profileName, resolved.profileDir, diagnostics)
+  const boundary = resolveSqliteBoundary(resolved.dshHome, diagnostics, rayHomeDir)
   const profiles = listProfiles(boundary)
   const targetProfiles = resolved.profileName !== null
     ? [resolved.profileName]
@@ -974,6 +1229,13 @@ export async function collectOwnerConsoleVersionInfo(
     }
     for (const base of ['control.sqlite', 'state.sqlite', 'creation-adoptions.sqlite', 'revision-adoptions.sqlite']) {
       cpPaths.add(join(boundary.canonicalDshHome, 'plugin-control-plane', base))
+      if (boundary.canonicalRayHome) {
+        cpPaths.add(join(boundary.canonicalRayHome, 'state', 'plugin-control-plane', 'plans', base))
+        cpPaths.add(join(boundary.canonicalRayHome, 'state', 'plugin-control-plane', base))
+      }
+    }
+    if (boundary.canonicalRayHome) {
+      cpPaths.add(join(boundary.canonicalRayHome, 'plugins', 'hotplug.sqlite'))
     }
     for (const prof of targetProfiles) {
       cpPaths.add(join(boundary.canonicalDshHome, 'plugin-control-plane', `${prof}.sqlite`))

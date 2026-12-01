@@ -5,7 +5,6 @@
         - assistantPolicy
         - assistantAutomations
       config:
-        databasePath: !!js dshHomePath('event-triggers/state.sqlite')
         allowedFileRoots: []
         allowedHttpOrigins: []
         allowedHttpHosts: []

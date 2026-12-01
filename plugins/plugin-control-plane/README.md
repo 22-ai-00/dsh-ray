@@ -80,7 +80,7 @@ Agent 工具：
 - `plugin_gap_rankings`：读取按 ROI 排序的开放缺口。
 - `plugin_discover`：只读匹配 owner-provided、完整性固定的 catalog。
 - `plugin_activation_plan`：为一个精确 gap/candidate/profile 创建不可变、待审批计划，不安装任何内容。
-- `ray_plugin_stage_trial` / `ray_plugin_promote` / `ray_plugin_rollback` / `ray_plugin_list`：仅面向启用 `Ray Home` 的活跃非子代理 Ray 会话（子代理始终拒绝）；在 `<rayHome>/plugins/{sources,artifacts,hotplug.sqlite}`（无 30 天 TTL 强删）内完成**隔离 child Context Stage 1 Trial -> 活 Host Cordis Stage 2 热加载（零重启）-> Fiber 释放无重启回滚与 1 轮 `/veto`**；严格拒绝 `@dsh-ray/plugin-control-plane`、`@dsh-ray/assistant-delivery`、`@dsh-ray/assistant-policy`、`@dsh-ray/assistant-verifier` 等脊髓/内核插件及任何读写 `<rayHome>/kernel`、`energy.sqlite` 或凭据的代码。
+- `ray_plugin_stage_trial` / `ray_plugin_promote` / `ray_plugin_rollback` / `ray_plugin_list`：仅面向启用 `Ray Home` 的活跃 owner 会话（严格要求 Delivery active `role === 'owner'`，拒绝 `linked`/`revoked`/`subagent`/`delegationDepth`/`memory-extract-*`/`memory-review-*`）；在 `<rayHome>/plugins/{sources,artifacts,hotplug.sqlite}`（无 30 天 TTL 强删）内完成**OS 子进程隔离（`runIsolatedSubprocess`，`network: 'none'`、`0700` 试验目录、`realpath` 只读绑定、`denyPaths` 屏蔽 `kernel`/`energy`/`credentials` 含 `fullHostAccess: false` 可写祖先的只读回退、`stdin` 私有 nonce）Stage 1 Trial（仅经由宿主侧 `independentVerify` / `observationProbe` 独立验收，明确废除并拒绝任何候选导出的 `verifyTrial`/`verifyLive` 自证接口） -> 活 Host Cordis Stage 2 热加载（零重启）-> Fiber 释放无重启回滚与 1 轮 `/veto`**；严格拒绝 `@dsh-ray/plugin-control-plane`、`@dsh-ray/assistant-delivery`、`@dsh-ray/assistant-policy`、`@dsh-ray/assistant-verifier`、`@dsh-ray/credentials-keychain`、`@dsh-ray/assistant-isolation`、`@dsh-ray/assistant-actions` 等脊髓/内核插件及任何读写 `<rayHome>/kernel`、`energy`、`credentials` 的代码。
 
 计划、审批、phase operation、签名 receipt 和终态 receipt 都写入 owner-private SQLite。幂等键、revision CAS、activation id 和递增 fence 共同阻止旧 worker、ABA 和跨计划重放。
 
@@ -855,3 +855,7 @@ Host 通过 `recordOwnerWorkItemFailureGap({task,manifest,objective})` 提供预
 当前 run 的最终写入顺序为 Growth 的 Delivery → Evaluation → WorkItems → UsageStore 围栏，再进入控制面真实 SQLite writer 和 review/adoption journal；持锁 callback 只核本地冻结记录，不能反向重入 producer/Delivery。嵌套控制面写入使用 savepoint，异常和 thenable 拒绝会回滚并清理 writer。启用 retention（采用回执 v2）时，能力恢复/调用直接核原签名历史与当前来源围栏，不依赖仍在线的 Growth producer，不延长原授权；无 retention 的采用回执 v1 仍须复核当前 producer。证书 backend 版本不代表来源授权。
 
 Linux 后台 `source-run/v2` 创建任务的 Host 总期限包含执行器已有的创建审查窗口，避免构建结束后提前取消独立审查和采用。原来源到期时间、各阶段预算、累计额度和取消规则不变；旧 v1 及非 Linux 的 Host 定义与恢复行为保持原样。
+
+### Ray 热插拔与成长遥测（M3.2）
+
+当 `assistantPolicy.raySelf`（`RaySelfRuntime`）活跃时，`RayStatefulHotplugRuntime` 追踪每个已挂载热插拔插件的工具集合并在 `tools/execute` 事件中为已认证主人会话（`isRayOwnedSession`，排除 `subagent` 与 `linked` 访客）记录 `capability-invocation` 遥测；在热插拔验证通过/拒绝、采用、自主或普通任务回归回滚时分别记录 `verified-pass`、`newly-regressed` 与 `rayRecordCandidateOutcome`（`adopted`/`rejected`/`rolled_back`），而主人显式 `/veto` 回滚记为 `vetoed` 且不误计为 `newly-regressed`。

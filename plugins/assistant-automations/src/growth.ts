@@ -153,11 +153,13 @@ function definitionDigest(definition: AutomationRecord['definition']): string {
 }
 
 export class GrowthAutomationStore {
-  private readonly database: DatabaseSync
+  private database: DatabaseSync
+  private readonly path: string
   private readonly now: () => number
   private closed = false
 
   constructor(path: string, now: () => number = Date.now) {
+    this.path = path
     this.database = openAutomationDatabase(path)
     this.now = now
   }
@@ -561,6 +563,21 @@ export class GrowthAutomationStore {
     if (this.closed) return
     this.closed = true
     this.database.close()
+  }
+
+  checkpoint(): void {
+    if (this.closed || this.path === ':memory:') return
+    this.database.exec('PRAGMA wal_checkpoint(TRUNCATE)')
+  }
+
+  closeForReload(): void {
+    this.close()
+  }
+
+  reopen(): void {
+    if (!this.closed) return
+    this.database = openAutomationDatabase(this.path)
+    this.closed = false
   }
 
   private byId(id: string): Readonly<GrowthArtifactRecord> | undefined {

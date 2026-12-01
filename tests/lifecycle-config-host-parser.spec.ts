@@ -1,4 +1,4 @@
-import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { cp, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -168,5 +168,114 @@ describe('detached lifecycle YAML parser', () => {
     const rejected = run(input, source)
     expect(rejected.status).toBe(1)
     expect(rejected.stderr).toContain('canonical DSH executable')
+  })
+
+  test('accepts <rayHome>/state/* DB paths while locking credentials-keychain to $DSH_HOME and rejecting escapes', async () => {
+    const input = await fixture()
+    const rayHome = join(input.root, 'external-ray')
+    await mkdir(join(rayHome, 'state', 'personal-memory'), { recursive: true })
+    await mkdir(join(rayHome, 'state', 'credentials-keychain'), { recursive: true })
+
+    const acceptedYaml = [
+      '- id: dsh-ray-assistant-policy',
+      "  name: '@dsh-ray/assistant-policy'",
+      '  config:',
+      `    rayHome: ${rayHome}`,
+      `    databasePath: ${join(rayHome, 'state', 'assistant-policy', 'policy.sqlite')}`,
+      '- id: dsh-ray-personal-memory',
+      "  name: '@dsh-ray/personal-memory'",
+      '  config:',
+      `    databasePath: ${join(rayHome, 'state', 'personal-memory', 'memory.sqlite')}`,
+      '- id: dsh-ray-credentials-keychain',
+      "  name: '@dsh-ray/credentials-keychain'",
+      '  config:',
+      `    databasePath: ${join(input.home, 'credentials-keychain', 'keys.sqlite')}`,
+      '',
+    ].join('\n')
+    const accepted = run(input, acceptedYaml, { RAY_HOME: rayHome })
+    expect(accepted.status, accepted.stderr).toBe(0)
+
+    const credInRayYaml = [
+      '- id: dsh-ray-credentials-keychain',
+      "  name: '@dsh-ray/credentials-keychain'",
+      '  config:',
+      `    databasePath: ${join(rayHome, 'state', 'credentials-keychain', 'keys.sqlite')}`,
+      '',
+    ].join('\n')
+    const credRejected = run(input, credInRayYaml, { RAY_HOME: rayHome })
+    expect(credRejected.status).toBe(1)
+    expect(credRejected.stderr).toContain('resolves outside canonical DSH_HOME')
+
+    const escapeYaml = [
+      '- id: dsh-ray-personal-memory',
+      "  name: '@dsh-ray/personal-memory'",
+      '  config:',
+      `    databasePath: ${join(input.root, 'outside', 'memory.sqlite')}`,
+      '',
+    ].join('\n')
+    const escapeRejected = run(input, escapeYaml, { RAY_HOME: rayHome })
+    expect(escapeRejected.status).toBe(1)
+    expect(escapeRejected.stderr).toContain('resolves outside canonical')
+
+    const renamedCredRowYaml = [
+      '- id: custom-cred-row',
+      "  name: '@dsh-ray/credentials-keychain'",
+      '  config:',
+      `    databasePath: ${join(rayHome, 'state', 'credentials-keychain', 'keys.sqlite')}`,
+      '',
+    ].join('\n')
+    const renamedCredRejected = run(input, renamedCredRowYaml, { RAY_HOME: rayHome })
+    expect(renamedCredRejected.status).toBe(1)
+    expect(renamedCredRejected.stderr).toContain('resolves outside canonical DSH_HOME')
+
+    const outsideRay = join(input.root, 'outside-ray')
+    await mkdir(join(outsideRay, 'state'), { recursive: true })
+    const untrustedPolicyYaml = [
+      '- id: dsh-ray-assistant-policy',
+      "  name: '@dsh-ray/assistant-policy'",
+      '  config:',
+      `    rayHome: ${outsideRay}`,
+      `    databasePath: ${join(outsideRay, 'state', 'a.sqlite')}`,
+      '',
+    ].join('\n')
+    const untrustedPolicyRejected = run(input, untrustedPolicyYaml, { HOME: input.root })
+    expect(untrustedPolicyRejected.status).toBe(1)
+    expect(untrustedPolicyRejected.stderr).toContain('resolves outside allowed RAY_HOME')
+
+    const untrustedPolicyOmittedDbYaml = [
+      '- id: dsh-ray-assistant-policy',
+      "  name: '@dsh-ray/assistant-policy'",
+      '  config:',
+      `    rayHome: ${outsideRay}`,
+      '',
+    ].join('\n')
+    const untrustedPolicyOmittedDbRejected = run(input, untrustedPolicyOmittedDbYaml, { HOME: input.root })
+    expect(untrustedPolicyOmittedDbRejected.status).toBe(1)
+    expect(untrustedPolicyOmittedDbRejected.stderr).toContain('resolves outside allowed RAY_HOME')
+
+    const untrustedPaYaml = [
+      '- id: dsh-ray-personal-assistant',
+      "  name: '@dsh-ray/personal-assistant'",
+      '  config:',
+      '    assistantPolicy:',
+      `      rayHome: ${outsideRay}`,
+      '',
+    ].join('\n')
+    const untrustedPaRejected = run(input, untrustedPaYaml, { HOME: input.root })
+    expect(untrustedPaRejected.status).toBe(1)
+    expect(untrustedPaRejected.stderr).toContain('resolves outside allowed RAY_HOME')
+
+    const symRay = join(input.root, 'sym-ray')
+    await symlink(rayHome, symRay)
+    const symlinkRayYaml = [
+      '- id: dsh-ray-assistant-policy',
+      "  name: '@dsh-ray/assistant-policy'",
+      '  config:',
+      `    rayHome: ${symRay}`,
+      '',
+    ].join('\n')
+    const symlinkRayRejected = run(input, symlinkRayYaml, { HOME: input.root, RAY_HOME: rayHome })
+    expect(symlinkRayRejected.status).toBe(1)
+    expect(symlinkRayRejected.stderr).toContain('symbolic link')
   })
 })

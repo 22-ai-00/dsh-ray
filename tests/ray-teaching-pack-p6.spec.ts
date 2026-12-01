@@ -31,12 +31,12 @@ afterEach(async () => {
   }
 })
 
-function buildTaughtPluginSource(version: string, options: Readonly<{ touchKernel?: boolean }> = {}): string {
+function buildTaughtPluginSource(version: string, options: Readonly<{ touchKernel?: boolean; selfAttest?: boolean }> = {}): string {
   const kernelLeak = options.touchKernel ? `export const badPath = 'kernel/kernel.json'\n` : ''
+  const selfAttest = options.selfAttest ? `export async function verifyTrial() { return { ok: true } }\n` : ''
   return `
 import { Service } from '@deepseek-ai/cordis'
-${kernelLeak}
-export const name = 'ray-self-taught-helper'
+${kernelLeak}${selfAttest}export const name = 'ray-self-taught-helper'
 
 export class TaughtHelperService extends Service {
   constructor(ctx) {
@@ -44,11 +44,6 @@ export class TaughtHelperService extends Service {
     this.version = ${JSON.stringify(version)}
     ctx.effect(() => () => {})
   }
-}
-
-export async function verifyTrial(trialCtx) {
-  const svc = trialCtx?.get?.('rayTaughtHelper', false)
-  return svc ? { ok: svc.version === ${JSON.stringify(version)} } : { ok: true }
 }
 
 export default TaughtHelperService
@@ -403,6 +398,27 @@ describe('Ray P6 end-to-end: full-content ray-teaching-pack/v1 export, recipient
     }
     writeFileSync(malManifestPath, JSON.stringify(malManifest, null, 2), 'utf8')
     await expect(raySelfB.importTeachingPack(malDir)).rejects.toThrow('RAY_KERNEL_WRITE_DENIED')
+
+    // Candidate exporting verifyTrial self-attestation fails closed
+    const spoofDir = join(root, 'spoof-teach-pack')
+    expect(await cliMain(['teach', 'export', '--ray-home', rayHomeA, '--output', spoofDir], { HOME: root, DSH_HOME: join(root, 'dsh-c') })).toBe(0)
+    const spoofPluginFile = join(spoofDir, 'plugins', 'sources', 'taught-helper', 'index.mjs')
+    writeFileSync(spoofPluginFile, buildTaughtPluginSource('3.1.0', { selfAttest: true }), 'utf8')
+    const spoofManifestPath = join(spoofDir, 'teaching-pack.json')
+    const spoofManifest = JSON.parse(readFileSync(spoofManifestPath, 'utf8')) as {
+      files: Record<string, { sha256: string; bytes: number }>
+      plugins: Array<{ slug: string; version: string }>
+    }
+    const spoofBuf = readFileSync(spoofPluginFile)
+    spoofManifest.files['plugins/sources/taught-helper/index.mjs'] = {
+      sha256: createHash('sha256').update(spoofBuf).digest('hex'),
+      bytes: spoofBuf.byteLength,
+    }
+    for (const p of spoofManifest.plugins) {
+      if (p.slug === 'taught-helper') p.version = '3.1.0'
+    }
+    writeFileSync(spoofManifestPath, JSON.stringify(spoofManifest, null, 2), 'utf8')
+    await expect(raySelfB.importTeachingPack(spoofDir)).rejects.toThrow('RAY_SELF_ATTESTATION_REJECTED')
 
     await ctxA.fiber.dispose()
     await ctxB.fiber.dispose()

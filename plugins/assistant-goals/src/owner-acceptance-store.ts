@@ -21,23 +21,38 @@ function parse(value: string): unknown { try { return JSON.parse(value) } catch 
  * specification.
  */
 export class GoalOwnerAcceptanceStore {
-  readonly #database: DatabaseSync
+  #database: DatabaseSync
+  readonly #path: string
+  #closed = false
+
   constructor(path: string) {
-    if (path !== ':memory:') prepareGoalStoreDatabaseFile(path)
-    this.#database = new DatabaseSync(path, { enableForeignKeyConstraints: true })
+    this.#path = path
+    this.#database = GoalOwnerAcceptanceStore.#openDatabase(path)
     try {
-      this.#database.exec('PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 250; PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;')
-      const version = (this.#database.prepare('PRAGMA user_version').get() as { user_version: number }).user_version
-      const tables = (this.#database.prepare("SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name").all() as Array<{ name: string }>).map(row => row.name)
-      if (version === 0 && tables.length === 0) this.#database.exec(`BEGIN IMMEDIATE; CREATE TABLE goal_owner_acceptance (goal_id TEXT PRIMARY KEY, seal_json TEXT NOT NULL, seal_digest TEXT NOT NULL, definition_digest TEXT NOT NULL, recorded_at INTEGER NOT NULL) STRICT; PRAGMA user_version = 1; COMMIT;`)
-      else if (version !== 1 || tables.length !== 1 || tables[0] !== 'goal_owner_acceptance') fail('schema')
-      const columns = (this.#database.prepare('PRAGMA table_info(goal_owner_acceptance)').all() as Array<{ name: string }>).map(row => row.name)
-      const sql = (this.#database.prepare("SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = 'goal_owner_acceptance'").get() as { sql: string } | undefined)?.sql
-      if (JSON.stringify(columns) !== JSON.stringify(['goal_id', 'seal_json', 'seal_digest', 'definition_digest', 'recorded_at']) || !sql || !/\bSTRICT\b/u.test(sql)) fail('schema')
-      const check = this.#database.prepare('PRAGMA quick_check').get() as { quick_check: string }; if (check.quick_check !== 'ok') fail('schema')
       for (const row of this.#database.prepare('SELECT goal_id, seal_json, seal_digest, definition_digest, recorded_at FROM goal_owner_acceptance').all() as Row[]) this.#row(row)
+    } catch (error) {
+      this.#closed = true
+      this.#database.close()
+      throw error
+    }
+  }
+
+  static #openDatabase(path: string): DatabaseSync {
+    if (path !== ':memory:') prepareGoalStoreDatabaseFile(path)
+    const db = new DatabaseSync(path, { enableForeignKeyConstraints: true })
+    try {
+      db.exec('PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 250; PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;')
+      const version = (db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version
+      const tables = (db.prepare("SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name").all() as Array<{ name: string }>).map(row => row.name)
+      if (version === 0 && tables.length === 0) db.exec(`BEGIN IMMEDIATE; CREATE TABLE goal_owner_acceptance (goal_id TEXT PRIMARY KEY, seal_json TEXT NOT NULL, seal_digest TEXT NOT NULL, definition_digest TEXT NOT NULL, recorded_at INTEGER NOT NULL) STRICT; PRAGMA user_version = 1; COMMIT;`)
+      else if (version !== 1 || tables.length !== 1 || tables[0] !== 'goal_owner_acceptance') fail('schema')
+      const columns = (db.prepare('PRAGMA table_info(goal_owner_acceptance)').all() as Array<{ name: string }>).map(row => row.name)
+      const sql = (db.prepare("SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = 'goal_owner_acceptance'").get() as { sql: string } | undefined)?.sql
+      if (JSON.stringify(columns) !== JSON.stringify(['goal_id', 'seal_json', 'seal_digest', 'definition_digest', 'recorded_at']) || !sql || !/\bSTRICT\b/u.test(sql)) fail('schema')
+      const check = db.prepare('PRAGMA quick_check').get() as { quick_check: string }; if (check.quick_check !== 'ok') fail('schema')
       if (path !== ':memory:') prepareGoalStoreDatabaseFile(path)
-    } catch (error) { this.#database.close(); throw error }
+      return db
+    } catch (error) { db.close(); throw error }
   }
 
   #row(row: Row): GoalOwnerAcceptanceSeal {
@@ -75,5 +90,31 @@ export class GoalOwnerAcceptanceStore {
 
   get(id: string): GoalOwnerAcceptanceSeal | undefined { return goalId(id) ? this.#get(id) : fail('invalid-input') }
   #transaction<T>(operation: () => T): T { this.#database.exec('BEGIN IMMEDIATE'); try { const result = operation(); this.#database.exec('COMMIT'); return result } catch (error) { this.#database.exec('ROLLBACK'); throw error } }
-  close(): void { this.#database.close() }
+  close(): void {
+    if (this.#closed) return
+    this.#closed = true
+    this.#database.close()
+  }
+
+  checkpointWal(): void {
+    if (this.#closed || this.#path === ':memory:') return
+    this.#database.exec('PRAGMA wal_checkpoint(TRUNCATE);')
+  }
+
+  closeForReload(): void {
+    this.close()
+  }
+
+  reopen(): void {
+    if (!this.#closed) return
+    const db = GoalOwnerAcceptanceStore.#openDatabase(this.#path)
+    try {
+      for (const row of db.prepare('SELECT goal_id, seal_json, seal_digest, definition_digest, recorded_at FROM goal_owner_acceptance').all() as Row[]) this.#row(row)
+    } catch (error) {
+      db.close()
+      throw error
+    }
+    this.#database = db
+    this.#closed = false
+  }
 }

@@ -442,12 +442,15 @@ function sameRun(row: RunRow, input: RecoveryRunInput): boolean {
 }
 
 export class RecoveryStore {
-  private readonly database: DatabaseSync
+  private database: DatabaseSync
+  private readonly path: string
   private readonly now: () => number
   private readonly maxStepDurationMs: number
   private readonly deadlineGraceMs: number
+  private closed = false
 
   constructor(options: RecoveryStoreOptions) {
+    this.path = options.path
     this.database = openRecoveryDatabase(options.path)
     this.now = options.now ?? Date.now
     this.maxStepDurationMs = safeDuration(
@@ -1024,7 +1027,24 @@ export class RecoveryStore {
   }
 
   close(): void {
+    if (this.closed) return
+    this.closed = true
     this.database.close()
+  }
+
+  checkpoint(): void {
+    if (this.closed || this.path === ':memory:') return
+    this.database.exec('PRAGMA wal_checkpoint(TRUNCATE)')
+  }
+
+  closeForReload(): void {
+    this.close()
+  }
+
+  reopen(): void {
+    if (!this.closed) return
+    this.database = openRecoveryDatabase(this.path)
+    this.closed = false
   }
 
   compensationDatabase(): DatabaseSync {

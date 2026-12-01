@@ -53,7 +53,11 @@ function entry(row: Row): AttentionAuditEntry {
 }
 
 export class AttentionAuditStore {
-  constructor(private readonly database: DatabaseSync, private readonly transaction: <T>(fn: () => T) => T, private readonly now: () => number) {}
+  constructor(private database: DatabaseSync, private readonly transaction: <T>(fn: () => T) => T, private readonly now: () => number) {}
+
+  setDatabase(database: DatabaseSync): void {
+    this.database = database
+  }
 
   get(outboxId: string): AttentionAuditEntry | undefined {
     const row = this.database.prepare('SELECT * FROM delivery_attention_audit WHERE outbox_id=?').get(outboxId) as unknown as Row | undefined

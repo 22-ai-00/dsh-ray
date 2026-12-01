@@ -10,6 +10,5 @@
         - assistantPreferenceLearning
         - assistantHealth
       config:
-        databasePath: !!js dshHomePath('assistant-recovery/recovery.sqlite')
         jobs: []
         maxStepDurationMs: 10000

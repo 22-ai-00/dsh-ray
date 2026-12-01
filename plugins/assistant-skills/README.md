@@ -109,6 +109,15 @@ Policy must separately allow `draft`, `trial`, `activate`, `reject` and `rollbac
 
 This delivers owner-reviewed version changes after a verified trial. Owner-preauthorized capture can form one pending candidate from an exact independently achieved successful trace, and the failure entrypoint above can form one from one or more exact independently accepted failures followed by a later exact achieved repair. Partial, unknown, mixed-task and unverified broader traces remain unsupported. Prospective comparison and finite automatic canary admission use the separate entrypoint below; finite rollback watches and trial success alone do not establish causal improvement.
 
+### Ray Home Open Skills & Autonomous Adoption
+
+When `assistant-policy` mounts `RayHomeRuntime` (`raySelf`), `assistant-skills` additionally:
+
+- Accepts both the 5 built-in `workflowFamily` presets (`repo-ci-fix`, `calendar-meeting-prep`, `email-inbox-triage`, `wiki-knowledge-synthesis`, `dependency-config-audit`) and arbitrary valid bounded kebab-case open `workflowFamily` slugs without requiring a closed enum.
+- Syncs disk skills under `<rayHome>/state/skills/<id>/SKILL.md` into `manifest.capabilities['skill:<id>']` at startup and after teaching/clone imports (without overwriting explicit `active: false` vetoed entries).
+- Exposes `adoptOpenEndedSkill` and allows `stageOwnerVerifiedSuccessCandidate` (after independent verification and occurrence gates pass, unless explicitly opted out) to activate the workflow directly in `state/skills` and SQLite, recording `'skill-adopted'` in `autobiography.jsonl`, triggering catalog `#changed()` invalidation, and supporting 1-turn owner `/veto` rollback. When `Ray Home` is absent (`RAY_HOME=false`), `stageOwnerVerifiedSuccessCandidate` preserves the strict `pending` approval gate.
+- Emits `capability-invocation` kernel telemetry when executing self-origin (`origin === 'self'`) skills in Ray-owned sessions and records `rayRecordCandidateOutcome` (`adopted` / `vetoed`) for weekly reflection reconciliation (excluding `subagent` and `linked` guests).
+
 ## Actual parent/candidate comparisons
 
 `skill_compare(candidate_id, profile_id, invocation_id)` executes the parent and pending candidate on the same operator-configured inputs and limits. Each arm uses native read/write/edit tools in a private temporary workspace and a separate isolated artifact runner; the Host compares actual behavior against its expected output. Results persist and can be read with `skill_comparison_status` after restart. Failed/unknown attempts are not automatically repeated, and current owner/Policy/parent/expiry are checked during execution.

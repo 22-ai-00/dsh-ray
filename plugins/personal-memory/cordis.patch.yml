@@ -4,7 +4,6 @@
       inject:
         - assistantPolicy
       config:
-        databasePath: !!js dshHomePath('personal-memory/memory.sqlite')
         approvalMode: delivery-required
         maxContentBytes: 4096
         maxRecordsPerIdentity: 1000

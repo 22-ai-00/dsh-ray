@@ -278,6 +278,7 @@ export type ChatRuntime = Readonly<{
   subscribeRefresh?(listener: () => void): () => void
   controlSelfIteration?(action: OwnerSelfIterationAction, confirmed: boolean): Promise<RemoteResult<OwnerConsoleControlActionResult>>
   versionInfo?(): Promise<RemoteResult<AssistantVersionReport>>
+  vetoRaySelf?(targetEntryId: string, targetCapabilityId: string, reason: string): Promise<RemoteResult<OwnerConsoleWriteResult>>
 }>
 
 /** localStorage key for the panel's dedicated chat Session (browser-local only). */
@@ -797,7 +798,7 @@ export async function openDedicatedChatSession(
 ): Promise<ChatReference> {
   const candidates = extra.forceNew
     ? []
-    : [...new Set([storedChatSession(storage), extra.preferredSessionId?.trim()]
+    : [...new Set([extra.preferredSessionId?.trim(), storedChatSession(storage)]
       .filter((id): id is string => typeof id === 'string' && id !== ''))]
 
   for (const candidateId of candidates) {

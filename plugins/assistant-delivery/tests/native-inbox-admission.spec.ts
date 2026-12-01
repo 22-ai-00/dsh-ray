@@ -84,12 +84,22 @@ describe('native Inbox admission', () => {
     f.store.close()
   })
 
-  test('rolls back a fresh native event when an earlier lane admission is unfinished', async () => {
+  test('rolls back a fresh native event when an earlier control-command lane admission is unfinished', async () => {
     const f = await fixture()
-    const earlier = f.store.acceptInbound(envelope('ordinary-earlier', f)).record
+    const earlier = f.store.acceptInbound({ ...envelope('ordinary-earlier', f), kind: 'command', text: '/new' }).record
     f.store.queueInbox(earlier.id, f.binding.id)
     expect(() => admit(f, 'native-blocked')).toThrowError(expect.objectContaining({ code: 'conflict' }))
     expect(f.store.getInboxByProviderEvent('web', 'control-plane', 'native-blocked')).toBeUndefined()
+    expect(f.store.getInbox(earlier.id)).toMatchObject({ status: 'queued' })
+    f.store.close()
+  })
+
+  test('admits concurrent native direct owner text when only an earlier ordinary text turn is active', async () => {
+    const f = await fixture()
+    const earlier = f.store.acceptInbound(envelope('ordinary-earlier-text', f)).record
+    f.store.queueInbox(earlier.id, f.binding.id)
+    const admitted = admit(f, 'native-concurrent-text')
+    expect(admitted).toMatchObject({ duplicate: false, record: { status: 'claimed', eventId: 'native-concurrent-text' } })
     expect(f.store.getInbox(earlier.id)).toMatchObject({ status: 'queued' })
     f.store.close()
   })

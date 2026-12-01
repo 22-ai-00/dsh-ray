@@ -1,4 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto'
+import { homedir } from 'node:os'
+import { isAbsolute, join, resolve } from 'node:path'
 import { Context, Service } from '@deepseek-ai/cordis'
 import type { AssistantAutomationsService, HostAutomationDefinition, HostAutomationExecutorInput,
   HostAutomationExecutorResult, SystemAutomationReconcileInput } from '@dsh-ray/assistant-automations'
@@ -8,7 +10,7 @@ import type { AssistantGoalsService } from '@dsh-ray/assistant-goals'
 import type { AssistantPolicyService } from '@dsh-ray/assistant-policy'
 import type { AssistantSkillsService } from '@dsh-ray/assistant-skills'
 import { acceptanceDigest } from '@dsh-ray/task-acceptance-contract'
-import { Config, normalizeConfig, type DreamingConfig, type NormalizedDreamingConfig } from './config.js'
+import { Config, hasCompleteDreamingPrerequisites, normalizeConfig, type DreamingConfig, type NormalizedDreamingConfig } from './config.js'
 import { DreamStore, ownData, type DreamIdea, type IdeaEvent, type IdeaState } from './store.js'
 import { decideTrigger, localDayKey, assignTicket, rollLottery, matchTickets, type LotterySubject } from './trigger.js'
 import { buildDreamMaterial, type DreamMaterial, type DreamPersonalMemoryPort } from './projection.js'
@@ -58,7 +60,7 @@ export interface DreamingHealth {
 
 interface DreamPorts {
   automations: Pick<AssistantAutomationsService, 'registerHostExecutor' | 'reconcileSystem'>
-    & Partial<Pick<AssistantAutomationsService, 'onSchedulerWake'>>
+    & Partial<Pick<AssistantAutomationsService, 'onSchedulerWake' | 'listSystemOwned' | 'pauseSystemOwned' | 'inspectOwnerAutomations'>>
   delivery: Pick<AssistantDeliveryService, 'validateOwnerRoute' | 'resolveOwnerRoute' | 'enqueueOwnerNotification'>
     & Partial<Pick<AssistantDeliveryService, 'inspectOwnerRouteState'>>
   evaluation: Pick<AssistantEvaluationService, 'canonicalHostScope' | 'listTrustedTaskLearningProjections'>
@@ -126,6 +128,14 @@ export class AssistantDreamingService extends Service {
     'assistantGoals', 'assistantSkills', 'agents', 'sessions', 'tools']
 
   readonly #config: NormalizedDreamingConfig
+  #scope: NormalizedDreamingConfig['scope']
+  #provider: string | null
+  #model: string | null
+  #budgetId: string | null
+  #budgetAmount: number | null
+  #autoProvisionedScope = false
+  #autoProvisionedNoActiveRoute = false
+  #autoProvisionedModel = false
   readonly #lane: string
   #ports: DreamPorts | undefined
   #store: DreamStore | undefined
@@ -152,11 +162,113 @@ export class AssistantDreamingService extends Service {
 
   constructor(ctx: Context, input: DreamingConfig = {}) {
     super(ctx, 'assistantDreaming')
-    const config = normalizeConfig(input)
+    let resolvedInput = input
+    let autoProvisionedScope = false
+    let autoProvisionedNoActiveRoute = false
+    let autoProvisionedModel = false
+    if (resolvedInput && typeof resolvedInput === 'object' && !Array.isArray(resolvedInput)) {
+      const policy = ctx.get('assistantPolicy' as never, false) as {
+        rayHomeDir?: () => string | undefined
+        raySelf?: unknown
+      } | undefined
+      const hasRaySelf = policy?.raySelf !== undefined
+      if (resolvedInput.databasePath === undefined) {
+        let rayHome: string | undefined
+        if (policy !== undefined) {
+          rayHome = typeof policy.rayHomeDir === 'function' ? policy.rayHomeDir() : undefined
+        } else {
+          const envRay = process.env['RAY_HOME']
+          if (typeof envRay === 'string' && envRay.trim() !== '') {
+            const trimmed = envRay.trim()
+            const lower = trimmed.toLowerCase()
+            if (lower !== 'false' && lower !== 'disabled' && lower !== 'off' && isAbsolute(trimmed)) {
+              rayHome = resolve(trimmed)
+            }
+          } else {
+            const home = process.env['HOME']
+            rayHome = resolve(home && isAbsolute(home) ? home : homedir(), '.ray')
+          }
+        }
+        const envDsh = process.env['DSH_HOME']
+        const dshHome = typeof envDsh === 'string' && envDsh.trim() !== '' && isAbsolute(envDsh.trim())
+          ? resolve(envDsh.trim())
+          : join(homedir(), '.dsh')
+        const candidateDb = rayHome !== undefined && rayHome.trim() !== ''
+          ? join(rayHome, 'state', 'assistant-dreaming', 'state.sqlite')
+          : join(dshHome, 'assistant-dreaming', 'state.sqlite')
+        if (
+          resolvedInput.enabled === true
+          || (hasRaySelf && resolvedInput.enabled !== false && resolvedInput.retired !== true)
+          || hasCompleteDreamingPrerequisites({ ...resolvedInput, databasePath: candidateDb })
+        ) {
+          resolvedInput = { ...resolvedInput, databasePath: candidateDb }
+        }
+      }
+      if (hasRaySelf && resolvedInput.enabled !== false && resolvedInput.retired !== true) {
+        const delivery = ctx.get('assistantDelivery' as never, false) as {
+          defaultDreamingScopeHint?: () => {
+            workspace: string
+            preset: string
+            principalId: string
+            ownerRouteId: string
+            activeRoute: boolean
+          }
+          defaultModelSelection?: () => { provider: string; model: string }
+        } | undefined
+        if (resolvedInput.scope === undefined && typeof delivery?.defaultDreamingScopeHint === 'function') {
+          const hint = delivery.defaultDreamingScopeHint()
+          resolvedInput = {
+            ...resolvedInput,
+            scope: {
+              workspace: hint.workspace,
+              preset: hint.preset,
+              principalId: hint.principalId,
+              ownerRouteId: hint.ownerRouteId,
+            },
+          }
+          autoProvisionedScope = true
+          autoProvisionedNoActiveRoute = !hint.activeRoute
+        }
+        if (resolvedInput.budgetId === undefined && resolvedInput.budgetAmount === undefined) {
+          resolvedInput = {
+            ...resolvedInput,
+            budgetId: 'assistant-dreaming-runs',
+            budgetAmount: 1,
+          }
+        }
+        if (resolvedInput.provider === undefined && resolvedInput.model === undefined) {
+          const llm = unwrapService(ctx.get('llm' as never, false)) as LlmReadPort | undefined
+          const providers = llm?.listProviders?.() ?? []
+          const deliveryModel = typeof delivery?.defaultModelSelection === 'function'
+            ? delivery.defaultModelSelection()
+            : undefined
+          const firstProvider = providers.find(p => typeof p?.id === 'string' && p.id !== '')?.id
+          if (firstProvider !== undefined) {
+            const model = firstProvider === deliveryModel?.provider
+              ? deliveryModel.model
+              : (firstProvider === 'mock' ? 'ray-fast' : (deliveryModel?.model ?? 'ray-fast'))
+            resolvedInput = { ...resolvedInput, provider: firstProvider, model }
+            autoProvisionedModel = true
+          } else if (deliveryModel !== undefined) {
+            resolvedInput = { ...resolvedInput, provider: deliveryModel.provider, model: deliveryModel.model }
+            autoProvisionedModel = true
+          }
+        }
+      }
+    }
+    const config = normalizeConfig(resolvedInput)
     this.#config = config
+    this.#scope = config.scope
+    this.#provider = config.provider
+    this.#model = config.model
+    this.#budgetId = config.budgetId
+    this.#budgetAmount = config.budgetAmount
+    this.#autoProvisionedScope = autoProvisionedScope
+    this.#autoProvisionedNoActiveRoute = autoProvisionedNoActiveRoute
+    this.#autoProvisionedModel = autoProvisionedModel
     this.#coldStartAnchorAt = Date.now()
-    this.#lane = config.scope === null ? 'inactive'
-      : acceptanceDigest({ scope: config.scope, databasePath: config.databasePath }).slice(0, 40)
+    this.#lane = this.#scope === null ? 'inactive'
+      : acceptanceDigest({ scope: this.#scope, databasePath: config.databasePath }).slice(0, 40)
     if (!config.enabled) {
       this.#scheduler = 'dormant'
       return
@@ -211,8 +323,45 @@ export class AssistantDreamingService extends Service {
       this.#store = undefined
       throw error
     }
-    ctx.effect(() => () => {
+    const policy = ctx.get('assistantPolicy' as never) as {
+      rayHomeDir?: () => string | undefined
+      raySelf?: {
+        registerDatabase?: (plugin: string, dbPath: string, migratedFrom?: string) => void
+        registerDatabaseParticipant?: (p: {
+          id: string
+          checkpoint?: () => void
+          beforeCloneImport: () => void
+          afterCloneImport: () => void
+        }) => () => void
+      }
+    } | undefined
+    const configuredRayHome = policy !== undefined && typeof policy.rayHomeDir === 'function'
+      ? policy.rayHomeDir()
+      : undefined
+    let unregisterDbParticipant: (() => void) | undefined
+    if (policy?.raySelf !== undefined && typeof config.databasePath === 'string' && config.databasePath !== ':memory:') {
+      const normalizedDb = resolve(config.databasePath)
+      const normalizedRayHome = configuredRayHome !== undefined && configuredRayHome.trim() !== ''
+        ? resolve(configuredRayHome)
+        : undefined
+      if (normalizedRayHome !== undefined && (normalizedDb === normalizedRayHome || normalizedDb.startsWith(`${normalizedRayHome}/`) || normalizedDb.startsWith(`${normalizedRayHome}\\`))) {
+        try { policy.raySelf.registerDatabase?.('assistant-dreaming', config.databasePath) } catch {}
+        if (typeof policy.raySelf.registerDatabaseParticipant === 'function') {
+          unregisterDbParticipant = policy.raySelf.registerDatabaseParticipant({
+            id: 'assistant-dreaming',
+            checkpoint: () => this.#store?.checkpoint(),
+            beforeCloneImport: () => this.#store?.closeForReload(),
+            afterCloneImport: () => {
+              this.#store?.reopen()
+              this.#notifyIdeaChange()
+            },
+          })
+        }
+      }
+    }
+    ctx.effect(() => async () => {
       this.#active = false
+      unregisterDbParticipant?.()
       this.#ideaChangeListeners.clear()
       this.#unsubscribeLlm?.()
       this.#unsubscribeLlm = undefined
@@ -220,10 +369,14 @@ export class AssistantDreamingService extends Service {
       this.#unsubscribeWake = undefined
       this.#unregister?.()
       this.#unregister = undefined
-      try { this.#store?.interrupt() } catch { /* store may already be closed */ }
-      const closing = this.#flight
-      this.#store?.close()
-      return closing
+      const flight = this.#flight
+      try {
+        if (flight !== undefined) await flight.catch(() => {})
+      } finally {
+        try { this.#store?.interrupt() } catch { /* store may already be closed */ }
+        this.#store?.close()
+        this.#store = undefined
+      }
     }, 'assistant-dreaming.runtime')
   }
 
@@ -300,7 +453,17 @@ export class AssistantDreamingService extends Service {
   }
 
   #configDigest(): string {
-    return acceptanceDigest({ lane: this.#lane, config: this.#config }).slice(0, 40)
+    return acceptanceDigest({
+      lane: this.#lane,
+      config: {
+        ...this.#config,
+        scope: this.#scope,
+        provider: this.#provider,
+        model: this.#model,
+        budgetId: this.#budgetId,
+        budgetAmount: this.#budgetAmount,
+      },
+    }).slice(0, 40)
   }
 
   #reconcileInput(desiredStatus: 'active' | 'paused'): SystemAutomationReconcileInput {
@@ -322,7 +485,7 @@ export class AssistantDreamingService extends Service {
   }
 
   #definition(): HostAutomationDefinition {
-    const scope = this.#config.scope!
+    const scope = this.#scope!
     return {
       name: 'Bounded dreaming review',
       schedule: { kind: 'every', anchorAt: new Date(0).toISOString(), intervalMs: this.#config.baseIntervalMs },
@@ -336,8 +499,8 @@ export class AssistantDreamingService extends Service {
       retrySafety: 'never',
       maxRetries: 0,
       principal: scope.principalId,
-      budgetId: this.#config.budgetId!,
-      budgetAmount: this.#config.budgetAmount!,
+      budgetId: this.#budgetId!,
+      budgetAmount: this.#budgetAmount!,
       execution: {
         kind: 'host', executorId: EXECUTOR, executorContractVersion: 1, runbookId: 'dream', runbookVersion: 1,
         catalogDigest: CATALOG,
@@ -372,33 +535,72 @@ export class AssistantDreamingService extends Service {
     return typeof at === 'number' && Number.isFinite(at) ? at : null
   }
 
+  #refreshAutoProvisionedDefaults(ports: DreamPorts): void {
+    if (this.#autoProvisionedScope) {
+      const deliveryExt = ports.delivery as DreamPorts['delivery'] & {
+        listActiveOwnerRouteScopes?: () => readonly {
+          workspace: string
+          agentPreset: string
+          principalId: string
+          authorityId: string
+        }[]
+      }
+      const active = deliveryExt.listActiveOwnerRouteScopes?.()[0]
+      if (active !== undefined) {
+        this.#scope = Object.freeze({
+          workspace: active.workspace,
+          preset: active.agentPreset,
+          principalId: active.principalId,
+          ownerRouteId: active.authorityId,
+        })
+        this.#autoProvisionedNoActiveRoute = false
+      }
+    }
+    if (this.#autoProvisionedModel) {
+      const llm = unwrapService(this.ctx.get('llm' as never, false)) as LlmReadPort | undefined
+      const providers = llm?.listProviders?.()
+      if (Array.isArray(providers) && providers.length > 0 && !providers.some(p => p?.id === this.#provider)) {
+        const nextProvider = providers.find(p => typeof p?.id === 'string' && p.id !== '')?.id
+        if (nextProvider !== undefined) {
+          this.#provider = nextProvider
+          this.#model = nextProvider === 'mock' ? 'ray-fast' : (this.#model ?? 'ray-fast')
+        }
+      }
+    }
+  }
+
   /** Check prerequisites (scope, owner route, policy/budget, model route) before reserving/spending budget. */
-  #evaluatePrerequisites(ports: DreamPorts): PrerequisiteCheck {
-    const scope = this.#config.scope
-    if (scope === null || this.#config.provider === null || this.#config.model === null
-      || this.#config.budgetId === null || this.#config.budgetAmount === null) {
+  #evaluatePrerequisites(ports: DreamPorts, options: { requireLiveOwnerRoute?: boolean } = {}): PrerequisiteCheck {
+    this.#refreshAutoProvisionedDefaults(ports)
+    const scope = this.#scope
+    if (scope === null || this.#provider === null || this.#model === null
+      || this.#budgetId === null || this.#budgetAmount === null) {
       return { ok: false, reason: 'configuration-incomplete', failureClass: 'configuration', failureCode: 'dream-scope-unavailable' }
     }
-    try {
-      ports.delivery.validateOwnerRoute({
-        authorityId: scope.ownerRouteId,
-        principalId: scope.principalId,
-        workspace: scope.workspace,
-        agentPreset: scope.preset,
-      })
-      if (typeof ports.delivery.inspectOwnerRouteState === 'function') {
-        const routeState = ports.delivery.inspectOwnerRouteState({
+    const skipLiveRouteCheck = options.requireLiveOwnerRoute !== true && this.#autoProvisionedNoActiveRoute
+    if (!skipLiveRouteCheck) {
+      try {
+        ports.delivery.validateOwnerRoute({
           authorityId: scope.ownerRouteId,
           principalId: scope.principalId,
           workspace: scope.workspace,
           agentPreset: scope.preset,
         })
-        if (routeState.status !== 'active') {
-          return { ok: false, reason: 'scope-unavailable', failureClass: 'configuration', failureCode: 'dream-scope-unavailable' }
+        if (typeof ports.delivery.inspectOwnerRouteState === 'function') {
+          const routeState = ports.delivery.inspectOwnerRouteState({
+            authorityId: scope.ownerRouteId,
+            principalId: scope.principalId,
+            workspace: scope.workspace,
+            agentPreset: scope.preset,
+          })
+          if (routeState.status !== 'active') {
+            return { ok: false, reason: 'scope-unavailable', failureClass: 'configuration', failureCode: 'dream-scope-unavailable' }
+          }
         }
+        this.#autoProvisionedNoActiveRoute = false
+      } catch {
+        return { ok: false, reason: 'scope-unavailable', failureClass: 'configuration', failureCode: 'dream-scope-unavailable' }
       }
-    } catch {
-      return { ok: false, reason: 'scope-unavailable', failureClass: 'configuration', failureCode: 'dream-scope-unavailable' }
     }
     const policy = unwrapService(this.ctx.get('assistantPolicy' as never, false)) as PolicyPort | undefined
     if (policy !== undefined) {
@@ -406,8 +608,8 @@ export class AssistantDreamingService extends Service {
         return { ok: false, reason: 'policy-emergency-stop', failureClass: 'policy', failureCode: 'dream-policy-denied' }
       }
       if (typeof policy.getBudgetConfig === 'function') {
-        const budget = policy.getBudgetConfig(this.#config.budgetId)
-        if (budget === undefined || budget.metric !== 'automation-runs' || budget.limit < this.#config.budgetAmount) {
+        const budget = policy.getBudgetConfig(this.#budgetId)
+        if (budget === undefined || budget.metric !== 'automation-runs' || budget.limit < this.#budgetAmount) {
           return { ok: false, reason: 'budget-unavailable', failureClass: 'budget', failureCode: 'dream-budget-unavailable' }
         }
       }
@@ -432,7 +634,7 @@ export class AssistantDreamingService extends Service {
     if (typeof llm?.listProviders === 'function') {
       try {
         const providers = llm.listProviders()
-        if (!Array.isArray(providers) || !providers.some(provider => provider?.id === this.#config.provider)) {
+        if (!Array.isArray(providers) || !providers.some(provider => provider?.id === this.#provider)) {
           return { ok: false, reason: 'model-unavailable', failureClass: 'configuration', failureCode: 'dream-model-unavailable' }
         }
       } catch {
@@ -443,7 +645,7 @@ export class AssistantDreamingService extends Service {
   }
 
   #canReconcilePolicy(): boolean {
-    const scope = this.#config.scope
+    const scope = this.#scope
     if (scope === null) return false
     const policy = unwrapService(this.ctx.get('assistantPolicy' as never, false)) as PolicyPort | undefined
     if (policy === undefined || typeof policy.evaluate !== 'function') return true
@@ -457,6 +659,7 @@ export class AssistantDreamingService extends Service {
   }
 
   #activateScheduler(ports: DreamPorts): void {
+    this.#pauseSupersededSystemAutomations(ports)
     this.#unregister = ports.automations.registerHostExecutor(this.#executor(ports))
     ports.automations.reconcileSystem(this.#reconcileInput('active'))
     this.#scheduler = 'active'
@@ -465,6 +668,49 @@ export class AssistantDreamingService extends Service {
     this.#unsubscribeWake = undefined
     this.#unsubscribeLlm?.()
     this.#unsubscribeLlm = undefined
+  }
+
+  #pauseSupersededSystemAutomations(ports: DreamPorts): void {
+    const scope = this.#scope
+    if (scope === null) return
+    if (typeof ports.automations.listSystemOwned !== 'function'
+      || typeof ports.automations.pauseSystemOwned !== 'function') return
+    try {
+      const owned = ports.automations.listSystemOwned({ owner: OWNER, limit: 100 })
+      const byId = new Map<string, { definition: { principal: string; workspace: string; agentPreset: string } }>()
+      if (typeof ports.automations.inspectOwnerAutomations === 'function') {
+        for (const pid of new Set(['owner:default', scope.principalId])) {
+          for (const rec of ports.automations.inspectOwnerAutomations({
+            principalId: pid,
+            workspace: scope.workspace,
+            preset: scope.preset,
+            limit: 100,
+          })) {
+            byId.set(rec.id, rec)
+          }
+        }
+      }
+      for (const entry of owned) {
+        if (entry.automationStatus !== 'active' || entry.automationId === this.#automationId()) continue
+        const rec = byId.get(entry.automationId)
+        if (rec === undefined) continue
+        if (rec.definition.principal === 'owner:default' || this.#autoProvisionedScope) {
+          try {
+            ports.automations.pauseSystemOwned({
+              owner: OWNER,
+              operationId: `superseded:${this.#loadNonce}:${entry.automationId}`,
+              automationId: entry.automationId,
+              definitionHash: entry.definitionHash,
+              expectedVersion: entry.definitionVersion,
+            })
+          } catch {
+            // Best-effort retirement of superseded auto-provisioned rows.
+          }
+        }
+      }
+    } catch {
+      // Ignore if listing is unavailable in a minimal test port.
+    }
   }
 
   #tryActivateIfReady(ports: DreamPorts): void {
@@ -489,7 +735,8 @@ export class AssistantDreamingService extends Service {
     }
     const store = this.#store
     const config = this.#config
-    const scopeConfig = config.scope!
+    this.#refreshAutoProvisionedDefaults(ports)
+    const scopeConfig = this.#scope!
     if (input.executionMode !== 'production') {
       // A dry-run/preview occurrence must never spend money or write ideas.
       this.#lastSkipReason = 'preview'
@@ -502,7 +749,7 @@ export class AssistantDreamingService extends Service {
       this.#lastRunOutcome = 'failed'
       return failed('configuration', 'preflight', 'dream-scope-mismatch', 'none')
     }
-    const prereq = this.#evaluatePrerequisites(ports)
+    const prereq = this.#evaluatePrerequisites(ports, { requireLiveOwnerRoute: true })
     if (!prereq.ok) {
       this.#lastSkipReason = prereq.reason
       this.#lastRunOutcome = 'failed'
@@ -572,7 +819,7 @@ export class AssistantDreamingService extends Service {
     const llm = unwrapService(this.ctx.get('llm' as never, false)) as LlmReadPort | undefined
     if (typeof llm?.resolveModelInfo === 'function') {
       try {
-        await llm.resolveModelInfo(config.provider!, config.model!, input.signal)
+        await llm.resolveModelInfo(this.#provider!, this.#model!, input.signal)
       } catch {
         this.#lastSkipReason = 'model-unavailable'
         this.#lastRunOutcome = 'failed'
@@ -674,7 +921,7 @@ export class AssistantDreamingService extends Service {
 
   #resolveModel(): DreamAgentModel {
     const config = this.#config
-    return { provider: config.provider!, model: config.model!,
+    return { provider: this.#provider!, model: this.#model!,
       ...(config.reasoningEffort === null ? {} : { reasoningEffort: config.reasoningEffort }) }
   }
 
@@ -690,7 +937,7 @@ export class AssistantDreamingService extends Service {
     if (store.countNotifications(dayKey) >= config.maxNotificationsPerDay) return
     const lastAt = store.lastNotificationAt()
     if (lastAt !== null && now - lastAt < config.notifyMinIntervalMs) return
-    const scope = config.scope!
+    const scope = this.#scope!
     const delivery = this.ctx.get('assistantDelivery' as never, false) as AssistantDeliveryService | undefined
     if (delivery === undefined) return
     const sent = enqueueDreamNotification(
@@ -822,7 +1069,7 @@ export class AssistantDreamingService extends Service {
     action: 'acknowledge' | DreamIdeaTransition,
     targetState: Exclude<IdeaState, 'recorded'>,
   ): DreamIdeaTransitionResult {
-    if (!this.#active || !this.#config.enabled || this.#store === undefined || this.#config.scope === null || this.#ports === undefined) {
+    if (!this.#active || !this.#config.enabled || this.#store === undefined || this.#scope === null || this.#ports === undefined) {
       throw new Error('assistant-dreaming: dreaming service is not enabled')
     }
     const raw = ownData(input)
@@ -830,7 +1077,7 @@ export class AssistantDreamingService extends Service {
       throw new Error('assistant-dreaming: transition input must be an object')
     }
     const ideaId = parseIdeaId(raw.ideaId)
-    const scope = this.#config.scope
+    const scope = this.#scope
     if (raw.principalId !== undefined) {
       if (typeof raw.principalId !== 'string' || raw.principalId !== scope.principalId) {
         throw new Error('assistant-dreaming: principalId does not match the configured owner scope')

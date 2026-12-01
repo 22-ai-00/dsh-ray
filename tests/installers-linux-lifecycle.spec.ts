@@ -1604,10 +1604,10 @@ describe('one-click installers', () => {
     await expect(stat(join(f.profileDirectory, 'upgraded'))).rejects.toMatchObject({ code: 'ENOENT' })
   }, 15_000)
 
-  // Delivery schema 23-31 migration matrix: daily gate keeps the first and
+  // Delivery schema 23-32 migration matrix: daily gate keeps the first and
   // last versions plus a missing-schema case; the nightly full gate runs every
   // version. The intermediate-only cases are skipped on push runs.
-  const fullDeliverySchemaMatrix = [23, 24, 25, 26, 27, 28, 29, 30, 31] as const
+  const fullDeliverySchemaMatrix = [23, 24, 25, 26, 27, 28, 29, 30, 31, 32] as const
   const gatedDeliverySchemaMatrix = (process.env.DSH_NIGHTLY_FULL_MATRIX === '1'
     ? fullDeliverySchemaMatrix
     : [fullDeliverySchemaMatrix[0]!, fullDeliverySchemaMatrix.at(-1)!]) as readonly number[]

@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import { lstatSync, mkdirSync } from 'node:fs'
+import { chmodSync, existsSync, lstatSync, mkdirSync } from 'node:fs'
 import { dirname, isAbsolute } from 'node:path'
 import { types as utilTypes } from 'node:util'
 import { DatabaseSync } from 'node:sqlite'
@@ -49,8 +49,11 @@ export interface IdeaEvent {
 
 export function assertLedgerPath(path: string): void {
   if (!isAbsolute(path) || dirname(path) === path) throw new Error('dream store: databasePath must be an absolute file path')
-  mkdirSync(dirname(path), { recursive: true })
-  const parent = lstatSync(dirname(path))
+  const parentDir = dirname(path)
+  const existed = existsSync(parentDir)
+  mkdirSync(parentDir, { recursive: true, mode: 0o700 })
+  if (!existed) chmodSync(parentDir, 0o700)
+  const parent = lstatSync(parentDir)
   // Fail closed on shared or world-writable ancestors, mirroring DSH state
   // privacy: the ledger holds owner-derived freeform text.
   if ((parent.mode & 0o022) !== 0 || parent.uid !== process.getuid?.()) {
@@ -92,13 +95,15 @@ export function ownData<T>(input: T): T {
 }
 
 export class DreamStore {
-  private readonly db: DatabaseSync
+  private db: DatabaseSync
+  private readonly databasePath: string
   private readonly lane: string
   private closed = false
 
   constructor(databasePath: string, lane: string) {
     if (!lane || lane.length > 128 || !/^[\w:-]+$/u.test(lane)) throw new Error('dream store: invalid lane')
     assertLedgerPath(databasePath)
+    this.databasePath = databasePath
     this.lane = lane
     this.db = new DatabaseSync(databasePath)
     this.db.exec('PRAGMA journal_mode = WAL')
@@ -221,6 +226,32 @@ export class DreamStore {
 
   close(): void {
     if (!this.closed) { this.db.close(); this.closed = true }
+  }
+
+  checkpoint(): void {
+    if (this.closed || this.databasePath === ':memory:') return
+    this.db.exec('PRAGMA wal_checkpoint(TRUNCATE)')
+  }
+
+  closeForReload(): void {
+    this.close()
+  }
+
+  reopen(): void {
+    if (!this.closed) return
+    assertLedgerPath(this.databasePath)
+    const db = new DatabaseSync(this.databasePath)
+    try {
+      db.exec('PRAGMA journal_mode = WAL')
+      db.exec('PRAGMA foreign_keys = ON')
+      db.exec(`PRAGMA busy_timeout = 5000`)
+      this.db = db
+      this.closed = false
+      this.migrate()
+    } catch (error) {
+      try { db.close() } catch {}
+      throw error
+    }
   }
 
   beginDream(id: string, occurrence: number, dayKey: string, startedAt: number, drawDigest: string): DreamRunRecord {

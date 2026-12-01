@@ -6,7 +6,26 @@ import { chmodSync, mkdirSync } from 'node:fs'
 import { dirname, isAbsolute } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 
-export const deliverySchemaVersion = 31
+export const deliverySchemaVersion = 32
+
+const ownerCanonicalSessionsSchema = `
+  CREATE TABLE IF NOT EXISTS owner_canonical_sessions (
+    id TEXT PRIMARY KEY,
+    root_owner_id TEXT NOT NULL,
+    workspace TEXT NOT NULL,
+    agent_preset TEXT NOT NULL,
+    canonical_session_id TEXT NOT NULL UNIQUE,
+    generation INTEGER NOT NULL CHECK (generation >= 1),
+    primary_binding_id TEXT NOT NULL,
+    converged_from_sessions_json TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(converged_from_sessions_json) AND json_type(converged_from_sessions_json) = 'array'),
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    version INTEGER NOT NULL CHECK (version >= 1),
+    UNIQUE (root_owner_id, workspace, agent_preset),
+    FOREIGN KEY (root_owner_id) REFERENCES delivery_principals(id),
+    FOREIGN KEY (primary_binding_id) REFERENCES conversation_bindings(id)
+  ) STRICT;
+`
 
 /** Provider progress is a presentation journal, keyed to the authoritative Inbox. */
 const progressSchema = `
@@ -1379,6 +1398,45 @@ function migrateObserved(database: DatabaseSync): void {
   }
   if (version === 29) { database.exec(`${workItemFeedbackSchema} PRAGMA user_version = 30;`); version = 30 }
   if (version === 30) { database.exec(`${attentionAuditSchema} PRAGMA user_version = 31;`); version = 31 }
+  if (version === 31) {
+    if (hasTable(database, 'conversation_bindings')) {
+      database.exec(`
+        DROP INDEX IF EXISTS binding_one_active;
+        ALTER TABLE conversation_bindings RENAME TO conversation_bindings_v31;
+        CREATE TABLE conversation_bindings (
+          id TEXT PRIMARY KEY,
+          conversation_hash TEXT NOT NULL,
+          conversation_json TEXT NOT NULL,
+          principal_id TEXT NOT NULL,
+          principal_json TEXT NOT NULL,
+          workspace TEXT NOT NULL,
+          agent_preset TEXT NOT NULL,
+          session_id TEXT NOT NULL,
+          generation INTEGER NOT NULL CHECK (generation >= 1),
+          policy_ref TEXT NOT NULL,
+          status TEXT NOT NULL CHECK (status IN ('active', 'revoked')),
+          created_at INTEGER NOT NULL,
+          updated_at INTEGER NOT NULL,
+          version INTEGER NOT NULL CHECK (version >= 1),
+          UNIQUE (conversation_hash, generation),
+          FOREIGN KEY (principal_id) REFERENCES delivery_principals(id)
+        ) STRICT;
+        INSERT INTO conversation_bindings (
+          id, conversation_hash, conversation_json, principal_id, principal_json, workspace, agent_preset,
+          session_id, generation, policy_ref, status, created_at, updated_at, version
+        )
+        SELECT
+          id, conversation_hash, conversation_json, principal_id, principal_json, workspace, agent_preset,
+          session_id, generation, policy_ref, status, created_at, updated_at, version
+        FROM conversation_bindings_v31;
+        DROP TABLE conversation_bindings_v31;
+        CREATE UNIQUE INDEX binding_one_active ON conversation_bindings(conversation_hash) WHERE status = 'active';
+        CREATE INDEX IF NOT EXISTS conversation_bindings_session_id ON conversation_bindings(session_id);
+      `)
+    }
+    database.exec(`${ownerCanonicalSessionsSchema} PRAGMA user_version = 32;`)
+    version = 32
+  }
   if (version === deliverySchemaVersion) return
   database.exec(`
     ${deliveryInstanceSchema}
@@ -1418,7 +1476,7 @@ function migrateObserved(database: DatabaseSync): void {
       principal_json TEXT NOT NULL,
       workspace TEXT NOT NULL,
       agent_preset TEXT NOT NULL,
-      session_id TEXT NOT NULL UNIQUE,
+      session_id TEXT NOT NULL,
       generation INTEGER NOT NULL CHECK (generation >= 1),
       policy_ref TEXT NOT NULL,
       status TEXT NOT NULL CHECK (status IN ('active', 'revoked')),
@@ -1429,6 +1487,7 @@ function migrateObserved(database: DatabaseSync): void {
       FOREIGN KEY (principal_id) REFERENCES delivery_principals(id)
     ) STRICT;
     CREATE UNIQUE INDEX binding_one_active ON conversation_bindings(conversation_hash) WHERE status = 'active';
+    CREATE INDEX conversation_bindings_session_id ON conversation_bindings(session_id);
 
     CREATE TABLE conversation_model_selections (
       conversation_hash TEXT PRIMARY KEY,
@@ -1605,7 +1664,8 @@ function migrateObserved(database: DatabaseSync): void {
     ${workItemRepliesSchema}
     ${workItemFeedbackSchema}
     ${attentionAuditSchema}
-    PRAGMA user_version = 31;
+    ${ownerCanonicalSessionsSchema}
+    PRAGMA user_version = 32;
   `)
 }
 
@@ -1635,6 +1695,12 @@ function assertAttentionAuditSchema(database: DatabaseSync): void {
 
 /** Serialize the complete forward migration chain across every Host process. */
 function migrate(database: DatabaseSync): void {
+  const preVersion = (database.prepare('PRAGMA user_version').get() as { user_version: number }).user_version
+  const rebuildsParentTable = preVersion > 0 && preVersion < 32 && hasTable(database, 'conversation_bindings')
+  if (rebuildsParentTable) {
+    database.exec('PRAGMA foreign_keys = OFF')
+    database.exec('PRAGMA legacy_alter_table = ON')
+  }
   database.exec('BEGIN IMMEDIATE')
   try {
     migrateObserved(database)
@@ -1648,6 +1714,17 @@ function migrate(database: DatabaseSync): void {
   } catch (error) {
     try { database.exec('ROLLBACK') } catch {}
     throw error
+  } finally {
+    if (rebuildsParentTable) {
+      try { database.exec('PRAGMA legacy_alter_table = OFF') } catch {}
+      database.exec('PRAGMA foreign_keys = ON')
+    }
+  }
+  if (rebuildsParentTable) {
+    const fkViolation = database.prepare('PRAGMA foreign_key_check').get()
+    if (fkViolation !== undefined) {
+      throw new Error('delivery database foreign key integrity check failed after v32 migration')
+    }
   }
 }
 

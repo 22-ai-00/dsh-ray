@@ -205,16 +205,16 @@ describe('supervised lifecycle v3 invariants', () => {
     }
   })
 
-  test('accepts reviewed Delivery schema 23 through 31 compact proofs and rejects schema 32 in every phase', () => {
+  test('accepts reviewed Delivery schema 23 through 32 compact proofs and rejects schema 33 in every phase', () => {
     const locations = ['source', 'previewAcceptance', 'postSwapAcceptance'] as const
-    for (const schemaVersion of [23, 24, 25, 26, 27, 28, 29, 30, 31]) {
+    for (const schemaVersion of [23, 24, 25, 26, 27, 28, 29, 30, 31, 32]) {
       const accepted = structuredClone(supervisedManifestFixture('post-swap-accepted'))
       for (const location of locations) accepted[location].deliveryProof.schemaVersion = schemaVersion
       expect(lifecycleProfileTest.validSupervisedLifecycle(accepted), `reviewed schema ${schemaVersion}`).toBe(true)
       for (const location of locations) {
         const rejected = structuredClone(accepted)
-        rejected[location].deliveryProof.schemaVersion = 32
-        expect(lifecycleProfileTest.validSupervisedLifecycle(rejected), `${location} schema 32`).toBe(false)
+        rejected[location].deliveryProof.schemaVersion = 33
+        expect(lifecycleProfileTest.validSupervisedLifecycle(rejected), `${location} schema 33`).toBe(false)
       }
     }
   })
@@ -1361,17 +1361,25 @@ printf '%s\n' '- id: custom-state' "  name: '@dsh-ray/personal-assistant'" '  co
     expect(result.stdout).not.toContain('dsh-lark-setup')
   })
 
-  test.skipIf(process.platform !== 'linux').each([localInstaller, npmInstaller])('Linux auto selects bounded ordinary-use learning for %s', async installer => {
+  test.skipIf(process.platform !== 'linux').each([localInstaller, npmInstaller])('Linux auto selects open evolution with Ray Home for %s', async installer => {
     const dshHome = await temporaryDshHome()
-    const result = runInstaller(installer, ['--dry-run', '--yes'], dshHome, 'Linux')
+    const rayHome = join(dirname(dshHome), 'ray-home')
+    const result = runInstaller(installer, ['--dry-run', '--yes', '--ray-home', rayHome], dshHome, 'Linux')
 
     expect(result.status, result.stderr).toBe(0)
     expect(result.stdout).toContain('部署场景：supervised')
-    expect(result.stdout).toContain('部署模式：supervised-growth')
-    expect(result.stdout).toContain('安装成功后，后续任务会产生有限额外模型消耗')
+    expect(result.stdout).not.toContain('部署模式：supervised-growth')
+    expect(result.stdout).toContain(`dsh-ray home init --ray-home ${rayHome}`)
     expect(result.stdout).toContain('dsh-lark-setup --profile web')
-    expect(result.stdout).toContain('dsh-ray-setup --install-owner --profile web')
+    expect(result.stdout).not.toContain('dsh-ray-setup --install-owner')
+    expect(result.stdout).not.toContain('dsh-ray-setup --prepare-build')
     expect(result.stdout).not.toContain('--ack-existing-automations')
+
+    const legacyResult = runInstaller(installer, ['--dry-run', '--yes', '--legacy-rsi-source'], dshHome, 'Linux')
+    expect(legacyResult.status, legacyResult.stderr).toBe(0)
+    expect(legacyResult.stdout).toContain('部署模式：supervised-growth')
+    expect(legacyResult.stdout).toContain('安装成功后，后续任务会产生有限额外模型消耗')
+    expect(legacyResult.stdout).toContain('dsh-ray-setup --install-owner --profile web')
   })
 
   test.each([
@@ -1744,14 +1752,21 @@ require('node:module').syncBuiltinESMExports()
     expect(await readFile(f.dshLog, 'utf8')).not.toContain('plugin\t--profile\tweb\tadd')
   })
 
-  test('macOS auto selects native ordinary-use learning', async () => {
+  test('macOS auto selects Ray Home open evolution by default and keeps legacy opt-in', async () => {
     const dshHome = await temporaryDshHome()
-    const result = runInstaller(localInstaller, ['--dry-run', '--yes'], dshHome, 'Darwin')
+    const rayHome = join(dirname(dshHome), 'ray-home')
+    const result = runInstaller(localInstaller, ['--dry-run', '--yes', '--ray-home', rayHome], dshHome, 'Darwin')
 
     expect(result.status, result.stderr).toBe(0)
     expect(result.stdout).toContain('部署场景：supervised')
-    expect(result.stdout).toContain('部署模式：supervised-growth')
-    expect(result.stdout).toContain('dsh-ray-setup --install-owner')
+    expect(result.stdout).not.toContain('部署模式：supervised-growth')
+    expect(result.stdout).toContain(`dsh-ray home init --ray-home ${rayHome}`)
+    expect(result.stdout).not.toContain('dsh-ray-setup --install-owner')
+
+    const legacy = runInstaller(localInstaller, ['--dry-run', '--yes', '--legacy-rsi-source'], dshHome, 'Darwin')
+    expect(legacy.status, legacy.stderr).toBe(0)
+    expect(legacy.stdout).toContain('部署模式：supervised-growth')
+    expect(legacy.stdout).toContain('dsh-ray-setup --install-owner')
   })
 
   test.each(['Linux', 'Darwin'])('%s interactive scenario menu defaults to the local core profile and keeps the advanced opt-ins', platform => {
@@ -2043,7 +2058,7 @@ printf '%s\\n' '{not-json'
     expect(release).toMatch(/^\d+\.\d+\.\d+$/u)
 
     const result = runInstaller(npmInstaller, [
-      '--dry-run', '--scenario', 'supervised', '--lark', 'configure',
+      '--dry-run', '--scenario', 'supervised', '--legacy-rsi-source', '--lark', 'configure',
     ], dshHome)
 
     expect(result.status, result.stderr).toBe(0)
@@ -2568,7 +2583,7 @@ cp "$REMOTE_COMMON" "$4"
     const [, ...documentedArgs] = documentedCommand!.split(/\s+/u)
 
     const result = runInstaller(localInstaller, [
-      '--dry-run', ...documentedArgs,
+      '--dry-run', '--legacy-rsi-source', ...documentedArgs,
     ], dshHome)
 
     expect(result.status, result.stderr).toBe(0)
@@ -2647,7 +2662,7 @@ cp "$REMOTE_COMMON" "$4"
     const dshHome = await temporaryDshHome()
 
     const result = runInstaller(localInstaller, [
-      '--dry-run', '--mode', 'supervised-growth', '--lark', 'configure', '--ack-existing-automations',
+      '--dry-run', '--mode', 'supervised-growth', '--legacy-rsi-source', '--lark', 'configure', '--ack-existing-automations',
     ], dshHome)
 
     expect(result.status, result.stderr).toBe(0)
@@ -3275,7 +3290,7 @@ fi
 `)
     await symlink(hostExecutable, join(fakeBin, 'dsh'))
 
-    const result = spawnSync('/bin/bash', [localInstaller, '--mode', 'supervised-growth', '--lark', 'keep', '--yes'], {
+    const result = spawnSync('/bin/bash', [localInstaller, '--mode', 'supervised-growth', '--legacy-rsi-source', '--lark', 'keep', '--yes'], {
       cwd: repoRoot,
       encoding: 'utf8',
       env: {

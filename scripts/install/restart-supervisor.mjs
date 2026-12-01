@@ -214,10 +214,34 @@ export async function planRestartSupervisorInstall(input, dependencies = {}) {
   }
   const policyConfig = policyEntries[0].config.assistantPolicy
   const automationConfig = policyEntries[0].config.assistantAutomations
-  if (policyConfig.databasePath !== "dshHomePath('assistant-policy/policy.sqlite')"
-    || input.policyDatabasePath !== join(home, 'assistant-policy', 'policy.sqlite')
+  const rawRayHome = policyConfig.rayHome !== undefined ? policyConfig.rayHome : process.env.RAY_HOME
+  const rayDisabled = rawRayHome === false || (typeof rawRayHome === 'string' && ['false', 'disabled', 'off'].includes(rawRayHome.trim().toLowerCase()))
+  const rayHome = rayDisabled
+    ? undefined
+    : (typeof rawRayHome === 'string' && rawRayHome.trim() !== '' && isAbsolute(rawRayHome.trim())
+        ? resolve(rawRayHome.trim())
+        : join(process.env.HOME && isAbsolute(process.env.HOME) ? process.env.HOME : homedir(), '.ray'))
+  const expectedPolicyDb = (
+    policyConfig.databasePath === undefined
+      ? (rayHome ? join(rayHome, 'state', 'assistant-policy', 'policy.sqlite') : join(home, 'assistant-policy', 'policy.sqlite'))
+      : policyConfig.databasePath === "dshHomePath('assistant-policy/policy.sqlite')"
+        ? join(home, 'assistant-policy', 'policy.sqlite')
+        : policyConfig.databasePath
+  )
+  const validPolicyCfg = (
+    policyConfig.databasePath === undefined
+    || policyConfig.databasePath === "dshHomePath('assistant-policy/policy.sqlite')"
+    || (rayHome !== undefined && policyConfig.databasePath === join(rayHome, 'state', 'assistant-policy', 'policy.sqlite'))
+  )
+  const validAutoCfg = (
+    automationConfig?.databasePath === undefined
+    || automationConfig?.databasePath === "dshHomePath('assistant-automations/state.sqlite')"
+    || (rayHome !== undefined && automationConfig?.databasePath === join(rayHome, 'state', 'assistant-automations', 'state.sqlite'))
+  )
+  if (!validPolicyCfg
+    || input.policyDatabasePath !== expectedPolicyDb
     || !Array.isArray(policyConfig.rules)
-    || automationConfig?.databasePath !== "dshHomePath('assistant-automations/state.sqlite')") {
+    || !validAutoCfg) {
     fail('Policy/Automations database or rules are not pinned by profile')
   }
   const policyRules = policyConfig.rules
@@ -228,8 +252,20 @@ export async function planRestartSupervisorInstall(input, dependencies = {}) {
   }
   const deliveryConfig = deliveryEntries[0].config
   const restartConfig = deliveryConfig.restart
-  if (deliveryConfig.databasePath !== "dshHomePath('assistant-delivery/state.sqlite')"
-    || input.deliveryDatabasePath !== join(home, 'assistant-delivery', 'state.sqlite')
+  const expectedDeliveryDb = (
+    deliveryConfig.databasePath === undefined
+      ? (rayHome ? join(rayHome, 'state', 'assistant-delivery', 'state.sqlite') : join(home, 'assistant-delivery', 'state.sqlite'))
+      : deliveryConfig.databasePath === "dshHomePath('assistant-delivery/state.sqlite')"
+        ? join(home, 'assistant-delivery', 'state.sqlite')
+        : deliveryConfig.databasePath
+  )
+  const validDeliveryCfg = (
+    deliveryConfig.databasePath === undefined
+    || deliveryConfig.databasePath === "dshHomePath('assistant-delivery/state.sqlite')"
+    || (rayHome !== undefined && deliveryConfig.databasePath === join(rayHome, 'state', 'assistant-delivery', 'state.sqlite'))
+  )
+  if (!validDeliveryCfg
+    || input.deliveryDatabasePath !== expectedDeliveryDb
     || restartConfig?.databasePath !== input.databasePath
     || restartConfig.databasePath !== join(home, 'assistant-delivery', 'restart.sqlite')
     || typeof restartConfig.ownerRouteId !== 'string'

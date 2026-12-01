@@ -5,7 +5,6 @@
         - assistantAutomations
         - assistantDelivery
       config:
-        databasePath: !!js dshHomePath('assistant-growth-experiments/growth.sqlite')
         tickIntervalMs: 5000
         minRepeatedSuccesses: 3
         maxBatchSize: 10

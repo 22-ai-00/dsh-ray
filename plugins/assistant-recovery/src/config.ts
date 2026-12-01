@@ -1,4 +1,5 @@
-import { isAbsolute, resolve } from 'node:path'
+import { homedir } from 'node:os'
+import { isAbsolute, join, resolve } from 'node:path'
 import Schema from '@deepseek-ai/schemastery'
 import { RECOVERY_CATALOG_DIGEST } from './catalog.js'
 
@@ -20,7 +21,7 @@ export interface RecoveryJobConfig {
 }
 
 export interface Config {
-  databasePath: string
+  databasePath?: string
   jobs?: RecoveryJobConfig[]
   maxStepDurationMs?: number
 }
@@ -52,7 +53,7 @@ const recoveryJobSchema = Schema.object({
 })
 
 export const ConfigSchema = Schema.object({
-  databasePath: Schema.string().required(),
+  databasePath: Schema.string(),
   jobs: Schema.array(recoveryJobSchema).default([]),
   maxStepDurationMs: Schema.number().step(1).min(100).max(60_000).default(10_000),
 }) as Schema<Config>
@@ -110,14 +111,43 @@ function normalizeJob(value: RecoveryJobConfig, index: number): NormalizedRecove
   })
 }
 
-export function normalizeRecoveryConfig(input: Config): NormalizedConfig {
+export function normalizeRecoveryConfig(input: Config, defaultRayHome?: string | null): NormalizedConfig {
+  if (input === undefined || input === null || typeof input !== 'object' || Array.isArray(input)) {
+    throw new Error('assistant-recovery: invalid configuration: configuration object is required')
+  }
   let parsed: Required<Config>
   try {
     parsed = ConfigSchema(input) as Required<Config>
   } catch (error) {
     throw new Error(`assistant-recovery: invalid configuration: ${String(error)}`, { cause: error })
   }
-  const databasePathInput = text(parsed.databasePath, 'databasePath', 4_096)
+  let rawDatabasePath = parsed.databasePath
+  if (rawDatabasePath === undefined) {
+    let rayHome: string | undefined
+    if (defaultRayHome !== undefined) {
+      rayHome = defaultRayHome === null ? undefined : defaultRayHome
+    } else {
+      const envRay = process.env['RAY_HOME']
+      if (typeof envRay === 'string' && envRay.trim() !== '') {
+        const trimmed = envRay.trim()
+        const lower = trimmed.toLowerCase()
+        if (lower !== 'false' && lower !== 'disabled' && lower !== 'off' && isAbsolute(trimmed)) {
+          rayHome = resolve(trimmed)
+        }
+      } else {
+        const home = process.env['HOME']
+        rayHome = resolve(home && isAbsolute(home) ? home : homedir(), '.ray')
+      }
+    }
+    const envDsh = process.env['DSH_HOME']
+    const dshHome = typeof envDsh === 'string' && envDsh.trim() !== '' && isAbsolute(envDsh.trim())
+      ? resolve(envDsh.trim())
+      : join(homedir(), '.dsh')
+    rawDatabasePath = rayHome !== undefined && rayHome.trim() !== ''
+      ? join(rayHome, 'state', 'assistant-recovery', 'recovery.sqlite')
+      : join(dshHome, 'assistant-recovery', 'recovery.sqlite')
+  }
+  const databasePathInput = text(rawDatabasePath, 'databasePath', 4_096)
   if (!isAbsolute(databasePathInput)) throw new Error('assistant-recovery: databasePath must be absolute')
   const databasePath = resolve(databasePathInput)
   if (parsed.jobs.length > 100) throw new Error('assistant-recovery: at most 100 jobs are allowed')

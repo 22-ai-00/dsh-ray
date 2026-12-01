@@ -671,6 +671,7 @@ describe('personal-assistant growth composition', () => {
       await installAgentRuntime(ctx, saved)
       await ctx.plugin(AssistantPolicyService, {
         databasePath: policyPath,
+        rayHome: false,
         proposalMaintenanceIntervalMs: 0,
         rules: policyRules(workspace),
       })
@@ -1039,6 +1040,7 @@ describe('personal-assistant growth composition', () => {
       await installAgentRuntime(ctx, saved)
       await ctx.plugin(AssistantPolicyService, {
         databasePath: policyPath,
+        rayHome: false,
         proposalMaintenanceIntervalMs: 0,
         rules: policyRules(workspace),
       })
@@ -1130,6 +1132,7 @@ describe('personal-assistant growth composition', () => {
       await installAgentRuntime(ctx, saved)
       await ctx.plugin(AssistantPolicyService, {
         databasePath: policyPath,
+        rayHome: false,
         proposalMaintenanceIntervalMs: 0,
         rules: policyRules(workspace),
       })
@@ -1396,6 +1399,7 @@ describe('personal-assistant growth composition', () => {
       await installAgentRuntime(ctx, saved)
       await ctx.plugin(AssistantPolicyService, {
         databasePath: policyPath,
+        rayHome: false,
         proposalMaintenanceIntervalMs: 0,
         rules: policyRules(workspace),
       })

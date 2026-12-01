@@ -19,6 +19,7 @@ import * as NativeToolExecutor from '@deepseek-ai/dsh-tool-executor-native'
 import {
   AssistantIsolationService,
   buildMacosSeatbeltCommandProfile,
+  buildMacosSeatbeltDenyRules,
   buildScrubbedMacosEnv,
   IsolatedVerifierRunner,
   isolationPrincipalDigest,
@@ -506,5 +507,37 @@ describe.skipIf(process.platform !== 'darwin')('real macOS sandbox-exec command 
       stdout: 'ok',
       artifacts: [{ path: 'out.txt', content: 'real-mac' }],
     })
+  })
+})
+
+describe('macOS Seatbelt denyPaths & host access rules', () => {
+  test('emits explicit deny rules after allow rules and rejects conflicts with workspace', async () => {
+    const deny = buildMacosSeatbeltDenyRules(['/Users/ray/.ray/kernel', '/Users/ray/.ray/energy/energy.sqlite'])
+    expect(deny).toContain('(deny file-read* file-write*')
+    expect(deny).toContain('(subpath "/Users/ray/.ray/kernel")')
+    expect(deny).toContain('(literal "/Users/ray/.ray/energy/energy.sqlite-wal")')
+
+    const hostProfile = buildMacosSeatbeltCommandProfile({
+      workspacePath: '/Users/ray/work',
+      tmpPath: '/Users/ray/work',
+      allowDefaultHostAccess: true,
+      denyPaths: ['/Users/ray/.ray/kernel', '/Users/ray/.ray/credentials'],
+    })
+    expect(hostProfile).toMatch(/^\(version 1\) \(allow default\) \(deny file-read\* file-write\*/u)
+    expect(hostProfile).toContain('"/Users/ray/.ray/credentials"')
+
+    const root = await makeTempDir('mac-deny-conflict-')
+    const ws = join(root, 'kernel')
+    await mkdir(ws, { mode: 0o700 })
+    const res = await runMacosSeatbeltCommand({
+      workspacePath: ws,
+      tmpPath: ws,
+      command: 'echo blocked',
+      denyPaths: [ws],
+      deadline: Date.now() + 10_000,
+      maxOutputBytes: 4096,
+      signal: new AbortController().signal,
+    }, { platform: 'darwin', uid: 501, verifySandboxExec: async () => true })
+    expect(res).toMatchObject({ status: 'failed', reason: 'denied-path-conflict' })
   })
 })

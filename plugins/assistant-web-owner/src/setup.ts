@@ -6,13 +6,16 @@ import { isDeepStrictEqual } from 'node:util'
 import { preflightAutonomyProfile, prepareAutonomyProfile, validateAutonomyOptions, type AutonomySetupOptions, type AutonomyResolvedOptions } from './autonomy.js'
 import {
   canonicalPath,
+  defaultRayPluginStatePath,
   dumpEffectiveProfile,
   findExactRow,
   globalDshDatabasePath,
   mergeConfigMaps,
   publishedDatabaseDefault,
+  resolveRayHomeFromYamlRowsWithSource,
+  selectDefaultPluginDbPath,
   sqliteStateExists,
-  withinDshHome,
+  withinDshOrRayHome,
 } from './host-dsh.js'
 import { ensurePrincipalLocally } from '@dsh-ray/assistant-delivery'
 import { isMap, isScalar, isSeq, parseDocument, type Document, type YAMLMap, type YAMLSeq } from 'yaml'
@@ -57,8 +60,9 @@ function scopeConfigDatabasePath(options: {
   createIfMissing: boolean
   input: WebOwnerSetupInput
   document: Document
+  rayHome?: string | undefined
 }): boolean {
-  const { config, explicitConfig, pathKeys, fallback, publishedDefault, label, companion = false, createIfMissing, input, document } = options
+  const { config, explicitConfig, pathKeys, fallback, publishedDefault, label, companion = false, createIfMissing, input, document, rayHome } = options
   const current = config.getIn(pathKeys, true)
   const explicit = explicitConfig !== undefined && explicitConfig.hasIn(pathKeys)
   let modified = false
@@ -74,7 +78,7 @@ function scopeConfigDatabasePath(options: {
   }
   const updated = config.getIn(pathKeys, true)
   if (updated !== undefined) {
-    withinDshHome(literalPath(updated, input, label), input.dshHome, label, fail)
+    withinDshOrRayHome(literalPath(updated, input, label), input.dshHome, rayHome, label, fail)
   }
   return modified
 }
@@ -98,6 +102,8 @@ export function prepareWebOwnerProfile(input: WebOwnerSetupInput, source: string
   validate(input)
   const target = parse(source, 'profile patch')
   const effective = parse(effectiveSource, 'effective profile')
+  const rayHomeInfo = resolveRayHomeFromYamlRowsWithSource([target.rows, effective.rows])
+  const rayHome = rayHomeInfo.rayHome
   const configs = new Map<typeof slugs[number], YAMLMap>()
   const explicitConfigs = new Map<typeof slugs[number], YAMLMap | undefined>()
   for (const slug of slugs) {
@@ -126,9 +132,15 @@ export function prepareWebOwnerProfile(input: WebOwnerSetupInput, source: string
   owner.set('principal', target.document.createNode(identity))
   if (!owner.has('maxExecutionMs')) owner.set('maxExecutionMs', 300_000)
   const delivery = configs.get('assistant-delivery')!
-  const databasePath = literalPath(delivery.get('databasePath', true), input, 'Delivery databasePath')
-  withinDshHome(databasePath, input.dshHome, 'Delivery databasePath', fail)
-  withinDshHome(literalPath(delivery.get('spoolPath', true), input, 'Delivery spoolPath'), input.dshHome, 'Delivery spoolPath', fail)
+  const rawDeliveryDb = delivery.get('databasePath', true)
+  const databasePath = rawDeliveryDb !== undefined
+    ? literalPath(rawDeliveryDb, input, 'Delivery databasePath')
+    : selectDefaultPluginDbPath(input.dshHome, rayHomeInfo, 'assistant-delivery', 'state.sqlite', 'assistant-delivery', 'state.sqlite')
+  withinDshOrRayHome(databasePath, input.dshHome, rayHome, 'Delivery databasePath', fail)
+  const rawDeliverySpool = delivery.get('spoolPath', true)
+  if (rawDeliverySpool !== undefined) {
+    withinDshOrRayHome(literalPath(rawDeliverySpool, input, 'Delivery spoolPath'), input.dshHome, rayHome, 'Delivery spoolPath', fail)
+  }
   // YAMLMap.set(string) mutates an existing scalar and retains its !!js tag.
   // A selected literal must replace that node, or Loader evaluates /path as JS.
   delivery.set('defaultWorkspace', target.document.createNode(input.workspace))
@@ -138,17 +150,23 @@ export function prepareWebOwnerProfile(input: WebOwnerSetupInput, source: string
     config: goals,
     explicitConfig: explicitConfigs.get('assistant-goals'),
     pathKeys: ['databasePath'],
-    fallback: join(input.dshHome, 'assistant-goals', `${input.profile}.sqlite`),
+    fallback: rayHome !== undefined
+      ? defaultRayPluginStatePath(rayHome, 'assistant-goals', 'goals.sqlite')
+      : join(input.dshHome, 'assistant-goals', `${input.profile}.sqlite`),
     publishedDefault: globalDshDatabasePath('assistant-goals'),
     label: 'Goals databasePath',
-    createIfMissing: true,
+    createIfMissing: rayHome === undefined,
     input,
     document: target.document,
+    rayHome,
   })
   const personal = configs.get('personal-assistant')!
   for (const sibling of ['personalMemory', 'personalWiki', 'assistantAutomations']) map(personal.get(sibling, true), sibling)
   const policy = map(personal.get('assistantPolicy', true), 'assistantPolicy')
-  withinDshHome(literalPath(policy.get('databasePath', true), input, 'Policy databasePath'), input.dshHome, 'Policy databasePath', fail)
+  const rawPolicyDb = policy.get('databasePath', true)
+  if (rawPolicyDb !== undefined) {
+    withinDshOrRayHome(literalPath(rawPolicyDb, input, 'Policy databasePath'), input.dshHome, rayHome, 'Policy databasePath', fail)
+  }
   let rules: unknown = policy.get('rules', true)
   if (rules === undefined || (isScalar(rules) && rules.value === null)) { rules = target.document.createNode([]); policy.set('rules', rules) }
   if (!isSeq(rules)) fail('Policy rules must be a sequence')
@@ -166,12 +184,12 @@ export function prepareWebOwnerProfile(input: WebOwnerSetupInput, source: string
     } else rules.add(target.document.createNode(rule))
   }
   const optionalStateRows = [
-    { slug: 'assistant-proactive', pathKeys: ['databasePath'], label: 'Proactive databasePath', subdir: 'assistant-proactive', filename: `${input.profile}.sqlite`, companion: true, createIfMissing: true, publishedSlug: 'assistant-proactive' },
-    { slug: 'assistant-dreaming', pathKeys: ['databasePath'], label: 'Dreaming databasePath', subdir: 'assistant-dreaming', filename: `${input.profile}.sqlite`, companion: false, createIfMissing: true, publishedSlug: 'assistant-dreaming' },
-    { slug: 'assistant-memory-learning', pathKeys: ['databasePath'], label: 'Memory learning databasePath', subdir: 'assistant-memory-learning', filename: `${input.profile}.sqlite`, companion: false, createIfMissing: true, publishedSlug: 'assistant-memory-learning' },
-    { slug: 'assistant-association', pathKeys: ['databasePath'], label: 'Association databasePath', subdir: 'assistant-association', filename: `${input.profile}.sqlite`, companion: false, createIfMissing: true, publishedSlug: 'assistant-association' },
-    { slug: 'assistant-work-items', pathKeys: ['databasePath'], label: 'Work-items databasePath', subdir: 'assistant-work-items', filename: `${input.profile}.sqlite`, companion: false, createIfMissing: true, publishedSlug: 'assistant-work-items' },
-    { slug: 'assistant-growth-driver', pathKeys: ['usageLearning', 'databasePath'], label: 'Growth usage databasePath', subdir: 'assistant-growth-driver', filename: `${input.profile}-usage.sqlite`, companion: false, createIfMissing: false, publishedSlug: 'assistant-growth-driver' },
+    { slug: 'assistant-proactive', pathKeys: ['databasePath'], label: 'Proactive databasePath', subdir: 'assistant-proactive', filename: `${input.profile}.sqlite`, rayFilename: 'state.sqlite', companion: true, createIfMissing: rayHome === undefined, publishedSlug: 'assistant-proactive' },
+    { slug: 'assistant-dreaming', pathKeys: ['databasePath'], label: 'Dreaming databasePath', subdir: 'assistant-dreaming', filename: `${input.profile}.sqlite`, rayFilename: 'state.sqlite', companion: false, createIfMissing: rayHome === undefined, publishedSlug: 'assistant-dreaming' },
+    { slug: 'assistant-memory-learning', pathKeys: ['databasePath'], label: 'Memory learning databasePath', subdir: 'assistant-memory-learning', filename: `${input.profile}.sqlite`, rayFilename: 'learning.sqlite', companion: false, createIfMissing: rayHome === undefined, publishedSlug: 'assistant-memory-learning' },
+    { slug: 'assistant-association', pathKeys: ['databasePath'], label: 'Association databasePath', subdir: 'assistant-association', filename: `${input.profile}.sqlite`, rayFilename: 'state.sqlite', companion: false, createIfMissing: rayHome === undefined, publishedSlug: 'assistant-association' },
+    { slug: 'assistant-work-items', pathKeys: ['databasePath'], label: 'Work-items databasePath', subdir: 'assistant-work-items', filename: `${input.profile}.sqlite`, rayFilename: 'state.sqlite', companion: false, createIfMissing: rayHome === undefined, publishedSlug: 'assistant-work-items' },
+    { slug: 'assistant-growth-driver', pathKeys: ['usageLearning', 'databasePath'], label: 'Growth usage databasePath', subdir: 'assistant-growth-driver', filename: `${input.profile}-usage.sqlite`, rayFilename: 'usage.sqlite', companion: false, createIfMissing: false, publishedSlug: 'assistant-growth-driver' },
   ] as const
   for (const spec of optionalStateRows) {
     const inherited = findExactRow(effective.rows, spec.slug, { required: false, allowDisabled: true }, fail)
@@ -187,16 +205,19 @@ export function prepareWebOwnerProfile(input: WebOwnerSetupInput, source: string
       config,
       explicitConfig: existingConfig,
       pathKeys: spec.pathKeys,
-      fallback: join(input.dshHome, spec.subdir, spec.filename),
+      fallback: rayHome !== undefined
+        ? defaultRayPluginStatePath(rayHome, spec.subdir, spec.rayFilename)
+        : join(input.dshHome, spec.subdir, spec.filename),
       publishedDefault: globalDshDatabasePath(spec.publishedSlug),
       label: spec.label,
       companion: spec.companion,
       createIfMissing: createMissing,
       input,
       document: target.document,
+      rayHome,
     })
     if (spec.slug === 'assistant-work-items' && config.has('workRoot')) {
-      withinDshHome(literalPath(config.get('workRoot', true), input, 'Work-items workRoot'), input.dshHome, 'Work-items workRoot', fail)
+      withinDshOrRayHome(literalPath(config.get('workRoot', true), input, 'Work-items workRoot'), input.dshHome, rayHome, 'Work-items workRoot', fail)
     }
     if (existing !== undefined || modified) {
       const destination = existing ?? target.document.createNode({ id: `dsh-ray-${spec.slug}`, name: `@dsh-ray/${spec.slug}` }) as YAMLMap

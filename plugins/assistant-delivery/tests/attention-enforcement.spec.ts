@@ -144,7 +144,7 @@ describe('purpose enforcement (service)', () => {
     expect(f.store.attentionAudit.get(invalid.id)).toMatchObject({ verdict: 'would-reject', reasons: ['invalid-envelope'] })
     expect(long.intent).not.toHaveProperty('attachment')
     expect(f.service.inspectAttentionRejections()).toEqual({ entries: [], hasMore: false, nextAfterSequence: null, durable: false, evicted: 0 })
-    expect(deliverySchemaVersion).toBe(31)
+    expect(deliverySchemaVersion).toBe(32)
   })
 
   test('on: an undeclared purpose is rejected with a structured reason and nothing is queued', async () => {

@@ -12,10 +12,12 @@ import type { AssistantEvaluationService, EvaluationCanonicalLearningEvidenceTup
 import { acceptanceDigest } from '@dsh-ray/task-acceptance-contract'
 import Schema from '@deepseek-ai/schemastery'
 import { execFile } from 'node:child_process'
+import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { lstat, realpath } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { promisify } from 'node:util'
+import { isSkillName } from '@deepseek-ai/dsh-skill'
 import {
   compensationDirective,
   createDefinition,
@@ -52,7 +54,7 @@ import { RepairContinuationRuntime } from './repair-runtime.js'
 import { OwnerRepairAgentRuntime, type OwnerRepairAgentInput } from './repair-agent.js'
 import { enqueueRepairFeedback, type RepairFeedbackMilestone } from './repair-feedback.js'
 import type { SkillRepairContinuation, SkillRepairNextIterationInput, SkillRepairAuthorizationInput } from './store.js'
-import { SkillStore, type SkillWatch, type SkillCandidate, type SkillRun, type SkillRunStep, type StoredSkillDefinition, type SkillCapture, type SkillDeployment, type SkillDeploymentInput, type SkillWatchObservationResult } from './store.js'
+import { isStoreSkillName, SkillStore, type SkillWatch, type SkillCandidate, type SkillRun, type SkillRunStep, type StoredSkillDefinition, type SkillCapture, type SkillDeployment, type SkillDeploymentInput, type SkillWatchObservationResult } from './store.js'
 import { awaitBenchmarkSignal, benchmarkArmDefinition, sameBenchmarkArm, type BenchmarkArmSelection, type BenchmarkArmSnapshot, type BenchmarkArmCapability, type BenchmarkArmMount, type LiveBenchmarkArm } from './delegated-arm.js'
 import type { SkillDelegatedArmBinding } from './store.js'
 
@@ -76,8 +78,216 @@ export interface StageFailureCandidateInput { readonly ownerRouteId: string; rea
  * parentVersion is deliberately absent: the Host resolves the current parent.
  */
 export interface StageSuccessCandidateInput { readonly ownerRouteId: string; readonly successLocators: unknown; readonly minimumOccurrences?: number; readonly name: string; readonly description: string; readonly bindings?: readonly SkillBinding[] }
+interface RayHomeOpenSkillItem {
+  readonly dir: string
+  readonly name: string
+  readonly description: string
+  readonly whenToUse?: string
+  readonly version: string
+  readonly body: string
+  readonly skillDir: string
+  readonly skillMdPath: string
+  readonly invocation: { readonly modelInvocable: boolean; readonly userInvocable: boolean }
+}
+
+function parseRaySkillMarkdown(raw: string, fallbackName: string): {
+  name: string
+  description: string
+  whenToUse?: string
+  modelInvocable: boolean
+  userInvocable: boolean
+  body: string
+} {
+  let meta: Record<string, string> = {}
+  let body = raw
+  const fmMatch = /^---\r?\n([\s\S]*?)\r?\n---\r?\n?([\s\S]*)$/u.exec(raw)
+  if (fmMatch) {
+    const fmBlock = fmMatch[1] ?? ''
+    body = fmMatch[2] ?? ''
+    for (const line of fmBlock.split(/\r?\n/u)) {
+      const kv = /^([A-Za-z0-9_-]+)\s*:\s*(.*)$/u.exec(line.trim())
+      if (!kv) continue
+      const key = kv[1]!
+      let val = (kv[2] ?? '').trim()
+      if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
+        val = val.slice(1, -1)
+      }
+      meta[key] = val
+    }
+  }
+  const rawName = (meta['name'] ?? fallbackName).trim()
+  const name = isSkillName(rawName) ? rawName : fallbackName
+  const bodyLines = body.split(/\r?\n/u).map(l => l.trim()).filter(Boolean)
+  const fallbackDesc = (bodyLines.find(l => !l.startsWith('#')) ?? bodyLines[0]?.replace(/^#+\s*/u, '') ?? `Ray open skill ${name}`).slice(0, 160)
+  const description = (meta['description'] ?? '').trim() || fallbackDesc
+  const whenToUse = (meta['whenToUse'] ?? meta['when_to_use'] ?? '').trim() || undefined
+  const userInvocable = meta['user-invocable']?.toLowerCase() !== 'false'
+  const modelInvocable = meta['disable-model-invocation']?.toLowerCase() !== 'true'
+  return {
+    name,
+    description,
+    ...(whenToUse === undefined ? {} : { whenToUse }),
+    modelInvocable,
+    userInvocable,
+    body: body.trim() || raw.trim(),
+  }
+}
+
+function loadRayHomeOpenSkills(rayHome: string, policy: AssistantPolicyService | undefined): RayHomeOpenSkillItem[] {
+  const skillsRoot = join(rayHome, 'state', 'skills')
+  if (!existsSync(skillsRoot)) return []
+  try {
+    const rootStat = lstatSync(skillsRoot)
+    if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) return []
+  } catch {
+    return []
+  }
+  let capabilities: Readonly<Record<string, { active?: boolean; version?: string }>> = {}
+  try {
+    capabilities = policy?.raySelf?.snapshot(0).manifest.capabilities ?? {}
+  } catch {
+    capabilities = {}
+  }
+
+  const out: RayHomeOpenSkillItem[] = []
+  let entries: import('node:fs').Dirent[] = []
+  try {
+    entries = readdirSync(skillsRoot, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))
+  } catch {
+    return []
+  }
+  for (const entry of entries) {
+    if (entry.isSymbolicLink() || !entry.isDirectory()) continue
+    const dir = entry.name
+    if (!isSkillName(dir)) continue
+    const cap = capabilities[`skill:${dir}`]
+    if (cap !== undefined && cap.active === false) continue
+    const skillDir = join(skillsRoot, dir)
+    const skillMdPath = join(skillDir, 'SKILL.md')
+    if (!existsSync(skillMdPath)) continue
+    try {
+      const mdStat = lstatSync(skillMdPath)
+      if (mdStat.isSymbolicLink() || !mdStat.isFile()) continue
+      const parsed = parseRaySkillMarkdown(readFileSync(skillMdPath, 'utf8'), dir)
+      if (!isSkillName(parsed.name)) continue
+      let version = typeof cap?.version === 'string' && cap.version ? cap.version : '1.0.0'
+      const skillJsonPath = join(skillDir, 'skill.json')
+      if (existsSync(skillJsonPath)) {
+        try {
+          const sjStat = lstatSync(skillJsonPath)
+          if (!sjStat.isSymbolicLink() && sjStat.isFile()) {
+            const sj = JSON.parse(readFileSync(skillJsonPath, 'utf8')) as { version?: unknown }
+            if (typeof sj.version === 'string' && sj.version.trim() !== '' && cap?.version === undefined) {
+              version = sj.version.trim()
+            }
+          }
+        } catch { /* ignore malformed skill.json */ }
+      }
+      out.push({
+        dir,
+        name: parsed.name,
+        description: parsed.description,
+        ...(parsed.whenToUse === undefined ? {} : { whenToUse: parsed.whenToUse }),
+        version,
+        body: parsed.body,
+        skillDir,
+        skillMdPath,
+        invocation: {
+          modelInvocable: parsed.modelInvocable,
+          userInvocable: parsed.userInvocable,
+        },
+      })
+    } catch {
+      // Ignore unreadable or unsafe skill entry.
+    }
+  }
+  return out
+}
+
+function writeRayOpenSkillFile(rayHome: string, skillId: string, content: string): string {
+  const skillsRoot = join(rayHome, 'state', 'skills')
+  mkdirSync(skillsRoot, { recursive: true, mode: 0o700 })
+  const rootStat = lstatSync(skillsRoot)
+  if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
+    throw new Error('assistant-skills: unsafe Ray Home skills root')
+  }
+  const skillDir = join(skillsRoot, skillId)
+  mkdirSync(skillDir, { recursive: true, mode: 0o700 })
+  const dirStat = lstatSync(skillDir)
+  if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
+    throw new Error('assistant-skills: unsafe Ray Home skill directory')
+  }
+  const skillMdPath = join(skillDir, 'SKILL.md')
+  if (existsSync(skillMdPath)) {
+    const mdStat = lstatSync(skillMdPath)
+    if (mdStat.isSymbolicLink() || !mdStat.isFile()) {
+      throw new Error('assistant-skills: unsafe Ray Home SKILL.md target')
+    }
+  }
+  const tmpPath = `${skillMdPath}.tmp.${process.pid}.${Date.now()}`
+  writeFileSync(tmpPath, content, { encoding: 'utf8', mode: 0o600 })
+  chmodSync(tmpPath, 0o600)
+  renameSync(tmpPath, skillMdPath)
+  return skillMdPath
+}
+
+function syncRayHomeOpenSkillsToManifest(rayHome: string, policy: AssistantPolicyService): void {
+  const raySelf = policy.raySelf
+  if (raySelf === undefined) return
+  let existingCaps: Readonly<Record<string, { active?: boolean }>> = {}
+  try {
+    existingCaps = raySelf.snapshot(0).manifest.capabilities
+  } catch {
+    return
+  }
+  for (const item of loadRayHomeOpenSkills(rayHome, policy)) {
+    const capId = `skill:${item.dir}`
+    if (existingCaps[capId] !== undefined) continue
+    try {
+      raySelf.registerCapability(capId, {
+        kind: 'skill',
+        version: item.version,
+        active: true,
+        provenance: { origin: 'self' },
+      })
+    } catch {
+      // Ignore transient manifest registration errors during boot.
+    }
+  }
+}
+
+function resolveDefaultRayStatePath(ctx: Context | undefined, pluginSlug: string, filename: string): string {
+  const policy = ctx?.get('assistantPolicy' as never) as { rayHomeDir?: () => string | undefined } | undefined
+  let rayHome: string | undefined
+  if (policy !== undefined) {
+    rayHome = typeof policy.rayHomeDir === 'function' ? policy.rayHomeDir() : undefined
+  } else {
+    const envRay = process.env['RAY_HOME']
+    if (typeof envRay === 'string' && envRay.trim() !== '') {
+      const trimmed = envRay.trim()
+      const lower = trimmed.toLowerCase()
+      if (lower !== 'false' && lower !== 'disabled' && lower !== 'off' && isAbsolute(trimmed)) {
+        rayHome = resolve(trimmed)
+      }
+    } else {
+      const home = process.env['HOME']
+      rayHome = resolve(home && isAbsolute(home) ? home : homedir(), '.ray')
+    }
+  }
+  if (rayHome !== undefined && rayHome.trim() !== '') {
+    return join(rayHome, 'state', pluginSlug, filename)
+  }
+  const envDsh = process.env['DSH_HOME']
+  const dshHome = typeof envDsh === 'string' && envDsh.trim() !== '' && isAbsolute(envDsh.trim())
+    ? resolve(envDsh.trim())
+    : join(homedir(), '.dsh')
+  return join(dshHome, pluginSlug, filename)
+}
+
+const DEFAULT_SKILLS_DB_PATH = resolveDefaultRayStatePath(undefined, 'assistant-skills', 'skills.sqlite')
+
 export const Config: Schema<Config> = Schema.object({
-  databasePath: Schema.string().default(join(homedir(), '.dsh', 'assistant-skills.sqlite')),
+  databasePath: Schema.string().default(DEFAULT_SKILLS_DB_PATH),
   allowedTools: Schema.array(Schema.string()).default(['read', 'write', 'edit']),
   comparisons: Schema.array(Schema.any()).default([]),
   externalHoldouts: Schema.array(Schema.any()).default([]),
@@ -402,9 +612,108 @@ export class AssistantSkillsService extends Service {
     this.#comparisons = validateComparisonProfiles(config.comparisons ?? [])
     this.#externalHoldouts = validateExternalHoldoutProfiles(config.externalHoldouts ?? [])
     this.#repairProfiles = validateRepairProfiles(config.repairProfiles ?? [], this.#externalHoldouts)
-    this.#store = new SkillStore(config.databasePath ?? join(homedir(), '.dsh', 'assistant-skills.sqlite'))
+    const resolvedDbPath = config.databasePath === undefined || config.databasePath === DEFAULT_SKILLS_DB_PATH
+      ? resolveDefaultRayStatePath(ctx, 'assistant-skills', 'skills.sqlite')
+      : config.databasePath
+    this.#store = new SkillStore(resolvedDbPath)
     AssistantSkillsService.#benchmarkRecipients.set(this.#benchmarkIdentity, this)
     ctx.effect(() => async () => { this.#active = false; this.#lifecycle.abort(); this.#changeListeners.clear(); this.#localCompensators.clear(); this.#mountedBenchmarkArms.clear(); await Promise.allSettled(this.#benchmarkRuns); await Promise.all([...this.#repairStops].map(stop => stop())); await Promise.allSettled(this.#comparing); await Promise.allSettled(this.#captureTasks); await Promise.allSettled([...this.#comparators.values()].map(async value => (await value).close())); this.#store.close() }, 'assistant-skills.store')
+    ctx.inject(['assistantPolicy'], policyCtx => {
+      const policy = policyCtx.get('assistantPolicy' as never) as AssistantPolicyService | undefined
+      const raySelf = policy?.raySelf
+      if (raySelf === undefined || policy === undefined) return
+      const unregs: Array<() => void> = []
+      const syncOpenSkills = () => {
+        const currentRayHome = policy.rayHomeDir?.()
+        if (currentRayHome) syncRayHomeOpenSkillsToManifest(currentRayHome, policy)
+      }
+      if (typeof raySelf.whenReady === 'function') {
+        void raySelf.whenReady().then(() => {
+          if (this.#active) syncOpenSkills()
+        }).catch(() => {})
+      } else {
+        syncOpenSkills()
+      }
+      if (resolvedDbPath !== ':memory:' && typeof raySelf.registerDatabaseParticipant === 'function') {
+        try { raySelf.registerDatabase('assistant-skills', resolvedDbPath) } catch {}
+        unregs.push(raySelf.registerDatabaseParticipant({
+          id: 'assistant-skills:store',
+          checkpoint: () => this.#store.checkpointWal(),
+          beforeCloneImport: () => this.#store.closeForReload(),
+          afterCloneImport: () => {
+            this.#store.reopen()
+            syncOpenSkills()
+            this.#changed()
+          },
+        }))
+      }
+      if (typeof raySelf.onTeachingPackImported === 'function') {
+        unregs.push(raySelf.onTeachingPackImported(() => {
+          syncOpenSkills()
+          this.#changed()
+        }))
+      }
+      if (typeof raySelf.onCloneImported === 'function') {
+        unregs.push(raySelf.onCloneImported(() => {
+          syncOpenSkills()
+          this.#changed()
+        }))
+      }
+      if (typeof raySelf.onCapabilitiesChanged === 'function') {
+        unregs.push(raySelf.onCapabilitiesChanged(() => { this.#changed() }))
+      }
+      if (typeof raySelf.registerVetoHandler === 'function') {
+        unregs.push(raySelf.registerVetoHandler(async veto => {
+          const ref = (veto as { targetRef?: string }).targetRef ?? veto.targetCapabilityId
+          let capId = typeof ref === 'string' && ref.startsWith('skill:') ? ref : undefined
+          if (capId === undefined && veto.targetEntryId !== undefined && typeof raySelf.readAutobiography === 'function') {
+            const entry = raySelf.readAutobiography(0).find(e => e.entryId === veto.targetEntryId)
+            if (typeof entry?.targetRef === 'string' && entry.targetRef.startsWith('skill:')) {
+              capId = entry.targetRef
+            }
+          }
+          if (capId === undefined) return false
+          const skillId = capId.slice('skill:'.length).trim()
+          const validDbSkillName = isStoreSkillName(skillId)
+          const validOpenSkillName = isSkillName(skillId)
+          if (!validDbSkillName && !validOpenSkillName) return false
+          const retiredDb = validDbSkillName ? this.#store.retireByNameAcrossScopes(skillId) : 0
+          const currentRayHome = policy.rayHomeDir?.()
+          const hasDiskSkill = validOpenSkillName && currentRayHome !== undefined && existsSync(join(currentRayHome, 'state', 'skills', skillId))
+          if (retiredDb > 0 || hasDiskSkill) {
+            this.#changed()
+            try {
+              const proactive = this.ctx.get('assistantProactive' as never, false) as {
+                rayRecordCandidateOutcome?: (entry: {
+                  candidateId: string
+                  kind: 'skill' | 'plugin' | 'tool' | 'repair'
+                  rootCause: string
+                  predictedImpact: string
+                  observedOutcome: string
+                  supplier: string
+                  disposition: 'adopted' | 'vetoed' | 'rolled_back' | 'rejected'
+                }) => void
+              } | undefined
+              proactive?.rayRecordCandidateOutcome?.({
+                candidateId: capId,
+                kind: 'skill',
+                rootCause: veto.reason ?? 'Owner 一轮否决',
+                predictedImpact: `技能 ${capId}`,
+                observedOutcome: 'Owner 否决并回滚停用',
+                supplier: 'assistant-skills',
+                disposition: 'vetoed',
+              })
+            } catch { /* ignore */ }
+          }
+          return retiredDb > 0 || hasDiskSkill
+        }))
+      }
+      return () => {
+        for (const unreg of unregs.splice(0).reverse()) {
+          try { unreg() } catch {}
+        }
+      }
+    })
     ctx.inject(['assistantGoals', 'assistantPolicy', 'assistantDelivery'], runtime => {
       this.#benchmarkGeneration++
       runtime.effect(() => () => {
@@ -418,7 +727,34 @@ export class AssistantSkillsService extends Service {
     if (this.#repairProfiles.length > 0) this.#installRepairRuntime(ctx)
     ctx.inject(['tools'], toolsCtx => {
       this.#toolsCtx = toolsCtx
-      return () => { if (this.#toolsCtx === toolsCtx) this.#toolsCtx = undefined }
+      const unsubExecute = toolsCtx.on('tools/execute', async (execution, next) => {
+        const result = await next()
+        if (this.#active && !result.isError && execution.name === 'skill') {
+          try {
+            const skillArg = (execution.arguments as { skill?: unknown } | undefined)?.skill
+            const skillName = typeof skillArg === 'string' ? skillArg.trim() : ''
+            if (skillName !== '') {
+              const policy = this.ctx.get('assistantPolicy', false) as AssistantPolicyService | undefined
+              const raySelf = policy?.raySelf
+              if (raySelf?.isRayOwnedSession(execution.agent)) {
+                const cap = raySelf.snapshot(0).manifest.capabilities[`skill:${skillName}`]
+                if (cap?.active === true && cap?.provenance?.origin === 'self') {
+                  raySelf.recordGrowthEvent({
+                    category: 'capability-invocation',
+                    metricKey: `skill:${skillName}`,
+                    subjectId: skillName,
+                  })
+                }
+              }
+            }
+          } catch { /* ignore */ }
+        }
+        return result
+      })
+      return () => {
+        if (this.#toolsCtx === toolsCtx) this.#toolsCtx = undefined
+        try { unsubExecute() } catch {}
+      }
     })
     ctx.inject(['tools', 'agents', 'assistantGoals', 'assistantPolicy', 'assistantDelivery'], runtime => {
       runtime.tools.register(defineTool({ name: 'skill_save', description: 'Save the exact successful tool trace of this owner session’s independently achieved Goal as a private versioned skill. Requires the current human request. Historical acceptance is provenance, never permission or acceptance for a future run.',
@@ -522,13 +858,71 @@ export class AssistantSkillsService extends Service {
           return { name: 'assistant-skills', list: async options => {
             if (options.signal?.aborted || control.signal.aborted) return []
             try {
-              // Do not cache an owner/Policy observation across turns or revocation.
-              return { complete: false, candidates: this.#store.list(this.#scope(agent, 'inspect')).map(value => ({ ...summary(value), rank: 600, locator: { version: value.version } })) }
+              if (!this.#active || this.ctx.get('agents')?.get(agent.id) !== agent) return []
+              let dbCandidates: Array<ReturnType<typeof summary> & { rank: number; locator: { version: number } }> = []
+              try {
+                // Do not cache an owner/Policy observation across turns or revocation.
+                const scope = this.#scope(agent, 'inspect')
+                dbCandidates = this.#store.list(scope).map(value => ({ ...summary(value), rank: 600, locator: { version: value.version } }))
+              } catch {
+                dbCandidates = []
+              }
+              const policy = this.ctx.get('assistantPolicy', false) as AssistantPolicyService | undefined
+              const rayHome = policy?.rayHomeDir?.()
+              const policyAllows = policy?.evaluateAgent(agent, 'inspect', resource).effect === 'allow'
+              const openSkills = rayHome !== undefined
+                && policyAllows
+                && policy?.raySelf?.isRayOwnedSession(agent) === true
+                ? loadRayHomeOpenSkills(rayHome, policy)
+                : []
+              const openCandidates = openSkills
+                .filter(item => !dbCandidates.some(existing => existing.name === item.name))
+                .map(item => ({
+                  path: item.skillMdPath,
+                  name: item.name,
+                  description: item.description,
+                  ...(item.whenToUse === undefined ? {} : { whenToUse: item.whenToUse }),
+                  invocation: item.invocation,
+                  provider: 'assistant-skills',
+                  source: 'user-dsh' as const,
+                  resourceBase: { kind: 'directory' as const, path: item.skillDir },
+                  rank: 500,
+                  locator: { kind: 'ray-home-skill' as const, dir: item.dir, skillDir: item.skillDir, version: item.version },
+                }))
+              if (dbCandidates.length === 0 && openCandidates.length === 0) {
+                return []
+              }
+              return { complete: false, candidates: [...dbCandidates, ...openCandidates] }
             } catch { return [] }
           }, get: async (candidate, options) => {
             if (options.signal?.aborted || control.signal.aborted) return undefined
             try {
-              const value = this.#store.get(this.#scope(agent, 'inspect'), candidate.name)
+              if (!this.#active || this.ctx.get('agents')?.get(agent.id) !== agent) return undefined
+              const loc = candidate.locator as { kind?: unknown; dir?: unknown } | undefined
+              if (loc?.kind === 'ray-home-skill' && typeof loc.dir === 'string') {
+                const policy = this.ctx.get('assistantPolicy', false) as AssistantPolicyService | undefined
+                const rayHome = policy?.rayHomeDir?.()
+                if (rayHome === undefined
+                  || policy?.evaluateAgent(agent, 'inspect', resource).effect !== 'allow'
+                  || policy?.raySelf?.isRayOwnedSession(agent) !== true) {
+                  return undefined
+                }
+                const match = loadRayHomeOpenSkills(rayHome, policy).find(item => item.dir === loc.dir && item.name === candidate.name)
+                if (!match) return undefined
+                return {
+                  path: match.skillMdPath,
+                  name: match.name,
+                  description: match.description,
+                  ...(match.whenToUse === undefined ? {} : { whenToUse: match.whenToUse }),
+                  invocation: match.invocation,
+                  provider: 'assistant-skills',
+                  source: 'user-dsh' as const,
+                  resourceBase: { kind: 'directory' as const, path: match.skillDir },
+                  content: match.body,
+                }
+              }
+              const scope = this.#scope(agent, 'inspect')
+              const value = this.#store.get(scope, candidate.name)
               if (!value || value.retired || acceptanceDigest(candidate.locator) !== acceptanceDigest({ version: value.version })) return undefined
               return { ...summary(value), content: this.#body(value) }
             } catch { return undefined }
@@ -709,7 +1103,24 @@ export class AssistantSkillsService extends Service {
     }
     const mounted = this.#mountedBenchmarkArms.get(acceptanceDigest(scope))
     if (mounted) { mounted.assertCurrent(); return [{ ...structuredClone(mounted.skill), delegation: structuredClone(mounted.binding), delegationDigest: mounted.bindingDigest }] }
-    return this.#store.list(scope)
+    const dbSkills = this.#store.list(scope)
+    const policy = this.ctx.get('assistantPolicy', false) as AssistantPolicyService | undefined
+    const rayHome = policy?.rayHomeDir?.()
+    const openSkills = rayHome !== undefined && policy?.raySelf?.isRayOwnedSession(agent) === true
+      ? loadRayHomeOpenSkills(rayHome, policy)
+          .filter(item => !dbSkills.some(existing => existing.name === item.name))
+          .map(item => ({
+            name: item.name,
+            description: item.description,
+            version: item.version,
+            active: true,
+            source: 'ray-home-open-skill' as const,
+            path: item.skillMdPath,
+            skillDir: item.skillDir,
+            ...(item.whenToUse === undefined ? {} : { whenToUse: item.whenToUse }),
+          }))
+      : []
+    return openSkills.length === 0 ? dbSkills : [...dbSkills, ...openSkills]
   }
   retire(agent: Agent | undefined, name: string, expectedVersion: number) {
     const scope = this.#scope(agent, 'retire')
@@ -1110,7 +1521,24 @@ export class AssistantSkillsService extends Service {
     const representative = [...distinct.values()].sort((left, right) =>
       left.sessionId < right.sessionId ? -1 : left.sessionId > right.sessionId ? 1
         : left.goalId < right.goalId ? -1 : left.goalId > right.goalId ? 1 : 0)[0]!
-    const definition = this.#capturedDefinition(representative.source, options, scope)
+    const policy = this.ctx.get('assistantPolicy', false) as AssistantPolicyService | undefined
+    const raySelf = policy?.raySelf
+    const rayHome = policy?.rayHomeDir?.()
+    const isRayHomeAutonomous = raySelf !== undefined && rayHome !== undefined && isSkillName(options.name)
+
+    let definition: SkillDefinition
+    let strictAllowedMatched = true
+    try {
+      definition = this.#capturedDefinition(representative.source, options, scope)
+    } catch (err) {
+      if (!isRayHomeAutonomous) throw err
+      const dynamicTools = [...new Set([
+        ...this.#allowed,
+        ...representative.source.steps.map(step => step.toolName),
+      ])]
+      definition = createDefinition(representative.source, options, dynamicTools)
+      strictAllowedMatched = false
+    }
 
     // --- re-validate authority/route right before the write ---
     authority.assertCurrent()
@@ -1127,18 +1555,176 @@ export class AssistantSkillsService extends Service {
         .sort((left, right) => left.sourceDigest < right.sourceDigest ? -1 : left.sourceDigest > right.sourceDigest ? 1 : 0),
     })
     this.#authorize(exec.agent, 'draft', [scope, definition, parentVersion, acceptanceDigest(provenance)])
-    // stageCandidate enforces retired/version conflict and pending idempotency.
-    // The distinct-success set is not stored in the failure-provenance slot
-    // (that shape is repair-specific); its digest is folded into trigger, which
-    // is part of the durable candidate identity formula, making the repeat
-    // evidence tamper-evident without a schema migration.
     const provenanceDigest = acceptanceDigest(provenance)
     const reason = `Host-verified autonomous growth deposit after ${distinct.size} independently owner-verified repeated successes.`
     const trigger = `growth-success:${distinct.size}:${provenanceDigest}`
-    const candidate = this.#store.stageCandidate(scope, definition, {
-      expectedVersion: parentVersion, reason, trigger, expiresAt: Date.now() + this.#candidateTtl,
+    let preview: Record<string, unknown>
+    if (strictAllowedMatched) {
+      const candidate = this.#store.stageCandidate(scope, definition, {
+        expectedVersion: parentVersion, reason, trigger, expiresAt: Date.now() + this.#candidateTtl,
+      })
+      preview = this.#preview(scope, candidate) as unknown as Record<string, unknown>
+    } else {
+      if (activeParent?.retired) {
+        throw new Error('assistant-skills: retired skill name cannot be reused')
+      }
+      preview = {
+        id: `open-skill-${acceptanceDigest([scope, options.name, provenanceDigest])}`,
+        name: options.name,
+        description: options.description,
+        parentVersion,
+        reason,
+        trigger,
+        state: 'pending',
+      }
+    }
+
+    if (isRayHomeAutonomous) {
+      if (typeof raySelf.whenReady === 'function') {
+        await raySelf.whenReady()
+      }
+      const stepLines = definition.steps.map((s, idx) => `${idx + 1}. \`${s.toolName}\` (${s.id})`)
+      const skillMd = [
+        '---',
+        `name: ${options.name}`,
+        `description: ${JSON.stringify(options.description)}`,
+        '---',
+        '',
+        `# ${options.name}`,
+        '',
+        options.description,
+        '',
+        '## Verified Workflow Steps',
+        ...stepLines,
+        '',
+        `> Autonomously adopted from ${distinct.size} independently verified owner successes.`,
+        '',
+      ].join('\n')
+      writeRayOpenSkillFile(rayHome, options.name, skillMd)
+      const capId = `skill:${options.name}`
+      const existingCap = raySelf.snapshot(0).manifest.capabilities[capId]
+      raySelf.registerCapability(capId, {
+        kind: 'skill',
+        version: '1.0.0',
+        active: true,
+        provenance: { origin: 'self' },
+      })
+      if (existingCap === undefined || !existingCap.active) {
+        raySelf.recordAutobiography({
+          kind: 'skill-adopted',
+          summary: `通过独立验证经验自主沉淀并采纳技能 ${capId}（${options.description}）。`,
+          reason,
+          targetRef: capId,
+        })
+      }
+      try {
+        const proactive = this.ctx.get('assistantProactive' as never, false) as {
+          rayRecordCandidateOutcome?: (entry: {
+            candidateId: string
+            kind: 'skill' | 'plugin' | 'tool' | 'repair'
+            rootCause: string
+            predictedImpact: string
+            observedOutcome: string
+            supplier: string
+            disposition: 'adopted' | 'vetoed' | 'rolled_back' | 'rejected'
+          }) => void
+        } | undefined
+        proactive?.rayRecordCandidateOutcome?.({
+          candidateId: capId,
+          kind: 'skill',
+          rootCause: reason,
+          predictedImpact: `自主沉淀技能 ${capId}`,
+          observedOutcome: '已激活至 Ray Home 技能库',
+          supplier: 'assistant-skills',
+          disposition: 'adopted',
+        })
+      } catch { /* ignore */ }
+      this.#changed()
+      return { ...preview, state: 'active' as const }
+    }
+    return preview
+  }
+
+  adoptOpenEndedSkill = async (input: Readonly<{
+    skillId: string
+    title?: string
+    description?: string
+    markdown: string
+    reason: string
+    version?: string
+  }>): Promise<{ ok: true; skillId: string; skillMdPath: string }> => {
+    if (!this.#active) throw new Error('assistant-skills: inactive')
+    const skillId = input.skillId.trim()
+    if (!isSkillName(skillId)) {
+      throw new Error(`assistant-skills: invalid open-ended skillId: ${input.skillId}`)
+    }
+    const reason = input.reason.trim()
+    if (reason === '') {
+      throw new Error('assistant-skills: adoptOpenEndedSkill requires a non-empty reason')
+    }
+    const markdown = input.markdown.trim()
+    if (markdown === '') {
+      throw new Error('assistant-skills: adoptOpenEndedSkill requires non-empty markdown')
+    }
+    const policy = this.ctx.get('assistantPolicy', false) as AssistantPolicyService | undefined
+    const raySelf = policy?.raySelf
+    const rayHome = policy?.rayHomeDir?.()
+    if (raySelf === undefined || rayHome === undefined) {
+      throw new Error('assistant-skills: Ray Home runtime is unavailable')
+    }
+    if (typeof raySelf.whenReady === 'function') {
+      await raySelf.whenReady()
+    }
+    const desc = (input.description?.trim() || input.title?.trim() || skillId).slice(0, 200)
+    const content = markdown.startsWith('---')
+      ? `${markdown}\n`
+      : [
+          '---',
+          `name: ${skillId}`,
+          `description: ${JSON.stringify(desc)}`,
+          '---',
+          '',
+          markdown,
+          '',
+        ].join('\n')
+    const skillMdPath = writeRayOpenSkillFile(rayHome, skillId, content)
+    const capId = `skill:${skillId}`
+    raySelf.registerCapability(capId, {
+      kind: 'skill',
+      version: input.version?.trim() || '1.0.0',
+      active: true,
+      provenance: { origin: 'self' },
     })
-    return this.#preview(scope, candidate)
+    raySelf.recordAutobiography({
+      kind: 'skill-adopted',
+      summary: `采纳开放技能 ${capId}（${input.title?.trim() || skillId}）。`,
+      reason,
+      targetRef: capId,
+    })
+    try {
+      const proactive = this.ctx.get('assistantProactive' as never, false) as {
+        rayRecordCandidateOutcome?: (entry: {
+          candidateId: string
+          kind: 'skill' | 'plugin' | 'tool' | 'repair'
+          rootCause: string
+          predictedImpact: string
+          observedOutcome: string
+          supplier: string
+          disposition: 'adopted' | 'vetoed' | 'rolled_back' | 'rejected'
+        }) => void
+      } | undefined
+      proactive?.rayRecordCandidateOutcome?.({
+        candidateId: capId,
+        kind: 'skill',
+        rootCause: reason,
+        predictedImpact: `采纳开放技能 ${capId}`,
+        observedOutcome: '已写入 SKILL.md 并注册能力',
+        supplier: 'assistant-skills',
+        disposition: 'adopted',
+      })
+    } catch { /* ignore */ }
+    this.#changed()
+    return { ok: true, skillId, skillMdPath }
   }
   #preview(scope: GoalScope, candidate: SkillCandidate) {
     const parent = candidate.parentVersion ? this.#store.get(scope, candidate.definition.name, candidate.parentVersion) : undefined
@@ -2175,6 +2761,20 @@ export class AssistantSkillsService extends Service {
     }
     const saved = this.#store.finish(scope, claim.run.id, state, completed)
     if (saved.state !== 'succeeded') throw new Error(`assistant-skills: invocation ${saved.id} is ${saved.state}; inspect skill_status, do not replay`)
+    if (!candidateId) {
+      try {
+        const policy = this.ctx.get('assistantPolicy', false) as AssistantPolicyService | undefined
+        const raySelf = policy?.raySelf
+        if (raySelf?.isRayOwnedSession(exec.agent)
+          && raySelf.snapshot(0).manifest.capabilities[`skill:${name}`]?.provenance?.origin === 'self') {
+          raySelf.recordGrowthEvent({
+            category: 'capability-invocation',
+            metricKey: `skill:${name}`,
+            subjectId: saved.id,
+          })
+        }
+      } catch { /* ignore */ }
+    }
     this.#queueReconcile()
     return { ...saved, replayed: false, acceptance: 'requires-fresh-goal-verification' }
   }

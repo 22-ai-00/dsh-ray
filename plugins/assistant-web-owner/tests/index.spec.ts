@@ -3,9 +3,11 @@ import { execFileSync } from 'node:child_process'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createRequire } from 'node:module'
+import { pathToFileURL } from 'node:url'
 import { runInNewContext } from 'node:vm'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
+import Loader from '@deepseek-ai/cordis-plugin-loader'
 import TypertRegistry from '@deepseek-ai/dsh-typert-registry'
 import TypertGatewayService from '@deepseek-ai/dsh-api-gateway'
 import { name, resolveHostSessionController, version } from '../src/index.ts'
@@ -244,6 +246,124 @@ describe('dsh-ray-assistant-web-owner', () => {
       expect(order).toEqual(['mount', 'inject:remote.deliveryNotices,slots', 'slot-inject', 'register', 'injection-dispose', 'slot-dispose', 'unmount'])
     } finally {
       rmSync(output, { recursive: true, force: true })
+    }
+  })
+
+  it('pre-rejects reflection-* and persisted non-owned sessionIds in wrapController.create before SessionController.claim runs', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'assistant-web-owner-create-precheck-'))
+    try {
+      const workspaceDir = join(root, 'workspace')
+      mkdirSync(workspaceDir, { recursive: true })
+      const ctx = new Context()
+      const internalErrors: unknown[] = []
+      ctx.on('internal/error' as never, ((err: unknown) => { internalErrors.push(err) }) as never)
+      ctx.baseUrl = pathToFileURL(`${root}/`).href
+      const observeCalls: string[] = []
+      const liveForeignAgent = { id: 'live-foreign-session' }
+      const createAgentSpy = vi.fn(async () => { throw new Error('should not call agents.create') })
+      const resumeAgentSpy = vi.fn(async () => { throw new Error('should not call agents.resume') })
+      ctx.provide('agents' as never, {
+        get: (id: string) => (id === 'live-foreign-session' ? liveForeignAgent : undefined),
+        list: () => [],
+        create: createAgentSpy,
+        resume: resumeAgentSpy,
+        turnBoundaryOf: () => undefined,
+        currentInitiator: () => undefined,
+        requireInitiator: () => undefined,
+        withInitiator: (_a: unknown, fn: () => unknown) => fn(),
+        withoutInitiator: (fn: () => unknown) => fn(),
+      } as never)
+      ctx.provide('sessions' as never, {
+        get: () => undefined,
+        list: () => [],
+        on: () => () => {},
+      } as never)
+      ctx.provide('llm' as never, {} as never)
+      ctx.provide('sessionProjections' as never, {
+        register: async () => ({ read: () => undefined }),
+        get: () => undefined,
+        observe: () => ({ dispose: () => {} }),
+        onEventChanged: () => () => {},
+      } as never)
+      ctx.provide('agentDefaultModel' as never, {
+        current: () => ({ provider: 'mock', model: 'mock' }),
+      } as never)
+      ctx.provide('sessionQuery' as never, {
+        observeSession: async (id: string) => {
+          observeCalls.push(id)
+          if (id === 'persisted-foreign-session') {
+            return { [Symbol.dispose]: () => {} }
+          }
+          const err = new Error(`not found: ${id}`) as Error & { code: string }
+          err.code = 'SESSION_QUERY_SESSION_NOT_FOUND'
+          throw err
+        },
+        listSessions: async () => ({ items: [] }),
+        searchSessions: async () => ({ items: [] }),
+      } as never)
+      ctx.provide('fs' as never, {} as never)
+      ctx.provide('remoteAccess' as never, { decide: () => ({ kind: 'allow' }) } as never)
+      await ctx.plugin(Loader, { baseUrl: import.meta.url })
+      await ctx.plugin(TypertRegistry)
+      const controllerTypert = await import('@deepseek-ai/dsh-api-session-controller/typert')
+      ctx.typert.register(controllerTypert.TYPERT as never)
+      await ctx.plugin(TypertGatewayService, {})
+      ctx.provide('attachments' as never, {
+        imageLimits: { maxBytes: 1024, maxCount: 1 },
+      } as never)
+      ctx.provide('fileUploads' as never, { registerAgentResolver: () => () => {} } as never)
+      ctx.provide('workspaceRegistry' as never, {
+        archivedSessionIds: [],
+        resolveByPath: async (p: string) => ({ id: 'ws-1', path: p }),
+        create: async (p: string) => ({ id: 'ws-1', path: p }),
+        get: (id: string) => (id === 'ws-1' ? { id: 'ws-1', path: workspaceDir } : undefined),
+      } as never)
+      ctx.provide('assistantDelivery' as never, {
+        bindNativeWebOwner: () => ({
+          create: createAgentSpy,
+          resume: resumeAgentSpy,
+          get: () => undefined,
+          assertSession: (id: string) => {
+            if (id !== 'owned-fresh-uuid') throw new Error(`unowned: ${id}`)
+          },
+          ownsSession: (id: string) => id === 'owned-fresh-uuid',
+          notifications: () => [],
+          acknowledgeNotices: () => ({ acknowledged: 0 }),
+          prompt: async () => ({}),
+          dispose: async () => {},
+        }),
+        hasNonOwnerOrRevokedBinding: () => false,
+        workerTicketsRuntime: () => ({ ownsWorkerSession: () => false }),
+        raySelfRuntime: () => ({
+          getSessionRole: (id: string) => (id === 'role-reflection-id' ? 'reflection' : 'front-consciousness'),
+        }),
+      } as never)
+
+      const pluginModule = await import('../src/index.ts')
+      try {
+        await ctx.plugin(pluginModule, {
+          principal: { account: 'browser', tenant: 'local', user: 'operator' },
+          workspace: workspaceDir,
+          preset: 'primary',
+        })
+        await vi.waitFor(() => {
+          if (internalErrors.length > 0) throw internalErrors[0]
+          expect(ctx.get('sessionController' as never)).toBeDefined()
+        }, { timeout: 5_000 })
+        const capturedController = ctx.get('sessionController' as never) as unknown as {
+          create(req: Record<string, unknown>): Promise<unknown>
+        }
+        for (const badId of ['reflection-daily-1', 'Ray-Reflection-Weekly', 'role-reflection-id', 'live-foreign-session', 'persisted-foreign-session']) {
+          await expect(capturedController.create({ sessionId: badId })).rejects.toThrow(/cannot adopt a session outside this Web owner/)
+        }
+        expect(observeCalls).toContain('persisted-foreign-session')
+        expect(createAgentSpy).not.toHaveBeenCalled()
+        expect(resumeAgentSpy).not.toHaveBeenCalled()
+      } finally {
+        await ctx.fiber.dispose()
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true })
     }
   })
 })

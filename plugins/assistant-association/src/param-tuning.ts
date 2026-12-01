@@ -1185,7 +1185,7 @@ const DEFAULT_BASE_CONFIG: AssocParamBaseHotPathConfig = Object.freeze({
 })
 
 export class AssociationParamTuningLedger {
-  readonly #database: DatabaseSync
+  #database: DatabaseSync
   readonly #now: () => number
   readonly #hotPathClock: HotPathClock | undefined
   readonly #baseConfig: AssocParamBaseHotPathConfig
@@ -1216,6 +1216,10 @@ export class AssociationParamTuningLedger {
 
   get policy(): AssocParamTuningPolicy {
     return this.#policy
+  }
+
+  setDatabase(database: DatabaseSync): void {
+    this.#database = database
   }
 
   get baselineParameters(): AssocParamProfileValues {

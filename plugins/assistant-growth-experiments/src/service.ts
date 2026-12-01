@@ -1,8 +1,11 @@
-import { isAbsolute } from 'node:path'
+import { homedir } from 'node:os'
+import { isAbsolute, join, resolve } from 'node:path'
 import { Context, Service } from '@deepseek-ai/cordis'
 import Schema from '@deepseek-ai/schemastery'
 import {
+  defaultRayPluginStatePath,
   growthPortReceiptDigest,
+  resolveConfiguredRayHome,
   validateGrowthAutomationApprovalReceipt,
   validateGrowthAutomationProposalReceipt,
   validateGrowthCanaryInspectionReceipt,
@@ -31,7 +34,7 @@ import type {
 export type AssistantGrowthExperimentsConfig = GrowthExperimentConfig
 
 export const Config = Schema.object({
-  databasePath: Schema.string().required(),
+  databasePath: Schema.string(),
   tickIntervalMs: Schema.number().step(1).min(0).max(86_400_000).default(5_000),
   minRepeatedSuccesses: Schema.number().step(1).min(2).max(100).default(3),
   maxBatchSize: Schema.number().step(1).min(1).max(1_000).default(10),
@@ -117,11 +120,30 @@ export class AssistantGrowthExperimentsService extends Service {
 
   constructor(ctx: Context, input: GrowthExperimentConfig, options: { now?: () => number } = {}) {
     super(ctx, 'assistantGrowthExperiments')
+    if (input === undefined || input === null || typeof input !== 'object' || Array.isArray(input)) {
+      throw new AssistantGrowthExperimentsError('invalid-input', 'invalid configuration: configuration object is required')
+    }
     let config: NormalizedConfig
     try {
       config = Config(input) as NormalizedConfig
     } catch (error) {
       throw new AssistantGrowthExperimentsError('invalid-input', `invalid configuration: ${String(error)}`)
+    }
+    if (config.databasePath === undefined) {
+      const policy = ctx.get('assistantPolicy' as never) as { rayHomeDir?: () => string | undefined } | undefined
+      const rayHome = policy !== undefined
+        ? (typeof policy.rayHomeDir === 'function' ? policy.rayHomeDir() : undefined)
+        : resolveConfiguredRayHome(undefined)
+      const envDsh = process.env['DSH_HOME']
+      const dshHome = typeof envDsh === 'string' && envDsh.trim() !== '' && isAbsolute(envDsh.trim())
+        ? resolve(envDsh.trim())
+        : join(homedir(), '.dsh')
+      config = {
+        ...config,
+        databasePath: rayHome !== undefined && rayHome.trim() !== ''
+          ? defaultRayPluginStatePath(rayHome, 'assistant-growth-experiments', 'growth.sqlite')
+          : join(dshHome, 'assistant-growth-experiments', 'growth.sqlite'),
+      }
     }
     if (!isAbsolute(config.databasePath) || config.retryMaxMs < config.retryBaseMs) {
       throw new AssistantGrowthExperimentsError('invalid-input', 'database path or retry bounds are invalid')
@@ -188,8 +210,43 @@ export class AssistantGrowthExperimentsService extends Service {
       this.timer = setInterval(() => { this.scheduleTick() }, config.tickIntervalMs)
       this.timer.unref?.()
     }
+    const policyExt = ctx.get('assistantPolicy' as never) as {
+      rayHomeDir?: () => string | undefined
+      raySelf?: {
+        registerDatabase?: (plugin: string, dbPath: string, migratedFrom?: string) => void
+        registerDatabaseParticipant?: (p: {
+          id: string
+          checkpoint?: () => void
+          beforeCloneImport: () => void
+          afterCloneImport: () => void
+        }) => () => void
+      }
+    } | undefined
+    const growthRayHome = policyExt !== undefined && typeof policyExt.rayHomeDir === 'function'
+      ? policyExt.rayHomeDir()
+      : undefined
+    let unregisterDbParticipant: (() => void) | undefined
+    if (policyExt?.raySelf !== undefined && config.databasePath !== ':memory:'
+      && growthRayHome !== undefined && growthRayHome.trim() !== '') {
+      const normalizedDb = resolve(config.databasePath)
+      const normalizedRayHome = resolve(growthRayHome)
+      if (normalizedDb.startsWith(`${normalizedRayHome}/`) || normalizedDb.startsWith(`${normalizedRayHome}\\`)) {
+        try { policyExt.raySelf.registerDatabase?.('assistant-growth-experiments', config.databasePath) } catch {}
+        if (typeof policyExt.raySelf.registerDatabaseParticipant === 'function') {
+          unregisterDbParticipant = policyExt.raySelf.registerDatabaseParticipant({
+            id: 'assistant-growth-experiments',
+            checkpoint: () => this.store.checkpoint(),
+            beforeCloneImport: () => this.store.closeForReload(),
+            afterCloneImport: () => {
+              this.store.reopen()
+            },
+          })
+        }
+      }
+    }
     ctx.effect(() => async () => {
       this.active = false
+      unregisterDbParticipant?.()
       if (this.timer !== undefined) clearInterval(this.timer)
       this.unregisterTraceSource?.()
       await this.flight

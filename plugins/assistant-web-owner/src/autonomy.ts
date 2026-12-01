@@ -9,8 +9,10 @@ import {
   globalDshDatabasePath,
   mergeConfigMaps,
   publishedDatabaseDefault,
+  resolveRayHomeFromYamlRows,
   sqliteStateExists,
   withinDshHome,
+  withinDshOrRayHome,
 } from './host-dsh.js'
 
 export interface FiniteAutonomyTerms { maxRuns: number; leaseMs: number; maxTotalDurationMs: number }
@@ -54,29 +56,32 @@ function path(value: unknown, label: string): string {
 function dshStatePath(value: unknown, label: string, dshHome: string): string {
   return withinDshHome(path(value, label), dshHome, label, fail)
 }
-function optionalDshStatePath(value: unknown, label: string, dshHome: string): string | undefined {
+function allowedStatePath(value: unknown, label: string, dshHome: string, rayHome: string | undefined): string {
+  return withinDshOrRayHome(path(value, label), dshHome, rayHome, label, fail)
+}
+function optionalAllowedStatePath(value: unknown, label: string, dshHome: string, rayHome: string | undefined): string | undefined {
   if (isScalar(value) && typeof value.value === 'string' && value.tag === 'tag:yaml.org,2002:js') {
     const match = /^dshHomePath\(['"]([^'"\n]+)['"]\)$/u.exec(value.value)
     if (match === null || isAbsolute(match[1]!) || match[1]!.split('/').includes('..')) fail(`${label} needs a literal path or dshHomePath`)
-    withinDshHome(join(dshHome, match[1]!), dshHome, label, fail)
+    withinDshOrRayHome(join(dshHome, match[1]!), dshHome, rayHome, label, fail)
     return undefined
   }
-  return dshStatePath(value, label, dshHome)
+  return allowedStatePath(value, label, dshHome, rayHome)
 }
 function sequence(value: unknown, label: string): YAMLSeq { if (!isSeq(value)) fail(`${label} must be a sequence`); return value }
 function scalar(value: unknown, label: string): string { if (!isScalar(value) || typeof value.value !== 'string') fail(`${label} must be a string`); return value.value }
 function publishedCredentialDefault(value: unknown): boolean {
   return isScalar(value) && value.tag === 'tag:yaml.org,2002:js' && value.value === "dshHomePath('credentials-keychain/ledger.sqlite')"
 }
-function canonicalizeNestedStateRoots(document: Document, node: Node | null, dshHome: string, label: string): void {
+function canonicalizeNestedStateRoots(document: Document, node: Node | null, dshHome: string, rayHome: string | undefined, label: string): void {
   if (isAlias(node)) fail(`${label} config must not use YAML aliases`)
   if (isMap(node)) {
     for (const pair of node.items) {
       const key = isScalar(pair.key) && typeof pair.key.value === 'string' ? pair.key.value : undefined
-      if (key === 'stateRoot') pair.value = document.createNode(dshStatePath(pair.value, `${label} stateRoot`, dshHome))
-      else canonicalizeNestedStateRoots(document, pair.value as Node | null, dshHome, label)
+      if (key === 'stateRoot') pair.value = document.createNode(allowedStatePath(pair.value, `${label} stateRoot`, dshHome, rayHome))
+      else canonicalizeNestedStateRoots(document, pair.value as Node | null, dshHome, rayHome, label)
     }
-  } else if (isSeq(node)) for (const item of node.items) canonicalizeNestedStateRoots(document, item as Node | null, dshHome, label)
+  } else if (isSeq(node)) for (const item of node.items) canonicalizeNestedStateRoots(document, item as Node | null, dshHome, rayHome, label)
 }
 function options(input: AutonomyProfileInput): void {
   if (!profileKey.test(input.profile) || !presetKey.test(input.preset)) fail('invalid profile or preset')
@@ -143,6 +148,7 @@ function materializeAutonomyProfile(input: AutonomyProfileInput, source: string,
   if (owner !== undefined && (typeof owner.id !== 'string' || owner.id.length === 0 || !Number.isSafeInteger(owner.version) || owner.version < 1)) fail('invalid owner')
   if (!Number.isSafeInteger(now) || now < 0 || now > Number.MAX_SAFE_INTEGER - input.isolation.leaseMs) fail('invalid clock')
   const target = parse(source, 'profile patch'); const effective = parse(effectiveSource, 'effective profile')
+  const rayHome = resolveRayHomeFromYamlRows([target.rows, effective.rows])
   const configs = new Map<Bundle, YAMLMap>()
   const explicit = new Map<Bundle, ReadonlySet<string>>()
   for (const bundle of bundles) {
@@ -184,17 +190,17 @@ function materializeAutonomyProfile(input: AutonomyProfileInput, source: string,
     const inheritedDefault = !explicit.get(bundle)!.has('databasePath') && (current === undefined || publishedDatabaseDefault(current, published))
     if (inheritedDefault && sqliteStateExists(published, bundle === 'assistant-proactive', fail)) fail(`${label} published default contains existing state; perform an offline migration to ${fallback} before setup`)
     if (inheritedDefault) config.set('databasePath', target.document.createNode(fallback))
-    config.set('databasePath', target.document.createNode(dshStatePath(config.get('databasePath', true), label, canonicalHome)))
+    config.set('databasePath', target.document.createNode(allowedStatePath(config.get('databasePath', true), label, canonicalHome, rayHome)))
   }
   const skills = configs.get('assistant-skills')
-  if (skills) canonicalizeNestedStateRoots(target.document, skills, canonicalHome, 'Skills')
+  if (skills) canonicalizeNestedStateRoots(target.document, skills, canonicalHome, rayHome, 'Skills')
   const optionalAutonomyStateRows = [
-    { slug: 'assistant-goals', pathKeys: ['databasePath'], label: 'Goals databasePath', subdir: 'assistant-goals', filename: `${input.profile}.sqlite`, createIfMissing: true },
-    { slug: 'assistant-dreaming', pathKeys: ['databasePath'], label: 'Dreaming databasePath', subdir: 'assistant-dreaming', filename: `${input.profile}.sqlite`, createIfMissing: true },
-    { slug: 'assistant-memory-learning', pathKeys: ['databasePath'], label: 'Memory learning databasePath', subdir: 'assistant-memory-learning', filename: `${input.profile}.sqlite`, createIfMissing: true },
-    { slug: 'assistant-association', pathKeys: ['databasePath'], label: 'Association databasePath', subdir: 'assistant-association', filename: `${input.profile}.sqlite`, createIfMissing: true },
-    { slug: 'assistant-work-items', pathKeys: ['databasePath'], label: 'Work-items databasePath', subdir: 'assistant-work-items', filename: `${input.profile}.sqlite`, createIfMissing: true },
-    { slug: 'assistant-growth-driver', pathKeys: ['usageLearning', 'databasePath'], label: 'Growth usage databasePath', subdir: 'assistant-growth-driver', filename: `${input.profile}-usage.sqlite`, createIfMissing: false },
+    { slug: 'assistant-goals', pathKeys: ['databasePath'], label: 'Goals databasePath', subdir: 'assistant-goals', filename: `${input.profile}.sqlite`, rayFilename: 'goals.sqlite', createIfMissing: rayHome === undefined },
+    { slug: 'assistant-dreaming', pathKeys: ['databasePath'], label: 'Dreaming databasePath', subdir: 'assistant-dreaming', filename: `${input.profile}.sqlite`, rayFilename: 'state.sqlite', createIfMissing: rayHome === undefined },
+    { slug: 'assistant-memory-learning', pathKeys: ['databasePath'], label: 'Memory learning databasePath', subdir: 'assistant-memory-learning', filename: `${input.profile}.sqlite`, rayFilename: 'learning.sqlite', createIfMissing: rayHome === undefined },
+    { slug: 'assistant-association', pathKeys: ['databasePath'], label: 'Association databasePath', subdir: 'assistant-association', filename: `${input.profile}.sqlite`, rayFilename: 'state.sqlite', createIfMissing: rayHome === undefined },
+    { slug: 'assistant-work-items', pathKeys: ['databasePath'], label: 'Work-items databasePath', subdir: 'assistant-work-items', filename: `${input.profile}.sqlite`, rayFilename: 'state.sqlite', createIfMissing: rayHome === undefined },
+    { slug: 'assistant-growth-driver', pathKeys: ['usageLearning', 'databasePath'], label: 'Growth usage databasePath', subdir: 'assistant-growth-driver', filename: `${input.profile}-usage.sqlite`, rayFilename: 'usage.sqlite', createIfMissing: false },
   ] as const
   for (const spec of optionalAutonomyStateRows) {
     const inherited = findExactRow(effective.rows, spec.slug, { required: false, allowDisabled: true }, fail)
@@ -204,7 +210,9 @@ function materializeAutonomyProfile(input: AutonomyProfileInput, source: string,
     const base = inherited.has('config') ? map(inherited.get('config', true), spec.slug) : target.document.createNode({}) as YAMLMap
     const config = existingConfig !== undefined ? mergeConfigMaps(base, existingConfig, fail) : map(base.clone(), spec.slug)
     const published = globalDshDatabasePath(spec.slug)
-    const fallback = join(canonicalHome, spec.subdir, spec.filename)
+    const fallback = rayHome !== undefined
+      ? join(rayHome, 'state', spec.subdir, spec.rayFilename)
+      : join(canonicalHome, spec.subdir, spec.filename)
     const current = config.getIn(spec.pathKeys, true)
     const explicitKey = existingConfig !== undefined && existingConfig.hasIn(spec.pathKeys)
     const createMissing = spec.slug === 'assistant-growth-driver' ? config.getIn(['usageLearning', 'enabled']) === true : spec.createIfMissing
@@ -219,7 +227,7 @@ function materializeAutonomyProfile(input: AutonomyProfileInput, source: string,
     }
     const candidate = config.getIn(spec.pathKeys, true)
     if (candidate !== undefined) {
-      const canonical = optionalDshStatePath(candidate, spec.label, canonicalHome)
+      const canonical = optionalAllowedStatePath(candidate, spec.label, canonicalHome, rayHome)
       if (canonical !== undefined && canonical !== candidate) {
         config.setIn(spec.pathKeys, target.document.createNode(canonical))
         updated = true

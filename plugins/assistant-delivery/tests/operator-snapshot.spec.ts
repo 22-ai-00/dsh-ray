@@ -318,6 +318,33 @@ describe('local active Web owner snapshot', () => {
     fixture.store.close()
   })
 
+  test('matches the Web owner binding even when a converged canonical session also holds a Lark owner binding', async () => {
+    const fixture = await seeded()
+    const larkPrincipal = { channel: 'lark', account: 'primary', tenant: 'personal', user: 'ou_owner' }
+    const larkIssued = fixture.store.issuePairing(larkPrincipal, { ttlMs: 1_000, maxAttempts: 3 })
+    fixture.store.confirmPairing({ challengeId: larkIssued.challenge.id, principal: larkPrincipal, code: larkIssued.code })
+    fixture.store.createBinding({
+      conversation: { channel: 'lark', account: 'primary', tenant: 'personal', kind: 'dm', chat: 'oc_owner' },
+      principal: larkPrincipal,
+      workspace: '/work/a',
+      agentPreset: 'primary',
+      sessionId: 'session-a',
+      policyRef: 'owner-dm',
+    })
+    const result = inspectActiveWebOwnerBindingLocally({
+      databasePath: fixture.path,
+      sessionId: 'session-a',
+      expectedPrincipal: fixture.principal,
+      workspace: '/work/a',
+      agentPreset: 'primary',
+    })
+    expect(result).toMatchObject({
+      status: 'matched',
+      snapshot: { binding: { id: fixture.binding.id, sessionId: 'session-a' }, owner: { role: 'owner', status: 'active' } },
+    })
+    fixture.store.close()
+  })
+
   test('rejects absent, mismatched, revoked, and non-released session state', async () => {
     const fixture = await seeded()
     const query = { databasePath: fixture.path, sessionId: 'session-a', expectedPrincipal: fixture.principal, workspace: '/work/a', agentPreset: 'primary' }
@@ -460,14 +487,14 @@ describe('side-effect-free active Lark owner snapshot', () => {
     migrated.close()
     const verified = new DatabaseSync(fixture.path, { readOnly: true })
     try {
-      expect(verified.prepare('PRAGMA user_version').get()).toEqual({ user_version: 31 })
+      expect(verified.prepare('PRAGMA user_version').get()).toEqual({ user_version: 32 })
       expect(verified.prepare("SELECT name FROM sqlite_schema WHERE type='table' AND name='delivery_progress'").get())
         .toEqual({ name: 'delivery_progress' })
     } finally { verified.close() }
     const paths = [fixture.path, `${fixture.path}-wal`, `${fixture.path}-shm`, `${fixture.path}-journal`]
     const before = await Promise.all(paths.map(fingerprint))
     const snapshot = inspectActiveLarkOwnerBindingsLocally(larkQuery(fixture.path))
-    expect(snapshot.schemaVersion).toBe(31)
+    expect(snapshot.schemaVersion).toBe(32)
     expect(snapshot.bindings).toHaveLength(1)
     expect(snapshot.bindings[0]?.id).toBe(fixture.binding.id)
     expect(await Promise.all(paths.map(fingerprint))).toEqual(before)

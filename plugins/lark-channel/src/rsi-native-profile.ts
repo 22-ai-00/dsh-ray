@@ -48,7 +48,7 @@ export interface NativeRsiSetupManifest {
   schemaVersion: 1; kind: 'native-plugin-learning'; targetProfile: string
   owner: { authorityId: string; authorityHash: string; principalId: string; principalRecordId: string;
     principalVersion: number; workspace: string; agentPreset: string }
-  now: number; expiresAt: number; controlPlane: ControlPlaneConfig; growthDriver: AssistantGrowthDriverConfig
+  now: number; expiresAt: number; controlPlane: ControlPlaneConfig & { catalogPath: string; statePath: string; trustPath: string }; growthDriver: AssistantGrowthDriverConfig
   memoryLearning: RsiMemoryLearningSetup; pluginCreation: RsiPluginCreationSetup
   pluginRevision?: RsiPluginRevisionSetup
   /** Fresh-install ordinary-use rings that need no new signing-key material. */
@@ -289,7 +289,7 @@ export function compileNativeRsiProfile(input: NativeRsiProfileInput): NativeRsi
       authorityDigest: createHash('sha256').update(JSON.stringify({ installation, owner, sourceCommit: input.source.sourceCommit,
         runtime: input.sourceBuild.runtime, expiresAt: input.expiresAt })).digest('hex'),
       expiresAt: input.expiresAt, maxRuns: 1000, maxTotalDurationMs: day }
-  const control: ControlPlaneConfig = { catalogPath: resources.catalog.path, statePath: join(resources.stateRoot, 'control-plane'),
+  const control: NativeRsiSetupManifest['controlPlane'] = { catalogPath: resources.catalog.path, statePath: join(resources.stateRoot, 'control-plane'),
     trustPath: join(resources.configRoot, 'native-trust.json'), sourceBuild: sourceBuildForControl,
     sourceJobs: { authorityId: `source-jobs-${installation}`, expiresAt: input.expiresAt, maxSubmissions: 1000,
       allowedModes: enableRevision ? ['create', 'revise-created'] : ['create'], repository: input.source.repository,
@@ -369,11 +369,6 @@ export function compileNativeRsiProfile(input: NativeRsiProfileInput): NativeRsi
   const embeddedMemory = mapping(personal.get('personalMemory', true) as Node | undefined, 'personalMemory')
   setGrant(embeddedMemory, 'automaticLearning', memory.adoption, 'memory adoption')
   const verifier = copyConfig(out, effective, 'verifier')
-  const verifierProfiles = verifier.get('profiles', true) as Node | undefined
-  const parsedVerifierProfiles = verifierProfiles === undefined ? undefined : verifierProfiles.toJSON()
-  if (!Array.isArray(parsedVerifierProfiles) || parsedVerifierProfiles.length === 0) {
-    verifier.set('requireAcceptance', out.document.createNode(false))
-  }
   setGrant(verifier, 'memoryReviews', memory.reviews, 'memory review')
   setGrant(verifier, 'creationReviews', creation.reviews, 'creation review')
   if (revision) {

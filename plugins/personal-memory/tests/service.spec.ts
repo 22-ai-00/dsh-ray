@@ -87,6 +87,7 @@ async function harness(options: {
   const databasePaths = await paths()
   const policy = new AssistantPolicyService(ctx, {
     databasePath: databasePaths.policy,
+    rayHome: false,
     rules: options.allow === false ? [] : [{
       id: 'allow-memory-service',
       effect: 'allow',

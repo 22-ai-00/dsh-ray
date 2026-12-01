@@ -447,7 +447,8 @@ function registerGrowthTools(
           },
           authority,
         )
-        return { context: JSON.stringify({ staged: 'pending', candidate: preview }) }
+        const stagedState = (preview as { state?: unknown }).state === 'active' ? 'active' : 'pending'
+        return { context: JSON.stringify({ staged: stagedState, candidate: preview }) }
       },
     })),
   ]
@@ -566,7 +567,7 @@ function registerGrowthTools(
           throw new Error('source snapshots do not share a target inventory baseline')
         }
         const baseCommit = [...knownBases][0]
-        const result = await sourcePlane.inspectSourceTargets!({ repository: sourceCfg.repository!,
+        const result = await sourcePlane.inspectSourceTargets!({ repository: sourceCfg.repository,
           ...(baseCommit === undefined ? {} : { baseCommit }), signal: combined, assertCurrent: check })
         check()
         if (!/^[a-f0-9]{40}$/u.test(result.baseCommit) || baseCommit !== undefined && result.baseCommit !== baseCommit
@@ -635,7 +636,7 @@ function registerGrowthTools(
         const prior = snapshots.get(key)
         const baseCommit = prior?.baseCommit ?? inventory?.baseCommit
         const readInput = {
-          repository: sourceCfg.repository!, name: args.plugin_name, paths: args.paths,
+          repository: sourceCfg.repository, name: args.plugin_name, paths: args.paths,
           ...(baseCommit === undefined ? {} : { baseCommit }),
           signal: combined, assertCurrent: () => {
             combined.throwIfAborted(); authority.assertCurrent()
@@ -711,7 +712,7 @@ function registerGrowthTools(
           if (sourceCfg.preparationMode === 'durable') {
             const job = await sourcePlane.enqueueSourceJob({
               gapId: args.gap_id, name: args.plugin_name, files, expectedBaseCommit: snapshot.baseCommit,
-              repository: sourceCfg.repository!, ttlMs: sourceCfg.planTtlMs, owner, idempotencyKey,
+              repository: sourceCfg.repository, ttlMs: sourceCfg.planTtlMs, owner, idempotencyKey,
               signal: combined, assertCurrent: () => { combined.throwIfAborted(); authority.assertCurrent() },
             })
             // An accepted durable job belongs to the Host queue. Do not check
@@ -727,7 +728,7 @@ function registerGrowthTools(
           }
           const plan = await sourcePlane.prepareModifySourcePlan({
             gapId: args.gap_id, name: args.plugin_name, files, expectedBaseCommit: snapshot.baseCommit,
-            repository: sourceCfg.repository!, ttlMs: sourceCfg.planTtlMs,
+            repository: sourceCfg.repository, ttlMs: sourceCfg.planTtlMs,
             timeoutMs: sourceCfg.isolatedBuildTimeoutMs, offline: sourceCfg.offline, owner, idempotencyKey,
             signal: combined, assertCurrent: () => { combined.throwIfAborted(); authority.assertCurrent() },
           })
@@ -748,16 +749,25 @@ function registerGrowthTools(
       parameters: {
         gap_id: { type: 'string', required: true },
         plugin_name: { type: 'string', required: true },
+        ...(sourceCfg.repository === null ? {
+          slug: { type: 'string' },
+          kind: { type: 'string', enum: ['service', 'channel', 'ui', 'tool'] },
+          reason: { type: 'string' },
+        } : {}),
         files: { type: 'array', required: true, items: { type: 'object', additionalProperties: false, properties: {
           path: { type: 'string', required: true }, content: { type: 'string', required: true },
         } } },
       },
       output: toolOutput,
       execute: async (args, exec: ToolRunContext) => {
+        const rayArgs = args as typeof args & { slug?: string; kind?: string; reason?: string }
         try {
           authority.assertCurrent()
           const combined = AbortSignal.any([signal, exec.signal])
           combined.throwIfAborted()
+          if (rayArgs.slug !== undefined && rayArgs.slug !== args.plugin_name) {
+            throw new Error('plugin_name and slug must match when both are provided')
+          }
           if (attempts >= sourceCfg.maxPlansPerWake) throw new Error('source proposal attempt cap reached')
           const key = snapshotKey('create', args.gap_id, args.plugin_name)
           const previous = createdJobs.get(key)
@@ -794,7 +804,9 @@ function registerGrowthTools(
           assertCreationNamespace(key)
           const job = await sourcePlane.enqueueSourceJob({
             mode: 'create', gapId: args.gap_id, name: args.plugin_name, files,
-            expectedBaseCommit: snapshot.baseCommit, repository: sourceCfg.repository!,
+            ...(rayArgs.kind === undefined ? {} : { kind: rayArgs.kind as 'service' | 'channel' | 'ui' | 'tool' }),
+            ...(rayArgs.reason === undefined ? {} : { reason: rayArgs.reason }),
+            expectedBaseCommit: snapshot.baseCommit, repository: sourceCfg.repository,
             ttlMs: sourceCfg.planTtlMs, owner,
             idempotencyKey: `growth-source:create:${createHash('sha256').update(JSON.stringify({
               wakeId: input.wakeId, gapId: args.gap_id, name: args.plugin_name, ...(revision === 0 ? {} : { revision }),

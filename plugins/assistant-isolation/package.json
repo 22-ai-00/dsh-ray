@@ -29,7 +29,7 @@
     "build": "tsc -p tsconfig.build.json",
     "prepack": "pnpm run build",
     "prepublishOnly": "node ../../scripts/require-pnpm-publish.mjs",
-    "test": "vitest run",
+    "test": "vitest run --config ../../scripts/vitest-package.config.ts",
     "typecheck": "tsc -p tsconfig.json --noEmit"
   },
   "engines": {
@@ -107,6 +107,7 @@
   },
   "dependencies": {
     "@deepseek-ai/schemastery": "catalog:",
+    "@dsh-ray/assistant-growth-contract": "workspace:*",
     "@dsh-ray/task-acceptance-contract": "workspace:*",
     "yaml": "2.9.0"
   },

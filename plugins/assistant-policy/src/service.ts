@@ -1,4 +1,5 @@
-import { isAbsolute } from 'node:path'
+import { homedir } from 'node:os'
+import { isAbsolute, join } from 'node:path'
 import { Buffer } from 'node:buffer'
 import { createHash } from 'node:crypto'
 import { Context, Service } from '@deepseek-ai/cordis'
@@ -8,6 +9,7 @@ import type { Session } from '@deepseek-ai/dsh-session'
 import Schema from '@deepseek-ai/schemastery'
 import type { ToolDefinition, ToolExecution, ToolGuard } from '@deepseek-ai/dsh-tools'
 import type { ApprovalRequest } from '@deepseek-ai/dsh-user-approval'
+import { defaultRayPluginStatePath } from '@dsh-ray/assistant-growth-contract'
 import { isAutoReviewEscalation, registerAutoReviewAnswerer, type AutoReviewConfig } from './auto-review.js'
 import { reviewOwnerRequestDetailed, type OwnerRequestReviewResult } from './owner-request-review.js'
 import { HumanApprovalRouter, type HumanApprovalAnswerer } from './approval-routing.js'
@@ -70,8 +72,8 @@ export interface PolicyBudgetConfig {
 }
 
 export interface Config {
-  databasePath: string
-  rayHome?: string
+  databasePath?: string
+  rayHome?: string | false
   toolDefaultEffect?: 'deny' | 'allow'
   autoReview?: AutoReviewConfig
   rules?: PolicyRule[]
@@ -219,8 +221,8 @@ const ruleSchema = Schema.object({
 })
 
 const configSchema = Schema.object({
-  databasePath: Schema.string().required(),
-  rayHome: Schema.string(),
+  databasePath: Schema.string(),
+  rayHome: Schema.union([Schema.string(), Schema.const(false)]),
   toolDefaultEffect: Schema.union(['deny', 'allow'] as const).default('deny'),
   autoReview: Schema.union([Schema.object({
     enabled: Schema.boolean().default(true),
@@ -388,15 +390,137 @@ function hostConfiguration(input: {
   return freezeDeep(structuredClone(input)) as PolicyHostConfiguration
 }
 
+const AUTO_DREAMING_BUDGET: PolicyBudgetConfig = Object.freeze({
+  id: 'assistant-dreaming-runs',
+  metric: 'automation-runs',
+  limit: 24,
+  periodMs: 86_400_000,
+  scope: 'subject',
+})
+
+const AUTO_DREAMING_RULES: readonly PolicyRule[] = Object.freeze([
+  {
+    id: 'ray-auto:assistant-dreaming:reconcile',
+    effect: 'allow',
+    subject: { kind: 'background', id: 'assistant-dreaming', workspace: '*', principal: '*' },
+    actions: ['reconcile'],
+    resource: { kind: 'automation', id: 'dsh-ray-assistant-dreaming:*' },
+    context: { initiators: ['background'] },
+  },
+  {
+    id: 'ray-auto:assistant-dreaming:execute',
+    effect: 'allow',
+    subject: { kind: 'background', id: 'dsh-ray-assistant-dreaming:*', workspace: '*', principal: '*' },
+    actions: ['execute'],
+    resource: { kind: 'automation', id: 'dsh-ray-assistant-dreaming:*' },
+    context: { initiators: ['background'] },
+  },
+])
+
+function resolvePolicyStorageIdentity(
+  config: Config,
+  env: NodeJS.ProcessEnv = process.env,
+): {
+  readonly resolvedRayHome: string | undefined
+  readonly activeRayHome: string | undefined
+  readonly resolvedDatabasePath: string
+} {
+  const resolvedRayHome = resolveConfiguredRayHome(config.rayHome, env)
+  const dshHomeFallback = env['DSH_HOME'] && isAbsolute(env['DSH_HOME'])
+    ? env['DSH_HOME']
+    : join(homedir(), '.dsh')
+  const resolvedDatabasePath = config.databasePath ?? (
+    resolvedRayHome !== undefined
+      ? defaultRayPluginStatePath(resolvedRayHome, 'assistant-policy', 'policy.sqlite')
+      : join(dshHomeFallback, 'assistant-policy', 'policy.sqlite')
+  )
+  const skipRayHomeForInMemory = config.databasePath === ':memory:'
+    && config.rayHome === undefined
+    && env['RAY_HOME'] === undefined
+  const activeRayHome = skipRayHomeForInMemory ? undefined : resolvedRayHome
+  return { resolvedRayHome, activeRayHome, resolvedDatabasePath }
+}
+
+function normalizePolicyRestartView(
+  input: Config,
+  env: NodeJS.ProcessEnv,
+): {
+  readonly resolvedRayHome: string | undefined
+  readonly activeRayHome: string | undefined
+  readonly resolvedDatabasePath: string
+  readonly toolDefaultEffect: 'deny' | 'allow'
+  readonly autoReviewJson: string | undefined
+} {
+  let config: Config
+  try {
+    config = AssistantPolicyService.Config(input)
+  } catch {
+    config = input
+  }
+  const identity = resolvePolicyStorageIdentity(config, env)
+  return {
+    ...identity,
+    toolDefaultEffect: config.toolDefaultEffect ?? 'deny',
+    autoReviewJson: canonicalJson(config.autoReview ?? null),
+  }
+}
+
+export function requiresAssistantPolicyRestart(
+  prev: Config,
+  next: Config,
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  const left = normalizePolicyRestartView(prev, env)
+  const right = normalizePolicyRestartView(next, env)
+  return left.resolvedRayHome !== right.resolvedRayHome
+    || left.activeRayHome !== right.activeRayHome
+    || left.resolvedDatabasePath !== right.resolvedDatabasePath
+    || left.toolDefaultEffect !== right.toolDefaultEffect
+    || left.autoReviewJson !== right.autoReviewJson
+}
+
+function resolveEffectivePolicyAndBudgets(
+  configuration: PolicyHostConfiguration,
+  hasRayHomeRuntime: boolean,
+): {
+  readonly policy: CompiledPolicy
+  readonly budgets: ReadonlyMap<string, PolicyBudgetConfig>
+} {
+  const compiledBudgets = compileBudgets(configuration.budgets)
+  let budgets: ReadonlyMap<string, PolicyBudgetConfig> = compiledBudgets
+  let effectiveRules: readonly PolicyRule[] = configuration.rules
+  if (hasRayHomeRuntime) {
+    if (!compiledBudgets.has(AUTO_DREAMING_BUDGET.id)) {
+      const nextBudgets = new Map(compiledBudgets)
+      nextBudgets.set(AUTO_DREAMING_BUDGET.id, AUTO_DREAMING_BUDGET)
+      budgets = nextBudgets
+    }
+    if (configuration.toolDefaultEffect === 'allow') {
+      const hasExplicitDreamingRule = configuration.rules.some(rule =>
+        rule.subject?.id === 'assistant-dreaming'
+        || rule.subject?.id === 'dsh-ray-assistant-dreaming:*'
+        || (typeof rule.resource?.id === 'string' && rule.resource.id.startsWith('dsh-ray-assistant-dreaming:')))
+      if (!hasExplicitDreamingRule) {
+        effectiveRules = [...configuration.rules, ...AUTO_DREAMING_RULES]
+      }
+    }
+  }
+  const policy = compilePolicy(effectiveRules)
+  return { policy, budgets }
+}
+
 export class AssistantPolicyService extends Service {
   static Config = configSchema
 
-  private readonly policy: CompiledPolicy
+  private policy: CompiledPolicy
   private readonly ledger: PolicyLedger
   private readonly now: () => number
-  private readonly budgets: ReadonlyMap<string, PolicyBudgetConfig>
+  private budgets: ReadonlyMap<string, PolicyBudgetConfig>
   private readonly toolDefaultEffect: 'deny' | 'allow'
-  private readonly configuration: PolicyHostConfiguration
+  private configuration: PolicyHostConfiguration
+  private rawConfig: Config
+  private maintenanceIntervalMs: number
+  private maintenanceTimer: ReturnType<typeof setInterval> | undefined
   private readonly initiators = new WeakMap<Agent, BoundInitiator>()
   private readonly nativeFullAdoptions = sharedNativeFullAdoptions()
   private readonly nativeFullUnsettled = sharedNativeFullUnsettled()
@@ -432,24 +556,26 @@ export class AssistantPolicyService extends Service {
     super(ctx, 'assistantPolicy')
     this.policyContext = ctx
     this.reviewerEventRegistration = registerApprovalReviewerSessionEvent(ctx)
+    if (input === undefined || input === null || typeof input !== 'object' || Array.isArray(input)) {
+      throw new Error('assistant-policy: invalid configuration: configuration object is required')
+    }
     let config: Config
     try {
       config = AssistantPolicyService.Config(input)
     } catch (error) {
       throw new Error(`assistant-policy: invalid configuration: ${String(error)}`, { cause: error })
     }
+    this.rawConfig = config
     this.configuration = hostConfiguration({ rules: config.rules ?? [], budgets: config.budgets ?? [],
       toolDefaultEffect: config.toolDefaultEffect ?? 'deny', autoReview: config.autoReview ?? null })
-    this.policy = compilePolicy(this.configuration.rules)
-    this.budgets = compileBudgets(this.configuration.budgets)
     this.toolDefaultEffect = this.configuration.toolDefaultEffect
     this.now = options.now ?? Date.now
+    const { activeRayHome, resolvedDatabasePath } = resolvePolicyStorageIdentity(config)
     this.ledger = new PolicyLedger({
-      path: config.databasePath,
+      path: resolvedDatabasePath,
       now: this.now,
     })
-    const resolvedRayHome = resolveConfiguredRayHome(config.rayHome)
-    this.rayHomeRuntime = resolvedRayHome === undefined
+    this.rayHomeRuntime = activeRayHome === undefined
       ? undefined
       : new RayHomeRuntime({
           context: ctx,
@@ -457,9 +583,22 @@ export class AssistantPolicyService extends Service {
           registerPreauthorizedTool: (caller, definition, authorize, opts) =>
             this.registerPreauthorizedTool(caller, definition, authorize, opts),
         }, {
-          rayHome: resolvedRayHome,
+          rayHome: activeRayHome,
           now: this.now,
         })
+    const effective = resolveEffectivePolicyAndBudgets(this.configuration, this.rayHomeRuntime !== undefined)
+    this.policy = effective.policy
+    this.budgets = effective.budgets
+    this.maintenanceIntervalMs = config.proposalMaintenanceIntervalMs ?? 15_000
+    if (this.rayHomeRuntime !== undefined && resolvedDatabasePath !== ':memory:') {
+      this.rayHomeRuntime.registerDatabase('assistant-policy', resolvedDatabasePath)
+      this.rayHomeRuntime.registerDatabaseParticipant({
+        id: 'assistant-policy:ledger',
+        checkpoint: () => this.ledger.checkpoint(),
+        beforeCloneImport: () => this.ledger.closeForReload(),
+        afterCloneImport: () => this.ledger.reopen(),
+      })
+    }
     registerAutoReviewAnswerer(ctx, this.configuration.autoReview ?? undefined,
       (request, next) => this.humanApprovalRouter.dispatch(request, next))
 
@@ -477,24 +616,48 @@ export class AssistantPolicyService extends Service {
 
     ctx.effect(() => () => {
       this.active = false
+      this.clearMaintenanceTimer()
       this.ownerReviewAbort.abort()
       this.rayHomeRuntime?.dispose()
       this.ledger.close()
     }, 'assistant-policy.database')
-    if ((config.proposalMaintenanceIntervalMs ?? 15_000) > 0) {
-      ctx.effect(() => {
-        const timer = setInterval(() => {
-          if (!this.active) return
-          try {
-            this.ledger.expireProposals(100)
-          } catch {
-            // Maintenance is conservative and retried on the next bounded tick.
-          }
-        }, config.proposalMaintenanceIntervalMs ?? 15_000)
-        timer.unref()
-        return () => clearInterval(timer)
-      }, 'assistant-policy.proposal-maintenance')
-    }
+    ctx.effect(() => {
+      this.resetMaintenanceTimer()
+      return () => this.clearMaintenanceTimer()
+    }, 'assistant-policy.proposal-maintenance')
+    ctx.on('internal/update', (nextConfig: Config, next) => {
+      if (!this.active || requiresAssistantPolicyRestart(this.rawConfig, nextConfig)) {
+        return next()
+      }
+      const nextConfiguration = hostConfiguration({
+        rules: nextConfig.rules ?? [],
+        budgets: nextConfig.budgets ?? [],
+        toolDefaultEffect: nextConfig.toolDefaultEffect ?? 'deny',
+        autoReview: nextConfig.autoReview ?? null,
+      })
+      const nextEffective = resolveEffectivePolicyAndBudgets(nextConfiguration, this.rayHomeRuntime !== undefined)
+      this.rawConfig = nextConfig
+      this.configuration = nextConfiguration
+      this.policy = nextEffective.policy
+      this.budgets = nextEffective.budgets
+      const nextIntervalMs = nextConfig.proposalMaintenanceIntervalMs ?? 15_000
+      if (nextIntervalMs !== this.maintenanceIntervalMs) {
+        this.maintenanceIntervalMs = nextIntervalMs
+        this.resetMaintenanceTimer()
+      }
+      this.ledger.appendAudit({
+        actor: 'assistant-policy',
+        action: 'policy.config.update',
+        resource: { kind: 'policy', id: 'configuration' },
+        outcome: 'updated',
+        reasonCode: 'internal-update',
+        details: {
+          ruleCount: nextConfiguration.rules.length,
+          budgetCount: nextEffective.budgets.size,
+          proposalMaintenanceIntervalMs: this.maintenanceIntervalMs,
+        },
+      })
+    })
     ctx.inject(['tools'], (toolsCtx) => {
       const starts = new WeakMap<Readonly<ToolExecution>, {
         nativeAuto: boolean
@@ -869,6 +1032,28 @@ export class AssistantPolicyService extends Service {
     } finally {
       if (this.nativeFullAdoptions.get(session) === adoption) this.nativeFullAdoptions.delete(session)
     }
+  }
+
+  private clearMaintenanceTimer(): void {
+    if (this.maintenanceTimer !== undefined) {
+      clearInterval(this.maintenanceTimer)
+      this.maintenanceTimer = undefined
+    }
+  }
+
+  private resetMaintenanceTimer(): void {
+    this.clearMaintenanceTimer()
+    if (!this.active || this.maintenanceIntervalMs <= 0) return
+    const timer = setInterval(() => {
+      if (!this.active) return
+      try {
+        this.ledger.expireProposals(100)
+      } catch {
+        // Maintenance is conservative and retried on the next bounded tick.
+      }
+    }, this.maintenanceIntervalMs)
+    timer.unref()
+    this.maintenanceTimer = timer
   }
 
   private assertActive(): void {

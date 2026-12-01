@@ -574,7 +574,8 @@ function isAuthoritativeForegroundTerminal(row: OutcomeRow): boolean {
 }
 
 export class EvaluationStore {
-  readonly #database: DatabaseSync
+  #database: DatabaseSync
+  readonly #path: string
   readonly #now: () => number
   readonly #maxQueryLimit: number
   readonly #maxSituationBytes: number
@@ -582,27 +583,34 @@ export class EvaluationStore {
   readonly #maxEvidenceRefs: number
   readonly #maxSummaryWindowMs: number
   readonly #defaultSummaryWindowMs: number
+  #closed = false
+  #notifications: NotificationOutcomeLedger
+  #attention: AttentionTuningLedger
+  #attentionQuestions: AttentionOwnerQuestionLedger
+  #intakeAttentionAgreement: IntakeAttentionAgreementLedger
+  #intakeEvaluations: IntakeEvaluationAgreementLedger
   /** WP22 read-only per-notification outcome canon. */
-  readonly notifications: NotificationOutcomeLedger
+  get notifications(): NotificationOutcomeLedger { return this.#notifications }
   /** WP22 slice 2 tighten-only attention tuning versions over the notification canon. */
-  readonly attention: AttentionTuningLedger
+  get attention(): AttentionTuningLedger { return this.#attention }
   /** WP22 slice 4 at-most-once delivery and record-only reply ledger for owner questions. */
-  readonly attentionQuestions: AttentionOwnerQuestionLedger
+  get attentionQuestions(): AttentionOwnerQuestionLedger { return this.#attentionQuestions }
   /** WP22 E1 append-only intake/attention agreement snapshots (default off). */
-  readonly intakeAttentionAgreement: IntakeAttentionAgreementLedger
+  get intakeAttentionAgreement(): IntakeAttentionAgreementLedger { return this.#intakeAttentionAgreement }
   /** WP22 WP20 `would-accept` evaluation feed cursor and canonical correlation ledger. */
-  readonly intakeEvaluations: IntakeEvaluationAgreementLedger
+  get intakeEvaluations(): IntakeEvaluationAgreementLedger { return this.#intakeEvaluations }
 
   constructor(options: EvaluationStoreOptions) {
+    this.#path = options.path
     this.#database = openEvaluationDatabase(options.path)
     this.#now = options.now ?? Date.now
-    this.notifications = new NotificationOutcomeLedger(this.#database, this.#now)
-    this.attentionQuestions = new AttentionOwnerQuestionLedger(this.#database, this.#now)
-    this.intakeAttentionAgreement = new IntakeAttentionAgreementLedger(this.#database)
-    this.intakeEvaluations = new IntakeEvaluationAgreementLedger(this.#database, this.#now)
+    this.#notifications = new NotificationOutcomeLedger(this.#database, this.#now)
+    this.#attentionQuestions = new AttentionOwnerQuestionLedger(this.#database, this.#now)
+    this.#intakeAttentionAgreement = new IntakeAttentionAgreementLedger(this.#database)
+    this.#intakeEvaluations = new IntakeEvaluationAgreementLedger(this.#database, this.#now)
     // The tuning ledger reads replies and records them atomically with a grant
     // or a proposal decision (slice 5); all ledgers share one database handle.
-    this.attention = new AttentionTuningLedger(this.#database, this.#now, this.attentionQuestions)
+    this.#attention = new AttentionTuningLedger(this.#database, this.#now, this.#attentionQuestions)
     this.#maxQueryLimit = options.maxQueryLimit ?? 100
     this.#maxSituationBytes = options.maxSituationBytes ?? 200
     this.#maxMetricsBytes = options.maxMetricsBytes ?? 4_096
@@ -632,7 +640,33 @@ export class EvaluationStore {
     }
   }
 
-  close(): void { this.#database.close() }
+  close(): void {
+    if (this.#closed) return
+    this.#closed = true
+    this.#database.close()
+  }
+
+  checkpoint(): void {
+    if (this.#closed || this.#path === ':memory:') return
+    this.#database.exec('PRAGMA wal_checkpoint(TRUNCATE)')
+  }
+
+  closeForReload(): void {
+    this.close()
+  }
+
+  reopen(): void {
+    if (!this.#closed) return
+    const db = openEvaluationDatabase(this.#path)
+    this.#database = db
+    this.#closed = false
+    this.#notifications = new NotificationOutcomeLedger(db, this.#now)
+    this.#attentionQuestions = new AttentionOwnerQuestionLedger(db, this.#now)
+    this.#intakeAttentionAgreement = new IntakeAttentionAgreementLedger(db)
+    this.#intakeEvaluations = new IntakeEvaluationAgreementLedger(db, this.#now)
+    this.#attention = new AttentionTuningLedger(db, this.#now, this.#attentionQuestions)
+    this.#rebuildTaskProjections()
+  }
 
   getOutcome(scopeInput: EvaluationScope, outcomeIdInput: string): StoredOutcome | undefined {
     const { scopeKey } = canonicalEvaluationScope(scopeInput)

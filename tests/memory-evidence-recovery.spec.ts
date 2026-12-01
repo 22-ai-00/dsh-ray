@@ -75,6 +75,7 @@ async function host(root: string, adapter: ScriptAdapter, options: { ownerVersio
   } as never)
   await ctx.plugin(AssistantPolicyService, {
     databasePath: join(root, 'policy.sqlite'),
+    rayHome: false,
     budgets: [{ id: 'evidence-reads', metric: 'operations', limit: 10, periodMs: 60_000, scope: 'subject' }], rules: [
       { id: 'memory', effect: 'allow', subject: { kind: 'agent', id: 'primary', workspace: root }, actions: ['search', 'snapshot'], resource: { kind: 'memory', id: '*' } },
       { id: 'evidence-read', effect: 'allow', subject: { kind: 'agent', id: 'primary', workspace: root }, actions: ['execute'], resource: { kind: 'tool', id: 'memory_read_evidence' } },

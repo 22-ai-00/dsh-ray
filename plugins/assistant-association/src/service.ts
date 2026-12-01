@@ -1,3 +1,4 @@
+import { resolve } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import { Service } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
@@ -179,10 +180,13 @@ export class AssistantAssociationService extends Service {
 
   constructor(ctx: Context, input: AssociationConfig = {}) {
     super(ctx, 'assistantAssociation')
-    const normalized = normalizeConfig(input)
+    const policy = ctx.get('assistantPolicy' as never) as AssistantPolicyService | undefined
+    const policyRayHome = policy !== undefined
+      ? (typeof policy.rayHomeDir === 'function' ? policy.rayHomeDir() ?? null : null)
+      : undefined
+    const normalized = normalizeConfig(input, policyRayHome)
     this.assocConfig = normalized
 
-    const policy = ctx.get('assistantPolicy' as never) as AssistantPolicyService | undefined
     if (policy === undefined) {
       throw new Error('assistant-association: assistantPolicy service is required')
     }
@@ -518,9 +522,52 @@ export class AssistantAssociationService extends Service {
       : null
     decayTimer?.unref?.()
 
+    let unregisterDbParticipant: (() => void) | undefined
+    const policyExt = policy as {
+      rayHomeDir?: () => string | undefined
+      raySelf?: {
+        registerDatabase?: (plugin: string, dbPath: string, migratedFrom?: string) => void
+        registerDatabaseParticipant?: (p: {
+          id: string
+          checkpoint?: () => void
+          beforeCloneImport: () => void
+          afterCloneImport: () => void
+        }) => () => void
+      }
+    }
+    const assocRayHome = typeof policyExt.rayHomeDir === 'function' ? policyExt.rayHomeDir() : policyRayHome
+    if (policyExt.raySelf !== undefined && typeof normalized.databasePath === 'string' && normalized.databasePath !== ':memory:'
+      && typeof assocRayHome === 'string' && assocRayHome.trim() !== '') {
+      const normalizedDb = resolve(normalized.databasePath)
+      const normalizedRayHome = resolve(assocRayHome)
+      if (normalizedDb.startsWith(`${normalizedRayHome}/`) || normalizedDb.startsWith(`${normalizedRayHome}\\`)) {
+        try { policyExt.raySelf.registerDatabase?.('assistant-association', normalized.databasePath) } catch {}
+        if (typeof policyExt.raySelf.registerDatabaseParticipant === 'function') {
+          unregisterDbParticipant = policyExt.raySelf.registerDatabaseParticipant({
+            id: 'assistant-association',
+            checkpoint: () => {
+              if (this.assocStore !== null) {
+                try { this.assocStore.database.exec('PRAGMA wal_checkpoint(TRUNCATE)') } catch {}
+              }
+            },
+            beforeCloneImport: () => {
+              store.close()
+            },
+            afterCloneImport: () => {
+              const newDb = openAssociationDatabase(normalized.databasePath!)
+              store.setDatabase(newDb)
+              this.paramLedger?.setDatabase(newDb)
+              this.rebuildIndexSync()
+            },
+          })
+        }
+      }
+    }
+
     ctx.effect(
       () => async () => {
         this.active = false
+        unregisterDbParticipant?.()
         this.effectAbortController.abort()
         clearInterval(syncTimer)
         if (decayTimer !== null) {
@@ -1838,6 +1885,41 @@ export class AssistantAssociationService extends Service {
 
       if (this.active && (result.nodesWritten > 0 || result.edgesWritten > 0)) {
         await this.rebuildIndex()
+        if (result.ran && result.nodesWritten > 0) {
+          try {
+            const proactive = this.ctx.get('assistantProactive' as never, false) as {
+              rayIngestIdea?: (input: {
+                ideaId?: string
+                source: 'web-learning'
+                title: string
+                summary: string
+                topic?: string
+                autoExplore?: boolean
+              }) => unknown
+            } | undefined
+            if (typeof proactive?.rayIngestIdea === 'function') {
+              for (const nodeId of result.writtenNodeIds) {
+                const node = store.getNodeById(nodeId)
+                if (!node) continue
+                const title = node.title.trim() || nodeId
+                const summary = node.body.trim().slice(0, 280) || title
+                const extraInterest = typeof node.metadata?.extra?.interestKey === 'string'
+                  ? node.metadata.extra.interestKey.trim()
+                  : ''
+                proactive.rayIngestIdea({
+                  ideaId: `web-${node.id}`,
+                  source: 'web-learning',
+                  title: title.slice(0, 120),
+                  summary,
+                  topic: (extraInterest || title).slice(0, 64),
+                  autoExplore: false,
+                })
+              }
+            }
+          } catch {
+            // Optional proactive ingestion must never fail web-learning completion.
+          }
+        }
       }
 
       return result

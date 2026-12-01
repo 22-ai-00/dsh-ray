@@ -7,7 +7,6 @@
         - assistantAutomations
       # assistantDelivery remains optional and is discovered dynamically for owner routes.
       config:
-        databasePath: !!js dshHomePath('assistant-evolution/evolution.sqlite')
         evaluationWindow: 20
         minSample: 5
         adoptFailureRate: 0.4

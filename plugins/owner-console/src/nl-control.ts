@@ -23,6 +23,17 @@ export interface ParsedOwnerVersionQuery {
   readonly sourceText: string
 }
 
+export interface ParsedOwnerVetoCommand {
+  readonly targetEntryId: string
+  readonly targetCapabilityId: string
+  readonly reason: string
+  readonly sourceText: string
+}
+
+const OWNER_VETO_COMMAND_PATTERN = /^\/veto(?=$|[\t\n\r ])([\s\S]*)$/u
+const OWNER_VETO_TARGET_PATTERN = /^(?:latest$|self-|entry-|plugin-|skill-|teach-in-|kprop-|import-|evo-|boot-|autobiography-|rule:|evolution:|cap:|skill:|tool:|plugin:)/u
+const OWNER_VETO_CAPABILITY_PATTERN = /^(?:cap:|skill:|tool:|plugin:|rule:|evolution:)/u
+
 const ENABLE_PATTERN = /^(?:开启自迭代|打开自迭代|启用自迭代|恢复自迭代|enable\s+autonomy|enable\s+self[-\s]+iteration|\/autonomy\s+enable)$/iu
 const DISABLE_PATTERN = /^(?:关闭自迭代|停用自迭代|暂停自迭代|disable\s+autonomy|disable\s+self[-\s]+iteration|\/autonomy\s+disable)$/iu
 const UPGRADE_PATTERN = /^(?:升级整体助手|升级助手|upgrade\s+assistant|upgrade\s+autonomy|\/autonomy\s+upgrade)$/iu
@@ -138,6 +149,31 @@ export function parseOwnerVersionQuery(
     : undefined
   if (intent === undefined) return undefined
   return Object.freeze({ intent, sourceText: trimmed })
+}
+
+/**
+ * Parse `/veto [targetEntryId|targetCapabilityId] [reason...]` matching channel/Web
+ * `parseOwnerVetoArgs` token rules without Node-only imports.
+ */
+export function parseOwnerVetoCommand(text: string): ParsedOwnerVetoCommand | undefined {
+  if (typeof text !== 'string') return undefined
+  const trimmed = text.trim()
+  if (trimmed === '') return undefined
+  const match = OWNER_VETO_COMMAND_PATTERN.exec(trimmed)
+  if (match === null) return undefined
+  const rawArgs = (match[1] ?? '').trim()
+  const tokens = rawArgs === '' ? [] : rawArgs.split(/\s+/u)
+  const first = tokens[0] ?? ''
+  const isTargetToken = OWNER_VETO_TARGET_PATTERN.test(first)
+  const targetCapabilityId = OWNER_VETO_CAPABILITY_PATTERN.test(first) ? first : ''
+  const targetEntryId = isTargetToken && targetCapabilityId === '' ? first : ''
+  const reason = isTargetToken ? tokens.slice(1).join(' ').trim() : rawArgs
+  return Object.freeze({
+    targetEntryId,
+    targetCapabilityId,
+    reason,
+    sourceText: trimmed,
+  })
 }
 
 function formatNullableCount(value: number | null): string {

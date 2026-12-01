@@ -313,25 +313,48 @@ function quietEndsAt(now: number, profile: OpportunityProfile): number {
 
 /** Durable, owner-scoped opportunity accounting. Utility is an operator estimate, not a probability or a bill. */
 export class OpportunityEngine {
-  readonly #db: DatabaseSync
+  #db: DatabaseSync
+  readonly #path: string
   readonly #profiles = new Map<string, Readonly<OpportunityProfile>>()
   readonly #now: () => number
   #overlay: AttentionOverlay | undefined
+  #reloading = false
   constructor(path: string, profiles: readonly OpportunityProfile[], options: { now?: () => number } = {}) {
     if (!Array.isArray(profiles)) fail('assistant-proactive: profiles must be an array')
     for (const item of profiles) { const profile = validateProfile(item); if (this.#profiles.has(profile.id)) fail('assistant-proactive: duplicate profile'); this.#profiles.set(profile.id, profile) }
+    this.#path = path
     this.#now = options.now ?? Date.now
-    if (path !== ':memory:') privatePath(path)
-    this.#db = new DatabaseSync(path)
-    this.#db.exec(`PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA busy_timeout = 250;
+    this.#db = this.#openDb()
+  }
+  #openDb(): DatabaseSync {
+    if (this.#path !== ':memory:') privatePath(this.#path)
+    const db = new DatabaseSync(this.#path)
+    db.exec(`PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA busy_timeout = 250;
       CREATE TABLE IF NOT EXISTS proactive_profiles(scope_json TEXT NOT NULL, goal_id TEXT NOT NULL, profile_id TEXT NOT NULL, profile_json TEXT NOT NULL, PRIMARY KEY(scope_json, goal_id, profile_id)) STRICT, WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS proactive_decisions(id TEXT PRIMARY KEY, scope_json TEXT NOT NULL, goal_id TEXT NOT NULL, profile_id TEXT NOT NULL, payload_json TEXT NOT NULL) STRICT;
       CREATE TABLE IF NOT EXISTS proactive_events(scope_json TEXT NOT NULL, goal_id TEXT NOT NULL, profile_id TEXT NOT NULL, source_id TEXT NOT NULL, event_sequence INTEGER NOT NULL, event_digest TEXT NOT NULL, decision_id TEXT NOT NULL REFERENCES proactive_decisions(id), PRIMARY KEY(scope_json, goal_id, profile_id, source_id, event_sequence, event_digest)) STRICT, WITHOUT ROWID;
       CREATE INDEX IF NOT EXISTS proactive_decisions_goal ON proactive_decisions(scope_json, goal_id, profile_id);
       CREATE TABLE IF NOT EXISTS proactive_reminders(scope_json TEXT NOT NULL, goal_id TEXT NOT NULL, source_id TEXT NOT NULL, content_digest TEXT NOT NULL, decision_id TEXT NOT NULL REFERENCES proactive_decisions(id), queued INTEGER NOT NULL DEFAULT 0 CHECK(queued IN (0, 1)), PRIMARY KEY(scope_json, goal_id, source_id)) STRICT, WITHOUT ROWID;`)
     // Pre-release development databases may hold the table without `queued`; add it in place.
-    if (!(this.#db.prepare('PRAGMA table_info(proactive_reminders)').all() as Array<{ name: string }>).some(column => column.name === 'queued'))
-      this.#db.exec('ALTER TABLE proactive_reminders ADD COLUMN queued INTEGER NOT NULL DEFAULT 0 CHECK(queued IN (0, 1))')
+    if (!(db.prepare('PRAGMA table_info(proactive_reminders)').all() as Array<{ name: string }>).some(column => column.name === 'queued'))
+      db.exec('ALTER TABLE proactive_reminders ADD COLUMN queued INTEGER NOT NULL DEFAULT 0 CHECK(queued IN (0, 1))')
+    return db
+  }
+  checkpoint(): void {
+    if (this.#reloading) return
+    try { this.#db.exec('PRAGMA wal_checkpoint(TRUNCATE);') } catch {}
+  }
+  closeForReload(): void {
+    if (this.#reloading) return
+    this.#reloading = true
+    try { this.#db.close() } catch {}
+  }
+  reopen(): void {
+    if (!this.#reloading) {
+      try { this.#db.close() } catch {}
+    }
+    this.#db = this.#openDb()
+    this.#reloading = false
   }
   /**
    * `overlay` is an optional verified tighten-only Evaluation attention version.
@@ -508,7 +531,7 @@ export class OpportunityEngine {
   releaseReminder(decision: Readonly<Pick<OpportunityDecision, 'id' | 'scope' | 'goalId' | 'sourceId'>>): void {
     this.#db.prepare('DELETE FROM proactive_reminders WHERE scope_json = ? AND goal_id = ? AND source_id = ? AND decision_id = ? AND queued = 0').run(scopeKey(decision.scope), decision.goalId, decision.sourceId, decision.id)
   }
-  close(): void { this.#db.close() }
+  close(): void { if (!this.#reloading) this.#db.close() }
   #muted(profile: Readonly<OpportunityProfile>): boolean { return profile.mode === 'remind' && this.#overlay?.parameters.muted === true }
   /** Records which attention version shaped a decision; absent when no overlay applied. */
   #attention(profile: Readonly<OpportunityProfile>): Pick<OpportunityDecision, 'attentionTuning'> {

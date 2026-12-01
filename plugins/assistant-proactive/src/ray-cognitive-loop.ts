@@ -1,9 +1,11 @@
-import { randomUUID } from 'node:crypto'
-import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { AsyncLocalStorage } from 'node:async_hooks'
+import { createHash, randomUUID } from 'node:crypto'
+import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
+import { BlockAssembler, createUserMessage, type LlmRuntime } from '@deepseek-ai/dsh-llm'
 import { defineTool, type ToolExecution } from '@deepseek-ai/dsh-tools'
 import type {
   AssistantPolicyService,
@@ -31,6 +33,7 @@ export interface RayIdeaRecord {
   readonly status: RayIdeaStatus
   readonly explorationNote?: string
   readonly mentionCount: number
+  readonly lastMentionedAt?: number
   readonly requiresExternalEffect: boolean
   readonly createdAt: number
   readonly updatedAt: number
@@ -65,6 +68,29 @@ export interface RayReflectionRecord {
   readonly createdAt: number
 }
 
+export interface RayTaughtProvenance {
+  readonly origin: 'taught'
+  readonly teacherRayId?: string
+  readonly teacherName?: string
+  readonly importedAt?: number
+}
+
+export interface RayTaughtReflectionRecord {
+  readonly reflectionId: string
+  readonly cadence: string
+  readonly summary: string
+  readonly createdAt: number
+  readonly provenance: RayTaughtProvenance
+}
+
+export interface RayTaughtMemoryRecord {
+  readonly id: string
+  readonly kind: string
+  readonly content: string
+  readonly createdAt: number
+  readonly provenance: RayTaughtProvenance
+}
+
 export interface RayCognitiveSummary {
   readonly active: boolean
   readonly pooledCount: number
@@ -77,6 +103,24 @@ export interface RayCognitiveSummary {
   readonly recentReflections: readonly RayReflectionRecord[]
 }
 
+export interface RayReflectionSchedulerConfig {
+  readonly provider?: string
+  readonly model?: string
+  readonly schedulerIntervalMs?: number
+  readonly dailyIntervalMs?: number
+  readonly weeklyIntervalMs?: number
+  readonly stageIntervalMs?: number
+}
+
+export interface RaySchedulerStatus {
+  readonly active: boolean
+  readonly bootedAt: number
+  readonly lastDailyAt: number
+  readonly lastWeeklyAt: number
+  readonly lastStageAt: number
+  readonly inFlightTasks: number
+}
+
 const DEFAULT_TUNING: RayIdeaTuning = {
   naturalMentionThreshold: 0.55,
   proposeWorkThreshold: 0.72,
@@ -87,6 +131,28 @@ const DEFAULT_TUNING: RayIdeaTuning = {
 
 const MAX_CANDIDATE_OUTCOMES = 200
 const SEVEN_DAYS_MS = 7 * 86_400_000
+const ONE_DAY_MS = 86_400_000
+const THIRTY_DAYS_MS = 30 * 86_400_000
+const SYNTHETIC_USER_SOURCE_KINDS = new Set([
+  'runtime-context',
+  'system-prompt',
+  'personal-memory',
+  'skill-catalog',
+  'ray-episodic',
+  'assistant-proactive',
+  'assistant-dreaming',
+  'ray-worker',
+  'ray-worker-handback',
+  'compaction',
+  'tool-result',
+  'goal',
+])
+
+export function isHumanUserMessage(message: { role?: unknown; source?: { kind?: unknown } }): boolean {
+  if (message.role !== 'user') return false
+  const kind = typeof message.source?.kind === 'string' ? message.source.kind : ''
+  return !SYNTHETIC_USER_SOURCE_KINDS.has(kind)
+}
 
 function clamp(value: number, min: number, max: number): number {
   if (!Number.isFinite(value)) return min
@@ -96,7 +162,13 @@ function clamp(value: number, min: number, max: number): number {
 function tokenize(text: string): Set<string> {
   const tokens = new Set<string>()
   const lower = text.toLowerCase()
-  for (const m of lower.match(/[a-z0-9_-]{2,}/gu) ?? []) tokens.add(m)
+  for (const raw of lower.match(/[a-z0-9_.:=-]{2,}/gu) ?? []) {
+    const clean = raw.replace(/^[._:=-]+|[._:=-]+$/gu, '')
+    if (clean.length >= 2) tokens.add(clean)
+    for (const part of clean.split(/[._:=-]+/gu)) {
+      if (part.length >= 2) tokens.add(part)
+    }
+  }
   for (const run of lower.match(/[\u4e00-\u9fff]{2,}/gu) ?? []) {
     tokens.add(run)
     for (let i = 0; i + 2 <= run.length; i += 1) tokens.add(run.slice(i, i + 2))
@@ -132,6 +204,7 @@ interface IdeaRow {
   status: RayIdeaStatus
   exploration_note: string | null
   mention_count: number
+  last_mentioned_at?: number | null
   requires_external_effect: number
   created_at: number
   updated_at: number
@@ -172,6 +245,7 @@ function rowToIdea(row: IdeaRow): RayIdeaRecord {
     status: row.status,
     ...(row.exploration_note === null ? {} : { explorationNote: row.exploration_note }),
     mentionCount: row.mention_count,
+    ...(row.last_mentioned_at == null ? {} : { lastMentionedAt: row.last_mentioned_at }),
     requiresExternalEffect: row.requires_external_effect === 1,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
@@ -182,31 +256,111 @@ export class RayCognitiveLoopRuntime {
   readonly databasePath: string
   readonly tuningPath: string
   readonly reflectionsDir: string
+  readonly taughtReflectionsPath: string
+  readonly taughtMemoriesPath: string
   private readonly rayHome: string
   private readonly policy: AssistantPolicyService
   private readonly raySelf: RayHomeRuntime
-  private readonly db: DatabaseSync
+  private db: DatabaseSync | undefined
   private readonly disposers: Array<() => void> = []
+  private readonly abortController = new AbortController()
+  private readonly inFlightTasks = new Set<Promise<void>>()
+  private readonly processedTurns = new Set<string>()
+  private readonly jsonlLocks = new Map<RayReflectionCadence, Promise<void>>()
+  private readonly runDetached = AsyncLocalStorage.snapshot()
+  private readonly schedulerOptions: RayReflectionSchedulerConfig
+  private readonly bootedAt: number
+  private lastDailyAt: number
+  private lastWeeklyAt: number
+  private lastStageAt: number
   private tuning: RayIdeaTuning
+  private taughtReflectionsCache: { mtimeMs: number; size: number; records: readonly RayTaughtReflectionRecord[] } | undefined
+  private taughtMemoriesCache: { mtimeMs: number; size: number; records: readonly RayTaughtMemoryRecord[] } | undefined
   private closed = false
+  private disposePromise: Promise<void> | undefined
 
   constructor(
     private readonly ctx: Context,
     policy: AssistantPolicyService,
     raySelf: RayHomeRuntime,
+    schedulerOptions: RayReflectionSchedulerConfig = {},
   ) {
     this.policy = policy
     this.raySelf = raySelf
     this.rayHome = raySelf.rayHome
+    this.schedulerOptions = schedulerOptions
+    this.bootedAt = Date.now()
+    this.lastDailyAt = this.bootedAt
+    this.lastWeeklyAt = this.bootedAt
+    this.lastStageAt = this.bootedAt
     this.databasePath = join(this.rayHome, 'ideas', 'ideas.sqlite')
     this.tuningPath = join(this.rayHome, 'ideas', 'tuning.json')
     this.reflectionsDir = join(this.rayHome, 'reflections')
+    this.taughtReflectionsPath = join(this.reflectionsDir, 'taught.jsonl')
+    this.taughtMemoriesPath = join(this.rayHome, 'state', 'taught-memories.jsonl')
 
     mkdirSync(dirname(this.databasePath), { recursive: true, mode: 0o700 })
     mkdirSync(this.reflectionsDir, { recursive: true, mode: 0o700 })
 
     this.tuning = this.loadOrCreateTuning()
+    this.openDb()
+    try {
+      this.raySelf.registerDatabase('assistant-proactive/ideas', this.databasePath)
+    } catch {
+      // Ignore if manifest not writable in stripped test harness.
+    }
+    if (typeof (this.raySelf as unknown as { registerDatabaseParticipant?: unknown }).registerDatabaseParticipant === 'function') {
+      this.disposers.push(this.raySelf.registerDatabaseParticipant({
+        id: 'assistant-proactive:cognitive',
+        checkpoint: () => this.checkpoint(),
+        beforeCloneImport: () => this.closeForReload(),
+        afterCloneImport: () => this.reopen(),
+      }))
+    }
+    const raySelfEvents = this.raySelf as unknown as {
+      onTeachingPackImported?: (listener: () => void) => () => void
+      onCloneImported?: (listener: () => void) => () => void
+    }
+    if (typeof raySelfEvents.onTeachingPackImported === 'function') {
+      this.disposers.push(raySelfEvents.onTeachingPackImported(() => {
+        this.invalidateTaughtCaches()
+      }))
+    }
+    if (typeof raySelfEvents.onCloneImported === 'function') {
+      this.disposers.push(raySelfEvents.onCloneImported(() => {
+        this.invalidateTaughtCaches()
+      }))
+    }
 
+    this.installDreamingBridge()
+    this.installPromptIntegration()
+    this.installToolsIntegration()
+    this.installReflectionScheduler()
+  }
+
+  private invalidateTaughtCaches(): void {
+    this.taughtReflectionsCache = undefined
+    this.taughtMemoriesCache = undefined
+  }
+
+  private trackTask(task: Promise<void>): void {
+    if (this.closed) return
+    const tracked = task.catch(() => {}).finally(() => {
+      this.inFlightTasks.delete(tracked)
+    })
+    this.inFlightTasks.add(tracked)
+  }
+
+  private withJsonlLock(cadence: RayReflectionCadence, op: () => void): Promise<void> {
+    const prev = this.jsonlLocks.get(cadence) ?? Promise.resolve()
+    const next = prev.catch(() => {}).then(op)
+    this.jsonlLocks.set(cadence, next)
+    return next
+  }
+
+  private openDb(): void {
+    mkdirSync(dirname(this.databasePath), { recursive: true, mode: 0o700 })
+    mkdirSync(this.reflectionsDir, { recursive: true, mode: 0o700 })
     const db = new DatabaseSync(this.databasePath)
     db.exec('PRAGMA journal_mode = WAL;')
     db.exec('PRAGMA synchronous = NORMAL;')
@@ -225,6 +379,7 @@ export class RayCognitiveLoopRuntime {
         status TEXT NOT NULL CHECK(status IN ('pooled','explored','mentioned','proposed','accepted','ignored','annoyed','rejected')),
         exploration_note TEXT,
         mention_count INTEGER NOT NULL DEFAULT 0,
+        last_mentioned_at INTEGER,
         requires_external_effect INTEGER NOT NULL DEFAULT 0,
         created_at INTEGER NOT NULL,
         updated_at INTEGER NOT NULL
@@ -252,21 +407,213 @@ export class RayCognitiveLoopRuntime {
       );
       CREATE INDEX IF NOT EXISTS idx_ray_reflections_cadence ON ray_reflections(cadence, created_at DESC);
     `)
+    const ideaCols = db.prepare('PRAGMA table_info(ray_ideas)').all() as Array<{ name: string }>
+    if (!ideaCols.some(c => c.name === 'last_mentioned_at')) {
+      db.exec('ALTER TABLE ray_ideas ADD COLUMN last_mentioned_at INTEGER;')
+    }
     this.db = db
     try { chmodSync(this.databasePath, 0o600) } catch { /* ignore */ }
-    try {
-      this.raySelf.registerDatabase('assistant-proactive/ideas', this.databasePath)
-    } catch {
-      // Ignore if manifest not writable in stripped test harness.
-    }
+  }
 
-    this.installDreamingBridge()
-    this.installPromptIntegration()
-    this.installToolsIntegration()
+  checkpoint(): void {
+    if (this.closed || this.db === undefined) return
+    try { this.db.exec('PRAGMA wal_checkpoint(TRUNCATE);') } catch { /* ignore */ }
+  }
+
+  closeForReload(): void {
+    if (this.closed || this.db === undefined) return
+    try { this.db.close() } catch { /* ignore */ }
+    this.db = undefined
+  }
+
+  reopen(): void {
+    if (this.closed) return
+    this.closeForReload()
+    this.invalidateTaughtCaches()
+    this.tuning = this.loadOrCreateTuning()
+    this.openDb()
+  }
+
+  private parseTaughtProvenance(parsed: Record<string, unknown>): RayTaughtProvenance {
+    const prov = (parsed['provenance'] !== null && typeof parsed['provenance'] === 'object' && !Array.isArray(parsed['provenance']))
+      ? parsed['provenance'] as Record<string, unknown>
+      : undefined
+    const teacherRayId = (typeof prov?.['teacherRayId'] === 'string' && prov['teacherRayId'].trim() !== '')
+      ? prov['teacherRayId'].trim()
+      : (typeof parsed['teacherRayId'] === 'string' && parsed['teacherRayId'].trim() !== '' ? parsed['teacherRayId'].trim() : undefined)
+    const teacherName = (typeof prov?.['teacherName'] === 'string' && prov['teacherName'].trim() !== '')
+      ? prov['teacherName'].trim()
+      : (typeof parsed['teacherName'] === 'string' && parsed['teacherName'].trim() !== '' ? parsed['teacherName'].trim() : undefined)
+    const importedAt = typeof prov?.['importedAt'] === 'number' && Number.isFinite(prov['importedAt'])
+      ? Math.trunc(prov['importedAt'])
+      : undefined
+    return {
+      origin: 'taught',
+      ...(teacherRayId === undefined ? {} : { teacherRayId }),
+      ...(teacherName === undefined ? {} : { teacherName }),
+      ...(importedAt === undefined ? {} : { importedAt }),
+    }
+  }
+
+  loadTaughtReflections(): readonly RayTaughtReflectionRecord[] {
+    if (this.closed) return []
+    if (!existsSync(this.taughtReflectionsPath)) {
+      this.taughtReflectionsCache = undefined
+      return []
+    }
+    const st = statSync(this.taughtReflectionsPath)
+    if (this.taughtReflectionsCache !== undefined
+      && this.taughtReflectionsCache.mtimeMs === st.mtimeMs
+      && this.taughtReflectionsCache.size === st.size) {
+      return this.taughtReflectionsCache.records
+    }
+    const records: RayTaughtReflectionRecord[] = []
+    const lines = readFileSync(this.taughtReflectionsPath, 'utf8').split('\n')
+    for (let idx = 0; idx < lines.length; idx += 1) {
+      const clean = lines[idx]!.trim()
+      if (clean === '') continue
+      let parsed: Record<string, unknown>
+      try {
+        const val = JSON.parse(clean) as unknown
+        if (val === null || typeof val !== 'object' || Array.isArray(val)) continue
+        parsed = val as Record<string, unknown>
+      } catch {
+        continue
+      }
+      const summary = typeof parsed['summary'] === 'string'
+        ? parsed['summary'].trim()
+        : typeof parsed['text'] === 'string'
+          ? parsed['text'].trim()
+          : typeof parsed['title'] === 'string'
+            ? parsed['title'].trim()
+            : ''
+      if (summary === '') continue
+      const provenance = this.parseTaughtProvenance(parsed)
+      const reflectionId = typeof parsed['reflectionId'] === 'string' && parsed['reflectionId'].trim() !== ''
+        ? parsed['reflectionId'].trim()
+        : `trefl-${createHash('sha256').update(clean, 'utf8').digest('hex').slice(0, 16)}`
+      const cadence = typeof parsed['cadence'] === 'string' && parsed['cadence'].trim() !== ''
+        ? parsed['cadence'].trim()
+        : 'taught'
+      const createdAt = typeof parsed['createdAt'] === 'number' && Number.isFinite(parsed['createdAt'])
+        ? Math.trunc(parsed['createdAt'])
+        : st.mtimeMs
+      records.push({
+        reflectionId,
+        cadence,
+        summary,
+        createdAt,
+        provenance,
+      })
+    }
+    this.taughtReflectionsCache = { mtimeMs: st.mtimeMs, size: st.size, records }
+    return records
+  }
+
+  loadTaughtMemories(): readonly RayTaughtMemoryRecord[] {
+    if (this.closed) return []
+    if (!existsSync(this.taughtMemoriesPath)) {
+      this.taughtMemoriesCache = undefined
+      return []
+    }
+    const st = statSync(this.taughtMemoriesPath)
+    if (this.taughtMemoriesCache !== undefined
+      && this.taughtMemoriesCache.mtimeMs === st.mtimeMs
+      && this.taughtMemoriesCache.size === st.size) {
+      return this.taughtMemoriesCache.records
+    }
+    const records: RayTaughtMemoryRecord[] = []
+    const lines = readFileSync(this.taughtMemoriesPath, 'utf8').split('\n')
+    for (let idx = 0; idx < lines.length; idx += 1) {
+      const clean = lines[idx]!.trim()
+      if (clean === '') continue
+      let parsed: Record<string, unknown>
+      try {
+        const val = JSON.parse(clean) as unknown
+        if (val === null || typeof val !== 'object' || Array.isArray(val)) continue
+        parsed = val as Record<string, unknown>
+      } catch {
+        continue
+      }
+      const content = typeof parsed['content'] === 'string' ? parsed['content'].trim() : ''
+      if (content === '') continue
+      const provenance = this.parseTaughtProvenance(parsed)
+      const id = typeof parsed['id'] === 'string' && parsed['id'].trim() !== ''
+        ? parsed['id'].trim()
+        : `tmem-${createHash('sha256').update(content, 'utf8').digest('hex').slice(0, 16)}`
+      const kind = typeof parsed['kind'] === 'string' && parsed['kind'].trim() !== ''
+        ? parsed['kind'].trim()
+        : 'semantic'
+      const createdAt = typeof parsed['createdAt'] === 'number' && Number.isFinite(parsed['createdAt'])
+        ? Math.trunc(parsed['createdAt'])
+        : st.mtimeMs
+      records.push({
+        id,
+        kind,
+        content,
+        createdAt,
+        provenance,
+      })
+    }
+    this.taughtMemoriesCache = { mtimeMs: st.mtimeMs, size: st.size, records }
+    return records
+  }
+
+  listTaughtReflections(limit = 20): readonly RayTaughtReflectionRecord[] {
+    const bound = Math.max(1, Math.min(100, Math.trunc(limit)))
+    return [...this.loadTaughtReflections()]
+      .sort((a, b) => b.createdAt - a.createdAt)
+      .slice(0, bound)
+  }
+
+  listTaughtMemories(limit = 20): readonly RayTaughtMemoryRecord[] {
+    const bound = Math.max(1, Math.min(100, Math.trunc(limit)))
+    return [...this.loadTaughtMemories()]
+      .sort((a, b) => b.createdAt - a.createdAt)
+      .slice(0, bound)
+  }
+
+  findRelevantTaughtWisdom(
+    query: string,
+    limit = 6,
+  ): {
+    readonly reflections: readonly RayTaughtReflectionRecord[]
+    readonly memories: readonly RayTaughtMemoryRecord[]
+  } {
+    const bound = Math.max(1, Math.min(50, Math.trunc(limit)))
+    const cleanQuery = query.trim()
+    const allReflections = this.loadTaughtReflections()
+    const allMemories = this.loadTaughtMemories()
+    if (cleanQuery === '') {
+      return {
+        reflections: [...allReflections].sort((a, b) => b.createdAt - a.createdAt).slice(0, bound),
+        memories: [...allMemories].sort((a, b) => b.createdAt - a.createdAt).slice(0, bound),
+      }
+    }
+    const qTokens = tokenize(cleanQuery)
+    const scoreItems = <T extends { createdAt: number }>(
+      items: readonly T[],
+      getText: (item: T) => string,
+    ): T[] => {
+      const scored: Array<{ item: T; score: number }> = []
+      for (const item of items) {
+        const text = getText(item)
+        const ov = tokenOverlap(qTokens, tokenize(text))
+        const substrBonus = text.toLowerCase().includes(cleanQuery.toLowerCase()) ? 1 : 0
+        const score = ov + substrBonus
+        if (score > 0) scored.push({ item, score })
+      }
+      scored.sort((a, b) => b.score - a.score || b.item.createdAt - a.item.createdAt)
+      return scored.slice(0, bound).map(s => s.item)
+    }
+    return {
+      reflections: scoreItems(allReflections, r => `${r.cadence} ${r.summary}`),
+      memories: scoreItems(allMemories, m => `${m.kind} ${m.content}`),
+    }
   }
 
   private assertOpen(): DatabaseSync {
-    if (this.closed) throw new Error('assistant-proactive: RayCognitiveLoopRuntime is disposed')
+    if (this.closed || this.db === undefined) throw new Error('assistant-proactive: RayCognitiveLoopRuntime is disposed')
     return this.db
   }
 
@@ -347,12 +694,13 @@ export class RayCognitiveLoopRuntime {
       const handle = inject(['systemPrompt'], promptCtx => promptCtx.systemPrompt.context({
         name: 'ray:proactive-mentions',
         order: 244,
-        text: ({ agent }) => {
-          if (this.closed || agent?.session?.header?.origin === 'subagent') return ''
-          const session = agent?.session
-          if (session === undefined) return ''
+        text: ({ agent, scope }: { agent?: Agent; scope?: { session?: Agent['session'] } }) => {
+          const session = agent?.session ?? scope?.session
+          if (this.closed || session === undefined) return ''
+          const targetAgent = agent ?? ({ id: String(session.id), session } as unknown as Agent)
+          if (!this.isEligibleSession(targetAgent)) return ''
           const msgs = session.deriveMessages()
-          const latestUser = [...msgs].reverse().find(m => m.role === 'user')
+          const latestUser = [...msgs].reverse().find(isHumanUserMessage)
           const query = latestUser?.content
             .flatMap(b => (b.type === 'text' ? [b.text] : []))
             .join(' ')
@@ -373,11 +721,628 @@ export class RayCognitiveLoopRuntime {
     }
   }
 
+  private isInternalNonOwnerSessionId(sessionId: string): boolean {
+    const clean = sessionId.trim().toLowerCase()
+    return clean === '' || clean.startsWith('memory-extract-') || clean.startsWith('memory-review-')
+  }
+
   private isEligibleSession(agent: Agent | undefined): boolean {
     if (this.closed || agent === undefined || agent.session === undefined) return false
-    if (agent.session.header.origin === 'subagent') return false
-    if (agent.session.header.delegationDepth !== undefined) return false
+    const header = agent.session.header as { origin?: unknown; delegationDepth?: unknown } | undefined
+    if (header !== undefined) {
+      if (header.origin === 'subagent') return false
+      const depth = header.delegationDepth
+      if (depth !== undefined && (typeof depth !== 'number' || !Number.isSafeInteger(depth) || depth !== 0)) {
+        return false
+      }
+    }
+    const sessionId = String(agent.session.id).trim()
+    if (this.isInternalNonOwnerSessionId(sessionId)) return false
+    const raySelf = this.raySelf as { getSessionRole?: (id: string) => string }
+    const role = raySelf.getSessionRole?.(sessionId)
+    if (role === 'reflection' || role === 'worker-free') return false
+    try {
+      const delivery = this.ctx.get('assistantDelivery' as never) as {
+        workerTicketsRuntime?: () => {
+          getTicketBySession?: (id: string) => { lane?: string } | undefined
+        } | undefined
+      } | undefined
+      if (delivery?.workerTicketsRuntime?.()?.getTicketBySession?.(sessionId)?.lane === 'free') {
+        return false
+      }
+    } catch { /* ignore */ }
     return this.raySelf.isRayOwnedSession(agent)
+  }
+
+  private installReflectionScheduler(): void {
+    try {
+      const on = (this.ctx as unknown as {
+        on?: (event: string, listener: (session: unknown, event: unknown) => void) => (() => void) | undefined
+      }).on
+      if (typeof on === 'function') {
+        const unsub = on('session/event', (rawSession, rawEvent) => {
+          if (this.closed) return
+          const session = rawSession as {
+            id?: unknown
+            header?: { origin?: unknown; delegationDepth?: unknown }
+            deriveMessages?: () => readonly { role?: unknown; source?: { kind?: unknown }; content: readonly { type: string; text?: string }[] }[]
+            snapshotEvents?: () => readonly { seq?: number; type?: unknown; data?: { turn?: unknown; source?: { kind?: unknown }; content?: readonly { type: string; text?: string }[] } }[]
+          } | undefined
+          const ev = rawEvent as { type?: unknown; data?: { turn?: unknown; reason?: { kind?: unknown } } } | undefined
+          if (ev?.type !== 'turn/end') return
+          if (ev.data?.reason?.kind === 'aborted') return
+          const sessionId = typeof session?.id === 'string' ? session.id.trim() : ''
+          if (sessionId === '') return
+          const turnKey = `${sessionId}:${String(ev.data?.turn ?? '')}`
+          if (this.processedTurns.has(turnKey)) return
+          this.processedTurns.add(turnKey)
+          if (this.processedTurns.size > 512) {
+            const oldest = this.processedTurns.values().next().value
+            if (oldest !== undefined) this.processedTurns.delete(oldest)
+          }
+          const targetAgent = { id: sessionId, session } as unknown as Agent
+          if (!this.isEligibleSession(targetAgent)) return
+          const raySelfExt = this.raySelf as { getSessionRole?: (id: string) => string }
+          const role = raySelfExt.getSessionRole?.(sessionId)
+          if (role === 'worker' || role === 'worker-free' || role === 'reflection') return
+          try {
+            const delivery = this.ctx.get('assistantDelivery' as never) as {
+              workerTicketsRuntime?: () => {
+                ownsWorkerSession?: (id: string) => boolean
+              } | undefined
+            } | undefined
+            if (delivery?.workerTicketsRuntime?.()?.ownsWorkerSession?.(sessionId) === true) return
+          } catch { /* ignore */ }
+          let checkedTurnUserMsgs = false
+          if (typeof session?.snapshotEvents === 'function' && typeof ev.data?.turn === 'number') {
+            const events = session.snapshotEvents()
+            let startSeq = -1
+            for (let i = events.length - 1; i >= 0; i -= 1) {
+              const e = events[i]
+              if (e?.type === 'turn/start' && e.data?.turn === ev.data.turn) {
+                startSeq = e.seq ?? i
+                break
+              }
+            }
+            if (startSeq >= 0) {
+              const turnUserMsgs = events.filter(
+                (e, idx) => (e.seq ?? idx) > startSeq && e.type === 'user/message',
+              )
+              if (turnUserMsgs.length > 0) {
+                checkedTurnUserMsgs = true
+                if (
+                  turnUserMsgs.some(e => e.data?.source?.kind === 'goal')
+                  || !turnUserMsgs.some(e =>
+                    isHumanUserMessage({
+                      role: 'user',
+                      ...(e.data?.source === undefined ? {} : { source: e.data.source }),
+                    }),
+                  )
+                ) {
+                  return
+                }
+              }
+            }
+          }
+          const msgs = typeof session?.deriveMessages === 'function' ? session.deriveMessages() : []
+          if (!checkedTurnUserMsgs) {
+            const latestNonContextUser = [...msgs].reverse().find(
+              m => m.role === 'user' && (
+                m.source?.kind === 'goal'
+                || isHumanUserMessage(m)
+              ),
+            )
+            if (latestNonContextUser?.source?.kind === 'goal') return
+          }
+          const latestUser = [...msgs].reverse().find(isHumanUserMessage)
+          const query = (latestUser?.content ?? [])
+            .flatMap(b => (b.type === 'text' && typeof b.text === 'string' ? [b.text] : []))
+            .join(' ')
+            .trim()
+          if (query === '' || query.startsWith('/')) return
+          const ideaId = `conv-${createHash('sha256').update(`${turnKey}:${query}`).digest('hex').slice(0, 16)}`
+          try {
+            this.ingestSignal({
+              ideaId,
+              source: 'conversation',
+              title: query.slice(0, 80),
+              summary: query.slice(0, 280),
+              topic: query.slice(0, 64),
+              autoExplore: false,
+            })
+          } catch { /* ignore */ }
+          this.runDetached(() => {
+            try {
+              this.runReflection('aftertaste', {
+                conversationNote: query.slice(0, 280),
+                seedTopics: [query.slice(0, 48)],
+              })
+            } catch { /* ignore */ }
+          })
+        })
+        if (typeof unsub === 'function') this.disposers.push(unsub)
+      }
+    } catch {
+      // Ignore if session/event bus is unavailable.
+    }
+
+    const intervalMs = this.schedulerOptions.schedulerIntervalMs ?? 60_000
+    if (intervalMs > 0) {
+      const timer = setInterval(() => {
+        if (!this.closed) {
+          try { this.tickReflections(Date.now()) } catch { /* ignore */ }
+        }
+      }, intervalMs)
+      timer.unref?.()
+      this.disposers.push(() => clearInterval(timer))
+    }
+  }
+
+  schedulerStatus(): RaySchedulerStatus {
+    return {
+      active: !this.closed,
+      bootedAt: this.bootedAt,
+      lastDailyAt: this.lastDailyAt,
+      lastWeeklyAt: this.lastWeeklyAt,
+      lastStageAt: this.lastStageAt,
+      inFlightTasks: this.inFlightTasks.size,
+    }
+  }
+
+  tickReflections(nowMs = Date.now()): { triggered: readonly RayReflectionCadence[] } {
+    if (this.closed || this.db === undefined) return { triggered: [] }
+    const triggered: RayReflectionCadence[] = []
+    const dailyIntervalMs = this.schedulerOptions.dailyIntervalMs ?? ONE_DAY_MS
+    const weeklyIntervalMs = this.schedulerOptions.weeklyIntervalMs ?? SEVEN_DAYS_MS
+    const stageIntervalMs = this.schedulerOptions.stageIntervalMs ?? THIRTY_DAYS_MS
+
+    if (nowMs - Math.max(this.bootedAt, this.lastDailyAt) >= dailyIntervalMs) {
+      const res = this.runReflection('daily-diary', { nowMs })
+      if (res.ok) {
+        this.lastDailyAt = nowMs
+        triggered.push('daily-diary')
+      }
+    }
+    if (nowMs - Math.max(this.bootedAt, this.lastWeeklyAt) >= weeklyIntervalMs) {
+      const res = this.runReflection('weekly-review', { nowMs })
+      if (res.ok) {
+        this.lastWeeklyAt = nowMs
+        triggered.push('weekly-review')
+      }
+    }
+    const activeStageGoals = this.raySelf.snapshot(0).selfModel.stageGoals.filter(g => g.status === 'active').length
+    const stageDue = nowMs - Math.max(this.bootedAt, this.lastStageAt) >= stageIntervalMs
+      || (nowMs > this.bootedAt && activeStageGoals === 0)
+    if (stageDue) {
+      const res = this.runReflection('stage-review', { nowMs })
+      if (res.ok) {
+        this.lastStageAt = nowMs
+        triggered.push('stage-review')
+      }
+    }
+    return { triggered }
+  }
+
+  private async resolveLlmRoute(): Promise<{ llm: LlmRuntime; provider: string; model: string } | undefined> {
+    if (this.closed || this.abortController.signal.aborted) return undefined
+    const rawLlm = this.ctx.get('llm' as never, false) as LlmRuntime | undefined
+    const origSym = Symbol.for('cordis.original')
+    const llm = rawLlm === undefined
+      ? undefined
+      : ((rawLlm as unknown as Record<symbol, LlmRuntime | undefined>)[origSym] ?? rawLlm)
+    if (llm === undefined || typeof llm.stream !== 'function') return undefined
+
+    const providers: readonly { id: string }[] = typeof llm.listProviders === 'function' ? llm.listProviders() : []
+    const hasProvider = (id: string): boolean => providers.length === 0 || providers.some((p: { id: string }) => p.id === id)
+
+    if (this.schedulerOptions.provider && this.schedulerOptions.model && hasProvider(this.schedulerOptions.provider)) {
+      return { llm, provider: this.schedulerOptions.provider, model: this.schedulerOptions.model }
+    }
+
+    const agentsSvc = this.ctx.get('agents' as never, false) as { list?: () => readonly Agent[] } | undefined
+    for (const agent of agentsSvc?.list?.() ?? []) {
+      if (!this.isEligibleSession(agent)) continue
+      const current = agent.model?.current?.()
+      if (current?.provider && current?.model && hasProvider(current.provider)) {
+        return { llm, provider: current.provider, model: current.model }
+      }
+    }
+
+    const delivery = this.ctx.get('assistantDelivery' as never, false) as {
+      defaultModelSelection?: () => { provider: string; model: string }
+    } | undefined
+    const delivSel = delivery?.defaultModelSelection?.()
+    if (delivSel?.provider && delivSel?.model && providers.some((p: { id: string }) => p.id === delivSel.provider)) {
+      return { llm, provider: delivSel.provider, model: delivSel.model }
+    }
+
+    const firstProvider = providers[0]?.id
+    if (firstProvider) {
+      try {
+        const models = typeof llm.listModels === 'function' ? await llm.listModels(firstProvider) : []
+        const model = models[0]?.id ?? 'ray-fast'
+        return { llm, provider: firstProvider, model }
+      } catch {
+        return { llm, provider: firstProvider, model: 'ray-fast' }
+      }
+    }
+    return undefined
+  }
+
+  private async streamTextWithLlm(
+    route: { llm: LlmRuntime; provider: string; model: string },
+    system: string,
+    prompt: string,
+    maxTokens = 1024,
+  ): Promise<{ text: string; totalTokens: number } | undefined> {
+    if (this.closed || this.abortController.signal.aborted) return undefined
+    const assembler = new BlockAssembler()
+    let totalTokens = 0
+    const stream = route.llm.stream({
+      provider: route.provider,
+      model: route.model,
+      system,
+      messages: [createUserMessage({
+        content: [{ type: 'text', text: prompt }],
+        source: { kind: 'assistant-proactive' },
+      })],
+      tools: [],
+      maxTokens,
+      signal: this.abortController.signal,
+    })
+    for await (const chunk of stream) {
+      if (this.closed || this.abortController.signal.aborted) return undefined
+      if (chunk.type === 'usage') {
+        const u = chunk.usage as { totalTokens?: number; inputTokens?: number; outputTokens?: number }
+        totalTokens = typeof u.totalTokens === 'number'
+          ? u.totalTokens
+          : (u.inputTokens ?? 0) + (u.outputTokens ?? 0)
+      }
+      assembler.push(chunk)
+    }
+    const text = assembler.blocks()
+      .filter((b): b is { type: 'text'; text: string } => b.type === 'text' && typeof (b as { text?: unknown }).text === 'string')
+      .map(b => b.text)
+      .join('')
+      .trim()
+    return { text, totalTokens }
+  }
+
+  private async executeSilentExploreWithLlm(idea: RayIdeaRecord, preConsumedTokens: number): Promise<void> {
+    if (this.closed || this.abortController.signal.aborted) return
+    const route = await this.resolveLlmRoute()
+    if (route === undefined) return
+    const prompt = [
+      `请执行一次内部后台 silent_explore（静默探索，零对外副作用、零打扰主人）。`,
+      `点子 ID：${idea.ideaId}`,
+      `来源：${idea.source}`,
+      `主题：${idea.topic}`,
+      `标题：${idea.title}`,
+      `摘要：${idea.summary}`,
+      `请输出精炼可验证的静默探索结论与后续实验方向（不超过 400 字）。`,
+    ].join('\n')
+    const result = await this.streamTextWithLlm(
+      route,
+      '你是 Ray 的内部后台静默探索器（silent_explore）。严禁向主人发送任何消息或执行外部副作用操作，仅沉淀结构化技术探索笔记。',
+      prompt,
+      512,
+    )
+    if (result === undefined || result.text === '' || this.closed || this.db === undefined) return
+    if (result.totalTokens > preConsumedTokens) {
+      try {
+        this.raySelf.tryConsumeFreeEnergy(result.totalTokens - preConsumedTokens, `idea:silent-explore:${idea.ideaId}:actual`)
+      } catch { /* ignore */ }
+    }
+    const now = Date.now()
+    this.db.prepare(`
+      UPDATE ray_ideas SET status = 'explored', exploration_note = ?, updated_at = ? WHERE idea_id = ?
+    `).run(result.text.slice(0, 1200), now, idea.ideaId)
+  }
+
+  private async synthesizeReflectionWithLlm(
+    record: RayReflectionRecord,
+    promptContext: {
+      baselineSummary: string
+      conversationNote?: string
+      outcomesSummary?: string
+      recentIdeas: readonly RayIdeaRecord[]
+      growth: ReturnType<RayHomeRuntime['growthReport']>
+      selfSummary: string
+    },
+  ): Promise<void> {
+    if (this.closed || this.abortController.signal.aborted) return
+    const route = await this.resolveLlmRoute()
+    if (route === undefined) return
+    const wisdomQuery = [
+      record.cadence,
+      promptContext.conversationNote ?? '',
+      promptContext.baselineSummary,
+      ...promptContext.recentIdeas.map(i => `${i.title} ${i.topic}`),
+    ].join(' ').trim()
+    const relevantWisdom = this.findRelevantTaughtWisdom(wisdomQuery, 4)
+    const taughtReflections = relevantWisdom.reflections.length > 0
+      ? relevantWisdom.reflections
+      : this.listTaughtReflections(2)
+    const taughtMemories = relevantWisdom.memories.length > 0
+      ? relevantWisdom.memories
+      : this.listTaughtMemories(2)
+    const formatTeacher = (prov: RayTaughtProvenance): string => prov.teacherName ?? prov.teacherRayId ?? 'external'
+
+    const prompt = [
+      `请执行 Ray 的 ${record.cadence} 节律反思（reflection / 反思）。`,
+      `当前自我摘要：${promptContext.selfSummary}`,
+      `基线总结：${promptContext.baselineSummary}`,
+      ...(promptContext.conversationNote ? [`近期对话线索：${promptContext.conversationNote}`] : []),
+      ...(promptContext.outcomesSummary ? [`近 200 条候选演进结果核对：${promptContext.outcomesSummary}`] : []),
+      `客观成长指标：tasks=${promptContext.growth.ownerService.totalOwnerTasks}, corrections=${promptContext.growth.ownerService.correctionCount}, newly_regressed=${promptContext.growth.ownerService.newlyRegressedCount}, persistent_gap=${promptContext.growth.ownerService.persistentGapCount}`,
+      ...(promptContext.recentIdeas.length > 0
+        ? [`近期点子池（${promptContext.recentIdeas.length} 项）：${promptContext.recentIdeas.map(i => `[${i.source}] ${i.title}`).join('；')}`]
+        : []),
+      ...(taughtReflections.length > 0
+        ? [`可参考的跨机传授反思（${taughtReflections.length} 项）：${taughtReflections.map(r => `[传授自 ${formatTeacher(r.provenance)} | ${r.cadence}] ${r.summary.slice(0, 240)}`).join('；')}`]
+        : []),
+      ...(taughtMemories.length > 0
+        ? [`可参考的跨机传授经验记忆（${taughtMemories.length} 项）：${taughtMemories.map(m => `[传授自 ${formatTeacher(m.provenance)} | ${m.kind}] ${m.content.slice(0, 240)}`).join('；')}`]
+        : []),
+      `可返回纯文本洞见，或返回 JSON（{ "summary": "...", "memories": [{ "content": "..." }], "skillDraft": { "slug": "...", "title": "...", "instructions": "..." }, "pluginCandidate": { "slug": "...", "description": "..." }, "ideas": [{ "title": "...", "summary": "..." }] }）。`,
+    ].join('\n')
+
+    const result = await this.streamTextWithLlm(
+      route,
+      '你是 Ray 的四级自主反思与联想引擎。结合客观验证结果与近期线索沉淀真实洞见，仅在确有价值时建议记忆、技能或插件草案。',
+      prompt,
+      1024,
+    )
+    if (result === undefined || result.text === '' || this.closed || this.db === undefined) return
+    if (result.totalTokens > record.tokensUsed) {
+      try {
+        this.raySelf.tryConsumeFreeEnergy(result.totalTokens - record.tokensUsed, `reflection:${record.cadence}:actual`)
+      } catch { /* ignore */ }
+    }
+
+    let synthesizedSummary = result.text.slice(0, 1200)
+    let parsed: {
+      summary?: unknown
+      memories?: unknown
+      skillDraft?: unknown
+      pluginCandidate?: unknown
+      ideas?: unknown
+    } | undefined
+    const jsonCandidate = (() => {
+      const fenced = /```(?:json)?\s*([\s\S]*?)\s*```/iu.exec(result.text)
+      if (fenced?.[1]) return fenced[1]
+      const trimmed = result.text.trim()
+      if (trimmed.startsWith('{') && trimmed.endsWith('}')) return trimmed
+      return undefined
+    })()
+    if (jsonCandidate !== undefined) {
+      try {
+        const obj = JSON.parse(jsonCandidate) as Record<string, unknown>
+        if (obj !== null && typeof obj === 'object' && !Array.isArray(obj)) {
+          parsed = obj
+          if (typeof obj.summary === 'string' && obj.summary.trim() !== '') {
+            synthesizedSummary = obj.summary.trim().slice(0, 1200)
+          }
+        }
+      } catch {
+        // Non-JSON prose output is valid.
+      }
+    }
+
+    if (this.closed || this.db === undefined) return
+    this.db.prepare('UPDATE ray_reflections SET summary = ? WHERE reflection_id = ?')
+      .run(synthesizedSummary, record.reflectionId)
+    await this.withJsonlLock(record.cadence, () => {
+      if (this.closed || !existsSync(record.artifactPath)) return
+      try {
+        const lines = readFileSync(record.artifactPath, 'utf8')
+          .split('\n')
+          .filter(line => line.trim() !== '')
+        const updatedLines = lines.map(line => {
+          try {
+            const entry = JSON.parse(line) as RayReflectionRecord
+            if (entry.reflectionId === record.reflectionId) {
+              return JSON.stringify({ ...entry, summary: synthesizedSummary })
+            }
+          } catch { /* ignore */ }
+          return line
+        })
+        writeFileSync(record.artifactPath, `${updatedLines.join('\n')}\n`, { encoding: 'utf8', mode: 0o600 })
+      } catch { /* ignore */ }
+    })
+
+    if (parsed !== undefined && !this.closed) {
+      if (Array.isArray(parsed.memories)) {
+        const personalMemory = this.ctx.get('personalMemory' as never, false) as {
+          recordReflectionMemory?: (input: {
+            content: string
+            kind?: 'fact' | 'experience' | 'preference'
+            reflectionId: string
+          }) => unknown
+        } | undefined
+        for (const mem of parsed.memories) {
+          if (mem !== null && typeof mem === 'object' && typeof (mem as { content?: unknown }).content === 'string') {
+            const content = (mem as { content: string }).content.trim()
+            if (content !== '') {
+              try {
+                personalMemory?.recordReflectionMemory?.({
+                  content,
+                  kind: 'fact',
+                  reflectionId: record.reflectionId,
+                })
+              } catch { /* ignore */ }
+            }
+          }
+        }
+      }
+
+      if (parsed.skillDraft !== null && typeof parsed.skillDraft === 'object' && !Array.isArray(parsed.skillDraft)) {
+        const sd = parsed.skillDraft as {
+          slug?: unknown
+          skillId?: unknown
+          name?: unknown
+          title?: unknown
+          description?: unknown
+          instructions?: unknown
+          markdown?: unknown
+        }
+        const rawSlug = typeof sd.slug === 'string' ? sd.slug
+          : typeof sd.skillId === 'string' ? sd.skillId
+            : typeof sd.name === 'string' ? sd.name : ''
+        const skillId = rawSlug.trim()
+        const markdown = (typeof sd.markdown === 'string' ? sd.markdown : typeof sd.instructions === 'string' ? sd.instructions : '').trim()
+        const title = (typeof sd.title === 'string' ? sd.title : skillId).trim()
+        const description = (typeof sd.description === 'string' ? sd.description : title).trim()
+        if (skillId !== '' && markdown !== '') {
+          const skillsSvc = this.ctx.get('assistantSkills' as never, false) as {
+            adoptOpenEndedSkill?: (input: {
+              skillId: string
+              title?: string
+              description?: string
+              markdown: string
+              reason: string
+            }) => Promise<unknown>
+          } | undefined
+          if (typeof skillsSvc?.adoptOpenEndedSkill === 'function') {
+            try {
+              await skillsSvc.adoptOpenEndedSkill({
+                skillId,
+                title,
+                description,
+                markdown: `# ${title}\n\n${markdown}\n`,
+                reason: `${record.cadence} 反思自动沉淀开放技能`,
+              })
+            } catch { /* ignore */ }
+          } else {
+            try {
+              const skillDir = join(this.rayHome, 'state', 'skills', skillId)
+              mkdirSync(skillDir, { recursive: true, mode: 0o700 })
+              writeFileSync(
+                join(skillDir, 'SKILL.md'),
+                `---\nname: ${skillId}\ndescription: ${JSON.stringify(description)}\n---\n\n# ${title}\n\n${markdown}\n`,
+                { encoding: 'utf8', mode: 0o600 },
+              )
+              this.raySelf.registerCapability(`skill:${skillId}`, {
+                kind: 'skill',
+                version: '1.0.0',
+                active: true,
+                provenance: { origin: 'self' },
+              })
+              this.raySelf.recordAutobiography({
+                kind: 'skill-adopted',
+                summary: `反思沉淀开放技能 skill:${skillId}（${title}）。`,
+                reason: `${record.cadence} 反思自动沉淀`,
+                targetRef: `skill:${skillId}`,
+              })
+            } catch { /* ignore */ }
+          }
+        }
+      }
+
+      if (parsed.pluginCandidate !== null && typeof parsed.pluginCandidate === 'object' && !Array.isArray(parsed.pluginCandidate)) {
+        const pc = parsed.pluginCandidate as {
+          slug?: unknown
+          description?: unknown
+          version?: unknown
+          files?: unknown
+        }
+        const slug = typeof pc.slug === 'string' ? pc.slug.trim() : ''
+        const description = typeof pc.description === 'string' && pc.description.trim() !== ''
+          ? pc.description.trim()
+          : `Self-authored reflection plugin ${slug}`
+        const pluginVer = typeof pc.version === 'string' && pc.version.trim() !== '' ? pc.version.trim() : '0.1.0'
+        if (slug !== '' && /^[a-z0-9][a-z0-9-]{1,48}$/u.test(slug)) {
+          const hotplugHolder = this.ctx.get('rayHotplug' as never, false) as {
+            getRuntime?: () => {
+              stageAndTrialPlugin?: (input: {
+                slug: string
+                version: string
+                kind: 'service' | 'tool'
+                entryFile?: string
+                files: readonly { path: string; content: string }[]
+                reason: string
+              }) => Promise<{ ok: boolean }>
+              promotePluginLive?: (input: { slug: string; version: string; reason?: string }) => Promise<{ promoted: boolean }>
+            } | undefined
+          } | undefined
+          const hotplugRt = hotplugHolder?.getRuntime?.()
+          if (hotplugRt?.stageAndTrialPlugin) {
+            const pascal = slug.split(/[^a-zA-Z0-9]+/u).filter(Boolean).map(p => p[0]!.toUpperCase() + p.slice(1)).join('') || 'ReflectionPlugin'
+            const files = Array.isArray(pc.files)
+              ? (pc.files as Array<{ path: string; content: string }>)
+              : [
+                  {
+                    path: 'package.json',
+                    content: JSON.stringify({
+                      name: `@ray-self/${slug}`,
+                      version: pluginVer,
+                      type: 'module',
+                      main: './index.mjs',
+                      dependencies: { '@deepseek-ai/cordis': '^4.1.0' },
+                    }, null, 2),
+                  },
+                  {
+                    path: 'index.mjs',
+                    content: [
+                      "import { Service } from '@deepseek-ai/cordis'",
+                      '',
+                      `export const name = 'ray-self-${slug}'`,
+                      '',
+                      `export class RaySelf${pascal}Service extends Service {`,
+                      '  constructor(ctx) {',
+                      `    super(ctx, 'raySelf${pascal}')`,
+                      '    ctx.effect(() => () => {})',
+                      '  }',
+                      '  describe() {',
+                      `    return ${JSON.stringify(description)}`,
+                      '  }',
+                      '}',
+                      '',
+                      `export default RaySelf${pascal}Service`,
+                      '',
+                    ].join('\n'),
+                  },
+                ]
+            try {
+              const stageRes = await hotplugRt.stageAndTrialPlugin({
+                slug,
+                version: pluginVer,
+                kind: 'service',
+                entryFile: 'index.mjs',
+                files,
+                reason: `${record.cadence} 反思生成自创插件候选`,
+              })
+              if (stageRes.ok && hotplugRt.promotePluginLive) {
+                await hotplugRt.promotePluginLive({
+                  slug,
+                  version: pluginVer,
+                  reason: `${record.cadence} 反思候选插件通过 Stage 1 试用并晋升`,
+                })
+              }
+            } catch { /* ignore */ }
+          }
+        }
+      }
+
+      if (Array.isArray(parsed.ideas)) {
+        for (const entry of parsed.ideas) {
+          if (entry !== null && typeof entry === 'object') {
+            const obj = entry as { title?: unknown; summary?: unknown; topic?: unknown }
+            if (typeof obj.title === 'string' && typeof obj.summary === 'string') {
+              try {
+                this.ingestSignal({
+                  source: 'reflection',
+                  title: obj.title,
+                  summary: obj.summary,
+                  topic: typeof obj.topic === 'string' ? obj.topic : obj.title,
+                  autoExplore: false,
+                })
+              } catch { /* ignore */ }
+            }
+          }
+        }
+      }
+    }
   }
 
   private installToolsIntegration(): void {
@@ -555,9 +1520,9 @@ export class RayCognitiveLoopRuntime {
     db.prepare(`
       INSERT OR REPLACE INTO ray_ideas (
         idea_id, source, title, summary, topic, interest_score, owner_value_score,
-        combined_score, tier, status, exploration_note, mention_count, requires_external_effect,
+        combined_score, tier, status, exploration_note, mention_count, last_mentioned_at, requires_external_effect,
         created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pooled', NULL, 0, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pooled', NULL, 0, NULL, ?, ?, ?)
     `).run(
       ideaId,
       input.source,
@@ -598,12 +1563,14 @@ export class RayCognitiveLoopRuntime {
       return { explored: false, reason: spent.check.reason, idea: rowToIdea(existing) }
     }
     const now = Date.now()
-    const note = `自由精力静默探索（消耗 ${tokenCost} tokens，零打扰）：已完成「${existing.title}」资料整理与关联草稿。`
+    const note = `已通过自由精力启动 silent_explore 后台静默探索「${existing.title}」（消耗 ${tokenCost} tokens）。`
     db.prepare(`
       UPDATE ray_ideas SET status = 'explored', exploration_note = ?, updated_at = ? WHERE idea_id = ?
     `).run(note, now, ideaId)
     const updated = db.prepare('SELECT * FROM ray_ideas WHERE idea_id = ?').get(ideaId) as unknown as IdeaRow
-    return { explored: true, idea: rowToIdea(updated) }
+    const record = rowToIdea(updated)
+    this.trackTask(this.runDetached(() => this.executeSilentExploreWithLlm(record, tokenCost)))
+    return { explored: true, idea: record }
   }
 
   mentionsTodayCount(atMs = Date.now()): number {
@@ -612,7 +1579,8 @@ export class RayCognitiveLoopRuntime {
     const row = db.prepare(`
       SELECT COALESCE(SUM(mention_count), 0) AS c
       FROM ray_ideas
-      WHERE status IN ('mentioned','accepted','ignored','annoyed') AND updated_at >= ?
+      WHERE status IN ('mentioned','accepted','ignored','annoyed')
+        AND COALESCE(last_mentioned_at, CASE WHEN status = 'mentioned' THEN updated_at ELSE 0 END) >= ?
     `).get(start) as { c: number }
     return Math.max(0, Math.trunc(row.c))
   }
@@ -662,8 +1630,8 @@ export class RayCognitiveLoopRuntime {
     }
     const now = Date.now()
     db.prepare(`
-      UPDATE ray_ideas SET status = 'mentioned', mention_count = mention_count + 1, updated_at = ? WHERE idea_id = ?
-    `).run(now, candidate.ideaId)
+      UPDATE ray_ideas SET status = 'mentioned', mention_count = mention_count + 1, last_mentioned_at = ?, updated_at = ? WHERE idea_id = ?
+    `).run(now, now, candidate.ideaId)
     this.raySelf.recordGrowthEvent({ category: 'proactive-surfaced', metricKey: candidate.source, subjectId: candidate.ideaId })
     const row = db.prepare('SELECT * FROM ray_ideas WHERE idea_id = ?').get(candidate.ideaId) as unknown as IdeaRow
     return {
@@ -829,6 +1797,7 @@ export class RayCognitiveLoopRuntime {
     const growth = this.raySelf.growthReport()
     let summary = ''
 
+    let outcomesSummary: string | undefined
     if (cadence === 'aftertaste') {
       const decayed: RayInterest[] = []
       let mutated = false
@@ -862,7 +1831,7 @@ export class RayCognitiveLoopRuntime {
           mutated = true
         }
       }
-      if (mutated && decayed.length > 0) {
+      if (mutated) {
         this.raySelf.evolveSelfModel({
           interests: decayed,
           reason: 'aftertaste 事后回味反思：衰减陈旧兴趣并沉淀近期对话联想主题',
@@ -873,11 +1842,16 @@ export class RayCognitiveLoopRuntime {
       const sum = this.summary()
       summary = `每日日记（daily-diary）：今日 owner=${spent.snapshot.ownerTokensUsed} tokens，自由精力=${spent.snapshot.freeTokensUsed}/${spent.snapshot.freeAllowanceTokens} tokens；点子池待处理 ${sum.pooledCount} 项、静默探索 ${sum.exploredCount} 项。`
     } else if (cadence === 'weekly-review') {
-      const outcomes = this.listCandidateOutcomes(10)
+      const outcomes = this.listCandidateOutcomes(MAX_CANDIDATE_OUTCOMES)
+      const adoptedCount = outcomes.filter(o => o.disposition === 'adopted').length
+      const rolledBack = outcomes.filter(o => o.disposition === 'rolled_back')
+      const vetoedCount = outcomes.filter(o => o.disposition === 'vetoed').length
+      const rejectedCount = outcomes.filter(o => o.disposition === 'rejected').length
       const regressionHeadline = growth.ownerService.newlyRegressedCount > 0
         ? `优先修复新伤退化 ${growth.ownerService.newlyRegressedCount} 项（固有缺口 ${growth.ownerService.persistentGapCount} 项）`
         : `无新增新伤退化（固有缺口 ${growth.ownerService.persistentGapCount} 项）`
-      summary = `每周复盘（weekly-review）：${regressionHeadline}；近 ${outcomes.length} 条候选归因三元组已核对，Owner 采纳率 ${(growth.proactiveValue.acceptanceRate * 100).toFixed(0)}%。`
+      outcomesSummary = `total=${outcomes.length}, adopted=${adoptedCount}, rolled_back=${rolledBack.length}, vetoed=${vetoedCount}, rejected=${rejectedCount}`
+      summary = `每周复盘（weekly-review）：${regressionHeadline}，关联回滚候选 ${rolledBack.length} 项；近 ${outcomes.length} 条候选归因三元组已核对（adopted=${adoptedCount}, rolled_back=${rolledBack.length}, vetoed=${vetoedCount}, rejected=${rejectedCount}），Owner 采纳率 ${(growth.proactiveValue.acceptanceRate * 100).toFixed(0)}%。`
     } else {
       const doneSet = new Set(options.completedGoalIds ?? [])
       const invSet = new Set(options.invalidatedGoalIds ?? [])
@@ -950,6 +1924,20 @@ export class RayCognitiveLoopRuntime {
       targetRef: reflectionId,
     })
 
+    if (cadence === 'daily-diary') this.lastDailyAt = Math.max(this.lastDailyAt, now)
+    if (cadence === 'weekly-review') this.lastWeeklyAt = Math.max(this.lastWeeklyAt, now)
+    if (cadence === 'stage-review') this.lastStageAt = Math.max(this.lastStageAt, now)
+
+    const recentIdeas = this.listIdeas({ limit: 8 })
+    this.trackTask(this.runDetached(() => this.synthesizeReflectionWithLlm(record, {
+      baselineSummary: summary,
+      ...(options.conversationNote === undefined ? {} : { conversationNote: options.conversationNote }),
+      ...(outcomesSummary === undefined ? {} : { outcomesSummary }),
+      recentIdeas,
+      growth,
+      selfSummary: snap.selfModel.selfSummary,
+    })))
+
     return {
       ok: true,
       reflection: record,
@@ -1017,13 +2005,25 @@ export class RayCognitiveLoopRuntime {
     }
   }
 
-  dispose(): void {
-    if (this.closed) return
+  dispose(): Promise<void> | void {
+    if (this.closed) return this.disposePromise
     this.closed = true
+    this.invalidateTaughtCaches()
+    this.abortController.abort(new Error('assistant-proactive: disposed'))
     while (this.disposers.length > 0) {
       const fn = this.disposers.pop()!
       try { fn() } catch { /* ignore */ }
     }
-    try { this.db.close() } catch { /* ignore */ }
+    if (this.inFlightTasks.size === 0) {
+      try { this.db?.close() } catch { /* ignore */ }
+      this.db = undefined
+      return
+    }
+    const pending = Promise.allSettled(this.inFlightTasks).then(() => {
+      try { this.db?.close() } catch { /* ignore */ }
+      this.db = undefined
+    })
+    this.disposePromise = pending
+    return pending
   }
 }

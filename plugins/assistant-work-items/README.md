@@ -700,3 +700,7 @@ Continuation input text totals at most 16,384 bytes; each selected report is at 
 ### Host-only association inspection and change notifications
 
 `inspectOwnerWorkItems(scope, options?)` and `onWorkItemChange(listener)` provide narrow Host-only discovery across active and observe-mode work items (never exposed as model tools). `inspectOwnerWorkItems` revalidates `(principalId, principalRecordId, principalVersion, workspace, preset, ownerRouteId)` against `assistantDelivery.validateOwnerRoute` before returning bounded item summaries (`WorkItemSummaryForHost`). `onWorkItemChange` notifies listeners only after SQLite `COMMIT` succeeds across `admit`, `claim`, `report`, `settle`, and `withdraw`.
+
+### Host-only Ray worker ticket projection
+
+`syncRayWorkerTicket(ticket)` provides a Host-only write bridge (active whenever `enabled` and the store is open, including `mode: 'observe'` without an explicit `scope`) that projects persistent Ray worker tickets from `assistant-delivery` into `work_item` (`observed = 1`, `lease_until = NULL`, `worker_automation_id = 'ray-worker-tickets'`) and `work_item_event` without creating `work_item_dispatch` rows, keeping WorkItems schema v14, `wakePending()`, `reclaimExpired()`, `recover()`, and `settleOutcomes()` isolated from Worker dispatch.

@@ -1,3 +1,5 @@
+import { homedir } from 'node:os'
+import { isAbsolute, join, resolve } from 'node:path'
 import { Context, Service, symbols } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type SkillRegistry from '@deepseek-ai/dsh-skill'
@@ -107,7 +109,7 @@ import {
 } from './types.js'
 
 export interface Config {
-  databasePath: string
+  databasePath?: string
   maxQueryLimit?: number
   maxReviewOutcomes?: number
   maxSituationBytes?: number
@@ -325,7 +327,7 @@ function snapshotExplicitInput(raw: unknown): Record<string, unknown> | undefine
 }
 
 const baseConfigSchema = Schema.object({
-  databasePath: Schema.string().required(),
+  databasePath: Schema.string(),
   maxQueryLimit: Schema.number().step(1).min(1).max(500).default(100),
   maxReviewOutcomes: Schema.number().step(1).min(1).max(50).default(20),
   // 200 bytes is the published producer interoperability baseline. Deployments
@@ -739,10 +741,42 @@ export class AssistantEvaluationService extends Service implements TrustedEvalua
 
   constructor(ctx: Context, input: Config, options: { now?: () => number } = {}) {
     super(ctx, 'assistantEvaluation')
+    if (input === undefined || input === null || typeof input !== 'object' || Array.isArray(input)) {
+      throw new Error('assistant-evaluation: invalid configuration: configuration object is required')
+    }
     try {
       this.config = configSchema(input) as Required<Config>
     } catch (error) {
       throw new Error(`assistant-evaluation: invalid configuration: ${String(error)}`, { cause: error })
+    }
+    if (this.config.databasePath === undefined) {
+      const policy = ctx.get('assistantPolicy' as never) as { rayHomeDir?: () => string | undefined } | undefined
+      let rayHome: string | undefined
+      if (policy !== undefined) {
+        rayHome = typeof policy.rayHomeDir === 'function' ? policy.rayHomeDir() : undefined
+      } else {
+        const envRay = process.env['RAY_HOME']
+        if (typeof envRay === 'string' && envRay.trim() !== '') {
+          const trimmed = envRay.trim()
+          const lower = trimmed.toLowerCase()
+          if (lower !== 'false' && lower !== 'disabled' && lower !== 'off' && isAbsolute(trimmed)) {
+            rayHome = resolve(trimmed)
+          }
+        } else {
+          const home = process.env['HOME']
+          rayHome = resolve(home && isAbsolute(home) ? home : homedir(), '.ray')
+        }
+      }
+      const envDsh = process.env['DSH_HOME']
+      const dshHome = typeof envDsh === 'string' && envDsh.trim() !== '' && isAbsolute(envDsh.trim())
+        ? resolve(envDsh.trim())
+        : join(homedir(), '.dsh')
+      this.config = {
+        ...this.config,
+        databasePath: rayHome !== undefined && rayHome.trim() !== ''
+          ? join(rayHome, 'state', 'assistant-evaluation', 'evaluation.sqlite')
+          : join(dshHome, 'assistant-evaluation', 'evaluation.sqlite'),
+      }
     }
     const fiberRaw = (ctx as unknown as {
       fiber?: { rawConfig?: unknown; runtime?: { Config?: unknown } }
@@ -974,8 +1008,43 @@ export class AssistantEvaluationService extends Service implements TrustedEvalua
       }, this.config.projectionIntervalMs)
       this.projectionTimer.unref?.()
     }
+    const policyExt = ctx.get('assistantPolicy' as never) as {
+      rayHomeDir?: () => string | undefined
+      raySelf?: {
+        registerDatabase?: (plugin: string, dbPath: string, migratedFrom?: string) => void
+        registerDatabaseParticipant?: (p: {
+          id: string
+          checkpoint?: () => void
+          beforeCloneImport: () => void
+          afterCloneImport: () => void
+        }) => () => void
+      }
+    } | undefined
+    const evalRayHome = policyExt !== undefined && typeof policyExt.rayHomeDir === 'function'
+      ? policyExt.rayHomeDir()
+      : undefined
+    let unregisterDbParticipant: (() => void) | undefined
+    if (policyExt?.raySelf !== undefined && this.config.databasePath !== ':memory:'
+      && evalRayHome !== undefined && evalRayHome.trim() !== '') {
+      const normalizedDb = resolve(this.config.databasePath)
+      const normalizedRayHome = resolve(evalRayHome)
+      if (normalizedDb.startsWith(`${normalizedRayHome}/`) || normalizedDb.startsWith(`${normalizedRayHome}\\`)) {
+        try { policyExt.raySelf.registerDatabase?.('assistant-evaluation', this.config.databasePath) } catch {}
+        if (typeof policyExt.raySelf.registerDatabaseParticipant === 'function') {
+          unregisterDbParticipant = policyExt.raySelf.registerDatabaseParticipant({
+            id: 'assistant-evaluation',
+            checkpoint: () => this.store.checkpoint(),
+            beforeCloneImport: () => this.store.closeForReload(),
+            afterCloneImport: () => {
+              this.store.reopen()
+            },
+          })
+        }
+      }
+    }
     ctx.effect(() => async () => {
       this.active = false
+      unregisterDbParticipant?.()
       if (this.projectionTimer !== undefined) clearInterval(this.projectionTimer)
       this.projectionTimer = undefined
       this.notificationFacts = undefined

@@ -1,14 +1,16 @@
 import { randomUUID } from 'node:crypto'
-import { chmodSync, existsSync, mkdirSync } from 'node:fs'
+import { chmodSync, existsSync, lstatSync, mkdirSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import type { Context } from '@deepseek-ai/cordis'
-import type {
-  RayIdeal,
-  RayKernelEnergyConfig,
-  RaySelfModel,
-  RaySessionRole,
-  RayStageGoal,
+import {
+  RAY_DEFAULT_MAX_CONCURRENT_WORKERS,
+  RAY_DEFAULT_WIND_DOWN_UTILIZATION_RATIO,
+  type RayIdeal,
+  type RayKernelEnergyConfig,
+  type RaySelfModel,
+  type RaySessionRole,
+  type RayStageGoal,
 } from '@dsh-ray/assistant-growth-contract'
 
 export type RayEnergyLane = 'owner' | 'free'
@@ -100,7 +102,23 @@ export interface RayEnergyRuntimeOptions {
   readonly context?: Context
 }
 
-const WIND_DOWN_UTILIZATION_RATIO = 0.85
+function resolveWindDownRatio(kernelEnergy: RayKernelEnergyConfig): number {
+  const ratioValue = kernelEnergy.windDownUtilizationRatio
+  if (typeof ratioValue === 'number' && Number.isFinite(ratioValue) && ratioValue > 0 && ratioValue < 1) {
+    return ratioValue
+  }
+  return RAY_DEFAULT_WIND_DOWN_UTILIZATION_RATIO
+}
+
+function isSubagentHeader(
+  header: { origin?: unknown; delegationDepth?: unknown } | undefined,
+): boolean {
+  if (header === undefined) return false
+  if (header.origin === 'subagent') return true
+  const depth = header.delegationDepth
+  if (depth === undefined) return false
+  return typeof depth !== 'number' || !Number.isSafeInteger(depth) || depth !== 0
+}
 
 function formatLocalDayKey(timestampMs: number): string {
   const d = new Date(timestampMs)
@@ -129,8 +147,9 @@ export class RayEnergyRuntime {
   private readonly rayHome: string
   private readonly now: () => number
   private readonly options: RayEnergyRuntimeOptions
-  private readonly db: DatabaseSync
+  private db: DatabaseSync | undefined
   private readonly disposers: Array<() => void> = []
+  private readonly parentSessionByChild = new Map<string, string>()
   private closed = false
 
   constructor(options: RayEnergyRuntimeOptions) {
@@ -138,12 +157,161 @@ export class RayEnergyRuntime {
     this.rayHome = options.rayHome
     this.now = options.now
     this.databasePath = join(this.rayHome, 'energy', 'energy.sqlite')
-    mkdirSync(dirname(this.databasePath), { recursive: true, mode: 0o700 })
+    this.openDb()
+    try {
+      this.options.registerDatabase?.('assistant-policy/energy', this.databasePath)
+    } catch {
+      // Ignore if manifest is not ready yet during early construction.
+    }
 
+    const ctx = this.options.context as unknown as {
+      on?: (event: string, listener: (...args: unknown[]) => void) => (() => void) | undefined
+      get?: (name: string) => unknown
+    } | undefined
+    const on = ctx?.on
+    if (typeof on === 'function') {
+      const currentInitiatorSessionId = (): string | undefined => {
+        try {
+          const agents = ctx?.get?.('agents') as { currentInitiator?: () => { session?: { id?: unknown } } | undefined } | undefined
+          const sid = agents?.currentInitiator?.()?.session?.id
+          return typeof sid === 'string' && sid.trim() !== '' ? sid.trim() : undefined
+        } catch {
+          return undefined
+        }
+      }
+      const unsubSessionCreated = on('session/created', rawSession => {
+        if (this.closed) return
+        const session = rawSession as { id?: unknown; header?: { parentSession?: unknown } } | undefined
+        const childId = typeof session?.id === 'string' ? session.id.trim() : ''
+        const parentId = typeof session?.header?.parentSession === 'string' && session.header.parentSession.trim() !== ''
+          ? session.header.parentSession.trim()
+          : (currentInitiatorSessionId() ?? '')
+        this.recordParentSession(childId, parentId)
+      })
+      if (typeof unsubSessionCreated === 'function') this.disposers.push(unsubSessionCreated)
+
+      const unsubAgentCreated = on('agent/created', rawPayload => {
+        if (this.closed) return
+        const payload = rawPayload as { agent?: { session?: { id?: unknown; header?: { parentSession?: unknown } } } } | undefined
+        const agent = payload?.agent
+        const childId = typeof agent?.session?.id === 'string' ? agent.session.id.trim() : ''
+        const parentId = typeof agent?.session?.header?.parentSession === 'string' && agent.session.header.parentSession.trim() !== ''
+          ? agent.session.header.parentSession.trim()
+          : (currentInitiatorSessionId() ?? '')
+        this.recordParentSession(childId, parentId)
+      })
+      if (typeof unsubAgentCreated === 'function') this.disposers.push(unsubAgentCreated)
+
+      const unsubSubagentStart = on('subagent/start', rawInfo => {
+        if (this.closed) return
+        const info = rawInfo as { id?: unknown; parentSessionId?: unknown } | undefined
+        const childId = typeof info?.id === 'string' ? info.id.trim() : ''
+        const parentId = typeof info?.parentSessionId === 'string' ? info.parentSessionId.trim() : ''
+        this.recordParentSession(childId, parentId)
+      })
+      if (typeof unsubSubagentStart === 'function') this.disposers.push(unsubSubagentStart)
+
+      const unsub = on('session/event', (rawSession, rawEvent) => {
+        if (this.closed) return
+        const session = rawSession as {
+          id?: unknown
+          header?: { origin?: unknown; delegationDepth?: unknown; parentSession?: unknown }
+        } | undefined
+        const ev = rawEvent as {
+          type?: unknown
+          data?: {
+            usage?: { totalTokens?: unknown; inputTokens?: unknown; outputTokens?: unknown }
+            message?: { usage?: { totalTokens?: unknown; inputTokens?: unknown; outputTokens?: unknown } }
+          }
+        } | undefined
+        if (ev?.type !== 'assistant/message') return
+        const data = ev.data
+        if (data === null || typeof data !== 'object') return
+        const usage = data.usage ?? data.message?.usage
+        if (usage === undefined || usage === null || typeof usage !== 'object') return
+        const totalRaw = typeof usage.totalTokens === 'number' && Number.isFinite(usage.totalTokens)
+          ? usage.totalTokens
+          : (typeof usage.inputTokens === 'number' && Number.isFinite(usage.inputTokens) ? usage.inputTokens : 0)
+            + (typeof usage.outputTokens === 'number' && Number.isFinite(usage.outputTokens) ? usage.outputTokens : 0)
+        const tokens = Math.max(0, Math.trunc(totalRaw))
+        if (tokens === 0) return
+        const sessionId = typeof session?.id === 'string' ? session.id : ''
+        const isSubagent = isSubagentHeader(session?.header)
+        if (isSubagent) {
+          const directParent = typeof session?.header?.parentSession === 'string' && session.header.parentSession.trim() !== ''
+            ? session.header.parentSession.trim()
+            : undefined
+          const ancestorId = this.resolveRootNonSubagentSession(sessionId, directParent)
+          const ancestorRole = ancestorId ? this.options.getSessionRole(ancestorId) : 'front-consciousness'
+          if (ancestorRole === 'reflection' || ancestorRole === 'worker-free') {
+            this.recordFreeEnergyUsage(
+              tokens,
+              ancestorRole === 'reflection' ? 'session:subagent:reflection' : 'session:subagent:worker-free',
+              sessionId,
+            )
+          } else {
+            this.consumeOwnerEnergy(tokens, 'session:subagent', sessionId)
+          }
+          return
+        }
+        const role = sessionId ? this.options.getSessionRole(sessionId) : 'front-consciousness'
+        if (role === 'reflection' || role === 'worker-free') {
+          this.recordFreeEnergyUsage(tokens, `session:${role}`, sessionId)
+        } else {
+          this.consumeOwnerEnergy(tokens, `session:${role}`, sessionId)
+        }
+      })
+      if (typeof unsub === 'function') this.disposers.push(unsub)
+    }
+  }
+
+  private recordParentSession(childId: string, parentId: string): void {
+    if (childId === '' || parentId === '' || childId === parentId) return
+    if (this.parentSessionByChild.size >= 10_000 && !this.parentSessionByChild.has(childId)) {
+      const oldest = this.parentSessionByChild.keys().next().value
+      if (oldest !== undefined) this.parentSessionByChild.delete(oldest)
+    }
+    this.parentSessionByChild.set(childId, parentId)
+  }
+
+  private resolveRootNonSubagentSession(sessionId: string, directParent?: string): string | undefined {
+    const visited = new Set<string>()
+    if (sessionId !== '') visited.add(sessionId)
+    let current = directParent ?? (sessionId !== '' ? this.parentSessionByChild.get(sessionId) : undefined)
+    let lastValid: string | undefined
+    for (let depth = 0; depth < 16 && current !== undefined && current !== ''; depth += 1) {
+      if (visited.has(current)) break
+      visited.add(current)
+      lastValid = current
+      const next = this.parentSessionByChild.get(current)
+      if (next === undefined || next === '') break
+      current = next
+    }
+    return lastValid
+  }
+
+  private openDb(): void {
+    const dbDir = dirname(this.databasePath)
+    mkdirSync(dbDir, { recursive: true, mode: 0o700 })
+    const dirStat = lstatSync(dbDir)
+    if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
+      throw new Error(`assistant-policy: energy database directory path is unsafe: ${dbDir}`)
+    }
+    chmodSync(dbDir, 0o700)
+    for (const path of [this.databasePath, `${this.databasePath}-wal`, `${this.databasePath}-shm`, `${this.databasePath}-journal`]) {
+      try {
+        const st = lstatSync(path)
+        if (st.isSymbolicLink() || !st.isFile()) {
+          throw new Error(`assistant-policy: energy database file path is unsafe: ${path}`)
+        }
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') throw err
+      }
+    }
     const db = new DatabaseSync(this.databasePath)
+    db.exec('PRAGMA busy_timeout = 5000;')
     db.exec('PRAGMA journal_mode = WAL;')
     db.exec('PRAGMA synchronous = NORMAL;')
-    db.exec('PRAGMA busy_timeout = 5000;')
     db.exec(`
       CREATE TABLE IF NOT EXISTS ray_energy_daily (
         day_key TEXT PRIMARY KEY,
@@ -177,47 +345,32 @@ export class RayEnergyRuntime {
       CREATE INDEX IF NOT EXISTS idx_ray_growth_events_cat ON ray_growth_events(category, created_at DESC);
     `)
     this.db = db
-    if (existsSync(this.databasePath)) {
-      try { chmodSync(this.databasePath, 0o600) } catch { /* ignore */ }
-    }
-    try {
-      this.options.registerDatabase?.('assistant-policy/energy', this.databasePath)
-    } catch {
-      // Ignore if manifest is not ready yet during early construction.
-    }
-
-    const on = (this.options.context as unknown as {
-      on?: (event: string, listener: (session: unknown, event: unknown) => void) => (() => void) | undefined
-    } | undefined)?.on
-    if (typeof on === 'function') {
-      const unsub = on('session/event', (rawSession, rawEvent) => {
-        if (this.closed) return
-        const session = rawSession as { id?: unknown; header?: { origin?: unknown } } | undefined
-        const ev = rawEvent as { type?: unknown; data?: { message?: { usage?: { totalTokens?: unknown; inputTokens?: unknown; outputTokens?: unknown } } } } | undefined
-        if (session?.header?.origin === 'subagent') return
-        if (ev?.type !== 'assistant/message') return
-        const usage = ev.data?.message?.usage
-        if (usage === undefined) return
-        const totalRaw = typeof usage.totalTokens === 'number' && Number.isFinite(usage.totalTokens)
-          ? usage.totalTokens
-          : (typeof usage.inputTokens === 'number' && Number.isFinite(usage.inputTokens) ? usage.inputTokens : 0)
-            + (typeof usage.outputTokens === 'number' && Number.isFinite(usage.outputTokens) ? usage.outputTokens : 0)
-        const tokens = Math.max(0, Math.trunc(totalRaw))
-        if (tokens === 0) return
-        const sessionId = typeof session?.id === 'string' ? session.id : ''
-        const role = sessionId ? this.options.getSessionRole(sessionId) : 'front-consciousness'
-        if (role === 'reflection') {
-          this.recordFreeEnergyUsage(tokens, 'session:reflection', sessionId)
-        } else {
-          this.consumeOwnerEnergy(tokens, `session:${role}`, sessionId)
-        }
-      })
-      if (typeof unsub === 'function') this.disposers.push(unsub)
+    for (const path of [this.databasePath, `${this.databasePath}-wal`, `${this.databasePath}-shm`, `${this.databasePath}-journal`]) {
+      if (existsSync(path)) {
+        try { chmodSync(path, 0o600) } catch { /* ignore */ }
+      }
     }
   }
 
+  checkpoint(): void {
+    if (this.closed || this.db === undefined) return
+    try { this.db.exec('PRAGMA wal_checkpoint(TRUNCATE);') } catch { /* ignore */ }
+  }
+
+  closeForReload(): void {
+    if (this.closed || this.db === undefined) return
+    try { this.db.close() } catch { /* ignore */ }
+    this.db = undefined
+  }
+
+  reopen(): void {
+    if (this.closed) return
+    this.closeForReload()
+    this.openDb()
+  }
+
   private assertOpen(): DatabaseSync {
-    if (this.closed) throw new Error('assistant-policy: RayEnergyRuntime is disposed')
+    if (this.closed || this.db === undefined) throw new Error('assistant-policy: RayEnergyRuntime is disposed')
     return this.db
   }
 
@@ -234,19 +387,21 @@ export class RayEnergyRuntime {
   }
 
   snapshot(atMs = this.now()): RayEnergyDailySnapshot {
-    const dayKey = formatLocalDayKey(atMs)
+    const safeAtMs = typeof atMs === 'number' && Number.isFinite(atMs) ? atMs : this.now()
+    const dayKey = formatLocalDayKey(safeAtMs)
     const kernelEnergy = this.options.getKernelEnergy()
     const row = this.readDailyRow(dayKey)
     const dailyTokenCap = Math.max(1, Math.trunc(kernelEnergy.dailyTokenCap))
     const freeEnergyRatioBp = Math.max(0, Math.min(10_000, Math.trunc(kernelEnergy.freeEnergyRatioBp)))
-    const maxConcurrentWorkers = Math.max(1, Math.trunc(kernelEnergy.maxConcurrentWorkers))
+    const maxConcurrentWorkers = Math.max(1, Math.trunc(kernelEnergy.maxConcurrentWorkers ?? RAY_DEFAULT_MAX_CONCURRENT_WORKERS))
     const ownerTokensUsed = Math.max(0, Math.trunc(row.owner_tokens))
     const freeTokensUsed = Math.max(0, Math.trunc(row.free_tokens))
     const totalTokensUsed = ownerTokensUsed + freeTokensUsed
     const remainingDailyTokens = Math.max(0, dailyTokenCap - totalTokensUsed)
     const freeAllowanceTokens = Math.floor(Math.max(0, dailyTokenCap - ownerTokensUsed) * (freeEnergyRatioBp / 10_000))
     const freeRemainingTokens = Math.min(remainingDailyTokens, Math.max(0, freeAllowanceTokens - freeTokensUsed))
-    const windDown = row.wind_down === 1 || totalTokensUsed >= Math.floor(dailyTokenCap * WIND_DOWN_UTILIZATION_RATIO)
+    const windDownRatio = resolveWindDownRatio(kernelEnergy)
+    const windDown = row.wind_down === 1 || totalTokensUsed >= Math.floor(dailyTokenCap * windDownRatio)
     return {
       dayKey,
       dailyTokenCap,
@@ -264,7 +419,18 @@ export class RayEnergyRuntime {
   }
 
   checkFreeEnergyBudget(requestedTokens: number, atMs = this.now()): RayEnergyBudgetCheck {
-    const snap = this.snapshot(atMs)
+    const safeAtMs = typeof atMs === 'number' && Number.isFinite(atMs) ? atMs : this.now()
+    const snap = this.snapshot(safeAtMs)
+    if (typeof requestedTokens !== 'number' || !Number.isFinite(requestedTokens) || requestedTokens <= 0) {
+      return {
+        allowed: false,
+        reason: 'invalid-token-request',
+        lane: 'free',
+        windDown: snap.windDown,
+        freeRemainingTokens: snap.freeRemainingTokens,
+        remainingDailyTokens: snap.remainingDailyTokens,
+      }
+    }
     const req = Math.max(1, Math.trunc(requestedTokens))
     if (snap.windDown) {
       return {
@@ -297,8 +463,19 @@ export class RayEnergyRuntime {
   }
 
   checkOwnerEnergyBudget(requestedTokens: number, atMs = this.now()): RayEnergyBudgetCheck {
-    const snap = this.snapshot(atMs)
-    const req = Math.max(0, Math.trunc(requestedTokens))
+    const safeAtMs = typeof atMs === 'number' && Number.isFinite(atMs) ? atMs : this.now()
+    const snap = this.snapshot(safeAtMs)
+    if (typeof requestedTokens !== 'number' || !Number.isFinite(requestedTokens) || requestedTokens <= 0) {
+      return {
+        allowed: false,
+        reason: 'invalid-token-request',
+        lane: 'owner',
+        windDown: snap.windDown,
+        freeRemainingTokens: snap.freeRemainingTokens,
+        remainingDailyTokens: snap.remainingDailyTokens,
+      }
+    }
+    const req = Math.max(1, Math.trunc(requestedTokens))
     // Strict owner precedence: owner work bypasses windDown and free-energy caps up to dailyTokenCap.
     const allowed = snap.ownerTokensUsed + req <= snap.dailyTokenCap
     return {
@@ -317,20 +494,23 @@ export class RayEnergyRuntime {
     sessionId?: string,
     atMs = this.now(),
   ): { ok: true; snapshot: RayEnergyDailySnapshot } | { ok: false; check: RayEnergyBudgetCheck } {
-    const req = Math.max(1, Math.trunc(tokens))
-    const check = this.checkFreeEnergyBudget(req, atMs)
+    const safeAtMs = typeof atMs === 'number' && Number.isFinite(atMs) ? atMs : this.now()
+    const check = this.checkFreeEnergyBudget(tokens, safeAtMs)
     const db = this.assertOpen()
-    const dayKey = formatLocalDayKey(atMs)
+    const dayKey = formatLocalDayKey(safeAtMs)
+    const loggedTokens = typeof tokens === 'number' && Number.isFinite(tokens) && tokens > 0
+      ? Math.max(1, Math.trunc(tokens))
+      : 0
     if (!check.allowed) {
       db.prepare(`
         INSERT INTO ray_energy_events (event_id, day_key, lane, source, tokens, session_id, allowed, reason, created_at)
         VALUES (?, ?, 'free', ?, ?, ?, 0, ?, ?)
-      `).run(`en-${randomUUID()}`, dayKey, source, req, sessionId ?? null, check.reason, atMs)
+      `).run(`en-${randomUUID()}`, dayKey, source, loggedTokens, sessionId ?? null, check.reason, safeAtMs)
       return { ok: false, check }
     }
     return {
       ok: true,
-      snapshot: this.recordFreeEnergyUsage(req, source, sessionId, atMs),
+      snapshot: this.recordFreeEnergyUsage(loggedTokens, source, sessionId, safeAtMs),
     }
   }
 
@@ -340,24 +520,26 @@ export class RayEnergyRuntime {
     sessionId?: string,
     atMs = this.now(),
   ): RayEnergyDailySnapshot {
+    const safeAtMs = typeof atMs === 'number' && Number.isFinite(atMs) ? atMs : this.now()
     const db = this.assertOpen()
-    const dayKey = formatLocalDayKey(atMs)
+    const dayKey = formatLocalDayKey(safeAtMs)
     this.readDailyRow(dayKey)
-    const amount = Math.max(0, Math.trunc(tokens))
-    const before = this.snapshot(atMs)
+    const amount = typeof tokens === 'number' && Number.isFinite(tokens) ? Math.max(0, Math.trunc(tokens)) : 0
+    if (amount === 0) return this.snapshot(safeAtMs)
+    const before = this.snapshot(safeAtMs)
     const nextTotal = before.totalTokensUsed + amount
-    const windDown = nextTotal >= Math.floor(before.dailyTokenCap * WIND_DOWN_UTILIZATION_RATIO) ? 1 : 0
+    const windDown = nextTotal >= Math.floor(before.dailyTokenCap * resolveWindDownRatio(this.options.getKernelEnergy())) ? 1 : 0
     db.prepare(`
       UPDATE ray_energy_daily
       SET free_tokens = free_tokens + ?, turn_count = turn_count + 1,
           wind_down = MAX(wind_down, ?), updated_at = ?
       WHERE day_key = ?
-    `).run(amount, windDown, atMs, dayKey)
+    `).run(amount, windDown, safeAtMs, dayKey)
     db.prepare(`
       INSERT INTO ray_energy_events (event_id, day_key, lane, source, tokens, session_id, allowed, reason, created_at)
       VALUES (?, ?, 'free', ?, ?, ?, 1, 'ok', ?)
-    `).run(`en-${randomUUID()}`, dayKey, source, amount, sessionId ?? null, atMs)
-    return this.snapshot(atMs)
+    `).run(`en-${randomUUID()}`, dayKey, source, amount, sessionId ?? null, safeAtMs)
+    return this.snapshot(safeAtMs)
   }
 
   consumeOwnerEnergy(
@@ -366,24 +548,26 @@ export class RayEnergyRuntime {
     sessionId?: string,
     atMs = this.now(),
   ): RayEnergyDailySnapshot {
+    const safeAtMs = typeof atMs === 'number' && Number.isFinite(atMs) ? atMs : this.now()
     const db = this.assertOpen()
-    const dayKey = formatLocalDayKey(atMs)
+    const dayKey = formatLocalDayKey(safeAtMs)
     this.readDailyRow(dayKey)
-    const amount = Math.max(0, Math.trunc(tokens))
-    const before = this.snapshot(atMs)
+    const amount = typeof tokens === 'number' && Number.isFinite(tokens) ? Math.max(0, Math.trunc(tokens)) : 0
+    if (amount === 0) return this.snapshot(safeAtMs)
+    const before = this.snapshot(safeAtMs)
     const nextTotal = before.totalTokensUsed + amount
-    const windDown = nextTotal >= Math.floor(before.dailyTokenCap * WIND_DOWN_UTILIZATION_RATIO) ? 1 : 0
+    const windDown = nextTotal >= Math.floor(before.dailyTokenCap * resolveWindDownRatio(this.options.getKernelEnergy())) ? 1 : 0
     db.prepare(`
       UPDATE ray_energy_daily
       SET owner_tokens = owner_tokens + ?, turn_count = turn_count + 1,
           wind_down = MAX(wind_down, ?), updated_at = ?
       WHERE day_key = ?
-    `).run(amount, windDown, atMs, dayKey)
+    `).run(amount, windDown, safeAtMs, dayKey)
     db.prepare(`
       INSERT INTO ray_energy_events (event_id, day_key, lane, source, tokens, session_id, allowed, reason, created_at)
       VALUES (?, ?, 'owner', ?, ?, ?, 1, 'owner-priority', ?)
-    `).run(`en-${randomUUID()}`, dayKey, source, amount, sessionId ?? null, atMs)
-    return this.snapshot(atMs)
+    `).run(`en-${randomUUID()}`, dayKey, source, amount, sessionId ?? null, safeAtMs)
+    return this.snapshot(safeAtMs)
   }
 
   recordGrowthEvent(input: RayGrowthEventInput, atMs = this.now()): string {
@@ -470,10 +654,12 @@ export class RayEnergyRuntime {
   dispose(): void {
     if (this.closed) return
     this.closed = true
+    this.parentSessionByChild.clear()
     while (this.disposers.length > 0) {
       const fn = this.disposers.pop()!
       try { fn() } catch { /* ignore */ }
     }
-    try { this.db.close() } catch { /* ignore */ }
+    try { this.db?.close() } catch { /* ignore */ }
+    this.db = undefined
   }
 }

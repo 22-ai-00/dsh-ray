@@ -817,3 +817,51 @@ describe.skipIf(process.platform !== 'win32')('real Windows Job Object execution
     })
   }, 110_000)
 })
+
+describe('windows-job denyPaths and restricted AppContainer contract', () => {
+  test('defaults to restricted-appcontainer when denyPaths are provided while preserving job-only when omitted', async () => {
+    const withoutDeny = buildWindowsJobSpec({
+      workspacePath: 'C:\\Users\\ray\\ws',
+      tmpPath: 'C:\\Users\\ray\\tmp',
+      command: 'echo ok',
+      networkMode: 'none',
+      deadline: Date.now() + 10_000,
+      timeoutMs: 10_000,
+      maxOutputBytes: 4096,
+    })
+    expect(withoutDeny.isolationTokenMode).toBe('job-only')
+    expect(withoutDeny.denyPaths).toEqual([])
+
+    const withDeny = buildWindowsJobSpec({
+      workspacePath: 'C:\\Users\\ray\\ws',
+      tmpPath: 'C:\\Users\\ray\\tmp',
+      command: 'echo ok',
+      networkMode: 'none',
+      denyPaths: ['C:\\Users\\ray\\.ray\\kernel', 'C:\\Users\\ray\\.ray\\energy\\energy.sqlite'],
+      readOnlyPaths: ['C:\\Tools'],
+      writablePaths: ['C:\\Users\\ray\\ws'],
+      deadline: Date.now() + 10_000,
+      timeoutMs: 10_000,
+      maxOutputBytes: 4096,
+    })
+    expect(withDeny.isolationTokenMode).toBe('restricted-appcontainer')
+    expect(withDeny.denyPaths).toContain('C:\\Users\\ray\\.ray\\kernel')
+    expect(withDeny.denyPaths).toContain('C:\\Users\\ray\\.ray\\energy\\energy.sqlite-wal')
+    expect(withDeny.readOnlyPaths).toEqual(['C:\\Tools'])
+    expect(withDeny.writablePaths).toEqual(['C:\\Users\\ray\\ws'])
+
+    const root = await makeTempDir('win-deny-conflict-')
+    const ws = join(root, 'kernel')
+    await mkdir(ws, { mode: 0o700 })
+    const conflict = await runWindowsJobProcess({
+      workspacePath: ws,
+      tmpPath: ws,
+      command: 'echo blocked',
+      denyPaths: [ws],
+      deadline: Date.now() + 10_000,
+      maxOutputBytes: 4096,
+      signal: new AbortController().signal,
+    }, { platform: 'win32', verifyRunner: async () => true })
+    expect(conflict).toMatchObject({ status: 'failed', reason: 'denied-path-conflict' })
+  })
+})

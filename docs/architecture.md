@@ -59,6 +59,15 @@ Web owner 适配通过内存 `EntryTree` 将宿主 Session Controller 的 client
 
 仓库级发布采用统一版本号（`release-manifest.json` 账本 + `vX.Y.Z` 不可变 tag 驱动的 `.github/workflows/release.yml`），在发布前以 `pnpm` 转换 workspace `catalog:` 依赖并执行 fail-closed 一致性核验；发布与记录权限隔离，失败按同 tag 重试或 `release:supersede` 推进，发布后须逐包核对 npm 读回。完整发布协议、TOCTOU 约束与凭据要求以[发版指南](releasing.md)为单一权威说明。
 
+## v0.3.0 自主自我与单活生命流架构
+
+自 `v0.3.0` 起，系统在保留多包 bundle 与独立发布边界的前提下，完整接入了脱离本仓库运行的 **Ray 自主成长底座**：
+
+- **独立 Ray Home（`~/.ray`）与开放式自进化**：`packages/assistant-growth-contract/src/ray-home.ts`、`packages/cli/src/ray-home.ts` 与 `assistant-policy` 默认自动初始化 `<rayHome>`，脱离旧 `$DSH_HOME/rsi-sources` 静态仓布局；`plugin-control-plane` 内置 `ray-hotplug-compiler` 在无仓库环境直接编译 `<rayHome>/plugins` TypeScript 候选并在冷重启时经 `hotplug.sqlite` 校验摘要与 `[iff]` 恢复；`assistant-skills` / `assistant-evolution` 直接在 `<rayHome>` 自主演进并以 1 轮 `/veto` 快速回滚。
+- **不可绕过 OS 沙箱身体内核与 Owner 隔离**：`assistant-isolation`（`host-kernel-isolation.ts`）与 `assistant-policy`（`isolated-plugin-trial.ts`）在 OS/进程边界隔离 `kernel/kernel.json`、`energy/energy.sqlite*` 与凭据，拒绝伪造自证（`RAY_SELF_ATTESTATION_REJECTED`），且 `isRayOwnedSession` 严格校验 `role === 'owner'`，阻断非 owner `linked`、`subagent` 与记忆提取后台访问成长写入与情景原文。
+- **零割裂单活会话与热重载防护**：`assistant-delivery` 经 `OwnerCanonicalSession` 将飞书、Web 与桌面端收敛为唯一规范活跃会话并迁移历史会话；`RayWorkerTicketRuntime` 统一执行并发上限与 `RayEnergyRuntime` 精力账本，并用 `ticket_handback` 唤醒前台重路由；在 Cordis 热重载或停机卸载时，`shutdownGraceMs` 提供有界在途优雅排空并精准结算 `service-reload-interrupted` / `config-reload-interrupted`，同时由 `personal-assistant`（`requiresAssistantPolicyRestart`）收敛无害策略更新引起的级联重启半径。
+- **无损情景记忆**：`personal-memory`（`RayEpisodicRuntime`）抑制有损摘要压缩并执行语义与 FTS5/CJK 原文召回（含 `taught-memories.jsonl` / `reflections/taught.jsonl` 教学消费）。
+
 ## 持续目标上下文
 
 `assistant-goals` 是独立、可移除的业务 bundle，复用 DSH 原生 `goals` 与 `assistant-automations`（不复制 AgentLoop、调度器或 goal 状态机）：仅在真实 Delivery owner 当前人类 turn 创建目标时绑定不可变 owner lineage、scope（workspace/preset/principal）与目标原文；业务 focus 存在私有 SQLite，原生 `complete` 仅表示待验收，只有绑定当前定义与实际执行的独立验收才能确认 `achieved`。目标累计预算与可选后台唤醒由私有 `.budgets` / `Session lease` 排他门及 Automations Host executor 串行化，过期或 `unknown` 不自动重放。
@@ -67,10 +76,10 @@ Web owner 适配通过内存 `EntryTree` 将宿主 Session Controller 的 client
 
 日常闭环沿单向来源与锁序流转，全部可独立启停并保持未知不重放与撤回失效：
 
-- **入站与主动跟进（`assistant-work-items` / `assistant-proactive` / `assistant-delivery`）**：Delivery 在受认证人类回复上落盘独占入站、自然结果反馈及续办序（不把模型自报或 `role:user` Host notice 当作授权）；WorkItems 以 `observe` 模式记录 intake 台账、受控召回（owner recall）与显式 continuation；Proactive 对已授权事件做收益评估（`intakeEvaluation`）、去重提醒与主人注意力调节提问。
-- **记忆与经验学习（`assistant-memory-learning` / `personal-memory`）**：在三份独立签名授权齐备后通过 canonical 游标提取前台或 WorkItem 经验，并在查询与模型组装边界按当前 owner 实时复核/隐藏已撤回条目。
-- **联想记忆层（`assistant-association`）**：通过可选 `peerDependencies` 聚合 `personal-memory`、`assistant-goals`、`assistant-work-items`、`assistant-automations`、`personal-wiki`、`assistant-skills`、`event-triggers`、`assistant-dreaming` 与任务片段，在本地 SQLite（Schema v4）与进程内存双缓冲索引上执行 ≤5ms 同步联想召回（`<association>` 与 `assoc_read(id)`），支持撤回级联、10–15% 密封留出、Hebbian 更新与 WP22 参数自调参；`dogfood` 预设安装并开启本地联想，S3 空闲做梦/observe 信号与 S4 隔离子进程（无凭据环境，非 OS 沙箱）只读 Web 学习均默认关闭。
-- **做梦奇想与成长驱动（`assistant-dreaming` / `assistant-growth-driver` / `assistant-growth-contract`）**：`assistant-dreaming` 默认休眠（fail-closed），启用后经确定性 HMAC 抽签与空闲/冷启动门由单工具冻结 Agent 仅写入私有 idea 账本（L0）；只有经 owner 受策略验证的 idea，才允许可选 `assistant-growth-driver` 结合前台真实反馈或认证后台失败（`workItemFailures`）在冻结模型路由与预算下形成持久成长作业，再交 Control Plane 与 Verifier 独立审查、有限采用或物理回退。
+- **入站、热重载防护与主动跟进（`assistant-work-items` / `assistant-proactive` / `assistant-delivery`）**：Delivery 通过 `OwnerCanonicalSession` 同步三端单一活跃会话，区分热重载优雅排空、中断自研变更摘要及 `ACP_PROTOCOL_ERROR`/`TraeX ACP` 失败码并脱敏进度反馈；WorkItems 与 Goals 统一经 `RayWorkerTicketRuntime` 受控执行、支持并发唤醒与 `ticket_handback`；Proactive 将对话联想、Dreaming 与事件信号汇入 `ideas.sqlite` 点子池，经四级反思、自由精力 `silent_explore` 与三维主动策略协同推进。
+- **记忆与经验学习（`assistant-memory-learning` / `personal-memory`）**：`RayEpisodicRuntime` 保留完整原文生命流并自动语义召回情景及传授包经验；在三份独立签名授权齐备后通过 canonical 游标提取前台或 WorkItem 经验，并在查询与模型组装边界按当前 owner 实时复核/隐藏已撤回条目。
+- **联想记忆层（`assistant-association`）**：通过可选 `peerDependencies` 聚合 `personal-memory`、`assistant-goals`、`assistant-work-items`、`assistant-automations`、`personal-wiki`、`assistant-skills`、`event-triggers`、`assistant-dreaming` 与任务片段，在本地 SQLite（Schema v4）与进程内存双缓冲索引上执行 ≤5ms 同步联想召回（`<association>` 与 `assoc_read(id)`），支持撤回级联、10–15% 密封留出、Hebbian 更新与 WP22 参数自调参。
+- **做梦奇想与开放成长驱动（`assistant-dreaming` / `assistant-growth-driver` / `assistant-growth-contract`）**：`assistant-dreaming` 在 6 项前提齐备后默认自动激活，经确定性 HMAC 抽签与空闲/冷启动门生成奇想直通统一点子池；配合 `assistant-growth-driver`、`assistant-skills`、`assistant-evolution` 与独立无自证 `assistant-verifier` 在 `<rayHome>` 自主演化、留出验收、热加载及 1 轮 `/veto` 回退，全部接入 11 类 `RayGrowthEventCategory` 内核遥测。
 - **多 ACP 编码 Agent 与控制台（`traex-acp-provider` / `owner-console`）**：同时提供 `traex-agent` 与 Antigravity `agy-agent` 本机 ACP 接入并支持配置热重载；`owner-console` 聚合各插件的脱敏健康与概览（经 `assistant-health` / 服务读写端），写入全部走 Host `settings`/`pluginManager` 或受授权服务方法，浏览器端不持密钥、不发模型请求。
 
 ## 离线隔离执行与独立验收

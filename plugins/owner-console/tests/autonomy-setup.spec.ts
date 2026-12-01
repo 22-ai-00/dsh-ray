@@ -16,12 +16,14 @@ import { PersonalMemoryService, validateMemoryLearningAdoptionGrant } from '../.
 import {
   applyAutonomyWizardSetup,
   canonicalObjectDigest,
+  checkScopedDbPath,
   ensureVerifierDefaults,
   getPersonalAndPolicyConfigs,
   inspectAutonomyWizardStatus,
   inspectOwnerRoute,
   normalizeLearningConfigForDigest,
   ownerRouteAuthorityHashLocal,
+  resolveConfiguredRayHomeWithSource,
 } from '../src/autonomy-setup.js'
 import { parseDocument } from 'yaml'
 import { applyFeishuVaultConfig } from '../src/doctor-repair.js'
@@ -260,7 +262,8 @@ describe('autonomy-setup wizard', () => {
     })
 
     const now = 1_760_000_000_000
-    const statusBefore = await inspectAutonomyWizardStatus(host, { now })
+    const rayEnv = { HOME: root, RAY_HOME: join(root, '.ray') }
+    const statusBefore = await inspectAutonomyWizardStatus(host, { now, env: rayEnv })
     expect(statusBefore.ownerRoute.active).toBe(true)
     expect(statusBefore.ownerRoute.channel).toBe('web')
     expect(statusBefore.profile.dbPathsScoped).toBe(true)
@@ -277,6 +280,7 @@ describe('autonomy-setup wizard', () => {
       workItemExperiences: true,
       customBudget: AUTONOMY_TIER_DEFAULTS.balanced,
       now,
+      env: rayEnv,
     })
 
     expect(writeResult.applied).toBe(true)
@@ -300,7 +304,7 @@ describe('autonomy-setup wizard', () => {
     // Existing !!js scalars preserved verbatim, verifier databasePath restated, and zero YAML anchors/aliases emitted
     const updatedRaw = readFileSync(patchPath, 'utf8')
     expect(updatedRaw).toContain("!!js dshHomePath('assistant-delivery/state.sqlite')")
-    expect(updatedRaw).toContain("!!js dshHomePath('assistant-verifier/verification.sqlite')")
+    expect(updatedRaw).toContain('state/assistant-verifier/verification.sqlite')
     expect(updatedRaw).toContain('!!js process.env.LARK_APP_SECRET')
     expect(updatedRaw).not.toMatch(/&a\d+|\*a\d+/u)
 
@@ -319,9 +323,9 @@ describe('autonomy-setup wizard', () => {
       ...verifierRow.config,
       databasePath: join(dshHome, 'assistant-verifier', 'verification.sqlite'),
     } as never)
-    expect(verifierRow.config['databasePath']).toBe("dshHomePath('assistant-verifier/verification.sqlite')")
+    expect(String(verifierRow.config['databasePath'])).toMatch(/state\/assistant-verifier\/verification\.sqlite$/u)
     expect(parsedVerifier.tickIntervalMs).toBe(5000)
-    expect(parsedVerifier.requireAcceptance).toBe(false)
+    expect(parsedVerifier.requireAcceptance).toBe(true)
     const reviewCfg = verifierRow.config['memoryReviews'] as Record<string, unknown>
     const adoptCfg = (paRow.config['personalMemory'] as Record<string, unknown>)['automaticLearning'] as Record<string, unknown>
     const learnCfg = memRow.config
@@ -340,8 +344,8 @@ describe('autonomy-setup wizard', () => {
 
     expect(learnCfg['reviewAuthorityDigest']).toBe(canonicalObjectDigest(reviewCfg))
     expect(learnCfg['adoptionGrantDigest']).toBe(canonicalObjectDigest(adoptCfg))
-    expect(String(learnCfg['databasePath'])).toContain(join('assistant-memory-learning', 'web.sqlite'))
-    expect(String(dreamRow.config['databasePath'])).toContain(join('assistant-dreaming', 'web.sqlite'))
+    expect(String(learnCfg['databasePath'])).toContain(join('state', 'assistant-memory-learning', 'learning.sqlite'))
+    expect(String(dreamRow.config['databasePath'])).toContain(join('state', 'assistant-dreaming', 'state.sqlite'))
     expect(dreamRow.config['retired']).toBe(false)
     expect(dreamRow.config['enabled']).toBe(true)
     expect(dreamRow.config['maxDreamsPerDay']).toBe(6)
@@ -358,7 +362,7 @@ describe('autonomy-setup wizard', () => {
     expect(policy.rules.some(r => (r['actions'] as string[]).includes('draft'))).toBe(true)
 
     // Verify inspect sees everything active now
-    const statusAfter = await inspectAutonomyWizardStatus(host, { now: now + 1000 })
+    const statusAfter = await inspectAutonomyWizardStatus(host, { now: now + 1000, env: rayEnv })
     expect(statusAfter.activeTier).toBe('balanced')
     expect(statusAfter.grants.memoryLearning.enabled).toBe(true)
     expect(statusAfter.grants.memoryLearning.threeAuthoritiesIndependent).toBe(true)
@@ -380,6 +384,7 @@ describe('autonomy-setup wizard', () => {
       workItemExperiences: true,
       customBudget: AUTONOMY_TIER_DEFAULTS.balanced,
       now: now + 2000,
+      env: rayEnv,
     })
     expect(paused.applied).toBe(true)
     const afterPauseRows = parse(readFileSync(patchPath, 'utf8'), { customTags: [CUSTOM_JS_TAG] }) as Array<{ id: string; disabled?: boolean; config: Record<string, unknown> }>
@@ -402,6 +407,7 @@ describe('autonomy-setup wizard', () => {
       workItemExperiences: false,
       customBudget: AUTONOMY_TIER_DEFAULTS.balanced,
       now: now + 3000,
+      env: rayEnv,
     })
     expect(disabled.applied).toBe(true)
     const afterDisableRows = parse(readFileSync(patchPath, 'utf8'), { customTags: [CUSTOM_JS_TAG] }) as Array<{ id: string; disabled?: boolean; config: Record<string, unknown> }>
@@ -620,6 +626,7 @@ describe('autonomy-setup wizard', () => {
     try {
       const policy = new AssistantPolicyService(ctx, {
         databasePath: join(root, 'policy-check.sqlite'),
+        rayHome: false,
         rules: paCfg['assistantPolicy']['rules'],
         budgets: paCfg['assistantPolicy']['budgets'],
       })
@@ -722,6 +729,7 @@ describe('autonomy-setup wizard', () => {
       descriptors: [{ ns: 'dsh-deepseek-agent-default-model', value: { provider: 'traex-agent', model: 'default' } }],
     })
 
+    const rayEnv = { HOME: root, RAY_HOME: join(root, '.ray') }
     const autoRes = await applyAutonomyWizardSetup(host, {
       action: 'enable',
       tier: 'conservative',
@@ -734,6 +742,7 @@ describe('autonomy-setup wizard', () => {
       workItemExperiences: false,
       customBudget: AUTONOMY_TIER_DEFAULTS.conservative,
       now: 1_760_000_001_000,
+      env: rayEnv,
     })
     expect(autoRes.applied).toBe(true)
 
@@ -746,7 +755,7 @@ describe('autonomy-setup wizard', () => {
       tenant: 'personal',
       ownerOpenId: 'ou_roundtrip_1',
       platform: 'darwin',
-      env: {},
+      env: rayEnv,
       now: 1_760_000_002_000,
       storeSecretFn: async () => {},
     })
@@ -757,7 +766,7 @@ describe('autonomy-setup wizard', () => {
     expect(finalYaml).not.toMatch(/&a\d+|\*a\d+/u)
     const rows = parse(finalYaml, { customTags: [CUSTOM_JS_TAG] }) as Array<{ id: string; config?: Record<string, any> }>
     const verifierCfg = rows.find(r => r.id === 'dsh-ray-assistant-verifier')!.config!
-    expect(verifierCfg['databasePath']).toBe("dshHomePath('assistant-verifier/verification.sqlite')")
+    expect(String(verifierCfg['databasePath'])).toMatch(/state\/assistant-verifier\/verification\.sqlite$/u)
     expect(() => AssistantVerifierConfig({
       ...verifierCfg,
       databasePath: join(dshHome, 'assistant-verifier', 'verification.sqlite'),
@@ -769,6 +778,7 @@ describe('autonomy-setup wizard', () => {
     try {
       const policy = new AssistantPolicyService(ctx, {
         databasePath: join(root, 'roundtrip-policy.sqlite'),
+        rayHome: false,
         rules: paCfg['assistantPolicy']['rules'],
         budgets: paCfg['assistantPolicy']['budgets'],
       })
@@ -862,6 +872,7 @@ describe('autonomy-setup wizard', () => {
     try {
       await ctx1.plugin(AssistantPolicyService, {
         databasePath: join(dshHome, 'assistant-policy', 'policy-rot-1.sqlite'),
+        rayHome: false,
         rules: rows1.find(r => r.id === 'dsh-ray-personal-assistant')!.config!['assistantPolicy']['rules'],
         budgets: rows1.find(r => r.id === 'dsh-ray-personal-assistant')!.config!['assistantPolicy']['budgets'],
       }).await()
@@ -912,6 +923,7 @@ describe('autonomy-setup wizard', () => {
     try {
       await ctx2.plugin(AssistantPolicyService, {
         databasePath: join(dshHome, 'assistant-policy', 'policy-rot-2.sqlite'),
+        rayHome: false,
         rules: pa2['assistantPolicy']['rules'],
         budgets: pa2['assistantPolicy']['budgets'],
       }).await()
@@ -1016,7 +1028,7 @@ describe('autonomy-setup wizard', () => {
     expect(() => validateLearningConfig(learnerCfg)).not.toThrow()
   })
 
-  it('defaults requireAcceptance based on profiles while preserving explicit overrides and wholesale verifier fields in ensureVerifierDefaults', () => {
+  it('defaults requireAcceptance to true even with empty profiles while preserving explicit overrides and wholesale verifier fields in ensureVerifierDefaults', () => {
     const doc = parseDocument('- id: dsh-ray-assistant-verifier\n  config:\n    requireAcceptance: false\n')
     const cfgNode = doc.getIn([0, 'config']) as import('yaml').YAMLMap
     ensureVerifierDefaults(doc, cfgNode, { requireAcceptance: true })
@@ -1034,14 +1046,14 @@ describe('autonomy-setup wizard', () => {
       profiles: [],
       memoryReviews: { authorityId: 'mem-rev-1' },
     })
-    expect(runtimeCfgNode.get('requireAcceptance')).toBe(false)
+    expect(runtimeCfgNode.get('requireAcceptance')).toBe(true)
     expect(runtimeCfgNode.get('memoryReviews', true)?.toJSON?.()).toEqual({ authorityId: 'mem-rev-1' })
     expect(docFromRuntime.toString()).toContain("!!js dshHomePath('assistant-verifier/verification.sqlite')")
 
     const docDefault = parseDocument('- id: dsh-ray-assistant-verifier\n  config: {}\n')
     const defaultCfgNode = docDefault.getIn([0, 'config']) as import('yaml').YAMLMap
     ensureVerifierDefaults(docDefault, defaultCfgNode, undefined)
-    expect(defaultCfgNode.get('requireAcceptance')).toBe(false)
+    expect(defaultCfgNode.get('requireAcceptance')).toBe(true)
 
     const docWithProfiles = parseDocument('- id: dsh-ray-assistant-verifier\n  config:\n    profiles:\n      - id: p1\n')
     const withProfilesCfgNode = docWithProfiles.getIn([0, 'config']) as import('yaml').YAMLMap
@@ -1129,8 +1141,9 @@ describe('autonomy-setup wizard', () => {
     const runtimeDigest = canonicalObjectDigest(validatedLearn)
 
     // Seed MemoryLearning grant_record with the exact runtime digest from validateLearningConfig.
-    mkdirSync(join(dshHome, 'assistant-memory-learning'), { recursive: true })
-    const learningDb = new DatabaseSync(join(dshHome, 'assistant-memory-learning', 'web.sqlite'))
+    const learningDbPath = String(learnCfg['databasePath'])
+    mkdirSync(join(learningDbPath, '..'), { recursive: true })
+    const learningDb = new DatabaseSync(learningDbPath)
     try {
       learningDb.exec(`CREATE TABLE grant_record (authority_id TEXT PRIMARY KEY, config_digest TEXT NOT NULL, max_extractions INTEGER NOT NULL, consumed INTEGER NOT NULL DEFAULT 0) STRICT`)
       learningDb.prepare(`INSERT INTO grant_record VALUES (?, ?, ?, 0)`).run(
@@ -1384,5 +1397,145 @@ describe('autonomy-setup wizard', () => {
     expect(ppSplit.layout).toBe('split')
     expect(Array.isArray(ppSplit.policyCfg['rules'])).toBe(true)
     expect((ppSplit.policyCfg['rules'] as Array<{ id: string }>)[0]?.id).toBe('split-rule-1')
+  })
+
+  it('checkScopedDbPath rejects dangling leaf, dangling ancestor, and existing leaf symlinks while allowing missing leaf under real directory', () => {
+    const root = mkdtempSync(join(tmpdir(), 'oc-scoped-symlink-'))
+    dirs.push(root)
+    const dshHome = join(root, 'dsh')
+    const outside = join(root, 'outside')
+    mkdirSync(dshHome, { recursive: true })
+    mkdirSync(outside, { recursive: true })
+    writeFileSync(join(outside, 'existing.sqlite'), 'x', 'utf8')
+
+    const existingLeafSym = join(dshHome, 'existing-leaf.sqlite')
+    symlinkSync(join(outside, 'existing.sqlite'), existingLeafSym)
+    const danglingLeafSym = join(dshHome, 'dangling-leaf.sqlite')
+    symlinkSync(join(outside, 'missing.sqlite'), danglingLeafSym)
+    const danglingAncestorSym = join(dshHome, 'dangling-dir')
+    symlinkSync(join(outside, 'missing-dir'), danglingAncestorSym)
+
+    expect(checkScopedDbPath(existingLeafSym, dshHome).scoped).toBe(false)
+    expect(checkScopedDbPath(danglingLeafSym, dshHome).scoped).toBe(false)
+    expect(checkScopedDbPath(join(danglingAncestorSym, 'leaf.sqlite'), dshHome).scoped).toBe(false)
+    expect(checkScopedDbPath(join(dshHome, 'new-dir', 'state.sqlite'), dshHome).scoped).toBe(true)
+  })
+
+  it('applyAutonomyWizardSetup places assistant-memory-learning, assistant-dreaming, and assistant-growth-driver DBs under <rayHome>/state/* when Ray Home is active', async () => {
+    const { root, dshHome, profileDir, workspace } = createTempProfile()
+    dirs.push(root)
+    const rayHome = join(root, 'active-ray')
+    const patchPath = join(profileDir, 'cordis.patch.yml')
+    const deliveryDb = join(rayHome, 'state', 'assistant-delivery', 'state.sqlite')
+    mkdirSync(join(deliveryDb, '..'), { recursive: true })
+    seedDeliveryOwnerSqlite(deliveryDb, 'web', 'principal_ray_wizard', 1)
+    writeFileSync(patchPath, [
+      '- id: dsh-ray-personal-assistant',
+      '  name: "@dsh-ray/personal-assistant"',
+      '  config:',
+      '    assistantPolicy:',
+      `      rayHome: ${rayHome}`,
+      '      rules: []',
+      '      budgets: []',
+      '- id: dsh-ray-assistant-delivery',
+      '  name: "@dsh-ray/assistant-delivery"',
+      '  config:',
+      '    ownerRoutes:',
+      `      - ${JSON.stringify(makeWebOwnerRoute('web', workspace))}`,
+      '',
+    ].join('\n'), 'utf8')
+
+    const { host } = createHostContext({
+      profileDir,
+      dshHome,
+      profileName: 'web',
+      llmProviders: [{ id: 'deepseek-official', name: 'DeepSeek' }],
+    })
+    const res = await applyAutonomyWizardSetup(host, {
+      action: 'enable',
+      tier: 'conservative',
+      provider: 'deepseek-official',
+      model: 'deepseek-chat',
+      reasoningEffort: '',
+      enableMemoryLearning: true,
+      enableDreaming: true,
+      enableGrowth: true,
+      workItemExperiences: false,
+      customBudget: AUTONOMY_TIER_DEFAULTS.conservative,
+      now: 1_760_000_700_000,
+      env: { HOME: root, RAY_HOME: rayHome },
+    })
+    expect(res.applied).toBe(true)
+    const rows = parse(readFileSync(patchPath, 'utf8'), { customTags: [CUSTOM_JS_TAG] }) as Array<{ id: string; config: Record<string, any> }>
+    const byId = new Map(rows.map(r => [r.id, r.config]))
+    expect(String(byId.get('dsh-ray-assistant-memory-learning')!['databasePath'])).toBe(join(rayHome, 'state', 'assistant-memory-learning', 'learning.sqlite'))
+    expect(String(byId.get('dsh-ray-assistant-dreaming')!['databasePath'])).toBe(join(rayHome, 'state', 'assistant-dreaming', 'state.sqlite'))
+    expect(String(byId.get('dsh-ray-assistant-growth-driver')!['usageLearning']['databasePath'])).toBe(join(rayHome, 'state', 'assistant-growth-driver', 'usage.sqlite'))
+  })
+
+  it('rejects non-leaf ancestor symlinks and spoofed symlinked env.HOME in resolveConfiguredRayHomeWithSource while respecting rayHome: false without ~/.ray override', async () => {
+    const { root, dshHome, profileDir, workspace } = createTempProfile()
+    dirs.push(root)
+    const outside = join(root, 'outside')
+    mkdirSync(outside, { recursive: true })
+    const symSub = join(root, 'sym-sub')
+    symlinkSync(outside, symSub)
+    const symHome = join(root, 'sym-home')
+    symlinkSync(outside, symHome)
+
+    const { host } = createHostContext({
+      profileDir,
+      dshHome,
+      profileName: 'web',
+      llmProviders: [{ id: 'deepseek-official', name: 'DeepSeek' }],
+    })
+    expect(resolveConfiguredRayHomeWithSource(host, undefined, [], { HOME: root, RAY_HOME: join(symSub, '.ray') }).rayHome).toBeNull()
+    expect(resolveConfiguredRayHomeWithSource(host, undefined, [], { HOME: symHome }).rayHome).toBeNull()
+
+    // Explicit rayHome: false in cordis.patch.yml with RAY_HOME unset must keep ALL DBs in $DSH_HOME (no split-brain into <HOME>/.ray)
+    const patchPath = join(profileDir, 'cordis.patch.yml')
+    const deliveryDb = join(dshHome, 'assistant-delivery', 'state.sqlite')
+    seedDeliveryOwnerSqlite(deliveryDb, 'web', 'principal_disabled_ray', 1)
+    writeFileSync(patchPath, [
+      '- id: dsh-ray-personal-assistant',
+      '  name: "@dsh-ray/personal-assistant"',
+      '  config:',
+      '    assistantPolicy:',
+      '      rayHome: false',
+      '      rules: []',
+      '      budgets: []',
+      '- id: dsh-ray-assistant-delivery',
+      '  name: "@dsh-ray/assistant-delivery"',
+      '  config:',
+      '    ownerRoutes:',
+      `      - ${JSON.stringify(makeWebOwnerRoute('web', workspace))}`,
+      '',
+    ].join('\n'), 'utf8')
+
+    const fakeHome = join(root, 'fake-home')
+    mkdirSync(fakeHome, { recursive: true })
+    const res = await applyAutonomyWizardSetup(host, {
+      action: 'enable',
+      tier: 'conservative',
+      provider: 'deepseek-official',
+      model: 'deepseek-chat',
+      reasoningEffort: '',
+      enableMemoryLearning: true,
+      enableDreaming: true,
+      enableGrowth: true,
+      workItemExperiences: false,
+      customBudget: AUTONOMY_TIER_DEFAULTS.conservative,
+      now: 1_760_000_700_100,
+      env: { HOME: fakeHome },
+    })
+    expect(res.applied).toBe(true)
+    const written = readFileSync(patchPath, 'utf8')
+    expect(written).not.toContain(join(fakeHome, '.ray'))
+    expect(written).toContain("dshHomePath('assistant-policy/policy.sqlite')")
+    expect(written).toContain("dshHomePath('personal-memory/memory.sqlite')")
+    expect(written).toContain("dshHomePath('assistant-verifier/verification.sqlite')")
+    expect(written).toContain(join(dshHome, 'assistant-memory-learning', 'web.sqlite'))
+    expect(written).toContain(join(dshHome, 'assistant-dreaming', 'web.sqlite'))
+    expect(written).toContain(join(dshHome, 'assistant-growth-driver', 'web-usage.sqlite'))
   })
 })

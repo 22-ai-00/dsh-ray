@@ -1,6 +1,9 @@
-import { isAbsolute, relative, resolve, sep } from 'node:path'
+import { lstatSync, readdirSync, readlinkSync, realpathSync, type Dirent } from 'node:fs'
+import { homedir, userInfo } from 'node:os'
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 
 export const RAY_HOME_MANIFEST_PROTOCOL = 'ray-home/manifest/v1' as const
+export const LEGACY_RAY_HOME_MANIFEST_PROTOCOL = 'ray-home-manifest/v1' as const
 export const RAY_BODY_KERNEL_PROTOCOL = 'ray-body-kernel/v1' as const
 export const RAY_SELF_MODEL_PROTOCOL = 'ray-self-model/v1' as const
 export const RAY_AUTOBIOGRAPHY_PROTOCOL = 'ray-autobiography/v1' as const
@@ -12,6 +15,10 @@ export const RAY_DEFAULT_ALIASES: readonly string[] = Object.freeze(['Ray', '小
 export const RAY_KERNEL_DIRNAME = 'kernel' as const
 export const RAY_KERNEL_FILENAME = 'kernel.json' as const
 export const RAY_KERNEL_PROPOSALS_FILENAME = 'proposals.json' as const
+export const RAY_ENERGY_DIRNAME = 'energy' as const
+export const RAY_ENERGY_DB_FILENAME = 'energy.sqlite' as const
+export const RAY_CREDENTIALS_DIRNAME = 'credentials' as const
+export const RAY_CREDENTIALS_KEYCHAIN_DIRNAME = 'credentials-keychain' as const
 export const RAY_SELF_DIRNAME = 'self' as const
 export const RAY_SELF_MODEL_FILENAME = 'self-model.json' as const
 export const RAY_AUTOBIOGRAPHY_FILENAME = 'autobiography.jsonl' as const
@@ -27,6 +34,8 @@ export const RAY_HOME_SUBDIRS: readonly string[] = Object.freeze([
   'ideas',
   'reflections',
   'energy',
+  'credentials',
+  'credentials-keychain',
   'plugins',
   'plugins/sources',
   'plugins/artifacts',
@@ -35,8 +44,10 @@ export const RAY_HOME_SUBDIRS: readonly string[] = Object.freeze([
 export const RAY_FREE_ENERGY_DEFAULT_RATIO_BP = 2000 as const
 export const RAY_DEFAULT_DAILY_TOKEN_CAP = 1_000_000 as const
 export const RAY_DEFAULT_MAX_CONCURRENT_WORKERS = 4 as const
+export const RAY_DEFAULT_FREE_ENERGY_RESERVE_RATIO = 0.15 as const
+export const RAY_DEFAULT_WIND_DOWN_UTILIZATION_RATIO = 0.85 as const
 
-export type RaySessionRole = 'front-consciousness' | 'worker' | 'reflection'
+export type RaySessionRole = 'front-consciousness' | 'worker' | 'worker-free' | 'reflection'
 
 export interface RayKernelFundamentalStance {
   readonly strictOwnerPrecedence: true
@@ -48,6 +59,8 @@ export interface RayKernelEnergyConfig {
   readonly dailyTokenCap: number
   readonly freeEnergyRatioBp: number
   readonly maxConcurrentWorkers: number
+  readonly freeEnergyReserveRatio?: number
+  readonly windDownUtilizationRatio?: number
 }
 
 export type RayKernelProposalSection =
@@ -134,6 +147,7 @@ export type AutobiographyKind =
   | 'reflection'
   | 'skill-adopted'
   | 'plugin-adopted'
+  | 'evolution-adopted'
   | 'owner-veto'
   | 'rollback'
   | 'migration'
@@ -219,6 +233,18 @@ export function createDefaultBodyKernel(
     && overrides.maxConcurrentWorkers >= 1
     ? Math.trunc(overrides.maxConcurrentWorkers)
     : RAY_DEFAULT_MAX_CONCURRENT_WORKERS
+  const freeEnergyReserveRatio = typeof overrides.freeEnergyReserveRatio === 'number'
+    && Number.isFinite(overrides.freeEnergyReserveRatio)
+    && overrides.freeEnergyReserveRatio > 0
+    && overrides.freeEnergyReserveRatio < 1
+    ? overrides.freeEnergyReserveRatio
+    : RAY_DEFAULT_FREE_ENERGY_RESERVE_RATIO
+  const windDownUtilizationRatio = typeof overrides.windDownUtilizationRatio === 'number'
+    && Number.isFinite(overrides.windDownUtilizationRatio)
+    && overrides.windDownUtilizationRatio > 0
+    && overrides.windDownUtilizationRatio < 1
+    ? overrides.windDownUtilizationRatio
+    : RAY_DEFAULT_WIND_DOWN_UTILIZATION_RATIO
 
   return Object.freeze({
     protocol: RAY_BODY_KERNEL_PROTOCOL,
@@ -233,12 +259,169 @@ export function createDefaultBodyKernel(
       dailyTokenCap,
       freeEnergyRatioBp,
       maxConcurrentWorkers,
+      freeEnergyReserveRatio,
+      windDownUtilizationRatio,
     }),
     credentialsExcludedFromRayHome: true as const,
     externalSideEffectsRequireAuthorization: true as const,
     independentVerifierRequired: true as const,
     rollbackEnabled: true as const,
   })
+}
+
+function safeOsUserHomeDir(): string | undefined {
+  try {
+    const dir = userInfo().homedir
+    return dir && isAbsolute(dir) ? resolve(dir) : undefined
+  } catch {
+    return undefined
+  }
+}
+
+function isAllowedAncestorSymlink(candidate: string, resolved: string): boolean {
+  if (candidate === resolved) return false
+  if (process.platform === 'darwin' && (candidate === '/tmp' || candidate === '/var' || candidate === '/etc')) {
+    return true
+  }
+  const osHome = safeOsUserHomeDir()
+  return osHome !== undefined && candidate === osHome
+}
+
+export function canonicalAllowMissingLeaf(targetPath: string): string {
+  const resolved = resolve(targetPath)
+  let cursor = resolved
+  for (;;) {
+    try {
+      const stat = lstatSync(cursor)
+      if (stat.isSymbolicLink() && !isAllowedAncestorSymlink(cursor, resolved)) {
+        throw new Error(`Ray Home path must not be a symbolic link (symlink): ${cursor}`)
+      }
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+        throw error
+      }
+    }
+    const parent = dirname(cursor)
+    if (parent === cursor) break
+    cursor = parent
+  }
+
+  let canonCursor = resolved
+  const suffix: string[] = []
+  for (;;) {
+    try {
+      lstatSync(canonCursor)
+      return suffix.length === 0
+        ? realpathSync(canonCursor)
+        : join(realpathSync(canonCursor), ...suffix)
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+        throw error
+      }
+      const parent = dirname(canonCursor)
+      if (parent === canonCursor) return resolved
+      suffix.unshift(basename(canonCursor))
+      canonCursor = parent
+    }
+  }
+}
+
+export function isExplicitlyDisabledRayHome(value: unknown): boolean {
+  if (value === false) return true
+  if (typeof value !== 'string') return false
+  const normalized = value.trim().toLowerCase()
+  return normalized === 'false' || normalized === 'disabled' || normalized === 'off'
+}
+
+export function defaultUserRayHome(env: NodeJS.ProcessEnv = process.env): string {
+  const fromEnv = env['RAY_HOME']
+  if (typeof fromEnv === 'string' && fromEnv.trim() !== '' && !isExplicitlyDisabledRayHome(fromEnv) && isAbsolute(fromEnv.trim())) {
+    return resolve(fromEnv.trim())
+  }
+  return resolve(env['HOME'] && isAbsolute(env['HOME']) ? env['HOME'] : homedir(), '.ray')
+}
+
+export function resolveConfiguredRayHome(
+  configRayHome: string | false | undefined,
+  env: NodeJS.ProcessEnv = process.env,
+): string | undefined {
+  if (isExplicitlyDisabledRayHome(configRayHome)) {
+    return undefined
+  }
+  if (typeof configRayHome === 'string' && configRayHome.trim() !== '') {
+    const trimmed = configRayHome.trim()
+    if (!isAbsolute(trimmed)) {
+      throw new Error(`rayHome must be an absolute path: ${configRayHome}`)
+    }
+    return canonicalAllowMissingLeaf(trimmed)
+  }
+  const envRayHome = env['RAY_HOME']
+  if (isExplicitlyDisabledRayHome(envRayHome)) {
+    return undefined
+  }
+  if (typeof envRayHome === 'string' && envRayHome.trim() !== '') {
+    const trimmed = envRayHome.trim()
+    if (!isAbsolute(trimmed)) {
+      throw new Error(`RAY_HOME must be an absolute path: ${envRayHome}`)
+    }
+    return canonicalAllowMissingLeaf(trimmed)
+  }
+  return canonicalAllowMissingLeaf(defaultUserRayHome(env))
+}
+
+export function defaultRayPluginStatePath(
+  rayHome: string,
+  pluginSlug: string,
+  ...segments: string[]
+): string {
+  return join(rayHome, 'state', pluginSlug, ...segments)
+}
+
+function resolvePathAllowMissingLeafNoThrow(targetPath: string, depth = 0): string {
+  const resolved = resolve(targetPath)
+  if (depth > 16) return resolved
+  let cursor = resolved
+  const suffix: string[] = []
+  for (;;) {
+    try {
+      const stat = lstatSync(cursor)
+      if (stat.isSymbolicLink()) {
+        try {
+          const canon = realpathSync(cursor)
+          return suffix.length === 0 ? canon : join(canon, ...suffix)
+        } catch {
+          // Dangling symlink: resolve link target relative to its parent directory.
+          try {
+            const linkTarget = readlinkSync(cursor)
+            const resolvedTarget = isAbsolute(linkTarget)
+              ? linkTarget
+              : resolve(dirname(cursor), linkTarget)
+            const fullTarget = suffix.length === 0 ? resolvedTarget : join(resolvedTarget, ...suffix)
+            return resolvePathAllowMissingLeafNoThrow(fullTarget, depth + 1)
+          } catch {
+            return suffix.length === 0 ? cursor : join(cursor, ...suffix)
+          }
+        }
+      }
+      const canon = realpathSync(cursor)
+      return suffix.length === 0 ? canon : join(canon, ...suffix)
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException)?.code
+      if (code !== 'ENOENT' && code !== 'ENOTDIR') {
+        return resolved
+      }
+      const parent = dirname(cursor)
+      if (parent === cursor) return resolved
+      suffix.unshift(basename(cursor))
+      cursor = parent
+    }
+  }
+}
+
+function rayHomeCandidateRoots(rayHome: string): readonly string[] {
+  const resolved = resolve(rayHome)
+  const canonical = resolvePathAllowMissingLeafNoThrow(resolved)
+  return canonical === resolved ? [resolved] : [resolved, canonical]
 }
 
 export function isPathInsideRoot(rootPath: string, candidatePath: string): boolean {
@@ -250,11 +433,327 @@ export function isPathInsideRoot(rootPath: string, candidatePath: string): boole
   return rel !== '' && rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel)
 }
 
-export function isRayKernelPath(rayHome: string, candidatePath: string): boolean {
+function isCandidateUnderSubdir(rayHome: string, subdir: string, candidatePath: string): boolean {
   if (!isAbsolute(rayHome) || !isAbsolute(candidatePath)) return false
-  const kernelRoot = resolve(rayHome, RAY_KERNEL_DIRNAME)
-  const resolvedCandidate = resolve(candidatePath)
-  return resolvedCandidate === kernelRoot || isPathInsideRoot(kernelRoot, resolvedCandidate)
+  const candidateResolved = resolve(candidatePath)
+  const candidateReal = resolvePathAllowMissingLeafNoThrow(candidatePath)
+  for (const homeRoot of rayHomeCandidateRoots(rayHome)) {
+    const subRoot = resolve(homeRoot, subdir)
+    if (isPathInsideRoot(subRoot, candidateResolved) || isPathInsideRoot(subRoot, candidateReal)) {
+      return true
+    }
+  }
+  return false
+}
+
+export function isRayKernelPath(rayHome: string, candidatePath: string): boolean {
+  return isCandidateUnderSubdir(rayHome, RAY_KERNEL_DIRNAME, candidatePath)
+}
+
+export function isRayEnergyPath(rayHome: string, candidatePath: string): boolean {
+  if (isCandidateUnderSubdir(rayHome, RAY_ENERGY_DIRNAME, candidatePath)) return true
+  if (!isAbsolute(rayHome) || !isAbsolute(candidatePath)) return false
+  const candidateResolved = resolve(candidatePath)
+  const candidateReal = resolvePathAllowMissingLeafNoThrow(candidatePath)
+  for (const homeRoot of rayHomeCandidateRoots(rayHome)) {
+    for (const candidate of [candidateResolved, candidateReal]) {
+      if (isPathInsideRoot(homeRoot, candidate) && /^energy\.sqlite(?:-(?:wal|shm|journal))?$/iu.test(basename(candidate))) {
+        return true
+      }
+    }
+  }
+  return false
+}
+
+export function isRayCredentialPath(rayHome: string, candidatePath: string): boolean {
+  if (isCandidateUnderSubdir(rayHome, RAY_CREDENTIALS_DIRNAME, candidatePath)) return true
+  if (isCandidateUnderSubdir(rayHome, 'credentials-keychain', candidatePath)) return true
+  if (!isAbsolute(rayHome) || !isAbsolute(candidatePath)) return false
+  const candidateResolved = resolve(candidatePath)
+  const candidateReal = resolvePathAllowMissingLeafNoThrow(candidatePath)
+  for (const homeRoot of rayHomeCandidateRoots(rayHome)) {
+    for (const candidate of [candidateResolved, candidateReal]) {
+      if (!isPathInsideRoot(homeRoot, candidate)) continue
+      const rel = relative(homeRoot, candidate).replaceAll('\\', '/')
+      if (/(?:^|\/)(?:\.env(?:\.[^/]+)?|[^/]+\.(?:key|pem|p12|pfx))$/iu.test(rel)) {
+        return true
+      }
+    }
+  }
+  return false
+}
+
+export function isRayProtectedPath(rayHome: string, candidatePath: string): boolean {
+  return isRayKernelPath(rayHome, candidatePath)
+    || isRayEnergyPath(rayHome, candidatePath)
+    || isRayCredentialPath(rayHome, candidatePath)
+}
+
+function resolveHomeDirForTilde(
+  env: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+): string {
+  const envHome = platform === 'win32'
+    ? (env['USERPROFILE'] || env['HOME'])
+    : env['HOME']
+  if (typeof envHome === 'string' && envHome.trim() !== '' && isAbsolute(envHome.trim())) {
+    return resolve(envHome.trim())
+  }
+  return resolve(homedir())
+}
+
+export function expandTildeHomePrefix(
+  rawPath: string,
+  env: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+): string {
+  if (rawPath === '~' || rawPath.startsWith('~/') || (platform === 'win32' && rawPath.startsWith('~\\'))) {
+    return `${resolveHomeDirForTilde(env, platform)}${rawPath.slice(1)}`
+  }
+  return rawPath
+}
+
+const RAY_CREDENTIAL_BASENAME_RE = /^(?:\.env(?:\.[^/]+)?|[^/]+\.(?:key|pem|p12|pfx)|energy\.sqlite(?:-(?:wal|shm|journal))?)$/iu
+const RAY_PROTECTED_WALK_SKIP_DIRS = new Set([
+  RAY_KERNEL_DIRNAME,
+  RAY_ENERGY_DIRNAME,
+  RAY_CREDENTIALS_DIRNAME,
+  RAY_CREDENTIALS_KEYCHAIN_DIRNAME,
+  'node_modules',
+  '.git',
+  'tmp',
+  'evidence',
+])
+
+function collectExistingCredentialFilesInRayHome(homeRoot: string, paths: Set<string>, depth = 0): void {
+  if (depth > 6) return
+  let entries: Dirent[]
+  try {
+    entries = readdirSync(homeRoot, { withFileTypes: true })
+  } catch {
+    return
+  }
+  for (const entry of entries) {
+    if (entry.isSymbolicLink()) continue
+    const full = resolve(homeRoot, entry.name)
+    if (entry.isDirectory()) {
+      if (depth === 0 && RAY_PROTECTED_WALK_SKIP_DIRS.has(entry.name)) continue
+      if (entry.name === 'node_modules' || entry.name === '.git') continue
+      collectExistingCredentialFilesInRayHome(full, paths, depth + 1)
+    } else if (entry.isFile() && RAY_CREDENTIAL_BASENAME_RE.test(entry.name)) {
+      paths.add(full)
+      paths.add(resolvePathAllowMissingLeafNoThrow(full))
+    }
+  }
+}
+
+export function getRayProtectedPaths(rayHome: string): readonly string[] {
+  if (!isAbsolute(rayHome)) {
+    throw new Error(`rayHome must be an absolute path: ${rayHome}`)
+  }
+  const paths = new Set<string>()
+  for (const homeRoot of rayHomeCandidateRoots(rayHome)) {
+    for (const subdir of [
+      RAY_KERNEL_DIRNAME,
+      RAY_ENERGY_DIRNAME,
+      RAY_CREDENTIALS_DIRNAME,
+      RAY_CREDENTIALS_KEYCHAIN_DIRNAME,
+    ]) {
+      const target = resolve(homeRoot, subdir)
+      paths.add(target)
+      paths.add(resolvePathAllowMissingLeafNoThrow(target))
+    }
+    collectExistingCredentialFilesInRayHome(homeRoot, paths)
+  }
+  return Object.freeze([...paths].sort((a, b) => a.length - b.length || a.localeCompare(b)))
+}
+
+function extractCommandPathTokens(normalizedCommand: string): string[] {
+  return normalizedCommand
+    .split(/[\s"'`=;<>|&(){},]+/u)
+    .map(tok => tok.trim())
+    .filter(tok => tok !== '' && (tok.includes('/') || tok.includes('.') || tok === '~' || tok.startsWith('$')))
+}
+
+function expandTokenPathCandidates(token: string, rayHome: string): string[] {
+  let candidate = token.trim()
+  if (candidate.startsWith('file:///')) {
+    candidate = candidate.slice('file://'.length)
+  } else if (candidate.startsWith('file://~')) {
+    candidate = candidate.slice('file://'.length)
+  }
+  const out = new Set<string>()
+  const addExpanded = (raw: string): void => {
+    const tildeExpanded = expandTildeHomePrefix(raw)
+    out.add(tildeExpanded)
+  }
+  addExpanded(candidate)
+
+  const homeDir = resolveHomeDirForTilde()
+  for (const [pattern, replacement] of [
+    [/^\$\{RAY_HOME\}(?=\/|$)/u, rayHome],
+    [/^\$RAY_HOME(?=\/|$)/u, rayHome],
+    [/^\$\{HOME\}(?=\/|$)/u, homeDir],
+    [/^\$HOME(?=\/|$)/u, homeDir],
+  ] as const) {
+    if (pattern.test(candidate)) {
+      addExpanded(candidate.replace(pattern, replacement))
+    }
+  }
+  return [...out]
+}
+
+function splitShellCommandSegments(normalizedCommand: string): string[] {
+  return normalizedCommand
+    .split(/&&|\|\||[;|&`\r\n]+/u)
+    .map(seg => seg.trim())
+    .filter(Boolean)
+}
+
+function tokenizeSegmentArgs(raw: string): string[] {
+  const tokens: string[] = []
+  const tokenRe = /"([^"]*)"|'([^']*)'|(\S+)/gu
+  let tokMatch: RegExpExecArray | null
+  while ((tokMatch = tokenRe.exec(raw)) !== null) {
+    tokens.push(tokMatch[1] ?? tokMatch[2] ?? tokMatch[3] ?? '')
+  }
+  return tokens
+}
+
+function resolveSegmentTargetDirs(
+  target: string,
+  currentDirs: readonly string[],
+  rayHome: string,
+): string[] | undefined {
+  if (target === '' || target === '-') return undefined
+  const nextDirs = new Set<string>()
+  for (const candidate of expandTokenPathCandidates(target, rayHome)) {
+    if (isAbsolute(candidate)) {
+      const resolved = resolve(candidate)
+      nextDirs.add(resolved)
+      nextDirs.add(resolvePathAllowMissingLeafNoThrow(resolved))
+    } else {
+      for (const base of currentDirs) {
+        const resolved = resolve(base, candidate)
+        nextDirs.add(resolved)
+        nextDirs.add(resolvePathAllowMissingLeafNoThrow(resolved))
+      }
+    }
+  }
+  return nextDirs.size > 0 ? [...nextDirs] : undefined
+}
+
+function resolveSegmentCdDirs(
+  segment: string,
+  currentDirs: readonly string[],
+  rayHome: string,
+): { dirs: string[]; persist: boolean } | undefined {
+  const cleaned = segment.replace(/^\(+\s*/u, '').replace(/\s*\)+$/u, '').trim()
+  const match = /^(?:cd|pushd)(?:\s+(.*))?$/u.exec(cleaned)
+  if (match) {
+    const rawArgs = (match[1] ?? '').trim()
+    if (rawArgs === '') {
+      const homeDir = resolveHomeDirForTilde()
+      return { dirs: [homeDir, resolvePathAllowMissingLeafNoThrow(homeDir)], persist: true }
+    }
+    const tokens = tokenizeSegmentArgs(rawArgs)
+    const target = tokens.find(t => t !== '' && !t.startsWith('-') && t !== '--')
+    if (!target) {
+      const homeDir = resolveHomeDirForTilde()
+      return { dirs: [homeDir, resolvePathAllowMissingLeafNoThrow(homeDir)], persist: true }
+    }
+    const resolved = resolveSegmentTargetDirs(target, currentDirs, rayHome)
+    return resolved ? { dirs: resolved, persist: true } : undefined
+  }
+
+  const envMatch = /^(?:command\s+)?env(?:\s+(.*))?$/u.exec(cleaned)
+  if (envMatch && envMatch[1]) {
+    const tokens = tokenizeSegmentArgs(envMatch[1])
+    let envTarget: string | undefined
+    for (let i = 0; i < tokens.length; i += 1) {
+      const tok = tokens[i] ?? ''
+      if (tok === '--') break
+      if (tok === '-C' || tok === '--chdir') {
+        envTarget = tokens[i + 1]
+        i += 1
+        continue
+      }
+      if (tok.startsWith('--chdir=')) {
+        envTarget = tok.slice('--chdir='.length)
+        continue
+      }
+      if (/^-[A-Za-z]*C$/u.test(tok)) {
+        envTarget = tokens[i + 1]
+        i += 1
+        continue
+      }
+      const inlineMatch = /^-[A-Za-z]*C(.+)$/u.exec(tok)
+      if (inlineMatch) {
+        envTarget = inlineMatch[1]
+        continue
+      }
+      if (tok.startsWith('-')) {
+        if ((tok === '-u' || tok === '--unset' || tok === '-S' || tok === '--split-string') && i + 1 < tokens.length) {
+          i += 1
+        }
+        continue
+      }
+      if (/^[A-Za-z_][A-Za-z0-9_]*=/u.test(tok)) continue
+      break
+    }
+    if (envTarget !== undefined) {
+      const resolved = resolveSegmentTargetDirs(envTarget, currentDirs, rayHome)
+      return resolved ? { dirs: resolved, persist: false } : undefined
+    }
+  }
+
+  return undefined
+}
+
+function commandSegmentReferencesPath(
+  normalizedCommand: string,
+  rayHome: string,
+  workspace: string | undefined,
+  matcher: (candidatePath: string) => boolean,
+  bareSubdirPattern: RegExp,
+): boolean {
+  const initialDirs = new Set<string>()
+  if (workspace !== undefined && isAbsolute(workspace)) {
+    const resolvedWorkspace = resolve(workspace)
+    const realWorkspace = resolvePathAllowMissingLeafNoThrow(resolvedWorkspace)
+    initialDirs.add(resolvedWorkspace)
+    initialDirs.add(realWorkspace)
+  }
+
+  let currentDirs = [...initialDirs]
+  const homeRoots = rayHomeCandidateRoots(rayHome)
+
+  for (const segment of splitShellCommandSegments(normalizedCommand)) {
+    const dirChange = resolveSegmentCdDirs(segment, currentDirs, rayHome)
+    const segmentDirs = dirChange && !dirChange.persist
+      ? [...new Set([...currentDirs, ...dirChange.dirs])]
+      : currentDirs
+    for (const token of extractCommandPathTokens(segment)) {
+      for (const expanded of expandTokenPathCandidates(token, rayHome)) {
+        if (isAbsolute(expanded)) {
+          if (matcher(expanded)) return true
+        } else {
+          for (const base of segmentDirs) {
+            if (matcher(resolve(base, expanded))) return true
+          }
+        }
+      }
+    }
+    if (segmentDirs.some(dir => homeRoots.some(homeRoot => dir === homeRoot || isPathInsideRoot(homeRoot, dir)))) {
+      if (bareSubdirPattern.test(segment)) {
+        return true
+      }
+    }
+    if (dirChange && dirChange.persist) {
+      currentDirs = dirChange.dirs
+    }
+  }
+  return false
 }
 
 export function commandReferencesRayKernel(
@@ -263,24 +762,58 @@ export function commandReferencesRayKernel(
   workspace?: string,
 ): boolean {
   if (typeof command !== 'string' || command.trim() === '') return false
-  const kernelRoot = resolve(rayHome, RAY_KERNEL_DIRNAME)
   const normalizedCommand = command.replaceAll('\\', '/')
-  const normalizedKernelRoot = kernelRoot.replaceAll('\\', '/')
-  if (normalizedCommand.includes(normalizedKernelRoot)) return true
+  for (const homeRoot of rayHomeCandidateRoots(rayHome)) {
+    const kernelRoot = resolve(homeRoot, RAY_KERNEL_DIRNAME)
+    const normalizedKernelRoot = kernelRoot.replaceAll('\\', '/')
+    if (normalizedCommand.includes(normalizedKernelRoot)) return true
+    const kernelJsonPath = resolve(kernelRoot, RAY_KERNEL_FILENAME).replaceAll('\\', '/')
+    const proposalsJsonPath = resolve(kernelRoot, RAY_KERNEL_PROPOSALS_FILENAME).replaceAll('\\', '/')
+    if (normalizedCommand.includes(kernelJsonPath) || normalizedCommand.includes(proposalsJsonPath)) return true
+  }
   if (/(\$RAY_HOME|\$\{RAY_HOME\}|~\/\.ray)\/kernel(?:\b|\/)/iu.test(normalizedCommand)) return true
-  // Detect writes targeting kernel.json / proposals.json directly via relative path inside rayHome.
-  const kernelJsonPath = resolve(kernelRoot, RAY_KERNEL_FILENAME).replaceAll('\\', '/')
-  const proposalsJsonPath = resolve(kernelRoot, RAY_KERNEL_PROPOSALS_FILENAME).replaceAll('\\', '/')
-  if (normalizedCommand.includes(kernelJsonPath) || normalizedCommand.includes(proposalsJsonPath)) return true
-  if (workspace !== undefined && isAbsolute(workspace)) {
-    const resolvedWorkspace = resolve(workspace)
-    if (resolvedWorkspace === resolve(rayHome) || isPathInsideRoot(rayHome, resolvedWorkspace)) {
-      if (/(?:^|[\s"'=/])kernel(?:\/(?:kernel|proposals)\.json|\/|\b)/u.test(normalizedCommand)) {
-        return true
-      }
+  if (/(?:^|[\s"'=/])(?:\.\.\/)+(?:[^/\s"'`]+\/)*kernel(?:\/(?:kernel|proposals)\.json|\/|$)/iu.test(normalizedCommand)) {
+    return true
+  }
+  return commandSegmentReferencesPath(
+    normalizedCommand,
+    rayHome,
+    workspace,
+    candidate => isRayKernelPath(rayHome, candidate),
+    /(?:^|[\s"'=/])kernel(?:\/(?:kernel|proposals)\.json|\/|\b)/u,
+  )
+}
+
+export function commandReferencesRayProtectedPath(
+  command: string,
+  rayHome: string,
+  workspace?: string,
+): boolean {
+  if (commandReferencesRayKernel(command, rayHome, workspace)) return true
+  if (typeof command !== 'string' || command.trim() === '') return false
+  const normalizedCommand = command.replaceAll('\\', '/')
+  for (const homeRoot of rayHomeCandidateRoots(rayHome)) {
+    for (const subdir of [RAY_ENERGY_DIRNAME, RAY_CREDENTIALS_DIRNAME, RAY_CREDENTIALS_KEYCHAIN_DIRNAME]) {
+      const subRoot = resolve(homeRoot, subdir).replaceAll('\\', '/')
+      if (normalizedCommand.includes(subRoot)) return true
     }
   }
-  return false
+  if (/(\$RAY_HOME|\$\{RAY_HOME\}|~\/\.ray)\/(?:energy|credentials(?:-keychain)?)(?:\b|\/)/iu.test(normalizedCommand)) {
+    return true
+  }
+  if (/\benergy\.sqlite(?:-(?:wal|shm|journal))?\b/iu.test(normalizedCommand)) {
+    return true
+  }
+  if (/(?:^|[\s"'=/])(?:\.\.\/)+(?:[^/\s"'`]+\/)*(?:kernel|energy|credentials(?:-keychain)?)(?:\/|$)/iu.test(normalizedCommand)) {
+    return true
+  }
+  return commandSegmentReferencesPath(
+    normalizedCommand,
+    rayHome,
+    workspace,
+    candidate => isRayProtectedPath(rayHome, candidate),
+    /(?:^|[\s"'=/])(?:kernel|energy|credentials(?:-keychain)?)(?:\/|\b)/u,
+  )
 }
 
 export function isWithinAllowedHomes(

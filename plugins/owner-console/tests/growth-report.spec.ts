@@ -589,4 +589,58 @@ describe('owner-console growth report scorecard', () => {
       rmSync(homeDir, { recursive: true, force: true })
     }
   })
+
+  it('prefers unmigrated $DSH_HOME DBs over implicit ~/.ray when RAY_HOME is unset, and prefers explicit RAY_HOME when set', () => {
+    const root = mkdtempSync(join(tmpdir(), 'owner-console-growth-precedence-'))
+    const dshHome = join(root, 'dsh')
+    const fakeHome = join(root, 'fake-home')
+    const now = Date.parse('2026-11-18T00:00:00Z')
+    const day = 86_400_000
+    const prevHome = process.env['HOME']
+    const prevRay = process.env['RAY_HOME']
+    try {
+      mkdirSync(join(dshHome, 'personal-memory'), { recursive: true })
+      const dshMem = new DatabaseSync(join(dshHome, 'personal-memory', 'memory.sqlite'))
+      try {
+        dshMem.exec('CREATE TABLE memory_records (id TEXT PRIMARY KEY, status TEXT NOT NULL, provenance_json TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)')
+        dshMem.prepare('INSERT INTO memory_records VALUES (?,?,?,?,?)').run('dsh-1', 'active', '{"turn":"t1"}', now - day, now - day)
+      } finally {
+        dshMem.close()
+      }
+
+      const rayHome = join(fakeHome, '.ray')
+      mkdirSync(join(rayHome, 'state', 'personal-memory'), { recursive: true })
+      const rayMem = new DatabaseSync(join(rayHome, 'state', 'personal-memory', 'memory.sqlite'))
+      try {
+        rayMem.exec('CREATE TABLE memory_records (id TEXT PRIMARY KEY, status TEXT NOT NULL, provenance_json TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)')
+        for (let i = 1; i <= 3; i++) {
+          rayMem.prepare('INSERT INTO memory_records VALUES (?,?,?,?,?)').run(`ray-${i}`, 'active', '{"turn":"t2"}', now - day, now - day)
+        }
+      } finally {
+        rayMem.close()
+      }
+
+      const host = {
+        get: (name: string) => {
+          if (name === 'profileContext') return { home: dshHome, name: 'web' }
+          return undefined
+        },
+      } as never
+
+      process.env['HOME'] = fakeHome
+      delete process.env['RAY_HOME']
+      const implicitReport = readOwnerConsoleGrowthReport(host, '', '', 14, now)
+      expect(implicitReport.memory.activeMemoriesTotal).toBe(1)
+
+      process.env['RAY_HOME'] = rayHome
+      const explicitReport = readOwnerConsoleGrowthReport(host, '', '', 14, now)
+      expect(explicitReport.memory.activeMemoriesTotal).toBe(3)
+    } finally {
+      if (prevHome === undefined) delete process.env['HOME']
+      else process.env['HOME'] = prevHome
+      if (prevRay === undefined) delete process.env['RAY_HOME']
+      else process.env['RAY_HOME'] = prevRay
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
 })

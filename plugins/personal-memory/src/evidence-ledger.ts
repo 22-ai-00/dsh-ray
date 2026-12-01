@@ -168,7 +168,7 @@ function anchorFromRow(row: EvidenceRow): EvidenceAnchor {
 }
 
 export class MemoryEvidenceLedger {
-  readonly #database: DatabaseSync
+  #database: DatabaseSync
   readonly #maxRows: number
 
   constructor(database: DatabaseSync, options: Readonly<{ maxRows?: number }> = {}) {
@@ -177,6 +177,10 @@ export class MemoryEvidenceLedger {
     if (!Number.isSafeInteger(this.#maxRows) || this.#maxRows <= 0) {
       throw new MemoryEvidenceLedgerError('invalid-anchor', 'evidence row limit is invalid')
     }
+  }
+
+  setDatabase(database: DatabaseSync): void {
+    this.#database = database
   }
 
   record(scope: EvidenceScope, input: Omit<EvidenceAnchor, 'reference'>): EvidenceAnchor {

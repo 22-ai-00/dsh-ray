@@ -44,23 +44,37 @@ export function goalOwnerIntentSupplier(store: GoalOwnerIntentStore | undefined,
  * closed instead of silently producing a different objective.
  */
 export class GoalOwnerIntentStore {
-  readonly #database: DatabaseSync
+  #database: DatabaseSync
+  readonly #path: string
+  #closed = false
+
   constructor(path: string) {
-    if (path !== ':memory:') prepareGoalStoreDatabaseFile(path)
-    this.#database = new DatabaseSync(path, { enableForeignKeyConstraints: true })
+    this.#path = path
+    this.#database = GoalOwnerIntentStore.#openDatabase(path)
     try {
-      this.#database.exec('PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 250; PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;')
-      const version = (this.#database.prepare('PRAGMA user_version').get() as { user_version: number }).user_version
-      const tables = (this.#database.prepare("SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name").all() as Array<{ name: string }>).map(row => row.name)
-      if (version === 0 && tables.length === 0) this.#database.exec(`BEGIN IMMEDIATE; CREATE TABLE goal_owner_intents (goal_id TEXT PRIMARY KEY, intent_json TEXT NOT NULL, intent_digest TEXT NOT NULL, definition_digest TEXT NOT NULL, recorded_at INTEGER NOT NULL) STRICT; PRAGMA user_version = 1; COMMIT;`)
-      else if (version !== 1 || tables.length !== 1 || tables[0] !== 'goal_owner_intents') fail('schema')
-      const columns = (this.#database.prepare('PRAGMA table_info(goal_owner_intents)').all() as Array<{ name: string }>).map(row => row.name)
-      const sql = (this.#database.prepare("SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = 'goal_owner_intents'").get() as { sql: string } | undefined)?.sql
-      if (JSON.stringify(columns) !== JSON.stringify(['goal_id', 'intent_json', 'intent_digest', 'definition_digest', 'recorded_at']) || !sql || !/\bSTRICT\b/u.test(sql)) fail('schema')
-      const check = this.#database.prepare('PRAGMA quick_check').get() as { quick_check: string }; if (check.quick_check !== 'ok') fail('schema')
       for (const row of this.#database.prepare('SELECT goal_id, intent_json, intent_digest, definition_digest, recorded_at FROM goal_owner_intents').all() as Row[]) this.#row(row)
+    } catch (error) {
+      this.#database.close()
+      throw error
+    }
+  }
+
+  static #openDatabase(path: string): DatabaseSync {
+    if (path !== ':memory:') prepareGoalStoreDatabaseFile(path)
+    const db = new DatabaseSync(path, { enableForeignKeyConstraints: true })
+    try {
+      db.exec('PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 250; PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;')
+      const version = (db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version
+      const tables = (db.prepare("SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name").all() as Array<{ name: string }>).map(row => row.name)
+      if (version === 0 && tables.length === 0) db.exec(`BEGIN IMMEDIATE; CREATE TABLE goal_owner_intents (goal_id TEXT PRIMARY KEY, intent_json TEXT NOT NULL, intent_digest TEXT NOT NULL, definition_digest TEXT NOT NULL, recorded_at INTEGER NOT NULL) STRICT; PRAGMA user_version = 1; COMMIT;`)
+      else if (version !== 1 || tables.length !== 1 || tables[0] !== 'goal_owner_intents') fail('schema')
+      const columns = (db.prepare('PRAGMA table_info(goal_owner_intents)').all() as Array<{ name: string }>).map(row => row.name)
+      const sql = (db.prepare("SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = 'goal_owner_intents'").get() as { sql: string } | undefined)?.sql
+      if (JSON.stringify(columns) !== JSON.stringify(['goal_id', 'intent_json', 'intent_digest', 'definition_digest', 'recorded_at']) || !sql || !/\bSTRICT\b/u.test(sql)) fail('schema')
+      const check = db.prepare('PRAGMA quick_check').get() as { quick_check: string }; if (check.quick_check !== 'ok') fail('schema')
       if (path !== ':memory:') prepareGoalStoreDatabaseFile(path)
-    } catch (error) { this.#database.close(); throw error }
+      return db
+    } catch (error) { db.close(); throw error }
   }
 
   #row(row: Row): StoredIntent {
@@ -100,5 +114,25 @@ export class GoalOwnerIntentStore {
   /** Row plus the exact definition digest it was frozen against; undefined when absent. */
   inspect(id: string): StoredIntent | undefined { return goalId(id) ? this.#get(id) : fail('invalid-input') }
   #transaction<T>(operation: () => T): T { this.#database.exec('BEGIN IMMEDIATE'); try { const result = operation(); this.#database.exec('COMMIT'); return result } catch (error) { this.#database.exec('ROLLBACK'); throw error } }
-  close(): void { this.#database.close() }
+  close(): void {
+    if (this.#closed) return
+    this.#closed = true
+    this.#database.close()
+  }
+
+  checkpointWal(): void {
+    if (this.#closed || this.#path === ':memory:') return
+    this.#database.exec('PRAGMA wal_checkpoint(TRUNCATE);')
+  }
+
+  closeForReload(): void {
+    this.close()
+  }
+
+  reopen(): void {
+    if (!this.#closed) return
+    this.#database = GoalOwnerIntentStore.#openDatabase(this.#path)
+    this.#closed = false
+    for (const row of this.#database.prepare('SELECT goal_id, intent_json, intent_digest, definition_digest, recorded_at FROM goal_owner_intents').all() as Row[]) this.#row(row)
+  }
 }

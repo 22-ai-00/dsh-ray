@@ -353,14 +353,19 @@ async function collectPatchDbPaths(
         if (pmPath) into.memory.add(pmPath)
       }
       if (Array.isArray(row.insert)) walkRows(row.insert)
+      if (Array.isArray(row.update)) walkRows(row.update)
+      else if (row.update && typeof row.update === 'object') walkRows([row.update])
+      if (Array.isArray(row.entries)) walkRows(row.entries)
       if (Array.isArray(row.config)) walkRows(row.config)
       if (Array.isArray(row.plugins)) walkRows(row.plugins)
     }
   }
   if (Array.isArray(root)) {
     walkRows(root)
-  } else if (root && typeof root === 'object' && Array.isArray((root as Record<string, unknown>).plugins)) {
-    walkRows((root as Record<string, unknown>).plugins)
+  } else if (root && typeof root === 'object') {
+    const rootObj = root as Record<string, unknown>
+    if (Array.isArray(rootObj.plugins)) walkRows(rootObj.plugins)
+    if (Array.isArray(rootObj.entries)) walkRows(rootObj.entries)
   }
 }
 
@@ -920,6 +925,31 @@ export async function collectVersionReport(options?: CollectVersionReportOptions
       dbMap.controlPlane.add(join(dshHome, 'rsi-authorities', prof, 'state', 'control-plane', 'control.sqlite'))
       dbMap.controlPlane.add(join(dshHome, 'rsi-authorities', prof, 'state', 'control-plane', 'creation-adoptions.sqlite'))
       dbMap.controlPlane.add(join(dshHome, 'rsi-authorities', prof, 'state', 'control-plane', 'revision-adoptions.sqlite'))
+    }
+
+    for (const rh of extraHomes) {
+      const rayRoot = rh.raw
+      dbMap.workItems.add(join(rayRoot, 'state', 'assistant-work-items', 'state.sqlite'))
+      dbMap.growthDriver.add(join(rayRoot, 'state', 'assistant-growth-driver', 'usage.sqlite'))
+      dbMap.growthDriver.add(join(rayRoot, 'state', 'assistant-growth-driver', 'state.sqlite'))
+      dbMap.dreaming.add(join(rayRoot, 'state', 'assistant-dreaming', 'state.sqlite'))
+      dbMap.recovery.add(join(rayRoot, 'state', 'assistant-recovery', 'recovery.sqlite'))
+      dbMap.goals.add(join(rayRoot, 'state', 'assistant-goals', 'goals.sqlite.strategies'))
+      dbMap.goals.add(join(rayRoot, 'state', 'assistant-goals', 'goals.sqlite'))
+      dbMap.memoryLearning.add(join(rayRoot, 'state', 'assistant-memory-learning', 'learning.sqlite'))
+      dbMap.memoryLearning.add(join(rayRoot, 'state', 'assistant-memory-learning', 'state.sqlite'))
+      dbMap.memory.add(join(rayRoot, 'state', 'personal-memory', 'memory.sqlite'))
+      dbMap.preference.add(join(rayRoot, 'state', 'preference-learning', 'preferences.sqlite'))
+      dbMap.evolution.add(join(rayRoot, 'state', 'assistant-evolution', 'evolution.sqlite'))
+      dbMap.skills.add(join(rayRoot, 'state', 'assistant-skills', 'skills.sqlite'))
+      dbMap.growthExperiments.add(join(rayRoot, 'state', 'assistant-growth-experiments', 'growth.sqlite'))
+      dbMap.association.add(join(rayRoot, 'state', 'assistant-association', 'state.sqlite'))
+      dbMap.evaluation.add(join(rayRoot, 'state', 'assistant-evaluation', 'evaluation.sqlite'))
+      addVerifierVariants(dbMap.verifier, join(rayRoot, 'state', 'assistant-verifier', 'verification.sqlite'))
+      dbMap.controlPlane.add(join(rayRoot, 'state', 'plugin-control-plane', 'control.sqlite'))
+      dbMap.controlPlane.add(join(rayRoot, 'state', 'plugin-control-plane', 'creation-adoptions.sqlite'))
+      dbMap.controlPlane.add(join(rayRoot, 'state', 'plugin-control-plane', 'revision-adoptions.sqlite'))
+      dbMap.controlPlane.add(join(rayRoot, 'plugins', 'hotplug.sqlite'))
     }
   }
 

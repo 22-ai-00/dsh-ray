@@ -414,7 +414,7 @@ describe('durable inbox', () => {
     f.store.close()
   })
 
-  test('serializes the exact owner scope across bindings and allows another owner lane', async () => {
+  test('serializes control commands across the owner scope while allowing another owner lane and concurrent direct owner texts', async () => {
     const f = await fixture()
     const secondPrincipal = { ...f.principal, user: 'ou_second' }
     const issued = f.store.issuePairing(secondPrincipal, { ttlMs: 5_000, maxAttempts: 3 })
@@ -431,12 +431,13 @@ describe('durable inbox', () => {
       sessionId: 'session-owner-sibling',
       policyRef: 'owner-dm',
     })
-    const one = f.store.acceptInbound(envelope('evt-1', f)).record
+    const one = f.store.acceptInbound({ ...envelope('evt-1', f, '/model'), kind: 'command' }).record
     const sibling = f.store.acceptInbound({
-      ...envelope('evt-sibling', f),
+      ...envelope('evt-sibling', f, '/model'),
+      kind: 'command',
       conversation: siblingConversation,
     }).record
-    const two = f.store.acceptInbound(envelope('evt-2', f)).record
+    const two = f.store.acceptInbound({ ...envelope('evt-2', f, '/model'), kind: 'command' }).record
     const other = f.store.acceptInbound({ ...envelope('evt-3', f), principal: secondPrincipal,
       conversation: secondConversation }).record
     for (const [record, binding] of [
@@ -453,15 +454,27 @@ describe('durable inbox', () => {
     expect(next.record.id).toBe(sibling.id)
     f.store.finishInbox({ inboxId: sibling.id, ownerId: 'worker-b', fencingToken: next.fencingToken,
       outcome: 'processed' })
-    expect(f.store.claimInbox({ ownerId: 'worker-c', leaseMs: 100, limit: 10, maxAttempts: 3 })[0]?.record.id)
-      .toBe(two.id)
+    const finalCmd = f.store.claimInbox({ ownerId: 'worker-c', leaseMs: 100, limit: 10, maxAttempts: 3 })[0]!
+    expect(finalCmd.record.id).toBe(two.id)
+    f.store.finishInbox({ inboxId: two.id, ownerId: 'worker-c', fencingToken: finalCmd.fencingToken,
+      outcome: 'processed' })
+
+    // Direct owner texts and /veto bypass earlier/active direct owner text turns without blocking.
+    const t1 = f.store.acceptInbound(envelope('evt-direct-1', f, 'hello 1')).record
+    const t2 = f.store.acceptInbound(envelope('evt-direct-2', f, 'hello 2')).record
+    const veto = f.store.acceptInbound({ ...envelope('evt-direct-veto', f, '/veto because'), kind: 'command' }).record
+    f.store.queueInbox(t1.id, f.binding.id)
+    f.store.queueInbox(t2.id, f.binding.id)
+    f.store.queueInbox(veto.id, f.binding.id)
+    const concurrent = f.store.claimInbox({ ownerId: 'worker-d', leaseMs: 100, limit: 10, maxAttempts: 3 })
+    expect(concurrent.map(c => c.record.id)).toEqual([t1.id, t2.id, veto.id])
     f.store.close()
   })
 
   test('claims owner-scoped Inbox work by its durable admission cursor after rowid rewrite', async () => {
     const f = await fixture()
-    const first = f.store.acceptInbound(envelope('evt-stable-order-1', f)).record
-    const second = f.store.acceptInbound(envelope('evt-stable-order-2', f)).record
+    const first = f.store.acceptInbound({ ...envelope('evt-stable-order-1', f, '/model'), kind: 'command' }).record
+    const second = f.store.acceptInbound({ ...envelope('evt-stable-order-2', f, '/model'), kind: 'command' }).record
     f.store.queueInbox(first.id, f.binding.id)
     f.store.queueInbox(second.id, f.binding.id)
     expect(first.admissionCursor.sequence).toBeLessThan(second.admissionCursor.sequence)

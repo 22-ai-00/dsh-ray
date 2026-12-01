@@ -280,6 +280,7 @@ export const OwnerConsoleRayGrowthReportSchema = z.object({
     correctionCount: z.number().int().nonnegative(),
     correctionRate: z.number().min(0),
     repeatRequestCount: z.number().int().nonnegative(),
+    repeatRequestRate: z.number().min(0),
     verifiedPassCount: z.number().int().nonnegative(),
     totalTokens: z.number().int().nonnegative(),
     avgLatencyMs: z.number().int().nonnegative(),

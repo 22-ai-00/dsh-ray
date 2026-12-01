@@ -4,8 +4,6 @@
       inject:
         - assistantPolicy
       config:
-        vaultRoot: !!js dshHomePath('personal-wiki/vault')
-        databasePath: !!js dshHomePath('personal-wiki/state.sqlite')
         maxPageBytes: 1048576
         searchLimit: 20
         maxSnippetBytes: 2048

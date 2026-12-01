@@ -380,7 +380,7 @@ describe('setup doctor, self-healing repair, binary discovery and easy feishu se
       account: '',
       tenant: '',
       platform: 'darwin',
-      env: {},
+      env: { RAY_HOME: 'false' },
       now: 100,
       storeSecretFn: async (locator, secret) => { stored.push({ locator, secret }) },
     })
@@ -419,7 +419,7 @@ describe('setup doctor, self-healing repair, binary discovery and easy feishu se
       account: 'primary',
       tenant: 'personal',
       platform: 'linux',
-      env: {},
+      env: { RAY_HOME: 'false' },
       now: 101,
     })
     expect(resLinux.applied).toBe(true)
@@ -444,7 +444,7 @@ describe('setup doctor, self-healing repair, binary discovery and easy feishu se
       account: 'primary',
       tenant: 'personal',
       platform: 'linux',
-      env: {},
+      env: { RAY_HOME: 'false' },
       now: 102,
     })
     expect(refusedEasy.applied).toBe(false)
@@ -467,7 +467,7 @@ describe('setup doctor, self-healing repair, binary discovery and easy feishu se
       account: 'primary',
       tenant: 'personal',
       platform: 'darwin',
-      env: {},
+      env: { RAY_HOME: 'false' },
       now: 201,
       storeSecretFn: async (locator) => { storedLocators.push(locator) },
       deleteSecretFn: async (locator) => { deletedLocators.push(locator) },
@@ -488,7 +488,7 @@ describe('setup doctor, self-healing repair, binary discovery and easy feishu se
       account: 'primary',
       tenant: 'personal',
       platform: 'darwin',
-      env: {},
+      env: { RAY_HOME: 'false' },
       now: 201,
       storeSecretFn: async () => {},
       deleteSecretFn: async () => { throw new Error('keychain unavailable') },
@@ -509,7 +509,7 @@ describe('setup doctor, self-healing repair, binary discovery and easy feishu se
       account: 'primary',
       tenant: 'personal',
       platform: 'linux',
-      env: {},
+      env: { RAY_HOME: 'false' },
       now: 202,
     })
     expect(linuxFailed.applied).toBe(false)
@@ -574,7 +574,7 @@ describe('setup doctor, self-healing repair, binary discovery and easy feishu se
       tenant: 'personal',
       ownerOpenId: 'ou_owner_same',
       platform: 'darwin',
-      env: {},
+      env: { RAY_HOME: 'false' },
       now: 301,
       storeSecretFn: async () => {},
     })
@@ -640,7 +640,7 @@ describe('setup doctor, self-healing repair, binary discovery and easy feishu se
       tenant: 'personal',
       ownerOpenId: 'ou_owner_same',
       platform: 'darwin',
-      env: {},
+      env: { RAY_HOME: 'false' },
       now: 302,
       storeSecretFn: async () => {},
     })
@@ -660,7 +660,7 @@ describe('setup doctor, self-healing repair, binary discovery and easy feishu se
       tenant: 'personal',
       ownerOpenId: 'ou_owner_new',
       platform: 'darwin',
-      env: {},
+      env: { RAY_HOME: 'false' },
       now: 303,
       storeSecretFn: async () => {},
     })
@@ -738,7 +738,7 @@ describe('setup doctor, self-healing repair, binary discovery and easy feishu se
       tenant: 'personal',
       ownerOpenId: 'ou_owner_same',
       platform: 'darwin',
-      env: {},
+      env: { RAY_HOME: 'false' },
       now: 304,
       storeSecretFn: async () => {},
     })
@@ -815,14 +815,14 @@ describe('setup doctor, self-healing repair, binary discovery and easy feishu se
       tenant: 'personal',
       ownerOpenId: 'ou_split_owner',
       platform: 'darwin',
-      env: {},
+      env: { RAY_HOME: 'false' },
       now: 401,
       storeSecretFn: async () => {},
     })
     expect(resSplit.applied).toBe(true)
 
     const yamlText = readFileSync(patchPath, 'utf8')
-    expect(yamlText).toContain("databasePath: !!js dshHomePath('assistant-policy/policy.sqlite')")
+    expect(yamlText).toMatch(/state\/assistant-policy\/policy\.sqlite|dshHomePath\('assistant-policy\/policy\.sqlite'\)/u)
     const parsed = parseDocument(yamlText, JS_PARSE_TAG).toJSON() as Array<{ id: string; config?: Record<string, unknown> }>
     // Must write into dsh-ray-assistant-policy, NOT create a phantom dsh-ray-personal-assistant row
     expect(parsed.some(r => r.id === 'dsh-ray-personal-assistant')).toBe(false)
@@ -863,7 +863,7 @@ describe('setup doctor, self-healing repair, binary discovery and easy feishu se
       account: longAccount,
       tenant: 'personal',
       platform: 'darwin',
-      env: {},
+      env: { RAY_HOME: 'false' },
       now: 402,
       storeSecretFn: storeShouldNotRun,
     })
@@ -952,7 +952,7 @@ describe('setup doctor, self-healing repair, binary discovery and easy feishu se
     })
     const prober = new CodingToolProber(async () => ({ stdout: '', stderr: '', exitCode: 1, errorCode: 'ENOENT' }))
 
-    const report = await inspectSetupDoctor({ host, status, descriptors: [], prober, platform: 'darwin', env: {}, now: 500 })
+    const report = await inspectSetupDoctor({ host, status, descriptors: [], prober, platform: 'darwin', env: { RAY_HOME: 'false' }, now: 500 })
     const ids = report.issues.map(i => i.id)
     expect(ids).toContain('missing-verifier-database-path')
     expect(ids).toContain('corrupted-policy-alias-rules')
@@ -968,7 +968,7 @@ describe('setup doctor, self-healing repair, binary discovery and easy feishu se
       prober,
       issueIds: ['missing-verifier-database-path', 'corrupted-policy-alias-rules'],
       platform: 'darwin',
-      env: {},
+      env: { RAY_HOME: 'false' },
       now: 501,
     })
     expect(repaired.applied).toBe(true)
@@ -1031,7 +1031,7 @@ describe('setup doctor, self-healing repair, binary discovery and easy feishu se
       tenant: 'personal',
       ownerOpenId: 'ou_alias_user',
       platform: 'darwin',
-      env: {},
+      env: { RAY_HOME: 'false' },
       now: 502,
       storeSecretFn: async () => {},
     })
@@ -1106,7 +1106,7 @@ describe('setup doctor, self-healing repair, binary discovery and easy feishu se
       tenant: 'personal',
       ownerOpenId: 'ou_new_scanned',
       platform: 'darwin',
-      env: {},
+      env: { RAY_HOME: 'false' },
       now: 600,
       storeSecretFn: async () => {},
     })
@@ -1123,7 +1123,7 @@ describe('setup doctor, self-healing repair, binary discovery and easy feishu se
       tenant: 'personal',
       confirmed: false,
       platform: 'darwin',
-      env: {},
+      env: { RAY_HOME: 'false' },
       now: 601,
     })
     expect(unconfirmed.applied).toBe(false)
@@ -1138,7 +1138,7 @@ describe('setup doctor, self-healing repair, binary discovery and easy feishu se
       tenant: 'personal',
       confirmed: true,
       platform: 'darwin',
-      env: {},
+      env: { RAY_HOME: 'false' },
       now: 602,
     })
     expect(promoted.applied).toBe(true)
@@ -1329,7 +1329,7 @@ describe('setup doctor, self-healing repair, binary discovery and easy feishu se
         prober,
         issueIds: ['missing-local-owner-route'],
         platform: 'darwin',
-        env: {},
+        env: { RAY_HOME: 'false' },
         now: 700,
       })
       expect(res.applied).toBe(true)
@@ -1400,14 +1400,14 @@ describe('setup doctor, self-healing repair, binary discovery and easy feishu se
     const host = makeHost(dshHome, profileDir, 'desktop')
     // Promote new owner before it has a DM conversation binding
     const promoted = await promoteLarkOwnerInProfile({
-      host, descriptors: [], openId: 'ou_new_owner', account: 'primary', tenant: 'personal', confirmed: true, platform: 'darwin', env: {}, now: 800,
+      host, descriptors: [], openId: 'ou_new_owner', account: 'primary', tenant: 'personal', confirmed: true, platform: 'darwin', env: { RAY_HOME: 'false' }, now: 800,
     })
     expect(promoted.applied).toBe(true)
     expect(promoted.existingAutonomyAnchored).toBe(true)
     expect(promoted.note).toContain('一键初始化/修复前置项')
 
     // Before first DM, inspectAutonomyWizardStatus tells user to send first DM and sync owner route
-    const beforeDm = await inspectAutonomyWizardStatus(host, { env: {} })
+    const beforeDm = await inspectAutonomyWizardStatus(host, { env: { RAY_HOME: 'false' } })
     expect(beforeDm.ownerRoute.active).toBe(false)
     expect(beforeDm.ownerRoute.missingReason).toContain('ou_new_owner')
     expect(beforeDm.ownerRoute.missingReason).toContain('发送一条私聊消息')
@@ -1423,7 +1423,7 @@ describe('setup doctor, self-healing repair, binary discovery and easy feishu se
     }
 
     // After DM, inspectAutonomyWizardStatus explicitly instructs clicking 一键初始化/修复前置项
-    const afterDm = await inspectAutonomyWizardStatus(host, { env: {} })
+    const afterDm = await inspectAutonomyWizardStatus(host, { env: { RAY_HOME: 'false' } })
     expect(afterDm.ownerRoute.active).toBe(false)
     expect(afterDm.ownerRoute.missingReason).toContain('ou_new_owner')
     expect(afterDm.ownerRoute.missingReason).toContain('一键初始化/修复前置项')
@@ -1436,17 +1436,17 @@ describe('setup doctor, self-healing repair, binary discovery and easy feishu se
     })
     const prober = new CodingToolProber(async () => ({ stdout: '', stderr: '', exitCode: 1, errorCode: 'ENOENT' }))
     const synced = await applyDoctorRepair({
-      host, status, descriptors: [], settings: undefined, manager: undefined, prober, issueIds: ['missing-local-owner-route'], platform: 'darwin', env: {}, now: 901,
+      host, status, descriptors: [], settings: undefined, manager: undefined, prober, issueIds: ['missing-local-owner-route'], platform: 'darwin', env: { RAY_HOME: 'false' }, now: 901,
     })
     expect(synced.applied).toBe(true)
 
-    const unlocked = await inspectAutonomyWizardStatus(host, { env: {} })
+    const unlocked = await inspectAutonomyWizardStatus(host, { env: { RAY_HOME: 'false' } })
     expect(unlocked.ownerRoute.active).toBe(true)
     expect(unlocked.ownerRoute.principalId).toBe('lark/primary/personal/ou_new_owner')
 
     // And if promoteLarkOwnerInProfile runs when DM binding ALREADY exists, it syncs ownerRoutes directly in one step
     const rePromoted = await promoteLarkOwnerInProfile({
-      host, descriptors: [], openId: 'ou_new_owner', account: 'primary', tenant: 'personal', confirmed: true, platform: 'darwin', env: {}, now: 902,
+      host, descriptors: [], openId: 'ou_new_owner', account: 'primary', tenant: 'personal', confirmed: true, platform: 'darwin', env: { RAY_HOME: 'false' }, now: 902,
     })
     expect(rePromoted.applied).toBe(true)
     expect(rePromoted.note).toContain('已同步更新 ownerRoutes')
@@ -1516,7 +1516,7 @@ describe('setup doctor, self-healing repair, binary discovery and easy feishu se
     writeFileSync(patchPath, '', 'utf8')
     const host = makeHost(dshHome, profileDir, 'desktop')
     const res = await promoteLarkOwnerInProfile({
-      host, descriptors: [], openId: 'ou_new_owner', account: 'primary', tenant: 'personal', confirmed: true, platform: 'darwin', env: {}, now: 950,
+      host, descriptors: [], openId: 'ou_new_owner', account: 'primary', tenant: 'personal', confirmed: true, platform: 'darwin', env: { RAY_HOME: 'false' }, now: 950,
     })
     expect(res.applied).toBe(true)
     expect(res.note).toContain('已自动暂停 1 条旧主人遗留系统自动化')
@@ -1583,7 +1583,7 @@ describe('setup doctor, self-healing repair, binary discovery and easy feishu se
         { entryId: 'pa', moduleName: '@dsh-ray/personal-assistant', enabled: true, fiberPhase: 'failed', diagnostic: 'transient reload error' },
       ],
     })
-    const failedReport = await inspectSetupDoctor({ host, status: failedPaStatus, descriptors: [], prober, platform: 'darwin', env: {}, now: 1000 })
+    const failedReport = await inspectSetupDoctor({ host, status: failedPaStatus, descriptors: [], prober, platform: 'darwin', env: { RAY_HOME: 'false' }, now: 1000 })
     expect(failedReport.issues.some(i => i.id === 'stalled-bundle:@dsh-ray/personal-assistant')).toBe(false)
     const coreIssue = failedReport.issues.find(i => i.id === 'core-bundle-failed:@dsh-ray/personal-assistant')
     expect(coreIssue).toBeDefined()
@@ -1647,7 +1647,7 @@ describe('setup doctor, self-healing repair, binary discovery and easy feishu se
         { entryId: 'lark', moduleName: '@dsh-ray/lark-channel', enabled: true, fiberPhase: 'pending' },
       ],
     })
-    const disabledReport = await inspectSetupDoctor({ host, status: disabledStatus, descriptors: [], prober, platform: 'darwin', env: {}, now: 1001 })
+    const disabledReport = await inspectSetupDoctor({ host, status: disabledStatus, descriptors: [], prober, platform: 'darwin', env: { RAY_HOME: 'false' }, now: 1001 })
     const recoveryIssue = disabledReport.issues.find(i => i.id === 'disabled-core-policy-provider')
     expect(recoveryIssue).toBeDefined()
     expect(recoveryIssue!.autoFixable).toBe(true)
@@ -1675,7 +1675,7 @@ describe('setup doctor, self-healing repair, binary discovery and easy feishu se
       prober,
       issueIds: ['disabled-core-policy-provider'],
       platform: 'darwin',
-      env: {},
+      env: { RAY_HOME: 'false' },
       now: 1002,
     })
     expect(repaired.applied).toBe(true)
@@ -1714,7 +1714,7 @@ describe('setup doctor, self-healing repair, binary discovery and easy feishu se
       account: 'primary',
       tenant: 'personal',
       platform: 'darwin',
-      env: {},
+      env: { RAY_HOME: 'false' },
       now: 1003,
       storeSecretFn: async () => {},
     })
@@ -1841,7 +1841,7 @@ describe('setup doctor, self-healing repair, binary discovery and easy feishu se
       ],
     })
 
-    const report = await inspectSetupDoctor({ host, status, descriptors: [], prober, platform: 'darwin', env: {}, now: 2001 })
+    const report = await inspectSetupDoctor({ host, status, descriptors: [], prober, platform: 'darwin', env: { RAY_HOME: 'false' }, now: 2001 })
     const conflictIssue = report.issues.find(i => i.id === 'memory-learning-grant-conflict')
     expect(conflictIssue).toBeDefined()
     expect(conflictIssue?.autoFixable).toBe(true)
@@ -1856,7 +1856,7 @@ describe('setup doctor, self-healing repair, binary discovery and easy feishu se
       prober,
       issueIds: ['memory-learning-grant-conflict'],
       platform: 'darwin',
-      env: {},
+      env: { RAY_HOME: 'false' },
       now: 2002,
     })
     expect(repaired.applied).toBe(true)
@@ -1877,7 +1877,7 @@ describe('setup doctor, self-healing repair, binary discovery and easy feishu se
     expect(rules.find(r => r.id === 'wizard-lark-mem-extract-desktop')?.resource.id).toBe('learning:lark-memory-extract-desktop-g2')
 
     // Re-inspect MUST report zero memory-learning-grant-conflict issues!
-    const afterReport = await inspectSetupDoctor({ host, status, descriptors: [], prober, platform: 'darwin', env: {}, now: 2003 })
+    const afterReport = await inspectSetupDoctor({ host, status, descriptors: [], prober, platform: 'darwin', env: { RAY_HOME: 'false' }, now: 2003 })
     expect(afterReport.issues.some(i => i.id === 'memory-learning-grant-conflict')).toBe(false)
   })
 
@@ -2029,7 +2029,7 @@ describe('setup doctor, self-healing repair, binary discovery and easy feishu se
       prober,
       issueIds: ['disabled-core-policy-provider'],
       platform: 'darwin',
-      env: {},
+      env: { RAY_HOME: 'false' },
       now: 2100,
     })
     expect(repaired.applied).toBe(true)
@@ -2057,7 +2057,7 @@ describe('setup doctor, self-healing repair, binary discovery and easy feishu se
     expect(() => validateMemoryLearningAdoptionGrant(adoptCfg as never)).not.toThrow()
     expect(() => validateLearningConfig(memCfg as never)).not.toThrow()
 
-    const after = await inspectSetupDoctor({ host, status, descriptors: [], prober, platform: 'darwin', env: {}, now: 2101 })
+    const after = await inspectSetupDoctor({ host, status, descriptors: [], prober, platform: 'darwin', env: { RAY_HOME: 'false' }, now: 2101 })
     expect(after.issues.some(i => i.id === 'memory-learning-grant-conflict')).toBe(false)
     expect(after.issues.some(i => i.id === 'disabled-core-policy-provider')).toBe(false)
   })
@@ -2202,7 +2202,7 @@ describe('setup doctor, self-healing repair, binary discovery and easy feishu se
       ],
     })
 
-    const before = await inspectSetupDoctor({ host, status, descriptors: [], prober, platform: 'darwin', env: {}, now: 2200 })
+    const before = await inspectSetupDoctor({ host, status, descriptors: [], prober, platform: 'darwin', env: { RAY_HOME: 'false' }, now: 2200 })
     const issue = before.issues.find(i => i.id === 'memory-learning-grant-conflict')
     expect(issue).toBeDefined()
     expect(issue!.detail).toContain('assistant-memory-learning')
@@ -2217,7 +2217,7 @@ describe('setup doctor, self-healing repair, binary discovery and easy feishu se
       prober,
       issueIds: ['memory-learning-grant-conflict'],
       platform: 'darwin',
-      env: {},
+      env: { RAY_HOME: 'false' },
       now: 2201,
     })
     expect(repaired.applied).toBe(true)
@@ -2237,7 +2237,7 @@ describe('setup doctor, self-healing repair, binary discovery and easy feishu se
     expect(() => validateMemoryLearningAdoptionGrant(splitMem['automaticLearning'])).not.toThrow()
     expect(() => validateLearningConfig(splitLearner)).not.toThrow()
 
-    const after = await inspectSetupDoctor({ host, status, descriptors: [], prober, platform: 'darwin', env: {}, now: 2202 })
+    const after = await inspectSetupDoctor({ host, status, descriptors: [], prober, platform: 'darwin', env: { RAY_HOME: 'false' }, now: 2202 })
     expect(after.issues.some(i => i.id === 'memory-learning-grant-conflict')).toBe(false)
   })
 
@@ -2333,7 +2333,7 @@ describe('setup doctor, self-healing repair, binary discovery and easy feishu se
       ],
     })
 
-    const before = await inspectSetupDoctor({ host, status, descriptors: [], prober, platform: 'darwin', env: {}, now: 3000 })
+    const before = await inspectSetupDoctor({ host, status, descriptors: [], prober, platform: 'darwin', env: { RAY_HOME: 'false' }, now: 3000 })
     const linkedIssue = before.issues.find(i => i.id === 'lark-linked-not-primary-owner')
     expect(linkedIssue).toBeDefined()
     expect(linkedIssue!.autoFixable).toBe(false)
@@ -2343,15 +2343,15 @@ describe('setup doctor, self-healing repair, binary discovery and easy feishu se
     // Bulk applyDoctorRepair([]) MUST NOT silently replace primary owner!
     await applyDoctorRepair({
       host, status, descriptors: [], settings: undefined, manager: undefined, prober,
-      issueIds: [], platform: 'darwin', env: {}, now: 3001,
+      issueIds: [], platform: 'darwin', env: { RAY_HOME: 'false' }, now: 3001,
     })
-    const stillLinked = await inspectSetupDoctor({ host, status, descriptors: [], prober, platform: 'darwin', env: {}, now: 3002 })
+    const stillLinked = await inspectSetupDoctor({ host, status, descriptors: [], prober, platform: 'darwin', env: { RAY_HOME: 'false' }, now: 3002 })
     expect(stillLinked.issues.some(i => i.id === 'lark-linked-not-primary-owner')).toBe(true)
 
     // Explicit targeted applyDoctorRepair(['lark-linked-not-primary-owner']) promotes linked user to owner and syncs ownerRoutes
     const promoted = await applyDoctorRepair({
       host, status, descriptors: [], settings: undefined, manager: undefined, prober,
-      issueIds: ['lark-linked-not-primary-owner'], platform: 'darwin', env: {}, now: 3003,
+      issueIds: ['lark-linked-not-primary-owner'], platform: 'darwin', env: { RAY_HOME: 'false' }, now: 3003,
     })
     expect(promoted.applied).toBe(true)
     expect(promoted.note).toContain('ou_new_linked_2')
@@ -2370,7 +2370,7 @@ describe('setup doctor, self-healing repair, binary discovery and easy feishu se
     const deliveryCfg = updatedRows.find(r => r.id === 'dsh-ray-assistant-delivery')!.config!
     expect(deliveryCfg['ownerRoutes'][0]['principal']['user']).toBe('ou_new_linked_2')
 
-    const after = await inspectSetupDoctor({ host, status, descriptors: [], prober, platform: 'darwin', env: {}, now: 3004 })
+    const after = await inspectSetupDoctor({ host, status, descriptors: [], prober, platform: 'darwin', env: { RAY_HOME: 'false' }, now: 3004 })
     expect(after.issues.some(i => i.id === 'lark-linked-not-primary-owner')).toBe(false)
   })
 
@@ -2395,7 +2395,7 @@ describe('setup doctor, self-healing repair, binary discovery and easy feishu se
         ],
       })
       const host = makeHost(dshHome, profileDir, 'desktop')
-      const report = await inspectSetupDoctor({ host, status, descriptors: [], prober, platform, env: {} })
+      const report = await inspectSetupDoctor({ host, status, descriptors: [], prober, platform, env: { RAY_HOME: 'false' } })
       return { host, status, report }
     }
 
@@ -2429,17 +2429,17 @@ describe('setup doctor, self-healing repair, binary discovery and easy feishu se
       } as unknown as PluginManagerService
       const repair = await applyDoctorRepair({
         host, status, descriptors: [], settings: undefined, manager, prober,
-        issueIds: ['unsupported-platform-isolation'], platform, env: {}, now: 12345,
+        issueIds: ['unsupported-platform-isolation'], platform, env: { RAY_HOME: 'false' }, now: 12345,
       })
       expect(repair.applied).toBe(true)
       expect(toggledOff).toContain('@dsh-ray/assistant-isolation')
     }
   })
 
-  it('detects and repairs verifier requireAcceptance: true with empty profiles in patch row and descriptor-only without dropping databasePath or memoryReviews', async () => {
+  it('preserves verifier requireAcceptance: true with empty profiles without flagging or downgrading', async () => {
     const prober = new CodingToolProber(async () => ({ stdout: '', stderr: '', exitCode: 1, errorCode: 'ENOENT' }))
 
-    // Case 1: issue present in cordis.patch.yml row
+    // Case 1: patch row with profiles: [] and requireAcceptance: true must NOT be flagged or downgraded
     {
       const { dshHome, profileDir, patchPath } = makeTempHome()
       writeFileSync(join(profileDir, 'package.json'), JSON.stringify({
@@ -2464,28 +2464,13 @@ describe('setup doctor, self-healing repair, binary discovery and easy feishu se
           { name: '@dsh-ray/assistant-verifier', installed: true, enabled: true, removable: true, rows: [{ rowId: 'dsh-ray-assistant-verifier', moduleName: '@dsh-ray/assistant-verifier' }] },
         ],
       })
-      const before = await inspectSetupDoctor({ host, status, descriptors: [], prober, platform: 'linux', env: {}, now: 100 })
-      expect(before.issues.some(i => i.id === 'verifier-require-acceptance-without-profiles')).toBe(true)
-
-      const repaired = await applyDoctorRepair({
-        host, status, descriptors: [], settings: undefined, manager: undefined, prober,
-        issueIds: ['verifier-require-acceptance-without-profiles'], platform: 'linux', env: {}, now: 101,
-      })
-      expect(repaired.applied).toBe(true)
-
-      const repairedRaw = readFileSync(patchPath, 'utf8')
-      expect(repairedRaw).toContain("!!js dshHomePath('assistant-verifier/verification.sqlite')")
-      const rows = parseDocument(repairedRaw, JS_PARSE_TAG).toJS() as Array<{ id: string; config?: Record<string, unknown> }>
-      const verifierCfg = rows.find(r => r.id === 'dsh-ray-assistant-verifier')!.config!
-      expect(verifierCfg['requireAcceptance']).toBe(false)
-      expect(verifierCfg['databasePath']).toBe("dshHomePath('assistant-verifier/verification.sqlite')")
-      expect(verifierCfg['memoryReviews']).toEqual({ authorityId: 'mem-rev-desktop', maxReviews: 200 })
-
-      const after = await inspectSetupDoctor({ host, status, descriptors: [], prober, platform: 'linux', env: {}, now: 102 })
-      expect(after.issues.some(i => i.id === 'verifier-require-acceptance-without-profiles')).toBe(false)
+      const report = await inspectSetupDoctor({ host, status, descriptors: [], prober, platform: 'linux', env: { RAY_HOME: 'false' }, now: 100 })
+      expect(report.issues.some(i => i.id === 'verifier-require-acceptance-without-profiles')).toBe(false)
+      const rows = parseDocument(readFileSync(patchPath, 'utf8'), JS_PARSE_TAG).toJS() as Array<{ id: string; config?: Record<string, unknown> }>
+      expect(rows.find(r => r.id === 'dsh-ray-assistant-verifier')!.config!['requireAcceptance']).toBe(true)
     }
 
-    // Case 2: descriptor-only (no patch row yet), preserving databasePath !!js dshHomePath(...) and memoryReviews
+    // Case 2: descriptor-only with requireAcceptance: true & profiles: [] must NOT be flagged
     {
       const { dshHome, profileDir, patchPath } = makeTempHome()
       writeFileSync(join(profileDir, 'package.json'), JSON.stringify({
@@ -2510,51 +2495,7 @@ describe('setup doctor, self-healing repair, binary discovery and easy feishu se
         revision: 1,
         applies: 'live',
       }]
-      const before = await inspectSetupDoctor({ host, status, descriptors, prober, platform: 'linux', env: {}, now: 200 })
-      expect(before.issues.some(i => i.id === 'verifier-require-acceptance-without-profiles')).toBe(true)
-
-      const repaired = await applyDoctorRepair({
-        host, status, descriptors, settings: undefined, manager: undefined, prober,
-        issueIds: ['verifier-require-acceptance-without-profiles'], platform: 'linux', env: {}, now: 201,
-      })
-      expect(repaired.applied).toBe(true)
-
-      const repairedRaw = readFileSync(patchPath, 'utf8')
-      expect(repairedRaw).toContain("!!js dshHomePath('assistant-verifier/verification.sqlite')")
-      const rows = parseDocument(repairedRaw, JS_PARSE_TAG).toJS() as Array<{ id: string; config?: Record<string, unknown> }>
-      const verifierCfg = rows.find(r => r.id === 'dsh-ray-assistant-verifier')!.config!
-      expect(verifierCfg['requireAcceptance']).toBe(false)
-      expect(verifierCfg['databasePath']).toBe("dshHomePath('assistant-verifier/verification.sqlite')")
-      expect(verifierCfg['memoryReviews']).toEqual({ authorityId: 'mem-rev-desc', maxReviews: 100 })
-
-      const after = await inspectSetupDoctor({ host, status, descriptors, prober, platform: 'linux', env: {}, now: 202 })
-      expect(after.issues.some(i => i.id === 'verifier-require-acceptance-without-profiles')).toBe(false)
-    }
-
-    // Case 3: non-empty profiles with requireAcceptance: true must NOT be flagged
-    {
-      const { dshHome, profileDir, patchPath } = makeTempHome()
-      writeFileSync(join(profileDir, 'package.json'), JSON.stringify({
-        name: '@dsh-profile/desktop',
-        bundles: { '@dsh-ray/assistant-verifier': true },
-      }, null, 2))
-      writeFileSync(patchPath, [
-        '- id: dsh-ray-assistant-verifier',
-        "  name: '@dsh-ray/assistant-verifier'",
-        '  config:',
-        "    databasePath: !!js dshHomePath('assistant-verifier/verification.sqlite')",
-        '    profiles:',
-        '      - id: configured-profile',
-        '    requireAcceptance: true',
-        '',
-      ].join('\n'), 'utf8')
-      const host = makeHost(dshHome, profileDir, 'desktop')
-      const status = baseStatus({
-        bundles: [
-          { name: '@dsh-ray/assistant-verifier', installed: true, enabled: true, removable: true, rows: [{ rowId: 'dsh-ray-assistant-verifier', moduleName: '@dsh-ray/assistant-verifier' }] },
-        ],
-      })
-      const report = await inspectSetupDoctor({ host, status, descriptors: [], prober, platform: 'linux', env: {}, now: 300 })
+      const report = await inspectSetupDoctor({ host, status, descriptors, prober, platform: 'linux', env: { RAY_HOME: 'false' }, now: 200 })
       expect(report.issues.some(i => i.id === 'verifier-require-acceptance-without-profiles')).toBe(false)
     }
   })
@@ -2654,12 +2595,12 @@ describe('setup doctor, self-healing repair, binary discovery and easy feishu se
       },
     }
 
-    const beforeWizard = await inspectAutonomyWizardStatus(host, { env: { DSH_HOME: dshHome } })
+    const beforeWizard = await inspectAutonomyWizardStatus(host, { env: { DSH_HOME: dshHome, RAY_HOME: 'false' } })
     expect(beforeWizard.ownerRoute.active).toBe(false)
     expect(beforeWizard.ownerRoute.missingReason).toContain('主主人已切换为 lark/primary/personal/ou_owner123')
     expect(beforeWizard.blockingReasons.some(r => r.includes('一键初始化/修复前置项'))).toBe(true)
 
-    const beforeDoctor = await inspectSetupDoctor({ host, status, descriptors, prober: testProber, platform: 'darwin', env: {}, now: 500 })
+    const beforeDoctor = await inspectSetupDoctor({ host, status, descriptors, prober: testProber, platform: 'darwin', env: { RAY_HOME: 'false' }, now: 500 })
     const routeIssue = beforeDoctor.issues.find(i => i.id === 'missing-local-owner-route')
     expect(routeIssue?.autoFixable).toBe(true)
 
@@ -2672,7 +2613,7 @@ describe('setup doctor, self-healing repair, binary discovery and easy feishu se
       prober: testProber,
       issueIds: [],
       platform: 'darwin',
-      env: {},
+      env: { RAY_HOME: 'false' },
       now: 501,
     })
     expect(repaired.applied).toBe(true)
@@ -2695,7 +2636,7 @@ describe('setup doctor, self-healing repair, binary discovery and easy feishu se
     expect(ruleIds).toContain('lark-owner-reply-primary')
     expect(ruleIds).toContain('custom-owner-rule')
 
-    const afterWizard = await inspectAutonomyWizardStatus(host, { env: { DSH_HOME: dshHome } })
+    const afterWizard = await inspectAutonomyWizardStatus(host, { env: { DSH_HOME: dshHome, RAY_HOME: 'false' } })
     expect(afterWizard.ownerRoute.active).toBe(true)
     expect(afterWizard.ownerRoute.channel).toBe('lark')
     expect(afterWizard.ownerRoute.authorityId).toBe('owner-lark-primary')
@@ -2723,10 +2664,10 @@ describe('setup doctor, self-healing repair, binary discovery and easy feishu se
       })
       const repaired = await applyDoctorRepair({
         host, status, descriptors: [], settings: undefined, manager: undefined, prober: testProber,
-        issueIds: [], platform: 'darwin', env: {}, now: 600,
+        issueIds: [], platform: 'darwin', env: { RAY_HOME: 'false' }, now: 600,
       })
       expect(repaired.applied).toBe(true)
-      const afterWizard = await inspectAutonomyWizardStatus(host, { env: { DSH_HOME: dshHome } })
+      const afterWizard = await inspectAutonomyWizardStatus(host, { env: { DSH_HOME: dshHome, RAY_HOME: 'false' } })
       expect(afterWizard.ownerRoute.active).toBe(true)
       expect(afterWizard.ownerRoute.channel).toBe('lark')
     }
@@ -2789,7 +2730,7 @@ describe('setup doctor, self-healing repair, binary discovery and easy feishu se
         tenant: 'personal',
         confirmed: true,
         platform: 'darwin',
-        env: {},
+        env: { RAY_HOME: 'false' },
         now: 700,
       })
       expect(res.applied).toBe(true)
@@ -2800,6 +2741,270 @@ describe('setup doctor, self-healing repair, binary discovery and easy feishu se
       const paRuleIds = (paPolicy['rules'] as Array<{ id: string }>).map(r => r.id)
       expect(paRuleIds).not.toContain('dsh-ray-owner-route-owner-web-desktop')
       expect(paRuleIds).toContain('dsh-ray-owner-route-owner-lark-primary')
+    }
+  })
+
+  it('does not emit unscoped-db-paths for omitted DBs under active <rayHome>, prefers unmigrated legacyDb over unrelated ~/.ray, and pauses stale automations in <rayHome>', async () => {
+    const testProber = new CodingToolProber(async () => ({ stdout: '', stderr: '', exitCode: 1, errorCode: 'ENOENT' }))
+
+    // 1) Active <rayHome> with omitted databasePath does NOT emit unscoped-db-paths or write $DSH_HOME/<plugin>/desktop.sqlite
+    {
+      const { dshHome, profileDir, patchPath } = makeTempHome()
+      const fakeHome = join(dshHome, '..', 'fake-home')
+      const rayHome = join(fakeHome, '.ray')
+      mkdirSync(rayHome, { recursive: true })
+      writeFileSync(join(profileDir, 'package.json'), JSON.stringify({
+        name: '@dsh-profile/desktop',
+        bundles: {
+          '@dsh-ray/assistant-goals': true,
+          '@dsh-ray/assistant-dreaming': true,
+          '@dsh-ray/assistant-proactive': true,
+          '@dsh-ray/assistant-work-items': true,
+        },
+      }, null, 2))
+      writeFileSync(patchPath, [
+        '- id: dsh-ray-assistant-goals',
+        "  name: '@dsh-ray/assistant-goals'",
+        '  config: {}',
+        '- id: dsh-ray-assistant-dreaming',
+        "  name: '@dsh-ray/assistant-dreaming'",
+        '  config: {}',
+        '- id: dsh-ray-assistant-proactive',
+        "  name: '@dsh-ray/assistant-proactive'",
+        '  config: {}',
+        '- id: dsh-ray-assistant-work-items',
+        "  name: '@dsh-ray/assistant-work-items'",
+        '  config: {}',
+        '',
+      ].join('\n'), 'utf8')
+      const host = makeHost(dshHome, profileDir, 'desktop')
+      const status = baseStatus({
+        bundles: [
+          { name: '@dsh-ray/assistant-goals', installed: true, enabled: true, removable: true, rows: [{ rowId: 'dsh-ray-assistant-goals', moduleName: '@dsh-ray/assistant-goals' }] },
+          { name: '@dsh-ray/assistant-dreaming', installed: true, enabled: true, removable: true, rows: [{ rowId: 'dsh-ray-assistant-dreaming', moduleName: '@dsh-ray/assistant-dreaming' }] },
+          { name: '@dsh-ray/assistant-proactive', installed: true, enabled: true, removable: true, rows: [{ rowId: 'dsh-ray-assistant-proactive', moduleName: '@dsh-ray/assistant-proactive' }] },
+          { name: '@dsh-ray/assistant-work-items', installed: true, enabled: true, removable: true, rows: [{ rowId: 'dsh-ray-assistant-work-items', moduleName: '@dsh-ray/assistant-work-items' }] },
+        ],
+      })
+      const env = { HOME: fakeHome, RAY_HOME: rayHome }
+      const report = await inspectSetupDoctor({ host, status, descriptors: [], prober: testProber, platform: 'darwin', env, now: 100 })
+      expect(report.issues.some(i => i.id === 'unscoped-db-paths')).toBe(false)
+      await applyDoctorRepair({
+        host, status, descriptors: [], settings: undefined, manager: undefined, prober: testProber,
+        issueIds: ['unscoped-db-paths'], platform: 'darwin', env, now: 101,
+      })
+      expect(existsSync(join(dshHome, 'assistant-goals', 'desktop.sqlite'))).toBe(false)
+      expect(readFileSync(patchPath, 'utf8')).not.toContain(join(dshHome, 'assistant-goals', 'desktop.sqlite'))
+    }
+
+    // 2) Pre-seeded ~/.ray/state/assistant-delivery/state.sqlite in temp HOME: unmigrated $DSH_HOME still resolves legacyDb; fresh $DSH_HOME resolves rayDb
+    {
+      const { dshHome, profileDir, patchPath } = makeTempHome()
+      const fakeHome = join(dshHome, '..', 'home-preseeded')
+      const implicitRayDeliveryDb = join(fakeHome, '.ray', 'state', 'assistant-delivery', 'state.sqlite')
+      makeDeliveryDb(implicitRayDeliveryDb, true)
+      const legacyDeliveryDb = join(dshHome, 'assistant-delivery', 'state.sqlite')
+      makeDeliveryDb(legacyDeliveryDb, false)
+      const workspace = join(dshHome, 'assistant-workspace')
+      mkdirSync(workspace, { recursive: true })
+      const db = new DatabaseSync(legacyDeliveryDb)
+      try {
+        const larkPrincipal = { channel: 'lark', account: 'primary', tenant: 'personal', user: 'ou_legacy_owner' }
+        const larkConv = { channel: 'lark', account: 'primary', tenant: 'personal', kind: 'dm', chat: 'oc_legacy_dm' }
+        const linkedPrincipal = { channel: 'lark', account: 'primary', tenant: 'personal', user: 'ou_legacy_promote' }
+        const hash = createHash('sha256').update(JSON.stringify(larkPrincipal), 'utf8').digest('hex')
+        const linkedHash = createHash('sha256').update(JSON.stringify(linkedPrincipal), 'utf8').digest('hex')
+        db.prepare(`INSERT INTO delivery_principals VALUES ('p_lark', ?, ?, 'owner', 'active', NULL, 100, 100, 1)`).run(hash, JSON.stringify(larkPrincipal))
+        db.prepare(`INSERT INTO delivery_principals VALUES ('p_linked', ?, ?, 'linked', 'active', 'p_lark', 110, 110, 1)`).run(linkedHash, JSON.stringify(linkedPrincipal))
+        db.prepare(`INSERT INTO conversation_bindings VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, 'owner-dm', 'active', 100, 100, 1)`).run(
+          'bind_legacy', 'ch_legacy', JSON.stringify(larkConv), 'p_lark', JSON.stringify(larkPrincipal), workspace, 'standard', 'sess_legacy',
+        )
+      } finally {
+        db.close()
+      }
+      writeFileSync(join(profileDir, 'package.json'), JSON.stringify({
+        name: '@dsh-profile/desktop',
+        bundles: { '@dsh-ray/assistant-delivery': true, '@dsh-ray/personal-assistant': true },
+      }, null, 2))
+      writeFileSync(patchPath, '[]\n', 'utf8')
+      const host = makeHost(dshHome, profileDir, 'desktop')
+      const status = baseStatus({
+        bundles: [
+          { name: '@dsh-ray/assistant-delivery', installed: true, enabled: true, removable: true, rows: [{ rowId: 'dsh-ray-assistant-delivery', moduleName: '@dsh-ray/assistant-delivery' }] },
+          { name: '@dsh-ray/personal-assistant', installed: true, enabled: true, removable: true, rows: [{ rowId: 'dsh-ray-personal-assistant', moduleName: '@dsh-ray/personal-assistant' }] },
+        ],
+      })
+      const implicitEnv = { HOME: fakeHome }
+      const origRayEnv = process.env['RAY_HOME']
+      delete process.env['RAY_HOME']
+      try {
+        const paths = resolveProfilePaths(host, implicitEnv)
+        const doc = readPatchDocument(patchPath)
+        const routeBefore = inspectOwnerRoute(host, paths, doc.contents as import('yaml').YAMLSeq, [], implicitEnv)
+        expect(routeBefore.channel).toBe('lark')
+        expect(routeBefore.principalId).toBe('lark/primary/personal/ou_legacy_owner')
+
+        const docReport = await inspectSetupDoctor({ host, status, descriptors: [], prober: testProber, platform: 'darwin', env: implicitEnv, now: 200 })
+        expect(docReport.issues.some(i => i.id === 'missing-local-owner-route')).toBe(true)
+
+        const repaired = await applyDoctorRepair({
+          host, status, descriptors: [], settings: undefined, manager: undefined, prober: testProber,
+          issueIds: [], platform: 'darwin', env: implicitEnv, now: 201,
+        })
+        expect(repaired.applied).toBe(true)
+        const repairedYaml = readFileSync(patchPath, 'utf8')
+        expect(repairedYaml).toContain('ou_legacy_owner')
+
+        const promotedLegacy = await promoteLarkOwnerInProfile({
+          host,
+          descriptors: [],
+          openId: 'ou_legacy_promote',
+          account: 'primary',
+          tenant: 'personal',
+          confirmed: true,
+          platform: 'darwin',
+          env: implicitEnv,
+          now: 202,
+        })
+        expect(promotedLegacy.applied).toBe(true)
+        const legacyDbCheck = new DatabaseSync(legacyDeliveryDb, { readOnly: true })
+        try {
+          const ownerRow = legacyDbCheck.prepare(`SELECT id, role FROM delivery_principals WHERE id = 'p_linked'`).get() as { id: string; role: string }
+          expect(ownerRow.role).toBe('owner')
+        } finally {
+          legacyDbCheck.close()
+        }
+
+        // Fresh $DSH_HOME without legacyDb resolves rayDb (ou_owner123 from pre-seeded ~/.ray)
+        const freshDsh = makeTempHome()
+        writeFileSync(freshDsh.patchPath, '[]\n', 'utf8')
+        const freshHost = makeHost(freshDsh.dshHome, freshDsh.profileDir, 'desktop')
+        const freshPaths = resolveProfilePaths(freshHost, implicitEnv)
+        const freshDoc = readPatchDocument(freshDsh.patchPath)
+        const freshRoute = inspectOwnerRoute(freshHost, freshPaths, freshDoc.contents as import('yaml').YAMLSeq, [], implicitEnv)
+        expect(freshRoute.channel).toBe('lark')
+        expect(freshRoute.principalId).toBe('lark/primary/personal/ou_owner123')
+      } finally {
+        if (origRayEnv === undefined) delete process.env['RAY_HOME']
+        else process.env['RAY_HOME'] = origRayEnv
+      }
+    }
+
+    // 3) promoteLarkOwnerInProfile pauses stale automations in <rayHome>/state/assistant-automations/state.sqlite
+    {
+      const { dshHome, profileDir, patchPath } = makeTempHome()
+      const rayHome = join(dshHome, '..', 'ray-promote')
+      const deliveryDb = join(rayHome, 'state', 'assistant-delivery', 'state.sqlite')
+      const automationsDb = join(rayHome, 'state', 'assistant-automations', 'state.sqlite')
+      makeDeliveryDb(deliveryDb, false)
+      const ddb = new DatabaseSync(deliveryDb)
+      try {
+        const oldPrincipal = { channel: 'lark', account: 'primary', tenant: 'personal', user: 'ou_old' }
+        const newPrincipal = { channel: 'lark', account: 'primary', tenant: 'personal', user: 'ou_new' }
+        ddb.prepare(`INSERT INTO delivery_principals VALUES ('p_old', ?, ?, 'owner', 'active', NULL, 100, 100, 1)`).run(
+          createHash('sha256').update(JSON.stringify(oldPrincipal)).digest('hex'), JSON.stringify(oldPrincipal),
+        )
+        ddb.prepare(`INSERT INTO delivery_principals VALUES ('p_new', ?, ?, 'linked', 'active', 'p_old', 110, 110, 1)`).run(
+          createHash('sha256').update(JSON.stringify(newPrincipal)).digest('hex'), JSON.stringify(newPrincipal),
+        )
+      } finally {
+        ddb.close()
+      }
+      mkdirSync(join(automationsDb, '..'), { recursive: true })
+      const adb = new DatabaseSync(automationsDb)
+      try {
+        adb.exec(`
+          CREATE TABLE automation_definitions (
+            id TEXT PRIMARY KEY,
+            create_idempotency_key TEXT NOT NULL UNIQUE,
+            system_owner TEXT,
+            definition_hash TEXT NOT NULL,
+            definition_json TEXT NOT NULL,
+            status TEXT NOT NULL CHECK (status IN ('active', 'paused', 'deleted')),
+            next_run_at INTEGER,
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL,
+            version INTEGER NOT NULL CHECK (version >= 1)
+          ) STRICT;
+        `)
+        adb.prepare(`
+          INSERT INTO automation_definitions (id, create_idempotency_key, system_owner, definition_hash, definition_json, status, next_run_at, created_at, updated_at, version)
+          VALUES ('auto_stale', 'k_stale', 'assistant-memory-learning', ?, ?, 'active', 1000, 100, 100, 1)
+        `).run('a'.repeat(64), JSON.stringify({ principal: 'lark/primary/personal/ou_old' }))
+      } finally {
+        adb.close()
+      }
+      writeFileSync(patchPath, [
+        '- id: dsh-ray-personal-assistant',
+        "  name: '@dsh-ray/personal-assistant'",
+        '  config:',
+        '    assistantPolicy:',
+        `      rayHome: ${rayHome}`,
+        '    assistantAutomations: {}',
+        '',
+      ].join('\n'), 'utf8')
+      const host = makeHost(dshHome, profileDir, 'desktop')
+      const promoted = await promoteLarkOwnerInProfile({
+        host,
+        descriptors: [],
+        openId: 'ou_new',
+        account: 'primary',
+        tenant: 'personal',
+        confirmed: true,
+        platform: 'darwin',
+        env: { HOME: join(dshHome, '..'), RAY_HOME: rayHome },
+        now: 900,
+      })
+      expect(promoted.applied).toBe(true)
+      const adbCheck = new DatabaseSync(automationsDb, { readOnly: true })
+      try {
+        const row = adbCheck.prepare(`SELECT status FROM automation_definitions WHERE id = 'auto_stale'`).get() as { status: string }
+        expect(row.status).toBe('paused')
+      } finally {
+        adbCheck.close()
+      }
+    }
+
+    // 4) applyDoctorRepair respects explicit rayHome: false in cordis.patch.yml when RAY_HOME env is unset (no <HOME>/.ray leak)
+    {
+      const { dshHome, profileDir, patchPath } = makeTempHome()
+      const fakeHome = join(dshHome, '..', 'doctor-fake-home')
+      mkdirSync(fakeHome, { recursive: true })
+      writeFileSync(patchPath, [
+        '- id: dsh-ray-personal-assistant',
+        "  name: '@dsh-ray/personal-assistant'",
+        '  config:',
+        '    assistantPolicy:',
+        '      rayHome: false',
+        '      rules: []',
+        '      budgets: []',
+        '- id: dsh-ray-assistant-delivery',
+        "  name: '@dsh-ray/assistant-delivery'",
+        '  config: {}',
+        '',
+      ].join('\n'), 'utf8')
+      const host = makeHost(dshHome, profileDir, 'desktop')
+      const repaired = await applyDoctorRepair({
+        host,
+        status: baseStatus({
+          bundles: [
+            { name: '@dsh-ray/personal-assistant', installed: true, enabled: true, removable: false, rows: [{ rowId: 'dsh-ray-personal-assistant', moduleName: '@dsh-ray/personal-assistant' }] },
+            { name: '@dsh-ray/assistant-delivery', installed: true, enabled: true, removable: false, rows: [{ rowId: 'dsh-ray-assistant-delivery', moduleName: '@dsh-ray/assistant-delivery' }] },
+          ],
+        }),
+        descriptors: [],
+        settings: undefined,
+        manager: undefined,
+        prober: testProber,
+        issueIds: ['missing-local-owner-route'],
+        env: { HOME: fakeHome },
+        now: 1_760_000_800_000,
+      })
+      expect(repaired.applied).toBe(true)
+      const written = readFileSync(patchPath, 'utf8')
+      expect(written).not.toContain(join(fakeHome, '.ray'))
+      expect(written).toContain("dshHomePath('assistant-delivery/state.sqlite')")
+      expect(written).toContain("dshHomePath('assistant-policy/policy.sqlite')")
     }
   })
 })

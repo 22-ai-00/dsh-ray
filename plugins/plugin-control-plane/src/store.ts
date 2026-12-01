@@ -2172,7 +2172,8 @@ export function readLiveQualificationContext(db: DatabaseSync, id: string) {
 }
 
 export class ControlPlaneStore {
-  readonly #database: DatabaseSync
+  #database: DatabaseSync
+  readonly #options: ControlPlaneStoreOptions
   readonly #now: () => number
   #ownerTaskFailureGapAdmission: string | undefined
   #workItemWriter=false
@@ -2183,20 +2184,46 @@ export class ControlPlaneStore {
   readonly #withLiveQualificationFence: ControlPlaneStoreOptions['withLiveQualificationFence']
   readonly #withOwnerActivationFence: ControlPlaneStoreOptions['withOwnerActivationFence']
   readonly #adoptionCoordinatorId: string | undefined
+  #reloading = false
 
   constructor(options: ControlPlaneStoreOptions) {
     if (options.adoptionCoordinatorId !== undefined && (!KEY.test(options.adoptionCoordinatorId) || options.adoptionCoordinatorId !== options.adoptionCoordinatorId.normalize('NFC').trim())) {
       throw new ControlPlaneStoreError('invalid-input', 'adoption coordinator id is invalid')
     }
     if (options.adoptionCoordinatorId && options.withOwnerActivationFence) throw new ControlPlaneStoreError('invalid-input', 'adoption coordinator cannot hold owner fence')
-    this.#database = options.readOnly === true || options.readOnly === 'live'
-      ? openControlPlaneDatabaseReadOnly(options.path, options.readOnly === 'live' ? 'live' : 'checkpoint')
-      : openControlPlaneDatabase(options.path)
+    this.#options = options
+    this.#database = this.#openDatabase()
     this.#now = options.now ?? Date.now
     this.#withLiveQualificationFence = options.withLiveQualificationFence
     this.#withOwnerActivationFence = options.withOwnerActivationFence; this.#adoptionCoordinatorId = options.adoptionCoordinatorId
   }
-  close(): void { this.#database.close() }
+
+  #openDatabase(): DatabaseSync {
+    return this.#options.readOnly === true || this.#options.readOnly === 'live'
+      ? openControlPlaneDatabaseReadOnly(this.#options.path, this.#options.readOnly === 'live' ? 'live' : 'checkpoint')
+      : openControlPlaneDatabase(this.#options.path)
+  }
+
+  checkpoint(): void {
+    if (this.#reloading) return
+    try { this.#database.exec('PRAGMA wal_checkpoint(TRUNCATE);') } catch {}
+  }
+
+  closeForReload(): void {
+    if (this.#reloading) return
+    this.#reloading = true
+    try { this.#database.close() } catch {}
+  }
+
+  reopen(): void {
+    if (!this.#reloading) {
+      try { this.#database.close() } catch {}
+    }
+    this.#database = this.#openDatabase()
+    this.#reloading = false
+  }
+
+  close(): void { if (!this.#reloading) this.#database.close() }
 
   recordGap(input: CapabilityGapInput): StoredCapabilityGap {
     const normalized = {

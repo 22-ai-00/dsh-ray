@@ -106,7 +106,11 @@ export function buildDreamMaterial(input: ProjectionInput): DreamMaterial {
   })
   const hostScope = evaluation.canonicalHostScope({ workspace: scope.workspace, preset: scope.preset })
   const projections = evaluation.listTrustedTaskLearningProjections({ scope: hostScope, limit: 8 })
-  for (const receipt of projections.items) {
+  for (const item of projections.items) {
+    const wrapped = item !== null && typeof item === 'object' && 'receipt' in item
+      ? (item as { receipt?: unknown }).receipt
+      : undefined
+    const receipt = boundedSummary(wrapped) !== null ? wrapped : item
     const summary = boundedSummary(receipt)
     if (summary === null) continue
     accept({

@@ -1,6 +1,7 @@
 param(
   [Parameter(Mandatory = $true)]
-  [string]$SpecPath
+  [string]$SpecPath,
+  [switch]$Passthrough
 )
 
 $ErrorActionPreference = 'Stop'
@@ -11,6 +12,8 @@ using System.Collections.Generic;
 using System.ComponentModel;
 using System.IO;
 using System.Runtime.InteropServices;
+using System.Security.AccessControl;
+using System.Security.Principal;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
@@ -45,10 +48,12 @@ namespace DshIsolation {
     private const uint CREATE_SUSPENDED = 0x00000004;
     private const uint CREATE_UNICODE_ENVIRONMENT = 0x00000400;
     private const uint CREATE_NO_WINDOW = 0x08000000;
+    private const uint EXTENDED_STARTUPINFO_PRESENT = 0x00080000;
     private const uint STARTF_USESHOWWINDOW = 0x00000001;
     private const uint STARTF_USESTDHANDLES = 0x00000100;
     private const uint HANDLE_FLAG_INHERIT = 0x00000001;
     private const uint WAIT_OBJECT_0 = 0x00000000;
+    private static readonly IntPtr PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES = new IntPtr(0x00020009);
 
     [StructLayout(LayoutKind.Sequential)]
     private struct SECURITY_ATTRIBUTES {
@@ -77,6 +82,20 @@ namespace DshIsolation {
       public IntPtr hStdInput;
       public IntPtr hStdOutput;
       public IntPtr hStdError;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct STARTUPINFOEXW {
+      public STARTUPINFOW StartupInfo;
+      public IntPtr lpAttributeList;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct SECURITY_CAPABILITIES {
+      public IntPtr AppContainerSid;
+      public IntPtr Capabilities;
+      public uint CapabilityCount;
+      public uint Reserved;
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -172,6 +191,64 @@ namespace DshIsolation {
       out PROCESS_INFORMATION lpProcessInformation
     );
 
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern bool CreateProcessW(
+      string lpApplicationName,
+      StringBuilder lpCommandLine,
+      IntPtr lpProcessAttributes,
+      IntPtr lpThreadAttributes,
+      bool bInheritHandles,
+      uint dwCreationFlags,
+      IntPtr lpEnvironment,
+      string lpCurrentDirectory,
+      ref STARTUPINFOEXW lpStartupInfo,
+      out PROCESS_INFORMATION lpProcessInformation
+    );
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool InitializeProcThreadAttributeList(
+      IntPtr lpAttributeList,
+      int dwAttributeCount,
+      uint dwFlags,
+      ref IntPtr lpSize
+    );
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool UpdateProcThreadAttribute(
+      IntPtr lpAttributeList,
+      uint dwFlags,
+      IntPtr Attribute,
+      IntPtr lpValue,
+      IntPtr cbSize,
+      IntPtr lpPreviousValue,
+      IntPtr lpReturnSize
+    );
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern void DeleteProcThreadAttributeList(IntPtr lpAttributeList);
+
+    [DllImport("userenv.dll", CharSet = CharSet.Unicode, SetLastError = false)]
+    private static extern int CreateAppContainerProfile(
+      string pszAppContainerName,
+      string pszDisplayName,
+      string pszDescription,
+      IntPtr pCapabilities,
+      uint dwCapabilityCount,
+      out IntPtr ppSidAppContainerSid
+    );
+
+    [DllImport("userenv.dll", CharSet = CharSet.Unicode, SetLastError = false)]
+    private static extern int DeleteAppContainerProfile(string pszAppContainerName);
+
+    [DllImport("advapi32.dll", SetLastError = false)]
+    private static extern IntPtr FreeSid(IntPtr pSid);
+
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern bool ConvertSidToStringSidW(IntPtr Sid, out IntPtr StringSid);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern IntPtr LocalFree(IntPtr hMem);
+
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern uint ResumeThread(IntPtr hThread);
 
@@ -227,6 +304,112 @@ namespace DshIsolation {
       }
     }
 
+    private static readonly HashSet<string> ForbiddenDenyPathAceSids = new HashSet<string>(StringComparer.OrdinalIgnoreCase) {
+      "S-1-1-0",       // Everyone
+      "S-1-5-11",      // Authenticated Users
+      "S-1-5-32-545",  // BUILTIN\Users
+      "S-1-15-2-1",    // ALL APPLICATION PACKAGES
+      "S-1-15-2-2",    // ALL RESTRICTED APPLICATION PACKAGES
+    };
+
+    private static void VerifyDenyPathsPrivateAcl(string[] denyPaths) {
+      if (denyPaths == null || denyPaths.Length == 0) return;
+      foreach (string rawPath in denyPaths) {
+        if (string.IsNullOrEmpty(rawPath)) continue;
+        if (!File.Exists(rawPath) && !Directory.Exists(rawPath)) continue;
+        FileSystemSecurity sec = Directory.Exists(rawPath)
+          ? (FileSystemSecurity)Directory.GetAccessControl(rawPath, AccessControlSections.Access)
+          : (FileSystemSecurity)File.GetAccessControl(rawPath, AccessControlSections.Access);
+        AuthorizationRuleCollection rules = sec.GetAccessRules(true, true, typeof(SecurityIdentifier));
+        foreach (FileSystemAccessRule rule in rules) {
+          if (rule.AccessControlType != AccessControlType.Allow) continue;
+          string sidValue = rule.IdentityReference.Value;
+          if (ForbiddenDenyPathAceSids.Contains(sidValue)) {
+            throw new InvalidOperationException("deny-path-acl-exposed: " + rawPath + " grants Allow ACE to " + sidValue);
+          }
+        }
+      }
+    }
+
+    private sealed class AppContainerGrant {
+      public string Path;
+      public bool IsDirectory;
+      public FileSystemAccessRule Rule;
+    }
+
+    private static List<AppContainerGrant> GrantAppContainerPathAccess(
+      SecurityIdentifier appSid,
+      string[] readOnlyPaths,
+      string[] writablePaths
+    ) {
+      var grants = new List<AppContainerGrant>();
+      var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+      if (writablePaths != null) {
+        foreach (string path in writablePaths) {
+          if (string.IsNullOrEmpty(path) || !Directory.Exists(path) || !seen.Add("W:" + path)) continue;
+          var sec = Directory.GetAccessControl(path, AccessControlSections.Access);
+          var rule = new FileSystemAccessRule(
+            appSid,
+            FileSystemRights.Modify | FileSystemRights.Synchronize,
+            InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit,
+            PropagationFlags.None,
+            AccessControlType.Allow
+          );
+          sec.AddAccessRule(rule);
+          Directory.SetAccessControl(path, sec);
+          grants.Add(new AppContainerGrant { Path = path, IsDirectory = true, Rule = rule });
+        }
+      }
+      if (readOnlyPaths != null) {
+        foreach (string path in readOnlyPaths) {
+          if (string.IsNullOrEmpty(path) || seen.Contains("W:" + path) || !seen.Add("R:" + path)) continue;
+          if (Directory.Exists(path)) {
+            var sec = Directory.GetAccessControl(path, AccessControlSections.Access);
+            var rule = new FileSystemAccessRule(
+              appSid,
+              FileSystemRights.ReadAndExecute | FileSystemRights.Synchronize,
+              InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit,
+              PropagationFlags.None,
+              AccessControlType.Allow
+            );
+            sec.AddAccessRule(rule);
+            Directory.SetAccessControl(path, sec);
+            grants.Add(new AppContainerGrant { Path = path, IsDirectory = true, Rule = rule });
+          } else if (File.Exists(path)) {
+            var sec = File.GetAccessControl(path, AccessControlSections.Access);
+            var rule = new FileSystemAccessRule(
+              appSid,
+              FileSystemRights.ReadAndExecute | FileSystemRights.Synchronize,
+              AccessControlType.Allow
+            );
+            sec.AddAccessRule(rule);
+            File.SetAccessControl(path, sec);
+            grants.Add(new AppContainerGrant { Path = path, IsDirectory = false, Rule = rule });
+          }
+        }
+      }
+      return grants;
+    }
+
+    private static void RevokeAppContainerPathAccess(List<AppContainerGrant> grants) {
+      for (int i = grants.Count - 1; i >= 0; i--) {
+        var g = grants[i];
+        try {
+          if (g.IsDirectory && Directory.Exists(g.Path)) {
+            var sec = Directory.GetAccessControl(g.Path, AccessControlSections.Access);
+            sec.RemoveAccessRule(g.Rule);
+            Directory.SetAccessControl(g.Path, sec);
+          } else if (!g.IsDirectory && File.Exists(g.Path)) {
+            var sec = File.GetAccessControl(g.Path, AccessControlSections.Access);
+            sec.RemoveAccessRule(g.Rule);
+            File.SetAccessControl(g.Path, sec);
+          }
+        } catch {
+          // Best-effort ACE cleanup.
+        }
+      }
+    }
+
     public static RunOutcome Execute(
       string applicationName,
       string commandLine,
@@ -244,12 +427,60 @@ namespace DshIsolation {
       bool controlOnStdin,
       string cancelFilePath
     ) {
+      return Execute(
+        applicationName,
+        commandLine,
+        workingDirectory,
+        envEntries,
+        stdinBytes,
+        timeoutMs,
+        closeGraceMs,
+        maxOutputBytes,
+        memoryLimitBytes,
+        activeProcessLimit,
+        jobTime100Ns,
+        cpuRate,
+        uiRestrictionsFlags,
+        controlOnStdin,
+        cancelFilePath,
+        new string[0],
+        new string[0],
+        new string[0],
+        "job-only"
+      );
+    }
+
+    public static RunOutcome Execute(
+      string applicationName,
+      string commandLine,
+      string workingDirectory,
+      string[] envEntries,
+      byte[] stdinBytes,
+      int timeoutMs,
+      int closeGraceMs,
+      int maxOutputBytes,
+      long memoryLimitBytes,
+      int activeProcessLimit,
+      long jobTime100Ns,
+      uint cpuRate,
+      uint uiRestrictionsFlags,
+      bool controlOnStdin,
+      string cancelFilePath,
+      string[] denyPaths,
+      string[] readOnlyPaths,
+      string[] writablePaths,
+      string isolationTokenMode
+    ) {
       var outcome = new RunOutcome();
       IntPtr hJob = IntPtr.Zero;
       IntPtr envPtr = IntPtr.Zero;
       IntPtr stdinRead = IntPtr.Zero, stdinWrite = IntPtr.Zero;
       IntPtr stdoutRead = IntPtr.Zero, stdoutWrite = IntPtr.Zero;
       IntPtr stderrRead = IntPtr.Zero, stderrWrite = IntPtr.Zero;
+      IntPtr appContainerSid = IntPtr.Zero;
+      IntPtr attrList = IntPtr.Zero;
+      string appContainerName = null;
+      var appGrants = new List<AppContainerGrant>();
       PROCESS_INFORMATION pi = new PROCESS_INFORMATION();
 
       try {
@@ -342,6 +573,28 @@ namespace DshIsolation {
         envSb.Append('\0');
         envPtr = Marshal.StringToHGlobalUni(envSb.ToString());
 
+        bool useAppContainer = string.Equals(isolationTokenMode, "restricted-appcontainer", StringComparison.OrdinalIgnoreCase)
+          || (denyPaths != null && denyPaths.Length > 0);
+        if (useAppContainer) {
+          VerifyDenyPathsPrivateAcl(denyPaths);
+          appContainerName = "dsh.ray.isolation." + Guid.NewGuid().ToString("N");
+          int hr = CreateAppContainerProfile(appContainerName, "dsh-ray isolation", "dsh-ray sandboxed subprocess", IntPtr.Zero, 0, out appContainerSid);
+          if (hr != 0 || appContainerSid == IntPtr.Zero) {
+            throw new Win32Exception(hr, "windows-appcontainer-unavailable");
+          }
+          IntPtr sidStringPtr = IntPtr.Zero;
+          try {
+            if (!ConvertSidToStringSidW(appContainerSid, out sidStringPtr)) {
+              throw new Win32Exception(Marshal.GetLastWin32Error(), "ConvertSidToStringSidW failed");
+            }
+            string sidStr = Marshal.PtrToStringUni(sidStringPtr);
+            var appSid = new SecurityIdentifier(sidStr);
+            appGrants = GrantAppContainerPathAccess(appSid, readOnlyPaths, writablePaths);
+          } finally {
+            if (sidStringPtr != IntPtr.Zero) LocalFree(sidStringPtr);
+          }
+        }
+
         var si = new STARTUPINFOW {
           cb = Marshal.SizeOf(typeof(STARTUPINFOW)),
           dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW,
@@ -353,18 +606,68 @@ namespace DshIsolation {
 
         var cmdSb = new StringBuilder(commandLine);
         uint flags = CREATE_SUSPENDED | CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT;
-        bool created = CreateProcessW(
-          string.IsNullOrEmpty(applicationName) ? null : applicationName,
-          cmdSb,
-          IntPtr.Zero,
-          IntPtr.Zero,
-          true,
-          flags,
-          envPtr,
-          workingDirectory,
-          ref si,
-          out pi
-        );
+        bool created = false;
+        if (useAppContainer) {
+          IntPtr listSize = IntPtr.Zero;
+          InitializeProcThreadAttributeList(IntPtr.Zero, 1, 0, ref listSize);
+          attrList = Marshal.AllocHGlobal(listSize);
+          if (!InitializeProcThreadAttributeList(attrList, 1, 0, ref listSize)) {
+            throw new Win32Exception(Marshal.GetLastWin32Error(), "InitializeProcThreadAttributeList failed");
+          }
+          var secCaps = new SECURITY_CAPABILITIES {
+            AppContainerSid = appContainerSid,
+            Capabilities = IntPtr.Zero,
+            CapabilityCount = 0,
+            Reserved = 0
+          };
+          IntPtr secCapsPtr = Marshal.AllocHGlobal(Marshal.SizeOf(typeof(SECURITY_CAPABILITIES)));
+          try {
+            Marshal.StructureToPtr(secCaps, secCapsPtr, false);
+            if (!UpdateProcThreadAttribute(
+              attrList,
+              0,
+              PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
+              secCapsPtr,
+              new IntPtr(Marshal.SizeOf(typeof(SECURITY_CAPABILITIES))),
+              IntPtr.Zero,
+              IntPtr.Zero
+            )) {
+              throw new Win32Exception(Marshal.GetLastWin32Error(), "UpdateProcThreadAttribute failed");
+            }
+            si.cb = Marshal.SizeOf(typeof(STARTUPINFOEXW));
+            var siEx = new STARTUPINFOEXW {
+              StartupInfo = si,
+              lpAttributeList = attrList
+            };
+            created = CreateProcessW(
+              string.IsNullOrEmpty(applicationName) ? null : applicationName,
+              cmdSb,
+              IntPtr.Zero,
+              IntPtr.Zero,
+              true,
+              flags | EXTENDED_STARTUPINFO_PRESENT,
+              envPtr,
+              workingDirectory,
+              ref siEx,
+              out pi
+            );
+          } finally {
+            Marshal.FreeHGlobal(secCapsPtr);
+          }
+        } else {
+          created = CreateProcessW(
+            string.IsNullOrEmpty(applicationName) ? null : applicationName,
+            cmdSb,
+            IntPtr.Zero,
+            IntPtr.Zero,
+            true,
+            flags,
+            envPtr,
+            workingDirectory,
+            ref si,
+            out pi
+          );
+        }
         if (!created) {
           throw new Win32Exception(Marshal.GetLastWin32Error(), "CreateProcessW failed");
         }
@@ -578,6 +881,17 @@ namespace DshIsolation {
           TerminateJobObject(hJob, 1);
         }
       } finally {
+        RevokeAppContainerPathAccess(appGrants);
+        if (attrList != IntPtr.Zero) {
+          DeleteProcThreadAttributeList(attrList);
+          Marshal.FreeHGlobal(attrList);
+        }
+        if (appContainerSid != IntPtr.Zero) {
+          FreeSid(appContainerSid);
+        }
+        if (!string.IsNullOrEmpty(appContainerName)) {
+          try { DeleteAppContainerProfile(appContainerName); } catch {}
+        }
         CloseIfValid(ref pi.hThread);
         CloseIfValid(ref pi.hProcess);
         CloseIfValid(ref hJob);
@@ -705,6 +1019,32 @@ if ($null -ne $spec.stdinBase64 -and $spec.stdinBase64.Length -gt 0) {
   $stdinBytes = [Convert]::FromBase64String([string]$spec.stdinBase64)
 }
 
+$denyPathsList = New-Object System.Collections.Generic.List[string]
+if ($null -ne $spec.denyPaths) {
+  foreach ($dp in $spec.denyPaths) {
+    if (-not [string]::IsNullOrWhiteSpace([string]$dp)) { $denyPathsList.Add([string]$dp) }
+  }
+}
+$readOnlyPathsList = New-Object System.Collections.Generic.List[string]
+if ($null -ne $spec.readOnlyPaths) {
+  foreach ($rp in $spec.readOnlyPaths) {
+    if (-not [string]::IsNullOrWhiteSpace([string]$rp)) { $readOnlyPathsList.Add([string]$rp) }
+  }
+}
+$writablePathsList = New-Object System.Collections.Generic.List[string]
+if ($null -ne $spec.writablePaths) {
+  foreach ($wp in $spec.writablePaths) {
+    if (-not [string]::IsNullOrWhiteSpace([string]$wp)) { $writablePathsList.Add([string]$wp) }
+  }
+}
+$isolationTokenMode = if (-not [string]::IsNullOrWhiteSpace([string]$spec.isolationTokenMode)) {
+  [string]$spec.isolationTokenMode
+} elseif ($denyPathsList.Count -gt 0) {
+  'restricted-appcontainer'
+} else {
+  'job-only'
+}
+
 $outcome = [DshIsolation.JobRunner]::Execute(
   [string]$spec.applicationName,
   [string]$spec.commandLine,
@@ -720,8 +1060,34 @@ $outcome = [DshIsolation.JobRunner]::Execute(
   [uint32]$spec.limits.cpuRate,
   [uint32]$spec.limits.uiRestrictionsFlags,
   ([bool]$spec.controlOnStdin),
-  [string]$spec.cancelFilePath
+  [string]$spec.cancelFilePath,
+  $denyPathsList.ToArray(),
+  $readOnlyPathsList.ToArray(),
+  $writablePathsList.ToArray(),
+  $isolationTokenMode
 )
+
+if ($Passthrough) {
+  if (-not [string]::IsNullOrEmpty($outcome.StdoutBase64)) {
+    $outBytes = [Convert]::FromBase64String($outcome.StdoutBase64)
+    $outStream = [System.Console]::OpenStandardOutput()
+    $outStream.Write($outBytes, 0, $outBytes.Length)
+    $outStream.Flush()
+  }
+  if (-not [string]::IsNullOrEmpty($outcome.StderrBase64)) {
+    $errBytes = [Convert]::FromBase64String($outcome.StderrBase64)
+    $errStream = [System.Console]::OpenStandardError()
+    $errStream.Write($errBytes, 0, $errBytes.Length)
+    $errStream.Flush()
+  } elseif (-not [string]::IsNullOrWhiteSpace($outcome.Reason)) {
+    $reasonBytes = [System.Text.Encoding]::UTF8.GetBytes($outcome.Reason + "`n")
+    $errStream = [System.Console]::OpenStandardError()
+    $errStream.Write($reasonBytes, 0, $reasonBytes.Length)
+    $errStream.Flush()
+  }
+  if ($outcome.HasExitCode) { exit $outcome.ExitCode }
+  exit 1
+}
 
 $payload = @{
   schemaVersion = 1

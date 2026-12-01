@@ -20,6 +20,10 @@ declare module '@deepseek-ai/dsh-llm' {
       ticketId: string
       action: 'dispatch' | 'followup' | 'steer' | 'resume'
     }
+    'ray-worker-handback': {
+      kind: 'ray-worker-handback'
+      ticketId: string
+    }
   }
 }
 
@@ -42,6 +46,9 @@ export interface RayWorkerTicketSnapshot {
   readonly objective: string
   readonly scopeSummary: string
   readonly status: RayWorkerTicketStatus
+  readonly lane: 'owner' | 'free'
+  readonly handbackCount: number
+  readonly revision: number
   readonly sourceBindingId?: string
   readonly sourceChannel?: string
   readonly sourceAccount?: string
@@ -72,6 +79,9 @@ interface RayWorkerTicketRow {
   objective: string
   scope_summary: string
   status: string
+  lane: string
+  handback_count: number
+  revision: number
   source_binding_id: string | null
   source_channel: string | null
   source_account: string | null
@@ -96,8 +106,43 @@ interface RayWorkerTicketRow {
 }
 
 export interface RaySelfWorkerBridge {
-  setSessionRole?(sessionId: string, role: 'front' | 'worker'): void
+  setSessionRole?(sessionId: string, role: 'front' | 'front-consciousness' | 'worker' | 'worker-free' | 'reflection'): void
   registerDatabase?(plugin: string, dbPath: string, migratedFrom?: string): void
+  recordGrowthEvent?(input: {
+    category: 'owner-task' | 'latency-ms'
+    metricKey: string
+    value?: number
+    subjectId?: string
+    detail?: Readonly<Record<string, unknown>>
+  }): void
+  energySnapshot?(): {
+    dayKey: string
+    dailyTokenCap: number
+    freeEnergyRatioBp: number
+    maxConcurrentWorkers?: number
+    ownerTokensUsed: number
+    freeTokensUsed: number
+    remainingDailyTokens: number
+    freeAllowanceTokens: number
+    freeRemainingTokens: number
+    windDown: boolean
+  }
+  checkOwnerEnergyBudget?(requestedTokens: number): {
+    allowed: boolean
+    reason: string
+    lane: 'owner' | 'free'
+    windDown: boolean
+    freeRemainingTokens: number
+    remainingDailyTokens: number
+  }
+  checkFreeEnergyBudget?(requestedTokens: number): {
+    allowed: boolean
+    reason: string
+    lane: 'owner' | 'free'
+    windDown: boolean
+    freeRemainingTokens: number
+    remainingDailyTokens: number
+  }
 }
 
 export interface RayWorkerRuntimeOptions {
@@ -114,6 +159,7 @@ export interface RayWorkerRuntimeOptions {
   readonly isOwnerSessionAgent: (agent: Agent | undefined) => boolean
   readonly getRaySelf: () => RaySelfWorkerBridge | undefined
   readonly publishNarration: (ticket: RayWorkerTicketSnapshot) => Promise<boolean> | boolean
+  readonly wakeFrontOnHandback?: (ticket: RayWorkerTicketSnapshot) => void
   readonly onTicketUpdated?: (ticket: RayWorkerTicketSnapshot) => void
   readonly warn?: (message: string) => void
 }
@@ -133,6 +179,16 @@ function clipText(value: string, maxChars = MAX_SUMMARY_CHARS): string {
   return `${clean.slice(0, maxChars - 1)}…`
 }
 
+function isSubagentHeader(
+  header: { origin?: unknown; delegationDepth?: unknown } | undefined,
+): boolean {
+  if (header === undefined) return false
+  if (header.origin === 'subagent') return true
+  const depth = header.delegationDepth
+  if (depth === undefined) return false
+  return typeof depth !== 'number' || !Number.isSafeInteger(depth) || depth !== 0
+}
+
 function rowToSnapshot(row: RayWorkerTicketRow): RayWorkerTicketSnapshot {
   return Object.freeze({
     ticketId: row.ticket_id,
@@ -141,6 +197,9 @@ function rowToSnapshot(row: RayWorkerTicketRow): RayWorkerTicketSnapshot {
     objective: row.objective,
     scopeSummary: row.scope_summary,
     status: row.status as RayWorkerTicketStatus,
+    lane: row.lane === 'free' ? 'free' : 'owner',
+    handbackCount: Number.isFinite(row.handback_count) ? Math.max(0, Math.trunc(row.handback_count)) : 0,
+    revision: Number.isFinite(row.revision) ? Math.max(1, Math.trunc(row.revision)) : 1,
     ...(row.source_binding_id === null ? {} : { sourceBindingId: row.source_binding_id }),
     ...(row.source_channel === null ? {} : { sourceChannel: row.source_channel }),
     ...(row.source_account === null ? {} : { sourceAccount: row.source_account }),
@@ -169,9 +228,13 @@ function extractUsageTokens(events: readonly SessionEvent[]): number {
   let total = 0
   for (const event of events) {
     if (event.type !== 'assistant/message') continue
-    const usage = (event.data.message as {
+    const rawData = event.data as unknown
+    if (rawData === null || rawData === undefined || typeof rawData !== 'object') continue
+    const data = rawData as {
       usage?: { inputTokens?: unknown; outputTokens?: unknown; totalTokens?: unknown }
-    }).usage
+      message?: { usage?: { inputTokens?: unknown; outputTokens?: unknown; totalTokens?: unknown } }
+    }
+    const usage = data.usage ?? data.message?.usage
     if (usage === undefined || typeof usage !== 'object' || usage === null) continue
     if (typeof usage.totalTokens === 'number' && Number.isFinite(usage.totalTokens)) {
       total += Math.max(0, Math.floor(usage.totalTokens))
@@ -256,18 +319,30 @@ export class RayWorkerTicketRuntime {
   readonly databasePath: string
   private db: DatabaseSync | undefined
   private runtimeCtx: Context | undefined
+  private readonly runtimeDisposers: Array<() => void> = []
+  private readonly parentSessionByChild = new Map<string, string>()
   private readonly activeWorkers = new Map<string, TrackedWorker>()
+  private readonly revivingTickets = new Map<string, Promise<TrackedWorker>>()
   private recoveringPromise: Promise<number> | undefined
   private disposing = false
   private closed = false
 
   constructor(private readonly options: RayWorkerRuntimeOptions) {
     this.databasePath = `${options.rayHome.replace(/\/+$/u, '')}/state/tickets.sqlite`
+    this.openDb()
+    try {
+      this.options.getRaySelf()?.registerDatabase?.('assistant-delivery/worker-tickets', this.databasePath)
+    } catch {
+      // Registration metadata is best-effort if Ray Home has not opened manifest yet.
+    }
+  }
+
+  private openDb(): void {
     mkdirSync(dirname(this.databasePath), { recursive: true, mode: 0o700 })
     const db = new DatabaseSync(this.databasePath)
+    db.exec('PRAGMA busy_timeout = 5000;')
     db.exec('PRAGMA journal_mode = WAL;')
     db.exec('PRAGMA synchronous = NORMAL;')
-    db.exec('PRAGMA busy_timeout = 5000;')
     db.exec(`
       CREATE TABLE IF NOT EXISTS ray_tickets (
         ticket_id TEXT PRIMARY KEY,
@@ -276,6 +351,9 @@ export class RayWorkerTicketRuntime {
         objective TEXT NOT NULL,
         scope_summary TEXT NOT NULL,
         status TEXT NOT NULL,
+        lane TEXT NOT NULL DEFAULT 'owner',
+        handback_count INTEGER NOT NULL DEFAULT 0,
+        revision INTEGER NOT NULL DEFAULT 1,
         source_binding_id TEXT,
         source_channel TEXT,
         source_account TEXT,
@@ -299,6 +377,7 @@ export class RayWorkerTicketRuntime {
         completed_at INTEGER
       );
       CREATE INDEX IF NOT EXISTS idx_ray_tickets_status ON ray_tickets(status, updated_at);
+      CREATE INDEX IF NOT EXISTS idx_ray_tickets_updated ON ray_tickets(updated_at DESC, ticket_id DESC);
       CREATE TABLE IF NOT EXISTS ray_ticket_events (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         ticket_id TEXT NOT NULL,
@@ -307,22 +386,183 @@ export class RayWorkerTicketRuntime {
         created_at INTEGER NOT NULL
       );
       CREATE INDEX IF NOT EXISTS idx_ray_ticket_events_ticket ON ray_ticket_events(ticket_id, id);
+      CREATE TABLE IF NOT EXISTS ray_ticket_session_usage (
+        ticket_id TEXT NOT NULL,
+        session_id TEXT NOT NULL,
+        used_tokens INTEGER NOT NULL DEFAULT 0,
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY (ticket_id, session_id)
+      );
     `)
-    this.db = db
-    try {
-      this.options.getRaySelf()?.registerDatabase?.('assistant-delivery/worker-tickets', this.databasePath)
-    } catch {
-      // Registration metadata is best-effort if Ray Home has not opened manifest yet.
+    const cols = db.prepare('PRAGMA table_info(ray_tickets)').all() as Array<{ name: string }>
+    if (!cols.some(c => c.name === 'lane')) {
+      db.exec("ALTER TABLE ray_tickets ADD COLUMN lane TEXT NOT NULL DEFAULT 'owner';")
     }
+    if (!cols.some(c => c.name === 'handback_count')) {
+      db.exec('ALTER TABLE ray_tickets ADD COLUMN handback_count INTEGER NOT NULL DEFAULT 0;')
+    }
+    if (!cols.some(c => c.name === 'revision')) {
+      db.exec('ALTER TABLE ray_tickets ADD COLUMN revision INTEGER NOT NULL DEFAULT 1;')
+    }
+    this.db = db
+    this.hydratePersistedSessionRoles()
+  }
+
+  hydratePersistedSessionRoles(targetRaySelf?: Pick<RaySelfWorkerBridge, 'setSessionRole'>): number {
+    if (this.closed || this.db === undefined) return 0
+    const raySelf = targetRaySelf ?? this.options.getRaySelf()
+    if (typeof raySelf?.setSessionRole !== 'function') return 0
+    const rows = this.db.prepare('SELECT session_id, lane FROM ray_tickets').all() as Array<{
+      session_id: string
+      lane: string
+    }>
+    let hydrated = 0
+    for (const row of rows) {
+      const clean = typeof row.session_id === 'string' ? row.session_id.trim() : ''
+      if (clean === '') continue
+      raySelf.setSessionRole(clean, row.lane === 'free' ? 'worker-free' : 'worker')
+      hydrated += 1
+    }
+    return hydrated
+  }
+
+  checkpoint(): void {
+    if (this.closed || this.db === undefined) return
+    try { this.db.exec('PRAGMA wal_checkpoint(TRUNCATE);') } catch {}
+  }
+
+  closeForReload(): void {
+    if (this.closed) return
+    const workers = [...this.activeWorkers.values()]
+    this.activeWorkers.clear()
+    for (const worker of workers) {
+      worker.cleanup()
+      try { void worker.handle.dispose() } catch {}
+    }
+    try { this.db?.close() } catch {}
+    this.db = undefined
+  }
+
+  reopen(): void {
+    if (this.closed) return
+    this.closeForReload()
+    this.openDb()
+    if (this.runtimeCtx !== undefined) {
+      void this.recoverUnfinishedTickets().catch(() => {})
+    }
+  }
+
+  private clearRuntimeListeners(): void {
+    while (this.runtimeDisposers.length > 0) {
+      const fn = this.runtimeDisposers.pop()!
+      try { fn() } catch {}
+    }
+  }
+
+  private recordParentSession(childId: string, parentId: string): void {
+    if (childId === '' || parentId === '' || childId === parentId) return
+    if (this.parentSessionByChild.size >= 10_000 && !this.parentSessionByChild.has(childId)) {
+      const oldest = this.parentSessionByChild.keys().next().value
+      if (oldest !== undefined) this.parentSessionByChild.delete(oldest)
+    }
+    this.parentSessionByChild.set(childId, parentId)
+  }
+
+  private resolveTicketByDescendantSession(sessionId: string, directParent?: string): RayWorkerTicketRow | undefined {
+    if (this.closed || this.db === undefined) return undefined
+    const clean = sessionId.trim()
+    if (clean === '') return undefined
+    const direct = this.getTicketRowBySession(clean)
+    if (direct !== undefined) return direct
+    const visited = new Set<string>([clean])
+    let current = directParent ?? this.parentSessionByChild.get(clean)
+    for (let depth = 0; depth < 16 && current !== undefined && current !== ''; depth += 1) {
+      if (visited.has(current)) break
+      visited.add(current)
+      const ticket = this.getTicketRowBySession(current)
+      if (ticket !== undefined) return ticket
+      current = this.parentSessionByChild.get(current)
+    }
+    return undefined
   }
 
   attachRuntime(ctx: Context): void {
     if (this.closed || this.disposing) return
+    this.hydratePersistedSessionRoles()
+    if (this.runtimeCtx === ctx) return
+    this.clearRuntimeListeners()
     this.runtimeCtx = ctx
+    const on = (ctx as unknown as {
+      on?: (event: string, listener: (...args: unknown[]) => void) => (() => void) | undefined
+    }).on
+    if (typeof on !== 'function') return
+
+    const currentInitiatorSessionId = (): string | undefined => {
+      try {
+        const sid = ctx.get('agents')?.currentInitiator?.()?.session?.id
+        return typeof sid === 'string' && sid.trim() !== '' ? sid.trim() : undefined
+      } catch {
+        return undefined
+      }
+    }
+
+    const unsubSessionCreated = on('session/created', rawSession => {
+      if (this.closed || this.disposing) return
+      const session = rawSession as { id?: unknown; header?: { parentSession?: unknown } } | undefined
+      const childId = typeof session?.id === 'string' ? session.id.trim() : ''
+      const parentId = typeof session?.header?.parentSession === 'string' && session.header.parentSession.trim() !== ''
+        ? session.header.parentSession.trim()
+        : (currentInitiatorSessionId() ?? '')
+      this.recordParentSession(childId, parentId)
+    })
+    if (typeof unsubSessionCreated === 'function') this.runtimeDisposers.push(unsubSessionCreated)
+
+    const unsubAgentCreated = on('agent/created', rawPayload => {
+      if (this.closed || this.disposing) return
+      const payload = rawPayload as { agent?: { session?: { id?: unknown; header?: { parentSession?: unknown } } } } | undefined
+      const agent = payload?.agent
+      const childId = typeof agent?.session?.id === 'string' ? agent.session.id.trim() : ''
+      const parentId = typeof agent?.session?.header?.parentSession === 'string' && agent.session.header.parentSession.trim() !== ''
+        ? agent.session.header.parentSession.trim()
+        : (currentInitiatorSessionId() ?? '')
+      this.recordParentSession(childId, parentId)
+    })
+    if (typeof unsubAgentCreated === 'function') this.runtimeDisposers.push(unsubAgentCreated)
+
+    const unsubSubagentStart = on('subagent/start', rawInfo => {
+      if (this.closed || this.disposing) return
+      const info = rawInfo as { id?: unknown; parentSessionId?: unknown } | undefined
+      const childId = typeof info?.id === 'string' ? info.id.trim() : ''
+      const parentId = typeof info?.parentSessionId === 'string' ? info.parentSessionId.trim() : ''
+      this.recordParentSession(childId, parentId)
+    })
+    if (typeof unsubSubagentStart === 'function') this.runtimeDisposers.push(unsubSubagentStart)
+
+    const unsubSessionEvent = on('session/event', (rawSession, rawEvent) => {
+      if (this.closed || this.disposing || this.db === undefined) return
+      const ev = rawEvent as { type?: unknown } | undefined
+      if (ev?.type !== 'assistant/message' && ev?.type !== 'turn/end') return
+      const session = rawSession as {
+        id?: unknown
+        header?: { origin?: unknown; delegationDepth?: unknown; parentSession?: unknown }
+        snapshotEvents?: () => readonly SessionEvent[]
+      } | undefined
+      if (typeof session?.id !== 'string' || typeof session.snapshotEvents !== 'function') return
+      const isSubagent = isSubagentHeader(session.header)
+      if (!isSubagent) return
+      const directParent = typeof session.header?.parentSession === 'string' && session.header.parentSession.trim() !== ''
+        ? session.header.parentSession.trim()
+        : undefined
+      const ticketRow = this.resolveTicketByDescendantSession(session.id, directParent)
+      if (ticketRow === undefined) return
+      this.syncSessionTokenUsage(ticketRow.ticket_id, session.id, session.snapshotEvents())
+    })
+    if (typeof unsubSessionEvent === 'function') this.runtimeDisposers.push(unsubSessionEvent)
   }
 
   detachRuntime(ctx: Context): void {
     if (this.runtimeCtx === ctx) {
+      this.clearRuntimeListeners()
       this.runtimeCtx = undefined
     }
   }
@@ -332,6 +572,19 @@ export class RayWorkerTicketRuntime {
       throw new Error('assistant-delivery: worker ticket runtime is closed')
     }
     return this.db
+  }
+
+  private withWriteTransaction<T>(operation: (db: DatabaseSync) => T): T {
+    const db = this.assertOpen()
+    db.exec('BEGIN IMMEDIATE;')
+    try {
+      const result = operation(db)
+      db.exec('COMMIT;')
+      return result
+    } catch (error) {
+      try { db.exec('ROLLBACK;') } catch {}
+      throw error
+    }
   }
 
   private getTicketRow(ticketId: string): RayWorkerTicketRow | undefined {
@@ -357,6 +610,22 @@ export class RayWorkerTicketRuntime {
     return this.getTicketRowBySession(clean) !== undefined
   }
 
+  ownsOwnerWorkerSession(sessionId: string): boolean {
+    if (this.closed || this.db === undefined) return false
+    const clean = sessionId.trim()
+    if (clean === '') return false
+    const row = this.getTicketRowBySession(clean)
+    return row !== undefined && row.lane !== 'free'
+  }
+
+  getTicketBySession(sessionId: string): RayWorkerTicketSnapshot | undefined {
+    if (this.closed || this.db === undefined) return undefined
+    const clean = sessionId.trim()
+    if (clean === '') return undefined
+    const row = this.getTicketRowBySession(clean)
+    return row === undefined ? undefined : rowToSnapshot(row)
+  }
+
   hasTickets(): boolean {
     if (this.closed || this.db === undefined) return false
     const row = this.db.prepare('SELECT 1 AS found FROM ray_tickets LIMIT 1').get() as { found?: number } | undefined
@@ -370,6 +639,29 @@ export class RayWorkerTicketRuntime {
       ? this.db.prepare('SELECT * FROM ray_tickets ORDER BY updated_at DESC LIMIT ?').all(limit) as unknown as RayWorkerTicketRow[]
       : this.db.prepare('SELECT * FROM ray_tickets WHERE status = ? ORDER BY updated_at DESC LIMIT ?').all(input.status, limit) as unknown as RayWorkerTicketRow[]
     return rows.map(rowToSnapshot)
+  }
+
+  *iterateTickets(batchSize = 200): IterableIterator<RayWorkerTicketSnapshot> {
+    if (this.closed || this.db === undefined) return
+    const limit = Math.max(1, Math.min(500, Math.floor(batchSize)))
+    let cursorUpdatedAt: number | undefined
+    let cursorTicketId: string | undefined
+    while (!this.closed && this.db !== undefined) {
+      const rows = cursorUpdatedAt === undefined
+        ? (this.db.prepare('SELECT * FROM ray_tickets ORDER BY updated_at DESC, ticket_id DESC LIMIT ?')
+            .all(limit) as unknown as RayWorkerTicketRow[])
+        : (this.db.prepare(`
+            SELECT * FROM ray_tickets
+            WHERE updated_at < ? OR (updated_at = ? AND ticket_id < ?)
+            ORDER BY updated_at DESC, ticket_id DESC LIMIT ?
+          `).all(cursorUpdatedAt, cursorUpdatedAt, cursorTicketId!, limit) as unknown as RayWorkerTicketRow[])
+      if (rows.length === 0) break
+      for (const row of rows) yield rowToSnapshot(row)
+      if (rows.length < limit) break
+      const last = rows[rows.length - 1]!
+      cursorUpdatedAt = last.updated_at
+      cursorTicketId = last.ticket_id
+    }
   }
 
   getTicket(ticketId: string): RayWorkerTicketSnapshot | undefined {
@@ -433,7 +725,7 @@ export class RayWorkerTicketRuntime {
     }
     const unbindInitiator = this.options.policy.bindInitiator(preparedAgent, 'external', ticket.principalId)
     agentCtx.effect(() => unbindInitiator, 'assistant-delivery.ray-worker-initiator')
-    this.options.getRaySelf()?.setSessionRole?.(ticket.sessionId, 'worker')
+    this.options.getRaySelf()?.setSessionRole?.(ticket.sessionId, ticket.lane === 'free' ? 'worker-free' : 'worker')
     installModelSelection(agentCtx)
     preparedAgent.model.select(toModelSelection({
       provider: ticket.provider,
@@ -496,12 +788,31 @@ export class RayWorkerTicketRuntime {
     return tracked
   }
 
-  private syncTokenUsage(ticketId: string, agent: Agent): void {
-    if (this.closed || this.db === undefined) return
-    const usedTokens = extractUsageTokens(agent.session.snapshotEvents())
-    if (usedTokens <= 0) return
+  private syncSessionTokenUsage(ticketId: string, sessionId: string, events: readonly SessionEvent[]): number {
+    if (this.closed || this.db === undefined) return 0
+    const sessionTokens = extractUsageTokens(events)
+    if (sessionTokens <= 0) {
+      const existing = this.getTicketRow(ticketId)
+      return existing?.used_tokens ?? 0
+    }
+    const now = Date.now()
+    this.db.prepare(`
+      INSERT INTO ray_ticket_session_usage (ticket_id, session_id, used_tokens, updated_at)
+      VALUES (?, ?, ?, ?)
+      ON CONFLICT(ticket_id, session_id) DO UPDATE SET
+        used_tokens = MAX(used_tokens, excluded.used_tokens),
+        updated_at = excluded.updated_at
+    `).run(ticketId, sessionId, sessionTokens, now)
+    const sumRow = this.db.prepare('SELECT COALESCE(SUM(used_tokens), 0) AS total FROM ray_ticket_session_usage WHERE ticket_id = ?')
+      .get(ticketId) as { total: number } | undefined
+    const totalUsed = Math.max(0, Math.trunc(sumRow?.total ?? sessionTokens))
     this.db.prepare('UPDATE ray_tickets SET used_tokens = MAX(used_tokens, ?), updated_at = ? WHERE ticket_id = ?')
-      .run(usedTokens, Date.now(), ticketId)
+      .run(totalUsed, now, ticketId)
+    return Math.max(totalUsed, this.getTicketRow(ticketId)?.used_tokens ?? 0)
+  }
+
+  private syncTokenUsage(ticketId: string, agent: Agent): void {
+    this.syncSessionTokenUsage(ticketId, String(agent.session.id), agent.session.snapshotEvents())
   }
 
   private async reconcileWorkerSettlement(ticketId: string, agent: Agent): Promise<void> {
@@ -517,7 +828,7 @@ export class RayWorkerTicketRuntime {
     if (!turnState.settledCompleted && turnState.turnEndKind === undefined) return
 
     const now = Date.now()
-    const usedTokens = Math.max(row.used_tokens, extractUsageTokens(events))
+    const usedTokens = Math.max(row.used_tokens, this.syncSessionTokenUsage(ticketId, String(agent.session.id), events))
     const assistantText = extractLastAssistantText(agent)
     const nextStatus: RayWorkerTicketStatus = turnState.settledCompleted ? 'completed' : 'failed'
     const resultSummary = assistantText !== '' ? clipText(assistantText) : row.result_summary
@@ -528,6 +839,7 @@ export class RayWorkerTicketRuntime {
     const draft = rowToSnapshot({
       ...row,
       status: nextStatus,
+      revision: row.revision + 1,
       used_tokens: usedTokens,
       result_summary: resultSummary ?? null,
       error_message: errorMessage,
@@ -537,7 +849,7 @@ export class RayWorkerTicketRuntime {
     const narration = buildNaturalNarration(draft)
     const updated = this.db.prepare(`
       UPDATE ray_tickets
-      SET status = ?, used_tokens = ?, result_summary = ?, error_message = ?, narration_text = ?, updated_at = ?, completed_at = ?
+      SET status = ?, revision = revision + 1, used_tokens = ?, result_summary = ?, error_message = ?, narration_text = ?, updated_at = ?, completed_at = ?
       WHERE ticket_id = ? AND status = 'running'
     `).run(nextStatus, usedTokens, resultSummary ?? null, errorMessage, narration, now, now, ticketId)
     if (Number(updated.changes) === 0) return
@@ -550,6 +862,24 @@ export class RayWorkerTicketRuntime {
 
     const finalized = this.getTicket(ticketId)
     if (finalized !== undefined) {
+      try {
+        const raySelf = this.options.getRaySelf()
+        if (raySelf?.recordGrowthEvent) {
+          const elapsedMs = Math.max(1, now - row.created_at)
+          raySelf.recordGrowthEvent({
+            category: 'owner-task',
+            metricKey: 'worker-ticket',
+            subjectId: ticketId,
+            detail: { status: nextStatus },
+          })
+          raySelf.recordGrowthEvent({
+            category: 'latency-ms',
+            metricKey: 'worker-ticket',
+            value: elapsedMs,
+            subjectId: ticketId,
+          })
+        }
+      } catch { /* ignore */ }
       this.options.onTicketUpdated?.(finalized)
       await this.tryPublishNarration(finalized)
     }
@@ -573,6 +903,29 @@ export class RayWorkerTicketRuntime {
     }
   }
 
+  private assertDispatchCapacityAndBudget(lane: 'owner' | 'free', tokenBudget: number | null): void {
+    const db = this.assertOpen()
+    const raySelf = this.options.getRaySelf()
+    const snap = raySelf?.energySnapshot?.()
+    const maxWorkers = Math.max(1, Math.trunc(snap?.maxConcurrentWorkers ?? 4))
+    const runningCount = (db.prepare("SELECT COUNT(*) AS c FROM ray_tickets WHERE status = 'running'").get() as { c: number }).c
+    if (runningCount >= maxWorkers) {
+      throw new Error(`assistant-delivery: maxConcurrentWorkers (${maxWorkers}) reached with ${runningCount} active workers`)
+    }
+    const requestedTokens = Math.max(1, tokenBudget ?? 1)
+    if (lane === 'free') {
+      const freeCheck = raySelf?.checkFreeEnergyBudget?.(requestedTokens)
+      if (freeCheck !== undefined && !freeCheck.allowed) {
+        throw new Error(`assistant-delivery: free energy budget exhausted (${freeCheck.reason})`)
+      }
+      return
+    }
+    const ownerCheck = raySelf?.checkOwnerEnergyBudget?.(requestedTokens)
+    if (ownerCheck !== undefined && (!ownerCheck.allowed || ownerCheck.remainingDailyTokens <= 0)) {
+      throw new Error(`assistant-delivery: owner energy budget exhausted (${ownerCheck.reason})`)
+    }
+  }
+
   async dispatchTicket(
     frontAgent: Agent | undefined,
     input: {
@@ -580,15 +933,28 @@ export class RayWorkerTicketRuntime {
       objective: string
       scopeSummary?: string
       tokenBudget?: number
+      lane?: 'owner' | 'free'
     },
   ): Promise<RayWorkerTicketSnapshot> {
-    const db = this.assertOpen()
+    this.assertOpen()
     if (!this.options.isOwnerSessionAgent(frontAgent) || frontAgent === undefined) {
       throw new Error('assistant-delivery: ticket_dispatch requires an authenticated owner front session')
     }
     if (this.disposing) {
       throw new Error('assistant-delivery: worker ticket runtime is stopping')
     }
+    if (input.tokenBudget !== undefined && (!Number.isSafeInteger(input.tokenBudget) || input.tokenBudget <= 0)) {
+      throw new Error('assistant-delivery: ticket tokenBudget must be a positive safe integer')
+    }
+    const title = clipText(input.title, 200)
+    const objective = input.objective.trim()
+    const scopeSummary = input.scopeSummary?.trim() || title
+    if (title === '' || objective === '') {
+      throw new Error('assistant-delivery: ticket title and objective are required')
+    }
+    const tokenBudget = input.tokenBudget ?? null
+    const lane = input.lane === 'free' ? 'free' : 'owner'
+
     const ctx = this.runtimeCtx
     const agents = ctx?.get('agents')
     const sessions = ctx?.get('sessions')
@@ -601,60 +967,61 @@ export class RayWorkerTicketRuntime {
       throw new Error('assistant-delivery: active conversation binding not found for front session')
     }
     const route = this.resolveFrozenRoute(frontAgent, binding)
-    const agentPresets = this.options.getAgentPresets()
-    const presetId = agentPresets === undefined
-      ? binding.agentPreset
-      : (await agentPresets.resolve(binding.agentPreset)).id
-
     const now = Date.now()
     const ticketId = `tkt_${randomUUID().replaceAll('-', '').slice(0, 12)}`
     const sessionId = `ray_worker_${randomUUID()}`
-    const title = clipText(input.title, 200)
-    const objective = input.objective.trim()
-    const scopeSummary = input.scopeSummary?.trim() || title
-    if (title === '' || objective === '') {
-      throw new Error('assistant-delivery: ticket title and objective are required')
-    }
-    const tokenBudget = input.tokenBudget !== undefined && Number.isSafeInteger(input.tokenBudget) && input.tokenBudget > 0
-      ? input.tokenBudget
-      : null
 
-    db.prepare(`
-      INSERT INTO ray_tickets (
-        ticket_id, session_id, title, objective, scope_summary, status,
-        source_binding_id, source_channel, source_account, source_chat,
-        principal_id, workspace, agent_preset, provider, model, reasoning_effort,
-        token_budget, used_tokens, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, 'running', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
-    `).run(
-      ticketId,
-      sessionId,
-      title,
-      objective,
-      scopeSummary,
-      binding.id,
-      binding.conversation.channel,
-      binding.conversation.account,
-      binding.conversation.chat,
-      externalPrincipalId(binding.principal),
-      binding.workspace,
-      presetId,
-      route.provider,
-      route.model,
-      route.reasoningEffort ?? null,
-      tokenBudget,
-      now,
-      now,
-    )
-    const initial = this.getTicket(ticketId)!
-    this.appendEvent(ticketId, 'dispatched', {
-      sourceBindingId: binding.id,
-      sourceChannel: binding.conversation.channel,
-      provider: route.provider,
-      model: route.model,
-    }, now)
+    let initial = this.withWriteTransaction(txDb => {
+      this.assertDispatchCapacityAndBudget(lane, tokenBudget)
+      txDb.prepare(`
+        INSERT INTO ray_tickets (
+          ticket_id, session_id, title, objective, scope_summary, status, lane,
+          handback_count, revision, source_binding_id, source_channel, source_account, source_chat,
+          principal_id, workspace, agent_preset, provider, model, reasoning_effort,
+          token_budget, used_tokens, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, 'running', ?, 0, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
+      `).run(
+        ticketId,
+        sessionId,
+        title,
+        objective,
+        scopeSummary,
+        lane,
+        binding.id,
+        binding.conversation.channel,
+        binding.conversation.account,
+        binding.conversation.chat,
+        externalPrincipalId(binding.principal),
+        binding.workspace,
+        binding.agentPreset,
+        route.provider,
+        route.model,
+        route.reasoningEffort ?? null,
+        tokenBudget,
+        now,
+        now,
+      )
+      this.appendEvent(ticketId, 'dispatched', {
+        sourceBindingId: binding.id,
+        sourceChannel: binding.conversation.channel,
+        provider: route.provider,
+        model: route.model,
+        lane,
+      }, now)
+      return this.getTicket(ticketId)!
+    })
 
     try {
+      const agentPresets = this.options.getAgentPresets()
+      const presetId = agentPresets === undefined
+        ? binding.agentPreset
+        : (await agentPresets.resolve(binding.agentPreset)).id
+      if (presetId !== binding.agentPreset) {
+        this.withWriteTransaction(txDb => {
+          txDb.prepare('UPDATE ray_tickets SET agent_preset = ? WHERE ticket_id = ?').run(presetId, ticketId)
+        })
+        initial = this.getTicket(ticketId) ?? initial
+      }
       const handle = await agents.create({
         sessionId: SessionId(sessionId),
         meta: {
@@ -693,9 +1060,18 @@ export class RayWorkerTicketRuntime {
     } catch (error) {
       const failedAt = Date.now()
       const msg = error instanceof Error ? error.message : String(error)
-      db.prepare('UPDATE ray_tickets SET status = ?, error_message = ?, updated_at = ?, completed_at = ? WHERE ticket_id = ?')
-        .run('failed', msg, failedAt, failedAt, ticketId)
-      this.appendEvent(ticketId, 'failed', { errorMessage: msg }, failedAt)
+      try {
+        this.withWriteTransaction(txDb => {
+          txDb.prepare(`
+            UPDATE ray_tickets
+            SET status = 'failed', revision = revision + 1, error_message = ?, updated_at = ?, completed_at = ?
+            WHERE ticket_id = ? AND status = 'running'
+          `).run(msg, failedAt, failedAt, ticketId)
+          this.appendEvent(ticketId, 'failed', { errorMessage: msg }, failedAt)
+        })
+      } catch {
+        // Best-effort cleanup if runtime closed concurrently.
+      }
       throw error
     }
   }
@@ -711,14 +1087,11 @@ export class RayWorkerTicketRuntime {
     readonly ticket: RayWorkerTicketSnapshot
     readonly deliveryMode: 'steer' | 'followup'
   }> {
-    const db = this.assertOpen()
+    this.assertOpen()
     if (!this.options.isOwnerSessionAgent(frontAgent) || frontAgent === undefined) {
       throw new Error('assistant-delivery: ticket_followup requires an authenticated owner front session')
     }
-    const row = this.getTicketRow(input.ticketId.trim())
-    if (row === undefined) {
-      throw new Error(`assistant-delivery: unknown worker ticket ${input.ticketId}`)
-    }
+    const cleanTicketId = input.ticketId.trim()
     const messageText = input.message.trim()
     if (messageText === '') {
       throw new Error('assistant-delivery: follow-up message cannot be empty')
@@ -729,16 +1102,84 @@ export class RayWorkerTicketRuntime {
       throw new Error('assistant-delivery: agent runtime is unavailable for worker follow-up')
     }
 
-    let tracked = this.activeWorkers.get(row.ticket_id)
+    while (this.activeWorkers.get(cleanTicketId) === undefined) {
+      const inFlightRevival = this.revivingTickets.get(cleanTicketId)
+      if (inFlightRevival === undefined) break
+      await inFlightRevival.catch(() => {})
+    }
+
+    const now = Date.now()
+    const frontBinding = this.options.deliveryStore.getBindingBySession(String(frontAgent.session.id))
+    let row!: RayWorkerTicketRow
+    let priorRow!: RayWorkerTicketRow
+    let wasRunning = false
+    let ticketLane: 'owner' | 'free' = 'owner'
+    let tracked = this.activeWorkers.get(cleanTicketId)
+
+    this.withWriteTransaction(txDb => {
+      const current = this.getTicketRow(cleanTicketId)
+      if (current === undefined) {
+        throw new Error(`assistant-delivery: unknown worker ticket ${input.ticketId}`)
+      }
+      row = current
+      priorRow = { ...current }
+      wasRunning = current.status === 'running'
+      ticketLane = current.lane === 'free' ? 'free' : 'owner'
+      if (!wasRunning) {
+        this.assertDispatchCapacityAndBudget(ticketLane, current.token_budget)
+        const updated = txDb.prepare(`
+          UPDATE ray_tickets
+          SET status = 'running', revision = revision + 1, handback_reason = NULL, error_message = NULL,
+              narration_sent = 0, front_narrated = 0, completed_at = NULL, updated_at = ?,
+              source_binding_id = COALESCE(?, source_binding_id),
+              source_channel = COALESCE(?, source_channel),
+              source_account = COALESCE(?, source_account),
+              source_chat = COALESCE(?, source_chat)
+          WHERE ticket_id = ? AND status != 'running'
+        `).run(
+          now,
+          frontBinding?.id ?? null,
+          frontBinding?.conversation.channel ?? null,
+          frontBinding?.conversation.account ?? null,
+          frontBinding?.conversation.chat ?? null,
+          current.ticket_id,
+        )
+        if (Number(updated.changes) !== 1) {
+          throw new Error(`assistant-delivery: concurrent worker state transition on ${current.ticket_id}`)
+        }
+      } else if (frontBinding !== undefined) {
+        // Allow owner interruptions from any surface to also update the latest narration target.
+        txDb.prepare(`
+          UPDATE ray_tickets
+          SET source_binding_id = ?, source_channel = ?, source_account = ?, source_chat = ?, updated_at = ?
+          WHERE ticket_id = ?
+        `).run(
+          frontBinding.id,
+          frontBinding.conversation.channel,
+          frontBinding.conversation.account,
+          frontBinding.conversation.chat,
+          now,
+          current.ticket_id,
+        )
+      }
+      if (tracked === undefined) {
+        const existingAgent = agents.get(SessionId(current.session_id))
+        if (existingAgent !== undefined) {
+          this.options.getRaySelf()?.setSessionRole?.(
+            current.session_id,
+            ticketLane === 'free' ? 'worker-free' : 'worker',
+          )
+          tracked = this.observeWorkerHandle(current.ticket_id, {
+            agent: existingAgent,
+            dispose: async () => {},
+          })
+        }
+      }
+    })
+
     if (tracked === undefined) {
-      const existingAgent = agents.get(SessionId(row.session_id))
-      if (existingAgent !== undefined) {
-        tracked = this.observeWorkerHandle(row.ticket_id, {
-          agent: existingAgent,
-          dispose: async () => {},
-        })
-      } else {
-        const snapshot = rowToSnapshot(row)
+      const snapshot = rowToSnapshot(this.getTicketRow(row.ticket_id) ?? row)
+      const revivePromise = (async (): Promise<TrackedWorker> => {
         const agentPresets = this.options.getAgentPresets()
         const presetId = agentPresets === undefined
           ? row.agent_preset
@@ -754,44 +1195,47 @@ export class RayWorkerTicketRuntime {
             await this.setupWorkerAgent(agentCtx, preparedAgent, snapshot, presetId, agentPresets)
           },
         })
-        tracked = this.observeWorkerHandle(row.ticket_id, handle)
+        return this.observeWorkerHandle(row.ticket_id, handle)
+      })()
+      this.revivingTickets.set(row.ticket_id, revivePromise)
+      try {
+        tracked = await revivePromise
+      } catch (error) {
+        if (!wasRunning) {
+          try {
+            this.withWriteTransaction(txDb => {
+              txDb.prepare(`
+                UPDATE ray_tickets
+                SET status = ?, revision = ?, handback_reason = ?, error_message = ?,
+                    narration_sent = ?, front_narrated = ?, completed_at = ?, updated_at = ?,
+                    source_binding_id = ?, source_channel = ?, source_account = ?, source_chat = ?
+                WHERE ticket_id = ? AND status = 'running'
+              `).run(
+                priorRow.status,
+                priorRow.revision,
+                priorRow.handback_reason,
+                priorRow.error_message,
+                priorRow.narration_sent,
+                priorRow.front_narrated,
+                priorRow.completed_at,
+                priorRow.updated_at,
+                priorRow.source_binding_id,
+                priorRow.source_channel,
+                priorRow.source_account,
+                priorRow.source_chat,
+                row.ticket_id,
+              )
+            })
+          } catch {
+            // Best-effort rollback if DB closed concurrently.
+          }
+        }
+        throw error
+      } finally {
+        if (this.revivingTickets.get(row.ticket_id) === revivePromise) {
+          this.revivingTickets.delete(row.ticket_id)
+        }
       }
-    }
-
-    const now = Date.now()
-    const frontBinding = this.options.deliveryStore.getBindingBySession(String(frontAgent.session.id))
-    if (row.status !== 'running') {
-      db.prepare(`
-        UPDATE ray_tickets
-        SET status = 'running', handback_reason = NULL, error_message = NULL, narration_sent = 0, front_narrated = 0,
-            completed_at = NULL, updated_at = ?,
-            source_binding_id = COALESCE(?, source_binding_id),
-            source_channel = COALESCE(?, source_channel),
-            source_account = COALESCE(?, source_account),
-            source_chat = COALESCE(?, source_chat)
-        WHERE ticket_id = ?
-      `).run(
-        now,
-        frontBinding?.id ?? null,
-        frontBinding?.conversation.channel ?? null,
-        frontBinding?.conversation.account ?? null,
-        frontBinding?.conversation.chat ?? null,
-        row.ticket_id,
-      )
-    } else if (frontBinding !== undefined) {
-      // Allow owner interruptions from any surface to also update the latest narration target.
-      db.prepare(`
-        UPDATE ray_tickets
-        SET source_binding_id = ?, source_channel = ?, source_account = ?, source_chat = ?, updated_at = ?
-        WHERE ticket_id = ?
-      `).run(
-        frontBinding.id,
-        frontBinding.conversation.channel,
-        frontBinding.conversation.account,
-        frontBinding.conversation.chat,
-        now,
-        row.ticket_id,
-      )
     }
 
     const agent = tracked.handle.agent
@@ -851,13 +1295,18 @@ export class RayWorkerTicketRuntime {
       throw new Error('assistant-delivery: handback reason and summary are required')
     }
     const now = Date.now()
-    const usedTokens = Math.max(row.used_tokens, extractUsageTokens(workerAgent.session.snapshotEvents()))
+    const usedTokens = Math.max(
+      row.used_tokens,
+      this.syncSessionTokenUsage(row.ticket_id, String(workerAgent.session.id), workerAgent.session.snapshotEvents()),
+    )
     const fullSummary = input.suggestedNextStep?.trim()
       ? `${summary}\n建议下一步：${input.suggestedNextStep.trim()}`
       : summary
     const draft = rowToSnapshot({
       ...row,
       status: 'handed_back',
+      handback_count: row.handback_count + 1,
+      revision: row.revision + 1,
       used_tokens: usedTokens,
       handback_reason: reason,
       result_summary: fullSummary,
@@ -868,7 +1317,8 @@ export class RayWorkerTicketRuntime {
     const narration = buildNaturalNarration(draft)
     db.prepare(`
       UPDATE ray_tickets
-      SET status = 'handed_back', used_tokens = ?, handback_reason = ?, result_summary = ?,
+      SET status = 'handed_back', handback_count = handback_count + 1, revision = revision + 1,
+          used_tokens = ?, handback_reason = ?, result_summary = ?,
           error_message = NULL, narration_text = ?, narration_sent = 0, front_narrated = 0,
           updated_at = ?, completed_at = ?
       WHERE ticket_id = ?
@@ -878,7 +1328,30 @@ export class RayWorkerTicketRuntime {
       summary: clipText(fullSummary, 400),
     }, now)
     const updated = this.getTicket(row.ticket_id)!
+    try {
+      const raySelf = this.options.getRaySelf()
+      if (raySelf?.recordGrowthEvent) {
+        const elapsedMs = Math.max(1, now - row.created_at)
+        raySelf.recordGrowthEvent({
+          category: 'owner-task',
+          metricKey: 'worker-ticket',
+          subjectId: row.ticket_id,
+          detail: { status: 'handed_back' },
+        })
+        raySelf.recordGrowthEvent({
+          category: 'latency-ms',
+          metricKey: 'worker-ticket',
+          value: elapsedMs,
+          subjectId: row.ticket_id,
+        })
+      }
+    } catch { /* ignore */ }
     this.options.onTicketUpdated?.(updated)
+    try {
+      this.options.wakeFrontOnHandback?.(updated)
+    } catch (error) {
+      this.options.warn?.(`assistant-delivery: failed to schedule handback front wakeup for ${updated.ticketId}: ${error instanceof Error ? error.message : String(error)}`)
+    }
     await this.tryPublishNarration(updated)
     return this.getTicket(row.ticket_id) ?? updated
   }
@@ -907,7 +1380,7 @@ export class RayWorkerTicketRuntime {
 
     for (const row of pendingRows) {
       if (this.closed || this.disposing) break
-      if (this.activeWorkers.has(row.ticket_id)) continue
+      if (this.activeWorkers.has(row.ticket_id) || this.revivingTickets.has(row.ticket_id)) continue
       try {
         const snapshot = rowToSnapshot(row)
         const presetId = agentPresets === undefined
@@ -945,6 +1418,8 @@ export class RayWorkerTicketRuntime {
             tracked.pendingFollowups = Math.max(0, tracked.pendingFollowups - 1)
           }
         }
+        const latest = this.getTicket(row.ticket_id)
+        if (latest !== undefined) this.options.onTicketUpdated?.(latest)
         recovered += 1
       } catch (error) {
         this.options.warn?.(
@@ -1050,6 +1525,8 @@ export class RayWorkerTicketRuntime {
     if (this.recoveringPromise !== undefined) {
       try { await this.recoveringPromise } catch {}
     }
+    this.clearRuntimeListeners()
+    this.parentSessionByChild.clear()
     this.runtimeCtx = undefined
     this.closed = true
     try {

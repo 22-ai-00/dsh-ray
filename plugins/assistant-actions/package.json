@@ -24,7 +24,7 @@
     "build": "tsc -p tsconfig.build.json",
     "prepack": "pnpm run build",
     "prepublishOnly": "node ../../scripts/require-pnpm-publish.mjs",
-    "test": "vitest run",
+    "test": "vitest run --config ../../scripts/vitest-package.config.ts",
     "typecheck": "tsc -p tsconfig.json --noEmit"
   },
   "engines": {
@@ -106,7 +106,6 @@
     "@dsh-ray/assistant-automations": "workspace:*",
     "@dsh-ray/assistant-delivery": "workspace:*",
     "@dsh-ray/assistant-goals": "workspace:*",
-    "@dsh-ray/assistant-isolation": "workspace:*",
     "@dsh-ray/assistant-policy": "workspace:*",
     "@dsh-ray/assistant-verifier": "workspace:*",
     "@dsh-ray/credentials-keychain": "workspace:*",
@@ -117,6 +116,8 @@
   },
   "dependencies": {
     "@deepseek-ai/schemastery": "catalog:",
+    "@dsh-ray/assistant-growth-contract": "workspace:*",
+    "@dsh-ray/assistant-isolation": "workspace:*",
     "@dsh-ray/task-acceptance-contract": "workspace:*",
     "koffi": "3.2.1"
   },

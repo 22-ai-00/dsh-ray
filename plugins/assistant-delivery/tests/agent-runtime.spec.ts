@@ -668,7 +668,7 @@ async function runtimeHarness(
     const provided = await sessionPersistence(ctx)
     if (ctx.get('sessionPersistence') === undefined) ctx.provide('sessionPersistence' as never, provided as never)
   }
-  await ctx.plugin(AssistantPolicyService, { databasePath: join(root, 'policy.sqlite'), rules: [
+  await ctx.plugin(AssistantPolicyService, { databasePath: join(root, 'policy.sqlite'), rayHome: false, rules: [
     ...(permissions?.policyRules ?? []),
     { id: 'local-pair', effect: 'allow', subject: { kind: 'external', id: 'local:test' }, actions: ['pair.issue'],
       resource: { kind: 'message', id: 'pairing' }, context: { initiators: ['foreground'] } },

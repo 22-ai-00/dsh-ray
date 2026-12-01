@@ -215,8 +215,9 @@ export function registerDeliveryTools(ctx: Context, service: AssistantDeliverySe
   })
 
   if (service.raySelfRuntime() !== undefined) {
+    const isOwner = (activation: { agent?: unknown }) => service.isOwnerSessionAgent(activation.agent as Parameters<typeof service.isOwnerSessionAgent>[0])
     for (const rayTool of [rayVetoTool, rayImportTool, rayTeachExportTool, rayTeachImportTool]) {
-      ctx.tools.register(rayTool)
+      ctx.tools.register(rayTool, { when: isOwner })
       if (typeof ctx.assistantPolicy?.registerPreauthorizedTool === 'function') {
         ctx.assistantPolicy.registerPreauthorizedTool(
           ctx,
@@ -395,8 +396,10 @@ export function registerDeliveryTools(ctx: Context, service: AssistantDeliverySe
       },
     })
 
+    const isOwner = (activation: { agent?: unknown }) => service.isOwnerSessionAgent(activation.agent as Parameters<typeof service.isOwnerSessionAgent>[0])
+    const isWorker = (activation: { agent?: unknown }) => service.ownsWorkerSessionAgent(activation.agent as Parameters<typeof service.ownsWorkerSessionAgent>[0])
     for (const ownerTool of [ticketDispatchTool, ticketListTool, ticketFollowupTool]) {
-      ctx.tools.register(ownerTool)
+      ctx.tools.register(ownerTool, { when: isOwner })
       if (typeof ctx.assistantPolicy?.registerPreauthorizedTool === 'function') {
         ctx.assistantPolicy.registerPreauthorizedTool(
           ctx,
@@ -406,7 +409,7 @@ export function registerDeliveryTools(ctx: Context, service: AssistantDeliverySe
         )
       }
     }
-    ctx.tools.register(ticketHandbackTool)
+    ctx.tools.register(ticketHandbackTool, { when: isWorker })
     if (typeof ctx.assistantPolicy?.registerPreauthorizedTool === 'function') {
       ctx.assistantPolicy.registerPreauthorizedTool(
         ctx,

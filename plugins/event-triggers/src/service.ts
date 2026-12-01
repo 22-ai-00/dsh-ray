@@ -221,8 +221,11 @@ export class EventTriggersService extends Service implements EventSourceReader {
 
   constructor(ctx: Context, input: Config, options: EventTriggersServiceOptions = {}) {
     super(ctx, 'eventTriggers')
-    this.config = normalizeEventTriggersConfig(input)
-    const policy = ctx.get('assistantPolicy') as AssistantPolicyService | undefined
+    const policy = ctx.get('assistantPolicy' as never) as AssistantPolicyService | undefined
+    const policyRayHome = policy !== undefined
+      ? (typeof policy.rayHomeDir === 'function' ? policy.rayHomeDir() ?? null : null)
+      : undefined
+    this.config = normalizeEventTriggersConfig(input, policyRayHome)
     const automations = ctx.get('assistantAutomations') as AssistantAutomationsService | undefined
     if (policy === undefined || automations === undefined) {
       throw new Error('event-triggers: assistantPolicy and assistantAutomations services are required')
@@ -286,8 +289,41 @@ export class EventTriggersService extends Service implements EventSourceReader {
     if (this.config.webhookListen?.enabled) {
       this.startWebhookListener(this.config.webhookListen)
     }
+    let unregisterDbParticipant: (() => void) | undefined
+    const policyExt = this.policy as {
+      rayHomeDir?: () => string | undefined
+      raySelf?: {
+        registerDatabase?: (plugin: string, dbPath: string, migratedFrom?: string) => void
+        registerDatabaseParticipant?: (p: {
+          id: string
+          checkpoint?: () => void
+          beforeCloneImport: () => void
+          afterCloneImport: () => void
+        }) => () => void
+      }
+    }
+    const triggersRayHome = typeof policyExt.rayHomeDir === 'function' ? policyExt.rayHomeDir() : undefined
+    if (policyExt.raySelf !== undefined && this.config.databasePath !== ':memory:'
+      && triggersRayHome !== undefined && triggersRayHome.trim() !== '') {
+      const normalizedDb = resolve(this.config.databasePath)
+      const normalizedRayHome = resolve(triggersRayHome)
+      if (normalizedDb.startsWith(`${normalizedRayHome}/`) || normalizedDb.startsWith(`${normalizedRayHome}\\`)) {
+        try { policyExt.raySelf.registerDatabase?.('event-triggers', this.config.databasePath) } catch {}
+        if (typeof policyExt.raySelf.registerDatabaseParticipant === 'function') {
+          unregisterDbParticipant = policyExt.raySelf.registerDatabaseParticipant({
+            id: 'event-triggers',
+            checkpoint: () => this.store.checkpoint(),
+            beforeCloneImport: () => this.store.closeForReload(),
+            afterCloneImport: () => {
+              this.store.reopen()
+            },
+          })
+        }
+      }
+    }
     ctx.effect(() => async () => {
       this.active = false
+      unregisterDbParticipant?.()
       await this.closeWebhookListener()
       unsubGoalChanged?.()
       if (this.pollTimer !== undefined) clearInterval(this.pollTimer)
@@ -779,6 +815,33 @@ export class EventTriggersService extends Service implements EventSourceReader {
               envelope,
             })
             this.store.markDelivered(item.id)
+            try {
+              const proactive = this.ctx.get('assistantProactive' as never, false) as {
+                rayIngestIdea?: (input: {
+                  ideaId?: string
+                  source: 'event'
+                  title: string
+                  summary: string
+                  topic?: string
+                  autoExplore?: boolean
+                }) => unknown
+              } | undefined
+              const label = trigger.intake?.summaryLabel?.trim() || trigger.id
+              const eventSummary = (envelope.event as { summary?: unknown }).summary
+              const summary = (typeof eventSummary === 'string' && eventSummary.trim() !== ''
+                ? eventSummary
+                : `${trigger.kind} event ${item.eventId}`).slice(0, 280)
+              proactive?.rayIngestIdea?.({
+                ideaId: `event-${trigger.id}-${item.eventId}`,
+                source: 'event',
+                title: `事件触发：${label}`,
+                summary,
+                topic: label,
+                autoExplore: false,
+              })
+            } catch {
+              // Optional proactive ingestion must never disrupt durable event delivery.
+            }
           } catch (error) {
             const exponent = Math.min(item.attempts, 10)
             const delay = Math.min(3_600_000, this.config.pollIntervalMs * (2 ** exponent))

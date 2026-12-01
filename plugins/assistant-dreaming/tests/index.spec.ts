@@ -30,9 +30,9 @@ describe('dsh-ray-assistant-dreaming entrypoint', () => {
     expect(bundle).toContain('- insert:')
     expect(bundle).toContain('id: dsh-ray-assistant-dreaming')
     expect(bundle).toContain("name: '@dsh-ray/assistant-dreaming'")
-    // The bundle row supplies canonical databasePath while staying dormant
-    // (enabled unset/false) until all 6 prerequisites are configured.
-    expect(bundle).toContain("databasePath: !!js dshHomePath('assistant-dreaming/state.sqlite')")
+    // The bundle row stays dormant (enabled unset/false) until all 6
+    // prerequisites are configured; omitted databasePath defaults to Ray Home.
+    expect(bundle).not.toContain('dshHomePath(')
     expect(bundle).not.toContain('enabled: true')
     expect(normalizeConfig({ databasePath: '/tmp/dreaming/state.sqlite' }).enabled).toBe(false)
   })

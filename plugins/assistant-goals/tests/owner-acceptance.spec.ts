@@ -16,7 +16,7 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { DatabaseSync } from 'node:sqlite'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { AssistantGoalsService } from '../src/service.ts'
 import { GoalOutcomeRuntime } from '../src/outcome.ts'
 import { GoalOwnerAcceptanceStore } from '../src/owner-acceptance-store.ts'
@@ -280,7 +280,38 @@ describe('owner-prepared whole-goal acceptance', () => {
       db.prepare('UPDATE goal_owner_acceptance SET seal_json = ? WHERE goal_id = ?')
         .run(JSON.stringify({ ...JSON.parse(row.seal_json), criteria: [otherCriterion] }), record.id)
     } finally { db.close() }
-    expect(() => new GoalOwnerAcceptanceStore(databasePath)).toThrow('goal store operation rejected')
+    const closeSpy = vi.spyOn(DatabaseSync.prototype, 'close')
+    try {
+      expect(() => new GoalOwnerAcceptanceStore(databasePath)).toThrow('goal store operation rejected')
+      expect(closeSpy).toHaveBeenCalledTimes(1)
+    } finally {
+      closeSpy.mockRestore()
+    }
+  })
+
+  it('closes the database handle when reopen() encounters a tampered row', async () => {
+    const f = await harness({ enabled: true })
+    const agent = await f.create('owner-acceptance-reopen-close', 'owner'); f.human.add(agent)
+    const record = f.service.create(agent, '发布经过独立验收的报告', 2)
+    f.service.sealOwnerAcceptance(agent, record.id, f.sealInput())
+    const databasePath = `${f.path}.owner-acceptance`
+    const store = new GoalOwnerAcceptanceStore(databasePath)
+    store.closeForReload()
+
+    const db = new DatabaseSync(databasePath)
+    try {
+      const row = db.prepare('SELECT seal_json FROM goal_owner_acceptance WHERE goal_id = ?').get(record.id) as { seal_json: string }
+      db.prepare('UPDATE goal_owner_acceptance SET seal_json = ? WHERE goal_id = ?')
+        .run(JSON.stringify({ ...JSON.parse(row.seal_json), criteria: [otherCriterion] }), record.id)
+    } finally { db.close() }
+
+    const closeSpy = vi.spyOn(DatabaseSync.prototype, 'close')
+    try {
+      expect(() => store.reopen()).toThrow('goal store operation rejected')
+      expect(closeSpy).toHaveBeenCalledTimes(1)
+    } finally {
+      closeSpy.mockRestore()
+    }
   })
 
   it('rejects undecidable criteria and rolls back the unsealed native goal', async () => {

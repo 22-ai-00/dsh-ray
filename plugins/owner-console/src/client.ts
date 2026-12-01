@@ -234,6 +234,15 @@ export async function apply(ctx: ClientContext): Promise<() => Promise<void>> {
         ...(typeof remote.versionInfo === 'function'
           ? { versionInfo: () => remote.versionInfo!() }
           : {}),
+        ...(typeof remote.vetoRaySelf === 'function'
+          ? {
+              vetoRaySelf: async (targetEntryId, targetCapabilityId, reason) => {
+                const result = await remote.vetoRaySelf!(targetEntryId, targetCapabilityId, reason)
+                if (result.ok && result.value.applied) notifyConsoleRefresh(remote)
+                return result
+              },
+            }
+          : {}),
         selectSessionModel: async (sessionId, provider, model, reasoningEffort) => {
           const sessionRemote = (() => {
             try {

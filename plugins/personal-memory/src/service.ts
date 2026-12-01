@@ -4,7 +4,9 @@ declare module '@deepseek-ai/dsh-llm' {
   }
 }
 
-import { isAbsolute } from 'node:path'
+import { createHash } from 'node:crypto'
+import { homedir } from 'node:os'
+import { isAbsolute, join, resolve } from 'node:path'
 import { Context, Service } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
@@ -23,12 +25,13 @@ import type {
 } from '@dsh-ray/assistant-policy'
 import { MemoryPromotionCancelledError, MemoryProposalManager } from './proposals.js'
 import { RayEpisodicRuntime, type RayEpisodeRecallResult, type RaySurfacePruneResult } from './ray-episodic-runtime.js'
-import type { Session, SessionSeq } from '@deepseek-ai/dsh-session'
+import type { Session, SessionEvent, SessionSeq } from '@deepseek-ai/dsh-session'
 import { MemoryLearningService } from './learning-service.js'
 import { validateMemoryLearningAdoptionGrant } from './learning-adoptions.js'
 import {
   memoryPrincipalDigest,
   MemoryStore,
+  MemoryStoreError,
 } from './store.js'
 import {
   PreferenceMemoryPromotionBridge,
@@ -56,6 +59,8 @@ import type {
   MemoryLearningAdoptionGrant,
 } from './types.js'
 import {
+  defaultRayPluginStatePath,
+  resolveConfiguredRayHome,
   withPreferenceMemoryPromotionSubmissionDigest,
   type PreferenceMemoryPromotionCancellationReceipt,
   type PreferenceMemoryPromotionCancellationRequest,
@@ -68,7 +73,7 @@ import {
 } from '@dsh-ray/assistant-growth-contract'
 
 export interface Config {
-  databasePath: string
+  databasePath?: string
   /** Default-on (`true` awaits owner-signed grant), explicit `false` opt-out, or finite signed Host grant; never accepted from a model tool. */
   automaticLearning?: boolean | MemoryLearningAdoptionGrant
   approvalMode?: 'delivery-or-headless' | 'delivery-required'
@@ -139,7 +144,7 @@ export class PersonalMemoryError extends Error {
 }
 
 const baseConfigSchema = Schema.object({
-  databasePath: Schema.string().required(),
+  databasePath: Schema.string(),
   automaticLearning: Schema.transform(Schema.any(), (value, options) => {
     if (value === undefined || value === true) return true
     if (value === false) return false
@@ -215,6 +220,9 @@ export class PersonalMemoryService extends Service {
 
   constructor(ctx: Context, input: Config) {
     super(ctx, 'personalMemory')
+    if (input === undefined || input === null || typeof input !== 'object' || Array.isArray(input)) {
+      throw new Error('personal-memory: invalid configuration: configuration object is required')
+    }
     let config: Required<Omit<Config, 'automaticLearning'>> & Pick<Config, 'automaticLearning'>
     try {
       config = PersonalMemoryService.Config(input) as typeof config
@@ -223,6 +231,19 @@ export class PersonalMemoryService extends Service {
     }
     const policy = ctx.get('assistantPolicy') as AssistantPolicyService | undefined
     if (policy === undefined) throw new Error('personal-memory: assistantPolicy service is required')
+    const configuredRayHome = typeof policy.rayHomeDir === 'function' ? policy.rayHomeDir() : resolveConfiguredRayHome(undefined)
+    if (config.databasePath === undefined) {
+      const envDsh = process.env['DSH_HOME']
+      const dshHome = typeof envDsh === 'string' && envDsh.trim() !== '' && isAbsolute(envDsh.trim())
+        ? resolve(envDsh.trim())
+        : join(homedir(), '.dsh')
+      config = {
+        ...config,
+        databasePath: configuredRayHome !== undefined && configuredRayHome.trim() !== ''
+          ? defaultRayPluginStatePath(configuredRayHome, 'personal-memory', 'memory.sqlite')
+          : join(dshHome, 'personal-memory', 'memory.sqlite'),
+      }
+    }
     this.config = config
     this.policy = policy
     this.delivery = ctx.get('assistantDelivery') as AssistantDeliveryService | undefined
@@ -231,6 +252,17 @@ export class PersonalMemoryService extends Service {
       maxContentBytes: config.maxContentBytes,
       maxRecordsPerIdentity: config.maxRecordsPerIdentity,
     })
+    const unregisterMemoryDb = policy.raySelf !== undefined && config.databasePath !== ':memory:'
+      ? (() => {
+          try { policy.raySelf.registerDatabase('personal-memory', config.databasePath) } catch {}
+          return policy.raySelf.registerDatabaseParticipant({
+            id: 'personal-memory:store',
+            checkpoint: () => this.memoryStore.checkpoint(),
+            beforeCloneImport: () => this.memoryStore.closeForReload(),
+            afterCloneImport: () => this.memoryStore.reopen(),
+          })
+        })()
+      : undefined
     try {
       this.learning = typeof config.automaticLearning === 'object' && config.automaticLearning !== null
         ? new MemoryLearningService(ctx, this.memoryStore, config.automaticLearning)
@@ -250,7 +282,6 @@ export class PersonalMemoryService extends Service {
         ? Promise.resolve(false)
         : revalidateFileEvidence(this.toolsCtx, this.policy, exec, source, anchor),
     }) : undefined
-    const configuredRayHome = typeof policy.rayHomeDir === 'function' ? policy.rayHomeDir() : undefined
     this.episodic = configuredRayHome === undefined || configuredRayHome.trim() === ''
       ? undefined
       : new RayEpisodicRuntime(ctx, {
@@ -300,6 +331,7 @@ export class PersonalMemoryService extends Service {
 
     ctx.effect(() => () => {
       this.active = false
+      unregisterMemoryDb?.()
       this.promotionBridge.dispose()
       this.episodic?.dispose()
       this.memoryStore.close()
@@ -1114,11 +1146,10 @@ export class PersonalMemoryService extends Service {
   }
 
   isRayEpisodicAuthorized(agent: Agent | undefined): boolean {
-    if (!this.active || this.episodic === undefined || !this.episodic.isSessionEligible(agent) || agent === undefined) {
+    if (!this.active || this.episodic === undefined || agent === undefined) {
       return false
     }
-    if (agent.session.header.delegationDepth !== undefined) return false
-    return true
+    return this.episodic.isSessionEligible(agent)
   }
 
   episodicRecall(
@@ -1141,6 +1172,94 @@ export class PersonalMemoryService extends Service {
       return { pruned: false, prunedNodeCount: 0, archivedTurnsCount: 0, shadowedTokenCount: 0, episodeIds: [] }
     }
     return this.episodic.pruneSessionSurface(session, options)
+  }
+
+  importEpisodicSessionEvents(input: {
+    sessionId: string
+    channel: string
+    events: readonly SessionEvent[]
+    origin?: string
+    delegationDepth?: number
+  }): { importedTurns: number; episodeIds: readonly string[] } {
+    this.assertActive()
+    if (this.episodic === undefined) {
+      return { importedTurns: 0, episodeIds: [] }
+    }
+    return this.episodic.importSessionEvents(input)
+  }
+
+  /** Host-only reflection memory bridge: persists owner-scoped insights synthesized by Ray 4-level reflections. */
+  recordReflectionMemory(input: {
+    content: string
+    kind?: 'fact' | 'experience' | 'preference'
+    reflectionId: string
+  }): MemoryRecord | undefined {
+    this.assertActive()
+    const content = input.content.trim()
+    if (content === '') return undefined
+    const kind = input.kind ?? 'fact'
+    let namespace: MemoryOwnerNamespace
+    let workspace: string
+    if (this.delivery !== undefined) {
+      const deliveryExt = this.delivery as unknown as {
+        listActiveOwnerRouteScopes?: () => readonly {
+          principalId: string
+          principalRecordId: string
+          principalVersion: number
+          workspace: string
+          agentPreset: string
+        }[]
+        listActiveOwnerBindingScopes?: () => readonly {
+          principalId: string
+          principalRecordId: string
+          principalVersion: number
+          workspace: string
+          agentPreset: string
+        }[]
+      }
+      const scope = deliveryExt.listActiveOwnerRouteScopes?.()[0]
+        ?? deliveryExt.listActiveOwnerBindingScopes?.()[0]
+      if (scope === undefined) return undefined
+      namespace = {
+        mode: 'delivery',
+        principalDigest: memoryPrincipalDigest(scope.principalId),
+        principalRecordId: scope.principalRecordId,
+        principalVersion: scope.principalVersion,
+      }
+      workspace = scope.workspace
+    } else {
+      if (this.config.approvalMode !== 'delivery-or-headless') return undefined
+      const principalDigest = memoryPrincipalDigest('ray-self')
+      namespace = {
+        mode: 'headless',
+        principalDigest,
+        lineageId: `headless:${principalDigest}`,
+        lineageVersion: 1,
+      }
+      workspace = process.cwd()
+    }
+    const contentHash = createHash('sha256').update(content).digest('hex').slice(0, 12)
+    try {
+      return this.memoryStore.applyApprovedMutation({
+        op: 'add',
+        idempotencyKey: `reflection:${input.reflectionId}:${contentHash}`,
+        namespace,
+        identity: { owner: 'user', scope: 'workspace', workspace },
+        entry: {
+          kind,
+          content,
+          sensitivity: 'private',
+          trust: 'agent-observed',
+          confidence: 0.7,
+          provenance: { source: 'assistant-proactive:reflection', observedAt: Date.now() },
+        },
+      })
+    } catch (error) {
+      if (error instanceof MemoryStoreError && error.code === 'duplicate-content') {
+        return undefined
+      }
+      throw error
+    }
   }
 
   private assertActive(): void {

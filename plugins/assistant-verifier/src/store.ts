@@ -105,21 +105,27 @@ function verifySchema(database: DatabaseSync): void {
 }
 
 export class AcceptanceStore {
-  readonly #database: DatabaseSync
+  #database: DatabaseSync
+  readonly #path: string
   #closed = false
 
   constructor(path: string) {
+    this.#path = path
+    this.#database = AcceptanceStore.#openDatabase(path)
+  }
+
+  static #openDatabase(path: string): DatabaseSync {
     if (path !== ':memory:' && !isAbsolute(path)) fail('invalid-input', 'database path must be absolute')
     const existing = path !== ':memory:' && existsSync(path)
     if (path !== ':memory:') { if (existing) privateDatabase(path, true); else mkdirSync(dirname(path), { recursive: true, mode: 0o700 }) }
-    this.#database = new DatabaseSync(path)
+    const db = new DatabaseSync(path)
     try {
-      this.#database.exec('PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000; PRAGMA synchronous = FULL;')
-      if (path !== ':memory:') { privateDatabase(path, existing); const mode = this.#database.prepare('PRAGMA journal_mode = WAL').get() as { journal_mode: string }; if (mode.journal_mode.toLowerCase() !== 'wal') fail('corrupt', 'database refused WAL mode') }
-      const version = (this.#database.prepare('PRAGMA user_version').get() as { user_version: number }).user_version
+      db.exec('PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000; PRAGMA synchronous = FULL;')
+      if (path !== ':memory:') { privateDatabase(path, existing); const mode = db.prepare('PRAGMA journal_mode = WAL').get() as { journal_mode: string }; if (mode.journal_mode.toLowerCase() !== 'wal') fail('corrupt', 'database refused WAL mode') }
+      const version = (db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version
       if (!Number.isSafeInteger(version) || version < 0 || version > 1) fail('corrupt', 'database schema version is unsupported')
-      if (version === 0 && this.#database.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' LIMIT 1").get() !== undefined) fail('corrupt', 'unversioned database is not an acceptance ledger')
-      if (version === 0) this.#database.exec(`CREATE TABLE acceptance_contracts (
+      if (version === 0 && db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' LIMIT 1").get() !== undefined) fail('corrupt', 'unversioned database is not an acceptance ledger')
+      if (version === 0) db.exec(`CREATE TABLE acceptance_contracts (
         id TEXT PRIMARY KEY NOT NULL, scope TEXT NOT NULL, owner TEXT NOT NULL, task_kind TEXT NOT NULL, task_ref TEXT NOT NULL,
         payload TEXT NOT NULL, UNIQUE(scope, owner, task_kind, task_ref));
         CREATE TABLE IF NOT EXISTS acceptance_jobs (
@@ -128,11 +134,15 @@ export class AcceptanceStore {
         CREATE TABLE IF NOT EXISTS acceptance_receipts (id TEXT PRIMARY KEY NOT NULL, contract_id TEXT NOT NULL REFERENCES acceptance_contracts(id), payload TEXT NOT NULL, digest TEXT NOT NULL, UNIQUE(contract_id, digest));
         CREATE TABLE IF NOT EXISTS acceptance_outbox (receipt_id TEXT PRIMARY KEY NOT NULL REFERENCES acceptance_receipts(id), digest TEXT NOT NULL, contract_id TEXT NOT NULL REFERENCES acceptance_contracts(id), acknowledged INTEGER NOT NULL DEFAULT 0 CHECK(acknowledged IN (0,1)));
         PRAGMA user_version = 1;`)
-      verifySchema(this.#database)
-    } catch (error) { this.#database.close(); throw error }
+      verifySchema(db)
+      return db
+    } catch (error) { db.close(); throw error }
   }
 
   close(): void { if (!this.#closed) { this.#closed = true; this.#database.close() } }
+  checkpoint(): void { if (!this.#closed && this.#path !== ':memory:') this.#database.exec('PRAGMA wal_checkpoint(TRUNCATE)') }
+  closeForReload(): void { this.close() }
+  reopen(): void { if (!this.#closed) return; this.#database = AcceptanceStore.#openDatabase(this.#path); this.#closed = false }
 
   accept(input: TaskAcceptanceContract): TaskAcceptanceContract {
     const contract = validateTaskAcceptanceContract(input); const payload = acceptanceCanonicalJson(contract)
@@ -268,6 +278,61 @@ export class AcceptanceStore {
     return Object.freeze(rows.map(row => { const contract = parseContract(row.contract); return Object.freeze({ contract, receipt: parseReceipt(contract, row.receipt) }) }))
   }
   acknowledgeReceipt(receiptId: string, digest: string): void { safeId(receiptId, 'receiptId'); if (!/^[a-f0-9]{64}$/u.test(digest)) fail('invalid-input', 'digest is invalid'); this.#transaction(() => { const row = this.#database.prepare('SELECT digest FROM acceptance_outbox WHERE receipt_id = ?').get(receiptId) as { digest: string } | undefined; if (row === undefined) fail('conflict', 'outbox receipt is absent'); if (row.digest !== digest) fail('conflict', 'outbox receipt digest differs'); this.#database.prepare('UPDATE acceptance_outbox SET acknowledged = 1 WHERE receipt_id = ?').run(receiptId) }) }
+
+  priorTerminalStatusForObjective(
+    contract: TaskAcceptanceContract,
+    excludeReceiptId: string,
+  ): {
+    lastStatus?: 'achieved' | 'not-achieved'
+    consecutiveFailuresSincePass: number
+  } {
+    const scopeKey = `${contract.scope.workspace}\0${contract.scope.preset}`
+    const ownerKey = `${contract.owner.principalRecordId}\0${contract.owner.principalVersion}`
+    const rows = this.#database.prepare(`
+      SELECT r.id AS receipt_id, r.payload AS receipt_payload, c.payload AS contract_payload
+      FROM acceptance_receipts AS r
+      JOIN acceptance_contracts AS c ON c.id = r.contract_id
+      WHERE c.scope = ? AND c.owner = ? AND c.task_kind = ? AND r.id != ?
+      ORDER BY r.rowid DESC
+      LIMIT 100
+    `).all(scopeKey, ownerKey, contract.task.kind, excludeReceiptId) as unknown as Array<{
+      receipt_id: string
+      receipt_payload: string
+      contract_payload: string
+    }>
+
+    let lastStatus: 'achieved' | 'not-achieved' | undefined
+    let consecutiveFailuresSincePass = 0
+    let hitPass = false
+
+    for (const row of rows) {
+      let priorContract: TaskAcceptanceContract
+      let priorReceipt: TaskVerificationReceipt
+      try {
+        priorContract = parseContract(row.contract_payload)
+        priorReceipt = parseReceipt(priorContract, row.receipt_payload)
+      } catch {
+        continue
+      }
+      if (priorContract.objective !== contract.objective) continue
+      if (priorReceipt.objectiveStatus !== 'achieved' && priorReceipt.objectiveStatus !== 'not-achieved') continue
+      if (lastStatus === undefined) {
+        lastStatus = priorReceipt.objectiveStatus
+      }
+      if (!hitPass) {
+        if (priorReceipt.objectiveStatus === 'not-achieved') {
+          consecutiveFailuresSincePass += 1
+        } else {
+          hitPass = true
+        }
+      }
+      if (hitPass) break
+    }
+    return {
+      ...(lastStatus === undefined ? {} : { lastStatus }),
+      consecutiveFailuresSincePass,
+    }
+  }
 
   #requireContract(id: string): TaskAcceptanceContract { const row = this.#database.prepare('SELECT payload FROM acceptance_contracts WHERE id = ?').get(id) as ContractRow | undefined; if (row === undefined) fail('conflict', 'contract is absent'); return parseContract(row.payload) }
   #job(contract: TaskAcceptanceContract): JobRow { const row = this.#database.prepare('SELECT contract_id, state, attempts, fencing_token, worker_id, lease_until, execution, receipt, reason, retry_at FROM acceptance_jobs WHERE contract_id = ?').get(contract.id) as JobRow | undefined; if (row === undefined) fail('corrupt', 'contract lacks job'); return validatedJob(contract, row).row }

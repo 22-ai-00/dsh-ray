@@ -12,11 +12,15 @@ export interface StoredWorkItemReport { target: WorkItemReportTarget; binding: W
 const same = (a: unknown, b: unknown) => workItemReplyCanonical(a) === workItemReplyCanonical(b)
 function fail(): never { throw new Error('work item reply authority or sequence changed') }
 export class WorkItemRepliesStore {
-  constructor(private readonly database: DatabaseSync, private readonly transaction: <T>(fn: () => T) => T,
+  constructor(private database: DatabaseSync, private readonly transaction: <T>(fn: () => T) => T,
     private readonly getInbox: (id: string) => InboxRecord | undefined,
     private readonly getBinding: (id: string) => ConversationBinding | undefined,
     private readonly getOutbox: (id: string) => OutboxRecord | undefined,
     private readonly getOwner: (binding: ConversationBinding) => DeliveryPrincipal | undefined) {}
+
+  setDatabase(database: DatabaseSync): void {
+    this.database = database
+  }
 
   enqueueReport(target: WorkItemReportTarget, binding: ConversationBinding, enqueue: () => OutboxRecord): OutboxRecord {
     return this.transaction(() => {

@@ -25,7 +25,7 @@ describe('dsh-ray-assistant-evolution entrypoint', () => {
 
   test('declares the policy dependency and bounded private defaults', () => {
     expect(entrypoint.inject).toEqual(['assistantPolicy', 'assistantEvaluation'])
-    expect(bundle).toContain("dshHomePath('assistant-evolution/evolution.sqlite')")
+    expect(bundle).not.toContain('dshHomePath(')
     expect(bundle).toContain('- assistantPolicy')
     expect(bundle).toContain('- assistantEvaluation')
     expect(bundle).toContain('- assistantAutomations')

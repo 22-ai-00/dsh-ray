@@ -166,4 +166,99 @@ describe('Delivery-owned Session execution guard', () => {
     }
     await expect(consume(stream({} as GenerateOptions, chunks))).rejects.toThrow(SessionLeaseUnavailable)
   })
+
+  test('shares ref-counted co-holder leases and multi-permit native inputs only for active owner sessions', () => {
+    const hooks = new Map<string, (...args: never[]) => void>()
+    const ctx = {
+      on(event: string, callback: (...args: never[]) => void) { hooks.set(event, callback); return () => {} },
+      inject() {},
+      effect() {},
+      get() { return undefined },
+    } as unknown as Context
+    let ownerActive = true
+    let activeClaims = 0
+    const finish = vi.fn(() => { activeClaims -= 1; return true })
+    const port: SessionLeasePort = {
+      leaseMs: 30_000,
+      requiresLease: () => true,
+      isActiveOwnerSession: id => ownerActive && id === 'canon-owner',
+      claim: target => {
+        if (activeClaims > 0) return { kind: 'busy' }
+        activeClaims += 1
+        return {
+          kind: 'claimed',
+          lease: {
+            sessionId: target.kind === 'bound' ? target.binding.sessionId : target.sessionId,
+            holderId: 'holder',
+            fencingToken: 1,
+            leaseUntil: Date.now() + 30_000,
+          },
+        }
+      },
+      dispatch: () => true,
+      valid: () => true,
+      renew: () => true,
+      finish,
+    }
+    const leases = new DeliverySessionLeases(ctx, port)
+    const boundTarget = { kind: 'bound' as const, binding: { sessionId: 'canon-owner' } as never }
+
+    // Two concurrent co-holders share one SQLite lease without returning 'busy'.
+    const h1 = leases.open(boundTarget, new AbortController().signal, { allowConcurrentOwner: true })
+    const h2 = leases.open(boundTarget, new AbortController().signal, { allowConcurrentOwner: true })
+    const sharedAgent = agent('canon-owner')
+    leases.attach(sharedAgent)
+
+    // Multi-permit native input works concurrently on active owner session, while rejecting duplicate requestId.
+    const claimed: number[] = []
+    const p1 = leases.admitNativeInput(sharedAgent, {
+      requestId: 'req-1',
+      content: [{ type: 'text', text: 'first' }],
+      onClaimed: t => claimed.push(t),
+    })
+    const p2 = leases.admitNativeInput(sharedAgent, {
+      requestId: 'req-2',
+      content: [{ type: 'text', text: 'second' }],
+      onClaimed: t => claimed.push(t),
+    })
+    expect(() => leases.admitNativeInput(sharedAgent, {
+      requestId: 'req-1',
+      content: [{ type: 'text', text: 'dup' }],
+      onClaimed: () => {},
+    })).toThrow(SessionLeaseUnavailable)
+
+    const onInserted = hooks.get('agent/inbox/inserted') as (p: { agent: Agent; message: unknown }) => void
+    const onClaimed = hooks.get('agent/inbox/claimed') as (p: { agent: Agent; message: unknown; turn: number }) => void
+    const m1 = createUserMessage({ content: [{ type: 'text', text: 'first' }], source: { kind: 'user', rpcId: 'req-1' } as never })
+    const m2 = createUserMessage({ content: [{ type: 'text', text: 'second' }], source: { kind: 'user', rpcId: 'req-2' } as never })
+    onInserted({ agent: sharedAgent, message: m1 })
+    onInserted({ agent: sharedAgent, message: m2 })
+    onClaimed({ agent: sharedAgent, message: m1, turn: 1 })
+    onClaimed({ agent: sharedAgent, message: m2, turn: 2 })
+    expect(p1.inserted()).toBe(true)
+    expect(p2.inserted()).toBe(true)
+    expect(claimed).toEqual([1, 2])
+
+    // Cancelling one co-holder leaves sibling co-holder and shared Agent untouched.
+    h1.cancel('single-turn-abort')
+    expect(h1.signal.aborted).toBe(true)
+    expect(h2.signal.aborted).toBe(false)
+    expect(sharedAgent.cancel).not.toHaveBeenCalled()
+    h1.close()
+    expect(finish).not.toHaveBeenCalled()
+
+    // Disposing the last co-holder releases the underlying SQLite lease cleanly.
+    p1.dispose()
+    p2.dispose()
+    leases.disposed(sharedAgent)
+    h2.close()
+    expect(finish).toHaveBeenCalledWith(expect.anything(), { quiescent: true })
+
+    // Non-owner sessions never allow co-holders even when allowConcurrentOwner is requested.
+    ownerActive = false
+    const nonOwner = { kind: 'bound' as const, binding: { sessionId: 'linked-non-owner' } as never }
+    const s1 = leases.open(nonOwner, new AbortController().signal, { allowConcurrentOwner: true })
+    expect(() => leases.open(nonOwner, new AbortController().signal, { allowConcurrentOwner: true })).toThrow(SessionLeaseUnavailable)
+    s1.close()
+  })
 })

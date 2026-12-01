@@ -566,11 +566,13 @@ export function isMissingPolicyProposalId(proposalId: string): boolean {
 }
 
 export class MemoryStore {
-  readonly #database: DatabaseSync
+  #database: DatabaseSync
+  readonly #path: string
   readonly #maxContentBytes: number
   readonly #maxRecordsPerIdentity: number
   readonly #now: () => number
   #closed = false
+  #reloading = false
   #reading = false
   #learningVisibility: ReadonlySet<string> | undefined
   #pendingChanges: MemoryRecordChangeEvent[] | undefined
@@ -578,6 +580,7 @@ export class MemoryStore {
   readonly evidence: MemoryEvidenceLedger
 
   constructor(options: MemoryStoreOptions) {
+    this.#path = options.path
     this.#maxContentBytes = options.maxContentBytes ?? 4_096
     this.#maxRecordsPerIdentity = options.maxRecordsPerIdentity ?? 1_000
     if (!Number.isSafeInteger(this.#maxContentBytes) || this.#maxContentBytes <= 0) {
@@ -588,7 +591,7 @@ export class MemoryStore {
     }
     this.#now = options.now ?? Date.now
     try {
-      this.#database = openMemoryDatabase(options.path)
+      this.#database = openMemoryDatabase(this.#path)
       this.evidence = new MemoryEvidenceLedger(this.#database, { maxRows: this.#maxRecordsPerIdentity })
     } catch (error) {
       if (error instanceof MemoryDatabaseError) throw new MemoryStoreError(error.code, error.message)
@@ -596,11 +599,40 @@ export class MemoryStore {
     }
   }
 
+  checkpoint(): void {
+    if (this.#closed || this.#reloading) return
+    try { this.#database.exec('PRAGMA wal_checkpoint(TRUNCATE);') } catch {}
+  }
+
+  closeForReload(): void {
+    if (this.#closed || this.#reloading) return
+    this.#reloading = true
+    try { this.#database.close() } catch {}
+  }
+
+  reopen(): void {
+    if (this.#closed) return
+    if (!this.#reloading) {
+      try { this.#database.close() } catch {}
+    }
+    try {
+      this.#database = openMemoryDatabase(this.#path)
+      this.evidence.setDatabase(this.#database)
+    } catch (error) {
+      if (error instanceof MemoryDatabaseError) throw new MemoryStoreError(error.code, error.message)
+      throw error
+    } finally {
+      this.#reloading = false
+    }
+  }
+
   close(): void {
     if (this.#closed) return
     this.#closed = true
     this.#changeListeners.clear()
-    this.#database.close()
+    if (!this.#reloading) {
+      this.#database.close()
+    }
   }
 
   onRecordChange(listener: (event: MemoryRecordChangeEvent) => void): () => void {

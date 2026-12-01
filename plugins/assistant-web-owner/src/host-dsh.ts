@@ -1,11 +1,11 @@
 import { execFile } from 'node:child_process'
-import { constants, lstatSync, realpathSync } from 'node:fs'
+import { constants, existsSync, lstatSync, realpathSync } from 'node:fs'
 import { access, open, readFile, realpath } from 'node:fs/promises'
 import { createRequire } from 'node:module'
-import { homedir } from 'node:os'
+import { homedir, userInfo } from 'node:os'
 import { basename, dirname, isAbsolute, join, normalize, relative, resolve, sep } from 'node:path'
 import { promisify } from 'node:util'
-import { isMap, isScalar, type Node, type YAMLMap, type YAMLSeq } from 'yaml'
+import { isMap, isScalar, isSeq, type Node, type YAMLMap, type YAMLSeq } from 'yaml'
 
 const execFileAsync = promisify(execFile)
 const supportedHostVersions = new Set(['0.2.1-rc.2', '0.2.2-rc.1', '0.2.2-rc.3', '0.2.2-rc.5'])
@@ -80,11 +80,222 @@ function insideDirectory(parent: string, child: string): boolean {
   return rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel)
 }
 
+function safeOsUserHomeDir(): string | undefined {
+  try {
+    const dir = userInfo().homedir
+    return dir && isAbsolute(dir) ? resolve(dir) : undefined
+  } catch {
+    return undefined
+  }
+}
+
+function isAllowedAncestorSymlink(candidate: string, resolved: string): boolean {
+  if (candidate === resolved) return false
+  if (process.platform === 'darwin' && (candidate === '/tmp' || candidate === '/var' || candidate === '/etc')) {
+    return true
+  }
+  const osHome = safeOsUserHomeDir()
+  return osHome !== undefined && candidate === osHome
+}
+
+export function canonicalAllowMissingLeaf(targetPath: string): string {
+  const resolved = resolve(targetPath)
+  let cursor = resolved
+  for (;;) {
+    try {
+      const stat = lstatSync(cursor)
+      if (stat.isSymbolicLink() && !isAllowedAncestorSymlink(cursor, resolved)) {
+        throw new Error(`Ray Home path must not be a symbolic link (symlink): ${cursor}`)
+      }
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+        throw error
+      }
+    }
+    const parent = dirname(cursor)
+    if (parent === cursor) break
+    cursor = parent
+  }
+
+  let canonCursor = resolved
+  const suffix: string[] = []
+  for (;;) {
+    try {
+      lstatSync(canonCursor)
+      return suffix.length === 0
+        ? realpathSync(canonCursor)
+        : join(realpathSync(canonCursor), ...suffix)
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+        throw error
+      }
+      const parent = dirname(canonCursor)
+      if (parent === canonCursor) return resolved
+      suffix.unshift(basename(canonCursor))
+      canonCursor = parent
+    }
+  }
+}
+
+export function isExplicitlyDisabledRayHome(value: unknown): boolean {
+  if (value === false) return true
+  if (typeof value !== 'string') return false
+  const normalized = value.trim().toLowerCase()
+  return normalized === 'false' || normalized === 'disabled' || normalized === 'off'
+}
+
+export function defaultUserRayHome(env: NodeJS.ProcessEnv = process.env): string {
+  const fromEnv = env['RAY_HOME']
+  if (typeof fromEnv === 'string' && fromEnv.trim() !== '' && !isExplicitlyDisabledRayHome(fromEnv) && isAbsolute(fromEnv.trim())) {
+    return resolve(fromEnv.trim())
+  }
+  return resolve(env['HOME'] && isAbsolute(env['HOME']) ? env['HOME'] : homedir(), '.ray')
+}
+
+export interface ResolvedRayHomeInfo {
+  readonly rayHome: string | undefined
+  readonly explicit: boolean
+}
+
+export function resolveConfiguredRayHomeWithSource(
+  configRayHome: unknown,
+  env: NodeJS.ProcessEnv = process.env,
+): ResolvedRayHomeInfo {
+  if (configRayHome !== undefined) {
+    if (isExplicitlyDisabledRayHome(configRayHome)) return { rayHome: undefined, explicit: true }
+    if (typeof configRayHome !== 'string') {
+      throw new Error('rayHome must be an absolute path string or false')
+    }
+    const trimmed = configRayHome.trim()
+    if (trimmed === '' || !isAbsolute(trimmed) || /[\p{Cc}*]/u.test(configRayHome)) {
+      throw new Error(`rayHome must be an absolute path: ${configRayHome}`)
+    }
+    return { rayHome: canonicalAllowMissingLeaf(trimmed), explicit: true }
+  }
+  const envRay = env['RAY_HOME']
+  if (typeof envRay === 'string' && envRay.trim() !== '') {
+    if (isExplicitlyDisabledRayHome(envRay)) return { rayHome: undefined, explicit: true }
+    const trimmed = envRay.trim()
+    if (!isAbsolute(trimmed) || /[\p{Cc}*]/u.test(envRay)) {
+      throw new Error(`RAY_HOME must be an absolute path: ${envRay}`)
+    }
+    return { rayHome: canonicalAllowMissingLeaf(trimmed), explicit: true }
+  }
+  return { rayHome: canonicalAllowMissingLeaf(defaultUserRayHome(env)), explicit: false }
+}
+
+export function resolveConfiguredRayHome(
+  configRayHome: unknown,
+  env: NodeJS.ProcessEnv = process.env,
+): string | undefined {
+  return resolveConfiguredRayHomeWithSource(configRayHome, env).rayHome
+}
+
+export function defaultRayPluginStatePath(rayHome: string, pluginSlug: string, ...segments: string[]): string {
+  return join(rayHome, 'state', pluginSlug, ...segments)
+}
+
+export function selectDefaultPluginDbPath(
+  dshHome: string,
+  rayHomeInfo: ResolvedRayHomeInfo,
+  raySubdir: string,
+  rayFilename: string,
+  legacySubdir: string,
+  legacyFilename: string,
+): string {
+  const rayDb = rayHomeInfo.rayHome !== undefined ? defaultRayPluginStatePath(rayHomeInfo.rayHome, raySubdir, rayFilename) : undefined
+  const legacyDb = join(dshHome, legacySubdir, legacyFilename)
+  if (rayDb === undefined) return legacyDb
+  if (rayHomeInfo.explicit) {
+    if (existsSync(rayDb)) return rayDb
+    if (existsSync(legacyDb)) return legacyDb
+    return rayDb
+  }
+  if (existsSync(legacyDb)) return legacyDb
+  if (existsSync(rayDb)) return rayDb
+  return rayDb
+}
+
+function collectYamlRowMaps(rows: YAMLSeq): YAMLMap[] {
+  const visited = new Set<unknown>()
+  const collected: YAMLMap[] = []
+  const visitSeq = (seq: YAMLSeq) => {
+    if (visited.has(seq)) return
+    visited.add(seq)
+    for (const item of seq.items) visitNode(item)
+  }
+  const visitNode = (node: unknown) => {
+    if (!isMap(node) || visited.has(node)) return
+    visited.add(node)
+    if (node.has('id') || node.has('name')) collected.push(node)
+    for (const key of ['insert', 'update', 'entries', 'plugins'] as const) {
+      const child = node.get(key, true)
+      if (isSeq(child)) visitSeq(child)
+      else if (isMap(child)) visitNode(child)
+    }
+    const cfg = node.get('config', true)
+    if (isSeq(cfg)) visitSeq(cfg)
+  }
+  visitSeq(rows)
+  return collected
+}
+
+export function resolveRayHomeFromYamlRowsWithSource(rowsList: readonly YAMLSeq[], env: NodeJS.ProcessEnv = process.env): ResolvedRayHomeInfo {
+  for (const rows of rowsList) {
+    for (const item of collectYamlRowMaps(rows)) {
+      if (item.get('disabled') === true) continue
+      const id = item.get('id')
+      const name = item.get('name')
+      const cfg = item.get('config', true)
+      if (!isMap(cfg)) continue
+      if (id === 'dsh-ray-assistant-policy' || name === '@dsh-ray/assistant-policy') {
+        if (cfg.has('rayHome')) return resolveConfiguredRayHomeWithSource(cfg.get('rayHome'), env)
+      }
+      if (id === 'dsh-ray-personal-assistant' || name === '@dsh-ray/personal-assistant') {
+        const policyCfg = cfg.get('assistantPolicy', true)
+        if (isMap(policyCfg) && policyCfg.has('rayHome')) {
+          return resolveConfiguredRayHomeWithSource(policyCfg.get('rayHome'), env)
+        }
+        if (cfg.has('rayHome')) {
+          return resolveConfiguredRayHomeWithSource(cfg.get('rayHome'), env)
+        }
+      }
+    }
+  }
+  return resolveConfiguredRayHomeWithSource(undefined, env)
+}
+
+export function resolveRayHomeFromYamlRows(rowsList: readonly YAMLSeq[], env: NodeJS.ProcessEnv = process.env): string | undefined {
+  return resolveRayHomeFromYamlRowsWithSource(rowsList, env).rayHome
+}
+
 export function withinDshHome(resolvedPath: string, dshHome: string, label: string, fail: Fail): string {
   const canonical = canonicalPath(resolvedPath, label, fail, true)
   const homeRoot = canonicalPath(dshHome, 'DSH_HOME', fail)
   if (!insideDirectory(homeRoot, canonical)) fail(`${label} must be within DSH_HOME`)
   return canonical
+}
+
+export function withinDshOrRayHome(
+  resolvedPath: string,
+  dshHome: string,
+  rayHome: string | undefined,
+  label: string,
+  fail: Fail,
+): string {
+  const canonical = canonicalPath(resolvedPath, label, fail, true)
+  const homeRoot = canonicalPath(dshHome, 'DSH_HOME', fail)
+  if (insideDirectory(homeRoot, canonical)) return canonical
+  if (rayHome !== undefined && rayHome.trim() !== '') {
+    let rayRoot: string
+    try {
+      rayRoot = canonicalAllowMissingLeaf(rayHome)
+    } catch (error) {
+      fail(error instanceof Error ? error.message : String(error))
+    }
+    if (insideDirectory(rayRoot, canonical)) return canonical
+  }
+  fail(`${label} must be within DSH_HOME or RAY_HOME`)
 }
 
 export function publishedDatabaseDefault(value: unknown, expected: string): boolean {

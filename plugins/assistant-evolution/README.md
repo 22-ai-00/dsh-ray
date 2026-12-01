@@ -129,6 +129,7 @@ v9 开始只接受 Evaluation 的 versioned task projection；v10 增加按 prod
 | `reconcileIntervalMs` | 15000 | 提交延迟审批的轮询间隔；`0` 关闭定时器 |
 | `reconcileLimit` | 50 | 每轮检查的待决提案上限 |
 | `autonomousRollback` | `true` | 默认开启的低风险自动回滚通道（仅能 retire exact guidance，可通过设为 `false` 关闭）；仍需 Policy 单独允许 exact `rollback` action |
+| `autonomousAdoption` | `true` | 当 `Ray Home` 活跃且未显式设 `false` 时，Evolution 可在 Body Kernel 之外自主通过 `propose()` 采用/退役顾问性 guidance（同步写入 `evolution-adopted` 自传，并通过可选 `systemPrompt.context` 即时注入后续轮次），保留 1 轮 `/veto` 即时撤销；`Ray Home` 未启用（或 `autonomousAdoption: false`）时保留既有 Policy 审批卡片门控 |
 
 ## 与 assistant-automations 的可选联动
 
@@ -166,7 +167,7 @@ Automation execution context 安装，post-setup `injectAutomationGuidance` 会�
 
 - 文件系统：只读写配置的 SQLite 数据库及其 WAL/SHM 辅助文件。
 - 网络、子进程、凭据、浏览器、安装脚本：无。
-- 不修改 Skill、prompt 模板、插件代码或 policy 规则。"自演化"仅限**经批准的顾问性 guidance**。
+- 不修改 Skill、prompt 模板、插件代码或 policy 规则。"自演化"仅限**顾问性 guidance**（无 Ray Home 或关闭 `autonomousAdoption` 时须经 owner 审批卡批准；启用 Ray Home 时自主采用写入 `autobiography.jsonl` 并受 owner `/veto` 1 轮即时撤销约束）。
 - 不做向量检索、自动遗忘、跨设备同步、多用户 ACL。
 - guidance 会进入模型上下文：不要在 guidance 中写入密钥或敏感数据。
 - 自动 rollback 是收缩行为能力的安全阀，不是通用“AI 自批”入口；部署若启用，Policy 只应授予 `rollback`，不要把它复用为 adopt、权限或外部副作用授权。

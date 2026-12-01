@@ -1396,7 +1396,7 @@ function isValidStagingAcceptance(value: unknown): value is WorkItemIntakeAccept
  */
 export class WorkItemStore {
   readonly #path: string
-  readonly #database: DatabaseSync
+  #database: DatabaseSync
   readonly #statements = new Map<string, ReturnType<DatabaseSync['prepare']>>()
   readonly #now: () => number
   readonly #settleWindowMs: number
@@ -1411,18 +1411,23 @@ export class WorkItemStore {
     const settleWindowMs = options.settleWindowMs ?? DEFAULT_SETTLE_WINDOW_MS
     if (!Number.isSafeInteger(settleWindowMs) || settleWindowMs <= 0) fail('invalid-input', 'settleWindowMs must be a positive integer')
     this.#settleWindowMs = settleWindowMs
+    this.#database = WorkItemStore.#openDatabase(path)
+  }
+
+  static #openDatabase(path: string): DatabaseSync {
     if (path !== MEMORY_DATABASE) prepareDatabaseFile(path)
-    this.#database = new DatabaseSync(path)
+    const db = new DatabaseSync(path)
     if (path !== MEMORY_DATABASE) {
-      this.#database.exec('PRAGMA journal_mode = WAL;')
-      this.#database.exec('PRAGMA synchronous = FULL;')
+      db.exec('PRAGMA journal_mode = WAL;')
+      db.exec('PRAGMA synchronous = FULL;')
     }
-    this.#database.exec('PRAGMA foreign_keys = ON;')
-    this.#database.exec('PRAGMA busy_timeout = 5000;')
+    db.exec('PRAGMA foreign_keys = ON;')
+    db.exec('PRAGMA busy_timeout = 5000;')
     try {
-      validateSchema(this.#database)
+      validateSchema(db)
+      return db
     } catch (error) {
-      this.#database.close()
+      db.close()
       throw error
     }
   }
@@ -1529,6 +1534,24 @@ export class WorkItemStore {
     this.#changeListeners.clear()
     this.#statements.clear()
     this.#database.close()
+  }
+
+  checkpoint(): void {
+    if (this.#closed || this.#path === MEMORY_DATABASE) return
+    this.#database.exec('PRAGMA wal_checkpoint(TRUNCATE);')
+  }
+
+  closeForReload(): void {
+    if (this.#closed) return
+    this.#closed = true
+    this.#statements.clear()
+    this.#database.close()
+  }
+
+  reopen(): void {
+    if (!this.#closed) return
+    this.#database = WorkItemStore.#openDatabase(this.#path)
+    this.#closed = false
   }
 
   get closed(): boolean {
@@ -4626,6 +4649,130 @@ export class WorkItemStore {
     this.#transaction(() => {
       this.#statement('UPDATE work_item_report SET delivery_state = ?, delivery_id = ? WHERE item_id = ? AND revision = ?')
         .run(state, deliveryId, itemId, revision)
+    })
+  }
+
+  /**
+   * Host-only projection of a persistent Ray worker ticket (`observed = 1`, `lease_until = NULL`,
+   * and no `work_item_dispatch` row so `wakePending()` never re-dispatches it).
+   */
+  upsertRayWorkerTicket(input: {
+    readonly ticketId: string
+    readonly sessionId: string
+    readonly title: string
+    readonly objective: string
+    readonly scopeSummary?: string
+    readonly status: 'running' | 'completed' | 'handed_back' | 'failed'
+    readonly sourceBindingId?: string
+    readonly principalId: string
+    readonly workspace: string
+    readonly agentPreset: string
+    readonly usedTokens: number
+    readonly resultSummary?: string
+    readonly handbackReason?: string
+    readonly errorMessage?: string
+    readonly createdAt: number
+    readonly updatedAt: number
+  }, workDir: string): WorkItemRecord {
+    const state: WorkItemState = input.status === 'running'
+      ? 'working'
+      : input.status === 'handed_back'
+        ? 'waiting'
+        : input.status === 'completed'
+          ? 'ready'
+          : 'failed'
+    const lastReportStatus: WorkItemReportStatus = input.status === 'running'
+      ? 'progress'
+      : input.status === 'handed_back'
+        ? 'waiting'
+        : input.status === 'completed'
+          ? 'ready'
+          : 'failed'
+    const stateReason = input.status === 'handed_back'
+      ? (input.handbackReason ?? 'handed_back')
+      : input.status === 'failed'
+        ? (input.errorMessage ?? 'failed')
+        : null
+    const title = truncateUtf8(input.title.trim() || input.ticketId, 512).value
+    const rawBrief = input.scopeSummary && input.scopeSummary.trim() !== ''
+      ? `${input.objective.trim()}\n\nScope: ${input.scopeSummary.trim()}`
+      : input.objective.trim()
+    const briefBounded = truncateUtf8(rawBrief || title, 8192)
+    const now = Math.max(0, Math.trunc(input.updatedAt))
+    const createdAt = Math.max(0, Math.trunc(input.createdAt))
+    return this.#transaction(() => {
+      const existing = this.findItemById(input.ticketId)
+      if (existing === undefined) {
+        this.#statement(INSERT_ITEM).run(
+          input.ticketId,
+          `ray-worker-ticket:${input.ticketId}`,
+          0,
+          'assistant-delivery/worker-tickets',
+          'ray-worker-ticket',
+          input.ticketId,
+          title,
+          briefBounded.value,
+          briefBounded.truncated ? 1 : 0,
+          input.sourceBindingId ?? 'ray-worker',
+          null,
+          input.workspace,
+          input.agentPreset,
+          input.principalId,
+          input.principalId,
+          1,
+          1,
+          1,
+          'ray-worker-tickets',
+          createdAt + 30 * 86_400_000,
+          'ray-worker-tickets',
+          state,
+          stateReason,
+          1,
+          1,
+          null,
+          null,
+          input.sessionId,
+          workDir,
+          lastReportStatus,
+          1,
+          createdAt,
+          now,
+          null,
+          null,
+        )
+        this.#appendEvent(input.ticketId, 'observed', 'assistant-delivery', {
+          status: input.status,
+          sessionId: input.sessionId,
+          usedTokens: input.usedTokens,
+        }, now)
+        const inserted = this.#requireItem(input.ticketId)
+        this.#recordChange('upsert', inserted)
+        return inserted
+      }
+      if (now < existing.updatedAt) return existing
+      const changed = existing.state !== state
+        || existing.stateReason !== stateReason
+        || existing.lastReportStatus !== lastReportStatus
+        || existing.title !== title
+        || existing.brief !== briefBounded.value
+      if (!changed && now === existing.updatedAt) return existing
+      this.#statement(`
+        UPDATE work_item
+        SET title = ?, brief = ?, brief_truncated = ?, state = ?, state_reason = ?,
+            last_report_status = ?, updated_at = ?
+        WHERE id = ?
+      `).run(title, briefBounded.value, briefBounded.truncated ? 1 : 0, state, stateReason, lastReportStatus, now, input.ticketId)
+      if (existing.state !== state || existing.stateReason !== stateReason) {
+        this.#appendEvent(input.ticketId, 'ray-worker-sync', 'assistant-delivery', {
+          status: input.status,
+          state,
+          usedTokens: input.usedTokens,
+          ...(stateReason === null ? {} : { stateReason }),
+        }, now)
+      }
+      const updated = this.#requireItem(input.ticketId)
+      this.#recordChange('upsert', updated)
+      return updated
     })
   }
 

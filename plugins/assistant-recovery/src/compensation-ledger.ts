@@ -410,7 +410,7 @@ export function toPublicCompensationStatus(record: StoredCompensationRecord): Pu
 }
 
 export class CompensationLedger {
-  readonly #database: DatabaseSync
+  #database: DatabaseSync
   readonly #ownsDatabase: boolean
   readonly #now: () => number
 
@@ -429,6 +429,11 @@ export class CompensationLedger {
       this.#database = openRecoveryDatabase(options.path)
       this.#ownsDatabase = true
     }
+  }
+
+  setDatabase(database: DatabaseSync): void {
+    this.#database = database
+    ensureCompensationSchema(this.#database)
   }
 
   prepareCapturing(input: NormalizedCompensationRequest): {

@@ -2771,7 +2771,7 @@ export function RaySelfPanelCard({ ctrl, remote }: Readonly<{ ctrl: ConsoleContr
                       ? row('今日精力使用', `Owner ${growthReport.energy.ownerTokensUsed} · 自由精力 ${growthReport.energy.freeTokensUsed}/${growthReport.energy.freeAllowanceTokens} tokens${growthReport.energy.windDown ? '（已进入休眠降噪）' : ''}`)
                       : null,
                     growthReport.ownerService !== null
-                      ? row('服务 Owner 指标', `任务 ${growthReport.ownerService.totalOwnerTasks} · 纠正 ${growthReport.ownerService.correctionCount} · 新伤退化 (newly_regressed) ${growthReport.ownerService.newlyRegressedCount} · 固有缺口 (persistent_gap) ${growthReport.ownerService.persistentGapCount}`)
+                      ? row('服务 Owner 指标', `任务 ${growthReport.ownerService.totalOwnerTasks} · 纠正 ${growthReport.ownerService.correctionCount} · 重复请求 ${growthReport.ownerService.repeatRequestCount} (${(growthReport.ownerService.repeatRequestRate * 100).toFixed(1)}%) · 新伤退化 (newly_regressed) ${growthReport.ownerService.newlyRegressedCount} · 固有缺口 (persistent_gap) ${growthReport.ownerService.persistentGapCount}`)
                       : null,
                     growthReport.proactiveValue !== null
                       ? row('主动价值与调用', `提起 ${growthReport.proactiveValue.surfacedCount} · 采纳 ${growthReport.proactiveValue.acceptedCount} · 嫌烦 ${growthReport.proactiveValue.annoyedCount} · 自创调用 ${growthReport.proactiveValue.selfCapabilityInvocations}`)

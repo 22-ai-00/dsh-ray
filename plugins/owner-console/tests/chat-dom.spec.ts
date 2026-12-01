@@ -1403,4 +1403,36 @@ describe('文鳐 dedicated assistant dialog & slot compatibility', () => {
     expect(controlSelfIteration).toHaveBeenCalledTimes(2)
     expect(fake.prompt).not.toHaveBeenCalled()
   })
+
+  it('dispatches /veto locally via runtime.vetoRaySelf without calling SessionFace.prompt and rejects attachments', async () => {
+    const vetoRaySelf = vi.fn(async (_entryId: string, capId: string, reason: string) => ({
+      ok: true as const,
+      value: {
+        applied: true,
+        entry: 'assistant-policy',
+        note: `已立即生效否决（能力 ${capId}，原因：${reason}），当前名称：文鳐`,
+      },
+    }))
+    const fake = harness({ vetoRaySelf }, [])
+    await render(createElement(OwnerConsoleChat, { runtime: fake.runtime, onOpenSettings: vi.fn() }))
+
+    // 1. /veto with an attachment must be rejected locally without calling vetoRaySelf or SessionFace.prompt
+    const input = container.querySelector('input[type="file"]') as HTMLInputElement
+    const file = new File(['hello'], 'extra.txt', { type: 'text/plain' })
+    Object.defineProperty(input, 'files', { configurable: true, value: [file] })
+    await act(async () => { input.dispatchEvent(new Event('change', { bubbles: true })) })
+    await fillMessage('/veto plugin:stateful-notes bad')
+    await click(byLabel('发送消息'))
+    expect(vetoRaySelf).not.toHaveBeenCalled()
+    expect(fake.prompt).not.toHaveBeenCalled()
+    expect(container.textContent).toContain('/veto 命令不接受文件、图片或其他附件')
+
+    // Remove the attached file before dispatching text-only /veto
+    await click(byLabel('移除附件 extra.txt'))
+    await fillMessage('/veto plugin:stateful-notes rollback reason')
+    await click(byLabel('发送消息'))
+    expect(vetoRaySelf).toHaveBeenCalledExactlyOnceWith('', 'plugin:stateful-notes', 'rollback reason')
+    expect(fake.prompt).not.toHaveBeenCalled()
+    expect(container.textContent).toContain('已立即生效否决')
+  })
 })

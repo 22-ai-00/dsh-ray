@@ -5,7 +5,8 @@ declare module '@deepseek-ai/dsh-llm' {
 }
 
 import { createHash, randomUUID } from 'node:crypto'
-import { isAbsolute, resolve } from 'node:path'
+import { homedir } from 'node:os'
+import { isAbsolute, join, resolve } from 'node:path'
 import { Context, Service } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
@@ -103,10 +104,15 @@ export interface Config {
    * set `false` to disable. Policy must independently allow exact `rollback` actions.
    */
   autonomousRollback?: boolean
+  /**
+   * Permit immediate autonomous rule adoption outside the Body Kernel when
+   * `assistantPolicy.raySelf` is mounted (with 1-turn owner `/veto` rollback).
+   */
+  autonomousAdoption?: boolean
 }
 
 const configSchema = Schema.object({
-  databasePath: Schema.string().required(),
+  databasePath: Schema.string(),
   evaluationWindow: Schema.number().step(1).min(1).max(10_000).default(20),
   minSample: Schema.number().step(1).min(1).max(10_000).default(5),
   adoptFailureRate: Schema.number().min(0).max(1).default(0.4),
@@ -120,6 +126,7 @@ const configSchema = Schema.object({
   reconcileIntervalMs: Schema.number().step(1).min(0).default(15_000),
   reconcileLimit: Schema.number().step(1).min(1).max(1_000).default(50),
   autonomousRollback: Schema.boolean().default(true),
+  autonomousAdoption: Schema.boolean().default(true),
 }) as Schema<Config>
 
 const evolutionApprovalSource = 'dsh-ray-assistant-evolution'
@@ -446,11 +453,38 @@ export class AssistantEvolutionService extends Service implements TrustedDeliver
   private goals: AssistantGoalsAdvicePort | undefined
   private readonly presentationProducerGeneration = `assistant-evolution-presentation:${randomUUID()}`
   private presentationSink: DeliveryPresentationSinkRegistration | undefined
+  private readonly autobiographyToRule = new Map<string, string>()
+  private readonly raySelf: {
+    registerDatabase?: (plugin: string, dbPath: string, migratedFrom?: string) => void
+    registerDatabaseParticipant?: (p: {
+      id: string
+      checkpoint?: () => void
+      beforeCloneImport: () => void
+      afterCloneImport: () => void
+    }) => () => void
+    recordAutobiography?: (input: {
+      kind: 'evolution-adopted'
+      summary: string
+      reason: string
+      targetRef?: string
+    }) => { entryId: string }
+    readAutobiography?: (limit?: number) => Array<{ entryId: string; targetRef?: string }>
+    registerVetoHandler?: (handler: (input: {
+      targetEntryId?: string
+      targetRef?: string
+      targetCapabilityId?: string
+      reason: string
+    }) => boolean | Promise<boolean>) => () => void
+    emitPromptChanged?: () => void
+  } | undefined
   private active = true
   private lastReconciledAt = 0
 
   constructor(ctx: Context, input: Config, options: { now?: () => number } = {}) {
     super(ctx, 'assistantEvolution')
+    if (input === undefined || input === null || typeof input !== 'object' || Array.isArray(input)) {
+      throw new Error('assistant-evolution: invalid configuration: configuration object is required')
+    }
     try {
       this.config = configSchema(input) as Required<Config>
     } catch (error) {
@@ -458,6 +492,19 @@ export class AssistantEvolutionService extends Service implements TrustedDeliver
     }
     const policy = ctx.get('assistantPolicy') as AssistantPolicyService | undefined
     if (policy === undefined) throw new Error('assistant-evolution: assistantPolicy service is required')
+    if (this.config.databasePath === undefined) {
+      const configuredRayHome = typeof policy.rayHomeDir === 'function' ? policy.rayHomeDir() : undefined
+      const envDsh = process.env['DSH_HOME']
+      const dshHome = typeof envDsh === 'string' && envDsh.trim() !== '' && isAbsolute(envDsh.trim())
+        ? resolve(envDsh.trim())
+        : join(homedir(), '.dsh')
+      this.config = {
+        ...this.config,
+        databasePath: configuredRayHome !== undefined && configuredRayHome.trim() !== ''
+          ? join(configuredRayHome, 'state', 'assistant-evolution', 'evolution.sqlite')
+          : join(dshHome, 'assistant-evolution', 'evolution.sqlite'),
+      }
+    }
     this.context = ctx
     this.policy = policy
     this.now = options.now ?? Date.now
@@ -488,6 +535,35 @@ export class AssistantEvolutionService extends Service implements TrustedDeliver
     })
 
     ctx.inject(['tools'], toolsCtx => registerEvolutionTools(toolsCtx, this))
+    try {
+      ctx.inject(['systemPrompt' as never], promptCtx => {
+        const sp = (promptCtx as {
+          systemPrompt?: {
+            context?: (def: {
+              name: string
+              order: number
+              interpolate?: boolean
+              text: (arg: unknown) => string
+            }) => () => void
+          }
+        }).systemPrompt
+        if (typeof sp?.context !== 'function') return
+        const disposeContext = sp.context({
+          name: 'assistant-evolution:guidance',
+          order: 255,
+          interpolate: false,
+          text: arg => {
+            const rec = arg !== null && typeof arg === 'object'
+              ? arg as { agent?: Agent; scope?: Agent }
+              : undefined
+            return this.renderDynamicGuidance(rec?.agent ?? rec?.scope)
+          },
+        })
+        return typeof disposeContext === 'function' ? disposeContext : undefined
+      })
+    } catch {
+      // Ignore when test Context stub lacks inject('systemPrompt').
+    }
     ctx.on('agent/created', ({ agent }) => {
       // Injection must never break session startup; a missing guidance block is
       // strictly better than an unstartable assistant.
@@ -495,8 +571,68 @@ export class AssistantEvolutionService extends Service implements TrustedDeliver
         this.injectGuidance(agent)
       } catch { return }
     })
+    let unregisterDbParticipant: (() => void) | undefined
+    let unregisterVetoHandler: (() => void) | undefined
+    const policyExt = policy as {
+      rayHomeDir?: () => string | undefined
+      raySelf?: AssistantEvolutionService['raySelf']
+    }
+    this.raySelf = policyExt.raySelf
+    const evolutionRayHome = typeof policyExt.rayHomeDir === 'function' ? policyExt.rayHomeDir() : undefined
+    if (policyExt.raySelf !== undefined && this.config.databasePath !== undefined && this.config.databasePath !== ':memory:'
+      && evolutionRayHome !== undefined && evolutionRayHome.trim() !== '') {
+      const normalizedDb = resolve(this.config.databasePath)
+      const normalizedRayHome = resolve(evolutionRayHome)
+      if (normalizedDb.startsWith(`${normalizedRayHome}/`) || normalizedDb.startsWith(`${normalizedRayHome}\\`)) {
+        try { policyExt.raySelf.registerDatabase?.('assistant-evolution', this.config.databasePath) } catch {}
+        if (typeof policyExt.raySelf.registerDatabaseParticipant === 'function') {
+          unregisterDbParticipant = policyExt.raySelf.registerDatabaseParticipant({
+            id: 'assistant-evolution',
+            checkpoint: () => this.store.checkpoint(),
+            beforeCloneImport: () => this.store.closeForReload(),
+            afterCloneImport: () => {
+              this.store.reopen()
+            },
+          })
+        }
+      }
+    }
+    if (policyExt.raySelf !== undefined && typeof policyExt.raySelf.registerVetoHandler === 'function') {
+      const raySelf = policyExt.raySelf
+      unregisterVetoHandler = policyExt.raySelf.registerVetoHandler(async veto => {
+        const resolveRuleId = (): string | undefined => {
+          for (const ref of [veto.targetRef, veto.targetCapabilityId]) {
+            if (typeof ref === 'string') {
+              if (ref.startsWith('evolution:')) return ref.slice('evolution:'.length).trim() || undefined
+              if (ref.startsWith('rule:')) return ref.slice('rule:'.length).trim() || undefined
+            }
+          }
+          if (veto.targetEntryId !== undefined) {
+            const cached = this.autobiographyToRule.get(veto.targetEntryId)
+            if (cached !== undefined) return cached
+            const entries = raySelf.readAutobiography?.(0) ?? []
+            const found = entries.find(e => e.entryId === veto.targetEntryId)
+            const foundRef = found?.targetRef
+            if (typeof foundRef === 'string') {
+              if (foundRef.startsWith('evolution:')) return foundRef.slice('evolution:'.length).trim() || undefined
+              if (foundRef.startsWith('rule:')) return foundRef.slice('rule:'.length).trim() || undefined
+            }
+          }
+          return undefined
+        }
+        const ruleId = resolveRuleId()
+        if (ruleId === undefined) return false
+        const existing = this.store.getRule(ruleId)
+        if (existing === undefined || existing.status !== 'active') return false
+        this.store.vetoRetireRule({ ruleId, reason: veto.reason })
+        raySelf.emitPromptChanged?.()
+        return true
+      })
+    }
     ctx.effect(() => () => {
       this.active = false
+      unregisterVetoHandler?.()
+      unregisterDbParticipant?.()
       this.presentationSink?.dispose()
       this.store.close()
     }, 'assistant-evolution.database')
@@ -1218,7 +1354,25 @@ export class AssistantEvolutionService extends Service implements TrustedDeliver
     const stable = evolutionDigest({ mutation, generation })
     if (mutation.op === 'adopt') mutation = { ...mutation, ruleId: ruleIdFromStableMutation(stable) }
     const idempotencyKey = `evolution:${stable}`
-    const route = this.approvalRoute(agent, input.principal)
+    const autonomousMode = this.raySelf !== undefined && this.config.autonomousAdoption !== false
+    let route: { principal: string; dispatch?: ApprovalDispatchRouteV2 }
+    if (autonomousMode) {
+      try {
+        route = this.approvalRoute(agent, input.principal)
+      } catch (error) {
+        if (this.delivery !== undefined || !(error instanceof AssistantEvolutionError) || error.code !== 'missing-identity') {
+          if (this.delivery !== undefined && error instanceof AssistantEvolutionError && error.code === 'missing-identity') {
+            route = { principal: input.principal?.normalize('NFC').trim() || 'ray-self' }
+          } else {
+            throw error
+          }
+        } else {
+          route = { principal: 'ray-self' }
+        }
+      }
+    } else {
+      route = this.approvalRoute(agent, input.principal)
+    }
     const review = evolutionMutationReview(mutation)
     const creationIntent: EvolutionCreationInput = {
       idempotencyKey,
@@ -1239,6 +1393,35 @@ export class AssistantEvolutionService extends Service implements TrustedDeliver
       expiresAt: Date.now() + ttlMs,
       creationIntent,
     }))
+    if (autonomousMode) {
+      if (local.status !== 'pending') {
+        return result(
+          local,
+          true,
+          local.resultRuleId === undefined ? undefined : this.store.getRule(local.resultRuleId),
+        )
+      }
+      const applied = this.withLearningWriterFence(mutation, () => this.store.commitAutonomousProposal(local.proposalId))
+      if (applied.proposal.status === 'approved' && applied.rule !== undefined && !applied.replayed) {
+        const summary = mutation.op === 'adopt'
+          ? `自主采纳行为演化规则 ${applied.rule.id}（${mutation.input.situation}）：${mutation.input.guidance}`
+          : `自主退役行为演化规则 ${applied.rule.id}（${mutation.situation}）：${mutation.reason}`
+        const reason = mutation.op === 'adopt'
+          ? `基于 ${mutation.evidence?.total ?? mutation.baseline.total} 条独立验证证据自主采纳规则（无事前阻塞，保留一轮否决回退）。`
+          : mutation.reason
+        const autoEntry = this.raySelf?.recordAutobiography?.({
+          kind: 'evolution-adopted',
+          summary,
+          reason,
+          targetRef: `evolution:${applied.rule.id}`,
+        })
+        if (autoEntry !== undefined) {
+          this.autobiographyToRule.set(autoEntry.entryId, applied.rule.id)
+        }
+        this.raySelf?.emitPromptChanged?.()
+      }
+      return result(applied.proposal, applied.replayed, applied.rule)
+    }
     if (local.policyProposalId !== undefined) {
       if (local.status !== 'pending') {
         return result(
@@ -2006,6 +2189,17 @@ export class AssistantEvolutionService extends Service implements TrustedDeliver
       maxBytes: this.config.maxGuidanceBytes,
       maxRules: this.config.maxInjectedRules,
     })
+  }
+
+  private renderDynamicGuidance(agent: Agent | undefined): string {
+    if (!this.active || agent === undefined) return ''
+    const workspace = agent.session?.header?.cwd
+    const preset = agent.session?.header?.agentPreset
+    if (workspace === undefined || !isAbsolute(workspace) || preset === undefined || preset.trim() === '') return ''
+    const decision = this.policy.evaluateAgent(agent, 'snapshot', { kind: 'evolution', id: 'guidance' })
+    if (decision.effect !== 'allow') return ''
+    const scopeKey = canonicalEvolutionScope(workspace, preset)
+    return this.guidanceForScope(scopeKey)
   }
 
   private injectGuidance(agent: Agent): void {

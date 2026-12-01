@@ -91,7 +91,7 @@ provider/model 对、budget 对、`maxNotificationsPerDay <= maxDreamsPerDay`、
 
 ## 安装与启用（真实部署）
 
-裸安装（无完整 `scope`、`provider`/`model` 与 `budgetId`/`budgetAmount`）时，`enabled` 解析为 `false` 保持安全休眠：不注册 automation、不打开 SQLite、零写入、零模型调用；补齐全部前提后（即使省略 `enabled`）自动解析为 `enabled: true`（显式 `enabled: false` 可随时停用，`retired: true` 可按既定 owner 流程安全暂停退役）。
+裸安装（无完整 `scope`、`provider`/`model` 与 `budgetId`/`budgetAmount`）时，`normalizeConfig()` 仍将缺省 `enabled` 解析为 `false` 保持安全休眠（不注册 automation、不打开 SQLite、零写入、零模型调用）；当宿主同时挂载 `assistantPolicy.raySelf` 且配置省略 `enabled`/`retired`、处于开箱即用 Ray 自主模式时，`AssistantDreamingService` 自动通过 `assistantDelivery.defaultDreamingScopeHint()`、`assistantDelivery.defaultModelSelection()`、`assistant-dreaming-runs` 预算与 `assistantPolicy.rayHomeDir()` 补全前提并启用（若显式设置 `enabled: false` 或存在旧 `system-dreaming` 冲突条目则保留原有停用/迁移接管逻辑，不削弱 `default-deny` 或显式 `enabled: false` 约束）。`projection.ts` 的活动水位与摘要投影同步兼容 `{ watermark, receipt }` 包装回执，仍严格不读取敏感记忆、原始 transcript 或凭据。补齐全部前提后（即使省略 `enabled`）自动解析为 `enabled: true`（显式 `enabled: false` 可随时停用，`retired: true` 可按既定 owner 流程安全暂停退役）。
 
 1. 安装 bundle（npm 发布后）或把本地打包 tarball 装进目标 profile：
 

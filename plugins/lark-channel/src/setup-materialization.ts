@@ -107,6 +107,10 @@ function hasStringField(map: YAMLMap, key: string): boolean {
   return isScalar(node) && typeof node.value === 'string' && node.value.trim().length > 0
 }
 
+function hasOptionalStringField(map: YAMLMap, key: string): boolean {
+  return !map.has(key) || hasStringField(map, key)
+}
+
 function hasRequiredPersonalConfig(row: YAMLMap): boolean {
   const config = row.get('config', true) as Node | undefined
   if (!isMap(config)) return false
@@ -115,23 +119,23 @@ function hasRequiredPersonalConfig(row: YAMLMap): boolean {
   const wiki = config.get('personalWiki', true) as Node | undefined
   const automations = config.get('assistantAutomations', true) as Node | undefined
   return isMap(policy)
-    && hasStringField(policy, 'databasePath')
+    && hasOptionalStringField(policy, 'databasePath')
     && isSeq(policy.get('rules', true) as Node | undefined)
     && isMap(memory)
-    && hasStringField(memory, 'databasePath')
+    && hasOptionalStringField(memory, 'databasePath')
     && isMap(wiki)
-    && hasStringField(wiki, 'vaultRoot')
-    && hasStringField(wiki, 'databasePath')
+    && hasOptionalStringField(wiki, 'vaultRoot')
+    && hasOptionalStringField(wiki, 'databasePath')
     && isMap(automations)
-    && hasStringField(automations, 'databasePath')
-    && hasStringField(automations, 'runsPath')
+    && hasOptionalStringField(automations, 'databasePath')
+    && hasOptionalStringField(automations, 'runsPath')
 }
 
 function hasRequiredDeliveryConfig(row: YAMLMap): boolean {
   const config = row.get('config', true) as Node | undefined
   return isMap(config)
-    && hasStringField(config, 'databasePath')
-    && hasStringField(config, 'spoolPath')
+    && hasOptionalStringField(config, 'databasePath')
+    && hasOptionalStringField(config, 'spoolPath')
     && hasStringField(config, 'defaultWorkspace')
     && hasStringField(config, 'defaultAgentPreset')
 }
@@ -221,24 +225,24 @@ function materializePolicyConfig(
     config.get('assistantPolicy', true) as Node,
     'assistantPolicy config',
   )
-  if (!hasStringField(policy, 'databasePath')) {
-    throw new Error('lark-channel setup: assistantPolicy databasePath is required')
+  if (!hasOptionalStringField(policy, 'databasePath')) {
+    throw new Error('lark-channel setup: assistantPolicy databasePath must be a non-empty string when configured')
   }
   requireSequence(policy.get('rules', true) as Node, 'assistantPolicy rules')
   const memory = requireMap(config.get('personalMemory', true) as Node, 'personalMemory config')
-  if (!hasStringField(memory, 'databasePath')) {
-    throw new Error('lark-channel setup: personalMemory databasePath is required')
+  if (!hasOptionalStringField(memory, 'databasePath')) {
+    throw new Error('lark-channel setup: personalMemory databasePath must be a non-empty string when configured')
   }
   const wiki = requireMap(config.get('personalWiki', true) as Node, 'personalWiki config')
-  if (!hasStringField(wiki, 'vaultRoot') || !hasStringField(wiki, 'databasePath')) {
-    throw new Error('lark-channel setup: personalWiki vaultRoot and databasePath are required')
+  if (!hasOptionalStringField(wiki, 'vaultRoot') || !hasOptionalStringField(wiki, 'databasePath')) {
+    throw new Error('lark-channel setup: personalWiki vaultRoot and databasePath must be non-empty strings when configured')
   }
   const automations = requireMap(
     config.get('assistantAutomations', true) as Node,
     'assistantAutomations config',
   )
-  if (!hasStringField(automations, 'databasePath') || !hasStringField(automations, 'runsPath')) {
-    throw new Error('lark-channel setup: assistantAutomations databasePath and runsPath are required')
+  if (!hasOptionalStringField(automations, 'databasePath') || !hasOptionalStringField(automations, 'runsPath')) {
+    throw new Error('lark-channel setup: assistantAutomations databasePath and runsPath must be non-empty strings when configured')
   }
 }
 
@@ -254,8 +258,8 @@ function materializeDeliveryConfig(
   )
   const workspace = config.get('defaultWorkspace', true) as Node | undefined
   const preset = config.get('defaultAgentPreset', true) as Node | undefined
-  if (!hasStringField(config, 'databasePath') || !hasStringField(config, 'spoolPath')) {
-    throw new Error('lark-channel setup: effective Delivery databasePath and spoolPath are required')
+  if (!hasOptionalStringField(config, 'databasePath') || !hasOptionalStringField(config, 'spoolPath')) {
+    throw new Error('lark-channel setup: effective Delivery databasePath and spoolPath must be non-empty strings when configured')
   }
   if (!isScalar(workspace)
     || typeof workspace.value !== 'string'

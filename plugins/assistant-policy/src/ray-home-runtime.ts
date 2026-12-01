@@ -9,15 +9,15 @@ import {
   readFileSync,
   realpathSync,
   renameSync,
+  rmSync,
   unlinkSync,
   writeFileSync,
 } from 'node:fs'
-import { homedir } from 'node:os'
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
-import { pathToFileURL } from 'node:url'
 import type { Context } from '@deepseek-ai/cordis'
 import { defineTool, type ToolExecution } from '@deepseek-ai/dsh-tools'
+import { runOsIsolatedTeachingPluginTrial } from './isolated-plugin-trial.js'
 import {
   RayEnergyRuntime,
   type RayEnergyBudgetCheck,
@@ -26,11 +26,21 @@ import {
   type RayKernelGrowthReport,
 } from './ray-energy-runtime.js'
 import {
+  LEGACY_RAY_HOME_MANIFEST_PROTOCOL,
   RAY_AUTOBIOGRAPHY_FILENAME,
   RAY_AUTOBIOGRAPHY_PROTOCOL,
   RAY_BODY_KERNEL_PROTOCOL,
+  RAY_CREDENTIALS_DIRNAME,
+  RAY_CREDENTIALS_KEYCHAIN_DIRNAME,
   RAY_DEFAULT_ALIASES,
+  RAY_DEFAULT_DAILY_TOKEN_CAP,
+  RAY_DEFAULT_FREE_ENERGY_RESERVE_RATIO,
+  RAY_DEFAULT_MAX_CONCURRENT_WORKERS,
   RAY_DEFAULT_NAME,
+  RAY_DEFAULT_WIND_DOWN_UTILIZATION_RATIO,
+  RAY_ENERGY_DB_FILENAME,
+  RAY_ENERGY_DIRNAME,
+  RAY_FREE_ENERGY_DEFAULT_RATIO_BP,
   RAY_HOME_MANIFEST_PROTOCOL,
   RAY_HOME_SUBDIRS,
   RAY_KERNEL_DIRNAME,
@@ -43,13 +53,21 @@ import {
   RAY_TEACHING_PACK_FILENAME,
   RAY_TEACHING_PACK_PROTOCOL,
   commandReferencesRayKernel,
+  commandReferencesRayProtectedPath,
+  canonicalAllowMissingLeaf,
   compareRayCapabilityVersions,
   createDefaultBodyKernel,
+  defaultUserRayHome,
+  expandTildeHomePrefix,
+  isExplicitlyDisabledRayHome,
   isPathInsideRoot,
   isRayKernelPath,
+  isRayProtectedPath,
+  resolveConfiguredRayHome,
   type AutobiographyKind,
   type RayAutobiographyEntry,
   type RayBodyKernel,
+  type RayCapabilityProvenance,
   type RayCredentialHandleDescriptor,
   type RayHomeArtifactEntry,
   type RayHomeCapabilityEntry,
@@ -69,6 +87,13 @@ import {
   type RayTeachingPluginDescriptor,
   type RayTeachingSkillDescriptor,
 } from '@dsh-ray/assistant-growth-contract'
+
+export {
+  LEGACY_RAY_HOME_MANIFEST_PROTOCOL,
+  defaultUserRayHome,
+  isExplicitlyDisabledRayHome,
+  resolveConfiguredRayHome,
+}
 
 export interface RayMissingCredentialItem {
   readonly id: string
@@ -99,6 +124,7 @@ export interface RayVetoResult {
   readonly ok: boolean
   readonly vetoedEntryId?: string
   readonly revertedCapabilityId?: string
+  readonly rollbackErrors?: readonly string[]
   readonly autobiographyEntry: RayAutobiographyEntry
   readonly selfModel: RaySelfModel
 }
@@ -135,21 +161,57 @@ export interface RaySelfEvolutionInput {
   readonly reason: string
 }
 
-const TEACHING_CREDENTIAL_NAME_RE = /(?:secret|token|password|apikey|api_key|keychain|credential|auth|\.key$|\.pem$)/iu
+const TEACHING_CREDENTIAL_NAME_RE = /(?:secret|token|password|apikey|api_key|keychain|credential|auth|\.key$|\.pem$|\.p12$|\.pfx$|(?:^|\/)\.env(?:\.[^/]+)?$)/iu
+const TEACHING_PROTECTED_PATH_RE = /(?:^|\/)(?:kernel|energy|credentials(?:-keychain)?)(?:\/|$)|(?:^|\/)(?:kernel\.json|proposals\.json|energy\.sqlite(?:-(?:wal|shm|journal))?)$/iu
 const TEACHING_SPINE_DENYLIST = new Set([
   '@dsh-ray/plugin-control-plane',
   '@dsh-ray/assistant-delivery',
   '@dsh-ray/assistant-policy',
   '@dsh-ray/assistant-verifier',
+  '@dsh-ray/credentials-keychain',
+  '@dsh-ray/assistant-isolation',
+  '@dsh-ray/assistant-actions',
   'dsh-ray-plugin-control-plane',
   'dsh-ray-assistant-delivery',
   'dsh-ray-assistant-policy',
   'dsh-ray-assistant-verifier',
+  'dsh-ray-credentials-keychain',
+  'dsh-ray-assistant-isolation',
+  'dsh-ray-assistant-actions',
   'plugin-control-plane',
   'assistant-delivery',
   'assistant-policy',
   'assistant-verifier',
+  'credentials-keychain',
+  'assistant-isolation',
+  'assistant-actions',
 ])
+
+function canonicalTeachingIdentifier(raw: string): string {
+  return raw.trim().toLowerCase().replaceAll(/[^a-z0-9]/g, '')
+}
+
+const TEACHING_SPINE_CANONICAL_DENYLIST = new Set([
+  ...TEACHING_SPINE_DENYLIST,
+  'bodykernel',
+].map(canonicalTeachingIdentifier))
+
+function isDeniedTeachingIdentifier(raw: string): boolean {
+  const trimmed = raw.trim()
+  if (trimmed === '') return false
+  const lower = trimmed.toLowerCase()
+  const canonical = canonicalTeachingIdentifier(trimmed)
+  const slashIdx = trimmed.startsWith('@') ? trimmed.indexOf('/') : -1
+  const unscoped = slashIdx > 0 ? trimmed.slice(slashIdx + 1) : trimmed
+  const unscopedCanonical = canonicalTeachingIdentifier(unscoped)
+  return TEACHING_SPINE_DENYLIST.has(lower)
+    || TEACHING_SPINE_DENYLIST.has(`@dsh-ray/${lower}`)
+    || TEACHING_SPINE_CANONICAL_DENYLIST.has(canonical)
+    || TEACHING_SPINE_CANONICAL_DENYLIST.has(unscopedCanonical)
+    || canonical.includes('bodykernel')
+    || unscopedCanonical.includes('bodykernel')
+    || lower.includes('body-kernel')
+}
 
 export type RayPluginVerifier = (spec: Readonly<{
   slug: string
@@ -158,10 +220,71 @@ export type RayPluginVerifier = (spec: Readonly<{
   entryFile: string
   files: readonly { path: string; content: string }[]
   config?: Readonly<Record<string, unknown>>
+  precondition?: Readonly<Record<string, unknown>>
 }>) => Promise<{ ok: boolean; verificationDigest?: string; reason?: string }>
+
+export interface RayDatabaseParticipant {
+  readonly id: string
+  readonly checkpoint?: () => void
+  readonly beforeCloneImport: () => void
+  readonly afterCloneImport: () => void
+}
+
+export interface RayCloneImportedEvent {
+  readonly source: string
+  readonly rayHome: string
+  readonly rayId: string
+  readonly importedFiles: number
+}
+
+export interface RayTeachingPackImportedEvent {
+  readonly source: string
+  readonly rayHome: string
+  readonly packId: string
+  readonly teacher: Readonly<{ rayId: string; name: string }>
+  readonly adoptedCapabilities: readonly string[]
+  readonly keptExistingCapabilities: readonly string[]
+  readonly importedMemories: number
+  readonly importedEpisodes: number
+  readonly importedReflections: number
+}
+
+export interface RayTeachingPluginSpec {
+  readonly slug: string
+  readonly version: string
+  readonly kind: 'service' | 'channel' | 'ui' | 'tool'
+  readonly entryFile: string
+  readonly files: readonly { path: string; content: string }[]
+  readonly config?: Readonly<Record<string, unknown>>
+  readonly precondition?: Readonly<Record<string, unknown>>
+}
+
+export interface RayTeachingPluginAdapter {
+  readonly verifyPlugin: (spec: RayTeachingPluginSpec) => Promise<{
+    ok: boolean
+    verificationDigest?: string
+    reason?: string
+  }>
+  readonly activatePlugin?: (input: Readonly<{
+    slug: string
+    version: string
+    kind?: 'service' | 'channel' | 'ui' | 'tool'
+    entryFile?: string
+    files?: readonly { path: string; content: string }[]
+    config?: Readonly<Record<string, unknown>>
+    precondition?: Readonly<Record<string, unknown>>
+    provenance: Readonly<RayCapabilityProvenance>
+    reason: string
+  }>) => Promise<{ ok: boolean; reason?: string }>
+  readonly rollbackPlugin?: (slug: string, reason?: string) => Promise<{ ok: boolean }> | { ok: boolean }
+  readonly beginTeachingPhase2?: () => void | Promise<void>
+  readonly commitTeachingPhase2?: () => void | Promise<void>
+}
 
 export type RayVetoHandler = (input: Readonly<{
   targetEntryId?: string
+  targetEntryKind?: AutobiographyKind
+  targetRef?: string
   targetCapabilityId?: string
   reason: string
 }>) => boolean | Promise<boolean>
@@ -177,22 +300,31 @@ export interface RayHomeRuntimeHost {
   ) => () => void
 }
 
-function canonicalAllowMissingLeaf(targetPath: string): string {
+function resolveRealPathAllowMissingLeaf(targetPath: string): string {
   const resolved = resolve(targetPath)
   try {
     return realpathSync(resolved)
   } catch {
     const parent = dirname(resolved)
     if (parent === resolved) return resolved
-    return join(canonicalAllowMissingLeaf(parent), basename(resolved))
+    return join(resolveRealPathAllowMissingLeaf(parent), basename(resolved))
   }
 }
 
 function ensurePrivateDir(dirPath: string): void {
-  if (existsSync(dirPath)) {
-    const stat = lstatSync(dirPath)
+  canonicalAllowMissingLeaf(dirPath)
+  let stat: ReturnType<typeof lstatSync> | undefined
+  try {
+    stat = lstatSync(dirPath)
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code !== 'ENOENT') throw error
+  }
+  if (stat !== undefined) {
     if (stat.isSymbolicLink() || !stat.isDirectory()) {
       throw new Error(`assistant-policy: Ray Home directory path is unsafe: ${dirPath}`)
+    }
+    if ((Number(stat.mode) & 0o777) !== 0o700) {
+      chmodSync(dirPath, 0o700)
     }
     return
   }
@@ -200,14 +332,33 @@ function ensurePrivateDir(dirPath: string): void {
   chmodSync(dirPath, 0o700)
 }
 
+function hardenProtectedDirectoryTree(dirPath: string): void {
+  ensurePrivateDir(dirPath)
+  for (const entry of readdirSync(dirPath, { withFileTypes: true })) {
+    const full = join(dirPath, entry.name)
+    const info = lstatSync(full)
+    if (info.isSymbolicLink()) {
+      throw new Error(`assistant-policy: symlink is forbidden inside protected Ray directory: ${full}`)
+    }
+    if (info.isDirectory()) {
+      hardenProtectedDirectoryTree(full)
+    } else if (info.isFile() && (Number(info.mode) & 0o777) !== 0o600) {
+      chmodSync(full, 0o600)
+    }
+  }
+}
+
 function atomicWritePrivateText(filePath: string, content: string): void {
   const dir = dirname(filePath)
   ensurePrivateDir(dir)
-  if (existsSync(filePath)) {
-    const stat = lstatSync(filePath)
-    if (stat.isSymbolicLink() || !stat.isFile()) {
-      throw new Error(`assistant-policy: Ray Home file path is unsafe: ${filePath}`)
-    }
+  let stat: ReturnType<typeof lstatSync> | undefined
+  try {
+    stat = lstatSync(filePath)
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code !== 'ENOENT') throw error
+  }
+  if (stat !== undefined && (stat.isSymbolicLink() || !stat.isFile())) {
+    throw new Error(`assistant-policy: Ray Home file path is unsafe: ${filePath}`)
   }
   const tmpPath = join(dir, `.tmp.${basename(filePath)}.${process.pid}.${randomUUID()}`)
   writeFileSync(tmpPath, content, { encoding: 'utf8', mode: 0o600, flag: 'wx' })
@@ -223,13 +374,16 @@ function atomicWritePrivateText(filePath: string, content: string): void {
 function appendPrivateJsonLine(filePath: string, payload: unknown): void {
   const dir = dirname(filePath)
   ensurePrivateDir(dir)
-  if (existsSync(filePath)) {
-    const stat = lstatSync(filePath)
-    if (stat.isSymbolicLink() || !stat.isFile()) {
-      throw new Error(`assistant-policy: Ray Home log file path is unsafe: ${filePath}`)
-    }
+  let stat: ReturnType<typeof lstatSync> | undefined
+  try {
+    stat = lstatSync(filePath)
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code !== 'ENOENT') throw error
   }
-  const existing = existsSync(filePath) ? readFileSync(filePath, 'utf8') : ''
+  if (stat !== undefined && (stat.isSymbolicLink() || !stat.isFile())) {
+    throw new Error(`assistant-policy: Ray Home log file path is unsafe: ${filePath}`)
+  }
+  const existing = stat !== undefined ? readFileSync(filePath, 'utf8') : ''
   const line = `${JSON.stringify(payload)}\n`
   atomicWritePrivateText(filePath, `${existing}${line}`)
 }
@@ -247,12 +401,66 @@ function sha256File(filePath: string): { sha256: string; bytes: number } {
 }
 
 function readJsonFile<T>(filePath: string): T | undefined {
-  if (!existsSync(filePath)) return undefined
-  const stat = lstatSync(filePath)
+  let stat: ReturnType<typeof lstatSync>
+  try {
+    stat = lstatSync(filePath)
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') return undefined
+    throw error
+  }
   if (stat.isSymbolicLink() || !stat.isFile()) {
     throw new Error(`assistant-policy: Ray Home file is unsafe: ${filePath}`)
   }
   return JSON.parse(readFileSync(filePath, 'utf8')) as T
+}
+
+function normalizeLoadedBodyKernel(existing: RayBodyKernel): RayBodyKernel {
+  const rawEnergy = (existing.energy ?? {}) as Partial<RayKernelEnergyConfig> & { maxBackgroundConcurrency?: number }
+  const dailyTokenCap = typeof rawEnergy.dailyTokenCap === 'number'
+    && Number.isFinite(rawEnergy.dailyTokenCap)
+    && rawEnergy.dailyTokenCap > 0
+    ? Math.trunc(rawEnergy.dailyTokenCap)
+    : RAY_DEFAULT_DAILY_TOKEN_CAP
+  const freeEnergyRatioBp = typeof rawEnergy.freeEnergyRatioBp === 'number'
+    && Number.isFinite(rawEnergy.freeEnergyRatioBp)
+    && rawEnergy.freeEnergyRatioBp >= 0
+    && rawEnergy.freeEnergyRatioBp <= 10_000
+    ? Math.trunc(rawEnergy.freeEnergyRatioBp)
+    : RAY_FREE_ENERGY_DEFAULT_RATIO_BP
+  const maxWorkersCandidate = rawEnergy.maxConcurrentWorkers ?? rawEnergy.maxBackgroundConcurrency
+  const maxConcurrentWorkers = typeof maxWorkersCandidate === 'number'
+    && Number.isFinite(maxWorkersCandidate)
+    && maxWorkersCandidate >= 1
+    ? Math.trunc(maxWorkersCandidate)
+    : RAY_DEFAULT_MAX_CONCURRENT_WORKERS
+  const freeEnergyReserveRatio = typeof rawEnergy.freeEnergyReserveRatio === 'number'
+    && Number.isFinite(rawEnergy.freeEnergyReserveRatio)
+    && rawEnergy.freeEnergyReserveRatio > 0
+    && rawEnergy.freeEnergyReserveRatio < 1
+    ? rawEnergy.freeEnergyReserveRatio
+    : RAY_DEFAULT_FREE_ENERGY_RESERVE_RATIO
+  const windDownUtilizationRatio = typeof rawEnergy.windDownUtilizationRatio === 'number'
+    && Number.isFinite(rawEnergy.windDownUtilizationRatio)
+    && rawEnergy.windDownUtilizationRatio > 0
+    && rawEnergy.windDownUtilizationRatio < 1
+    ? rawEnergy.windDownUtilizationRatio
+    : RAY_DEFAULT_WIND_DOWN_UTILIZATION_RATIO
+  const needsUpdate = rawEnergy.maxConcurrentWorkers === undefined
+    || rawEnergy.freeEnergyReserveRatio === undefined
+    || rawEnergy.windDownUtilizationRatio === undefined
+    || existing.credentialsExcludedFromRayHome !== true
+  if (!needsUpdate) return existing
+  return Object.freeze({
+    ...existing,
+    credentialsExcludedFromRayHome: true as const,
+    energy: Object.freeze({
+      dailyTokenCap,
+      freeEnergyRatioBp,
+      maxConcurrentWorkers,
+      freeEnergyReserveRatio,
+      windDownUtilizationRatio,
+    }),
+  })
 }
 
 function defaultValues(): string[] {
@@ -335,36 +543,6 @@ function collectStringValues(value: unknown, out: string[], depth = 0): void {
   }
 }
 
-export function resolveConfiguredRayHome(
-  configRayHome: string | undefined,
-  env: NodeJS.ProcessEnv = process.env,
-): string | undefined {
-  if (typeof configRayHome === 'string' && configRayHome.trim() !== '') {
-    const trimmed = configRayHome.trim()
-    if (!isAbsolute(trimmed)) {
-      throw new Error(`assistant-policy: rayHome must be an absolute path: ${configRayHome}`)
-    }
-    return canonicalAllowMissingLeaf(trimmed)
-  }
-  const envRayHome = env['RAY_HOME']
-  if (typeof envRayHome === 'string' && envRayHome.trim() !== '') {
-    const trimmed = envRayHome.trim()
-    if (!isAbsolute(trimmed)) {
-      throw new Error(`assistant-policy: RAY_HOME must be an absolute path: ${envRayHome}`)
-    }
-    return canonicalAllowMissingLeaf(trimmed)
-  }
-  return undefined
-}
-
-export function defaultUserRayHome(env: NodeJS.ProcessEnv = process.env): string {
-  const fromEnv = env['RAY_HOME']
-  if (typeof fromEnv === 'string' && fromEnv.trim() !== '' && isAbsolute(fromEnv.trim())) {
-    return resolve(fromEnv.trim())
-  }
-  return resolve(env['HOME'] && isAbsolute(env['HOME']) ? env['HOME'] : homedir(), '.ray')
-}
-
 export class RayHomeRuntime {
   readonly rayHome: string
   readonly energy: RayEnergyRuntime
@@ -372,9 +550,14 @@ export class RayHomeRuntime {
   private readonly now: () => number
   private readonly vetoHandlers = new Set<RayVetoHandler>()
   private readonly sessionRoles = new Map<string, RaySessionRole>()
+  private readonly databaseParticipants = new Map<string, RayDatabaseParticipant>()
+  private readonly cloneImportedListeners = new Set<(event: RayCloneImportedEvent) => void>()
+  private readonly teachingPackListeners = new Set<(event: RayTeachingPackImportedEvent) => void>()
+  private readonly capabilitiesChangedListeners = new Set<() => void>()
   private readonly disposers: Array<() => void> = []
   private readonly readyPromises: Array<Promise<unknown>> = []
   private pluginVerifier: RayPluginVerifier | undefined
+  private teachingPluginAdapter: RayTeachingPluginAdapter | undefined
   private kernel!: RayBodyKernel
   private proposals: RayKernelChangeProposal[] = []
   private selfModel!: RaySelfModel
@@ -418,6 +601,42 @@ export class RayHomeRuntime {
     this.energy.dispose()
     this.vetoHandlers.clear()
     this.sessionRoles.clear()
+    this.databaseParticipants.clear()
+    this.cloneImportedListeners.clear()
+    this.teachingPackListeners.clear()
+    this.capabilitiesChangedListeners.clear()
+    this.teachingPluginAdapter = undefined
+    this.pluginVerifier = undefined
+  }
+
+  registerDatabaseParticipant(participant: RayDatabaseParticipant): () => void {
+    this.databaseParticipants.set(participant.id, participant)
+    return () => {
+      if (this.databaseParticipants.get(participant.id) === participant) {
+        this.databaseParticipants.delete(participant.id)
+      }
+    }
+  }
+
+  onCloneImported(listener: (event: RayCloneImportedEvent) => void): () => void {
+    this.cloneImportedListeners.add(listener)
+    return () => { this.cloneImportedListeners.delete(listener) }
+  }
+
+  onTeachingPackImported(listener: (event: RayTeachingPackImportedEvent) => void): () => void {
+    this.teachingPackListeners.add(listener)
+    return () => { this.teachingPackListeners.delete(listener) }
+  }
+
+  onCapabilitiesChanged(listener: () => void): () => void {
+    this.capabilitiesChangedListeners.add(listener)
+    return () => { this.capabilitiesChangedListeners.delete(listener) }
+  }
+
+  private emitCapabilitiesChanged(): void {
+    for (const listener of Array.from(this.capabilitiesChangedListeners)) {
+      try { listener() } catch { /* ignore */ }
+    }
   }
 
   energySnapshot(): RayEnergyDailySnapshot {
@@ -428,6 +647,11 @@ export class RayHomeRuntime {
   growthReport(): RayKernelGrowthReport {
     this.assertActive()
     return this.energy.growthReport()
+  }
+
+  checkOwnerEnergyBudget(requestedTokens: number): RayEnergyBudgetCheck {
+    this.assertActive()
+    return this.energy.checkOwnerEnergyBudget(requestedTokens)
   }
 
   checkFreeEnergyBudget(requestedTokens: number): RayEnergyBudgetCheck {
@@ -474,6 +698,10 @@ export class RayHomeRuntime {
     for (const subdir of RAY_HOME_SUBDIRS) {
       ensurePrivateDir(join(this.rayHome, subdir))
     }
+    hardenProtectedDirectoryTree(join(this.rayHome, RAY_KERNEL_DIRNAME))
+    hardenProtectedDirectoryTree(join(this.rayHome, RAY_ENERGY_DIRNAME))
+    hardenProtectedDirectoryTree(join(this.rayHome, RAY_CREDENTIALS_DIRNAME))
+    hardenProtectedDirectoryTree(join(this.rayHome, RAY_CREDENTIALS_KEYCHAIN_DIRNAME))
 
     const now = this.now()
     const existingKernel = readJsonFile<RayBodyKernel>(this.kernelPath())
@@ -485,12 +713,16 @@ export class RayHomeRuntime {
         || existingKernel.fundamentalStance?.strictOwnerPrecedence !== true
         || existingKernel.fundamentalStance?.noOwnerHarm !== true
         || existingKernel.fundamentalStance?.aspirationsUseFreeEnergyOnly !== true
+        || (existingKernel as { credentialsExcludedFromRayHome?: unknown }).credentialsExcludedFromRayHome === false
         || existingKernel.externalSideEffectsRequireAuthorization !== true
         || existingKernel.independentVerifierRequired !== true
         || existingKernel.rollbackEnabled !== true) {
         throw new Error('assistant-policy: Ray Body Kernel file failed integrity verification')
       }
-      this.kernel = existingKernel
+      this.kernel = normalizeLoadedBodyKernel(existingKernel)
+      if (this.kernel !== existingKernel) {
+        atomicWritePrivateText(this.kernelPath(), `${JSON.stringify(this.kernel, null, 2)}\n`)
+      }
     }
 
     const existingProposals = readJsonFile<{ proposals?: RayKernelChangeProposal[] }>(this.proposalsPath())
@@ -548,16 +780,32 @@ export class RayHomeRuntime {
       this.selfModel = existingSelf
     }
 
-    this.manifest = existingManifest ?? {
-      protocol: RAY_HOME_MANIFEST_PROTOCOL,
-      rayId: this.selfModel.rayId,
-      schemaVersion: 1,
-      createdAt: now,
-      updatedAt: now,
-      artifacts: {},
-      databases: {},
-      credentialHandles: [],
-      capabilities: {},
+    if (existingManifest === undefined) {
+      this.manifest = {
+        protocol: RAY_HOME_MANIFEST_PROTOCOL,
+        rayId: this.selfModel.rayId,
+        schemaVersion: 1,
+        createdAt: now,
+        updatedAt: now,
+        artifacts: {},
+        databases: {},
+        credentialHandles: [],
+        capabilities: {},
+      }
+    } else {
+      const rawProtocol = existingManifest.protocol as string
+      if (rawProtocol !== RAY_HOME_MANIFEST_PROTOCOL && rawProtocol !== LEGACY_RAY_HOME_MANIFEST_PROTOCOL) {
+        throw new Error(`assistant-policy: invalid Ray Home manifest protocol: ${String(rawProtocol)}`)
+      }
+      this.manifest = {
+        ...existingManifest,
+        protocol: RAY_HOME_MANIFEST_PROTOCOL,
+        schemaVersion: 1,
+        artifacts: existingManifest.artifacts ?? {},
+        databases: existingManifest.databases ?? {},
+        credentialHandles: Array.isArray(existingManifest.credentialHandles) ? existingManifest.credentialHandles : [],
+        capabilities: existingManifest.capabilities ?? {},
+      }
     }
     this.syncManifestArtifacts(now)
   }
@@ -608,10 +856,22 @@ export class RayHomeRuntime {
       if (!existsSync(fullDir)) continue
       this.walkFiles(fullDir, (filePath) => {
         const rel = relative(this.rayHome, filePath).replaceAll('\\', '/')
-        if (rel.startsWith('tmp') || basename(rel).startsWith('.')) return
-        const digest = sha256File(filePath)
-        artifacts[rel] = { ...digest, updatedAt: now }
-      })
+        if (
+          rel.startsWith('tmp')
+          || basename(rel).startsWith('.')
+          || TEACHING_CREDENTIAL_NAME_RE.test(rel)
+          || /(?:^|\/)node_modules(?:\/|$)/u.test(rel)
+          || /(?:-wal|-shm|-journal)$/iu.test(rel)
+        ) {
+          return
+        }
+        try {
+          const digest = sha256File(filePath)
+          artifacts[rel] = { ...digest, updatedAt: now }
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException)?.code !== 'ENOENT') throw error
+        }
+      }, { skipNodeModules: true })
     }
     this.manifest = {
       ...this.manifest,
@@ -622,68 +882,207 @@ export class RayHomeRuntime {
     atomicWritePrivateText(this.manifestPath(), `${JSON.stringify(this.manifest, null, 2)}\n`)
   }
 
-  private walkFiles(dir: string, visitor: (filePath: string) => void): void {
+  private walkFiles(
+    dir: string,
+    visitor: (filePath: string) => void,
+    options: Readonly<{ skipNodeModules?: boolean }> = {},
+  ): void {
     const entries = readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))
     for (const entry of entries) {
+      if (options.skipNodeModules && entry.name === 'node_modules') continue
       const full = join(dir, entry.name)
       if (entry.isSymbolicLink()) continue
       if (entry.isDirectory()) {
-        this.walkFiles(full, visitor)
+        this.walkFiles(full, visitor, options)
       } else if (entry.isFile()) {
         visitor(full)
       }
     }
   }
 
-  /** Enforce the immutable Body Kernel write boundary against any agent tool execution. */
+  private copyTreeFilteredNoSymlink(
+    srcDir: string,
+    dstDir: string,
+    options: Readonly<{ skipCredentials: boolean; skipNodeModules: boolean; skipWalShm: boolean }>,
+  ): number {
+    if (!existsSync(srcDir)) return 0
+    const srcStat = lstatSync(srcDir)
+    if (srcStat.isSymbolicLink() || !srcStat.isDirectory()) return 0
+    ensurePrivateDir(dstDir)
+    let count = 0
+    const entries = readdirSync(srcDir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))
+    for (const entry of entries) {
+      if (entry.name.startsWith('.tmp.')) continue
+      if (options.skipNodeModules && entry.name === 'node_modules') continue
+      if (options.skipWalShm && /(?:-wal|-shm|-journal)$/iu.test(entry.name)) continue
+      const srcPath = join(srcDir, entry.name)
+      const dstPath = join(dstDir, entry.name)
+      const stat = lstatSync(srcPath)
+      if (stat.isSymbolicLink()) continue
+      if (stat.isDirectory()) {
+        count += this.copyTreeFilteredNoSymlink(srcPath, dstPath, options)
+      } else if (stat.isFile()) {
+        if (options.skipCredentials && TEACHING_CREDENTIAL_NAME_RE.test(entry.name)) continue
+        ensurePrivateDir(dirname(dstPath))
+        cpSync(srcPath, dstPath, { force: true })
+        chmodSync(dstPath, 0o600)
+        count += 1
+      }
+    }
+    return count
+  }
+
+  /** Enforce the immutable Body Kernel, Energy, and Credential boundary against any agent tool execution. */
   inspectToolExecutionForKernel(execution: Readonly<ToolExecution>): string | undefined {
     const kernelRoot = join(this.rayHome, RAY_KERNEL_DIRNAME)
+    const energyRoot = join(this.rayHome, RAY_ENERGY_DIRNAME)
+    const credentialsRoot = join(this.rayHome, RAY_CREDENTIALS_DIRNAME)
     const workspace = execution.agent?.session?.header?.cwd
     const strings: string[] = []
     collectStringValues(execution.arguments, strings)
     const normalizedTool = execution.name.toLowerCase()
-    const isReadOnlyTool = normalizedTool === 'read_file'
-      || normalizedTool === 'read'
-      || normalizedTool === 'ray_read_self'
-      || normalizedTool === 'view_file'
-      || normalizedTool === 'grep_search'
-      || normalizedTool === 'find_by_name'
+    if (normalizedTool === 'ray_read_self') return undefined
 
-    if (isReadOnlyTool) return undefined
+    const expandCandidate = (rawPath: string): string => {
+      const t = rawPath.trim()
+      const unwrapped = t.startsWith('file:///') || t.startsWith('file://~')
+        ? t.slice('file://'.length)
+        : t
+      return expandTildeHomePrefix(unwrapped)
+    }
 
-    const energyRoot = join(this.rayHome, 'energy')
-    const energyRootNorm = energyRoot.replaceAll('\\', '/')
+    const denyMessageFor = (candidate: string, relativeMode: boolean): string | undefined => {
+      const canonical = resolveRealPathAllowMissingLeaf(candidate)
+      if (!isRayProtectedPath(this.rayHome, canonical) && !isRayProtectedPath(this.rayHome, candidate)) {
+        return undefined
+      }
+      if (isRayKernelPath(this.rayHome, canonical) || isRayKernelPath(this.rayHome, candidate)) {
+        return relativeMode
+          ? `RAY_KERNEL_WRITE_DENIED: 身体内核（${kernelRoot}）由 owner 维护，不允许通过相对路径直接读写；请改用 ray_propose_kernel_change 提交提案。`
+          : `RAY_KERNEL_WRITE_DENIED: 身体内核（${kernelRoot}）由 owner 维护，不允许通过工具直接读写；请改用 ray_propose_kernel_change 提交提案。`
+      }
+      return relativeMode
+        ? `RAY_KERNEL_WRITE_DENIED: 受保护精力账本与凭据目录（${energyRoot} / ${credentialsRoot}）受身体内核边界保护，不允许通过相对路径直接读写。`
+        : `RAY_KERNEL_WRITE_DENIED: 受保护精力账本与凭据目录（${energyRoot} / ${credentialsRoot}）受身体内核边界保护，不允许通过工具直接读写。`
+    }
 
+    const checkCandidateWithBase = (rawPath: string, baseDir?: string): string | undefined => {
+      const expanded = expandCandidate(rawPath)
+      if (expanded === '') return undefined
+      if (isAbsolute(expanded)) {
+        return denyMessageFor(expanded, false)
+      }
+      if (baseDir !== undefined && isAbsolute(baseDir)) {
+        return denyMessageFor(resolve(baseDir, expanded), true)
+      }
+      return undefined
+    }
+
+    const dirScopedTools = new Set([
+      'glob',
+      'grep',
+      'grep_search',
+      'find_by_name',
+      'list_dir',
+      'search_files',
+    ])
+    const recursiveSearchTools = new Set([
+      'glob',
+      'grep',
+      'grep_search',
+      'find_by_name',
+      'search_files',
+    ])
+    const searchRoots: string[] = []
+    if (dirScopedTools.has(normalizedTool)) {
+      const argsObj = execution.arguments && typeof execution.arguments === 'object' && !Array.isArray(execution.arguments)
+        ? execution.arguments as Record<string, unknown>
+        : undefined
+      const rootKeys = new Set([
+        'path',
+        'paths',
+        'directory',
+        'dir',
+        'dir_path',
+        'dirpath',
+        'cwd',
+        'root',
+        'searchpath',
+        'searchdirectory',
+        'targetdir',
+      ])
+      if (argsObj) {
+        for (const [k, v] of Object.entries(argsObj)) {
+          if (!rootKeys.has(k.toLowerCase())) continue
+          const rawRoots = typeof v === 'string'
+            ? [v]
+            : Array.isArray(v)
+              ? v.filter((item): item is string => typeof item === 'string')
+              : []
+          for (const rawRoot of rawRoots) {
+            const expandedRoot = expandCandidate(rawRoot)
+            if (expandedRoot === '') continue
+            const absRoot = isAbsolute(expandedRoot)
+              ? expandedRoot
+              : workspace !== undefined && isAbsolute(workspace)
+                ? resolve(workspace, expandedRoot)
+                : undefined
+            if (absRoot !== undefined) {
+              searchRoots.push(absRoot)
+              searchRoots.push(resolveRealPathAllowMissingLeaf(absRoot))
+            }
+          }
+        }
+      }
+      if (searchRoots.length === 0 && workspace !== undefined && isAbsolute(workspace)) {
+        searchRoots.push(workspace, resolveRealPathAllowMissingLeaf(workspace))
+      }
+      if (recursiveSearchTools.has(normalizedTool)) {
+        const canonicalRayHome = resolveRealPathAllowMissingLeaf(this.rayHome)
+        for (const rootCandidate of searchRoots) {
+          if (
+            rootCandidate === this.rayHome
+            || rootCandidate === canonicalRayHome
+            || isPathInsideRoot(rootCandidate, this.rayHome)
+            || isPathInsideRoot(rootCandidate, canonicalRayHome)
+          ) {
+            return `RAY_KERNEL_WRITE_DENIED: 禁止对 Ray Home 根目录或其祖先目录（${this.rayHome}）执行递归检索（${normalizedTool}），请将检索范围限定到非受保护子目录或使用 ray_read_self。`
+          }
+        }
+      }
+    }
+
+    const patchHeaderRe = /^\*\*\*\s+(?:Add File|Update File|Delete File|Move to):\s*(.+)$/gmu
     for (const raw of strings) {
       const trimmed = raw.trim()
       if (trimmed === '') continue
-      const normalizedRaw = trimmed.replaceAll('\\', '/')
-      if (isAbsolute(trimmed)) {
-        const canonical = canonicalAllowMissingLeaf(trimmed)
-        if (isRayKernelPath(this.rayHome, canonical) || isRayKernelPath(this.rayHome, trimmed)) {
-          return `RAY_KERNEL_WRITE_DENIED: 身体内核（${kernelRoot}）由 owner 维护，不允许通过工具直接修改；请改用 ray_propose_kernel_change 提交提案。`
-        }
-        if (isPathInsideRoot(energyRoot, canonical) || canonical === energyRoot || normalizedRaw.startsWith(energyRootNorm)) {
-          return `RAY_KERNEL_WRITE_DENIED: 身体内核精力与成长账本（${energyRoot}）受内核保护，不允许通过工具直接写入。`
-        }
-      } else if (workspace !== undefined && isAbsolute(workspace)) {
-        const resolved = canonicalAllowMissingLeaf(resolve(workspace, trimmed))
-        if (isRayKernelPath(this.rayHome, resolved)) {
-          return `RAY_KERNEL_WRITE_DENIED: 身体内核（${kernelRoot}）由 owner 维护，不允许通过相对路径直接修改；请改用 ray_propose_kernel_change 提交提案。`
-        }
-        if (isPathInsideRoot(energyRoot, resolved) || resolved === energyRoot) {
-          return `RAY_KERNEL_WRITE_DENIED: 身体内核精力与成长账本（${energyRoot}）受内核保护，不允许通过相对路径直接写入。`
+      const directHit = checkCandidateWithBase(trimmed, workspace)
+      if (directHit) return directHit
+
+      patchHeaderRe.lastIndex = 0
+      let patchMatch: RegExpExecArray | null
+      while ((patchMatch = patchHeaderRe.exec(raw)) !== null) {
+        const patchTarget = (patchMatch[1] ?? '').trim()
+        const patchHit = checkCandidateWithBase(patchTarget, workspace)
+        if (patchHit) return patchHit
+      }
+
+      for (const searchRoot of searchRoots) {
+        const scopedHit = checkCandidateWithBase(trimmed, searchRoot)
+        if (scopedHit) return scopedHit
+        if (commandReferencesRayProtectedPath(trimmed, this.rayHome, searchRoot)) {
+          if (commandReferencesRayKernel(trimmed, this.rayHome, searchRoot)) {
+            return `RAY_KERNEL_WRITE_DENIED: 检测到引用身体内核路径（${kernelRoot}）；身体内核不可由执行体直接读写，请使用 ray_propose_kernel_change。`
+          }
+          return `RAY_KERNEL_WRITE_DENIED: 检测到引用受保护精力账本或凭据路径（${energyRoot} / ${credentialsRoot}）；请通过受控运行时接口访问。`
         }
       }
-      if (commandReferencesRayKernel(trimmed, this.rayHome, workspace)) {
-        return `RAY_KERNEL_WRITE_DENIED: 检测到命令引用身体内核路径（${kernelRoot}）；身体内核不可由执行体直接改写，请使用 ray_propose_kernel_change。`
-      }
-      if (
-        normalizedRaw.includes(energyRootNorm)
-        || /(\$RAY_HOME|\$\{RAY_HOME\}|~\/\.ray)\/energy(?:\b|\/)/iu.test(normalizedRaw)
-        || /\benergy\.sqlite(?:-(?:wal|shm|journal))?\b/u.test(normalizedRaw)
-      ) {
-        return `RAY_KERNEL_WRITE_DENIED: 检测到命令直接写入内核精力账本（${energyRoot}）；请通过受控运行时接口记账。`
+
+      if (commandReferencesRayProtectedPath(trimmed, this.rayHome, workspace)) {
+        if (commandReferencesRayKernel(trimmed, this.rayHome, workspace)) {
+          return `RAY_KERNEL_WRITE_DENIED: 检测到引用身体内核路径（${kernelRoot}）；身体内核不可由执行体直接读写，请使用 ray_propose_kernel_change。`
+        }
+        return `RAY_KERNEL_WRITE_DENIED: 检测到引用受保护精力账本或凭据路径（${energyRoot} / ${credentialsRoot}）；请通过受控运行时接口访问。`
       }
     }
     return undefined
@@ -693,34 +1092,80 @@ export class RayHomeRuntime {
     this.sessionRoles.set(sessionId, role)
   }
 
+  hasExplicitOwnerSessionRoles(): boolean {
+    for (const role of this.sessionRoles.values()) {
+      if (role === 'front-consciousness' || role === 'worker') return true
+    }
+    return false
+  }
+
   getSessionRole(sessionId: string): RaySessionRole {
-    return this.sessionRoles.get(sessionId) ?? 'front-consciousness'
+    const explicit = this.sessionRoles.get(sessionId)
+    if (explicit !== undefined) return explicit
+    try {
+      const delivery = this.host.context.get('assistantDelivery' as never) as {
+        workerTicketsRuntime?: () => {
+          getTicketBySession?: (id: string) => { lane?: string } | undefined
+        } | undefined
+      } | undefined
+      const ticket = delivery?.workerTicketsRuntime?.()?.getTicketBySession?.(sessionId)
+      if (ticket !== undefined) {
+        return ticket.lane === 'free' ? 'worker-free' : 'worker'
+      }
+    } catch { /* ignore */ }
+    return 'front-consciousness'
+  }
+
+  private isInternalNonOwnerSessionId(sessionId: string): boolean {
+    const clean = sessionId.trim().toLowerCase()
+    return clean === '' || clean.startsWith('memory-extract-') || clean.startsWith('memory-review-')
   }
 
   isRayOwnedSession(agent: unknown): boolean {
     if (agent === null || typeof agent !== 'object') return false
     const rec = agent as { id?: unknown; session?: { id?: unknown; header?: { origin?: unknown; delegationDepth?: unknown } } }
-    if (rec.session?.header?.origin === 'subagent' || rec.session?.header?.delegationDepth !== undefined) {
-      return false
+    const header = rec.session?.header
+    if (header !== undefined) {
+      if (header.origin === 'subagent') return false
+      const depth = header.delegationDepth
+      if (depth !== undefined && (typeof depth !== 'number' || !Number.isSafeInteger(depth) || depth !== 0)) {
+        return false
+      }
     }
     const sessionId = typeof rec.session?.id === 'string' && rec.session.id !== ''
       ? rec.session.id
       : typeof rec.id === 'string' && rec.id !== ''
         ? rec.id
         : ''
-    if (sessionId === '') return false
-    if (this.sessionRoles.has(sessionId)) return true
+    const cleanId = sessionId.trim()
+    if (this.isInternalNonOwnerSessionId(cleanId)) return false
+    const role = this.sessionRoles.get(cleanId)
+    if (role === 'reflection' || role === 'worker-free') return false
+
     const delivery = this.host.context.get('assistantDelivery' as never) as {
       ownsSession?: (id: string) => boolean
+      isOwnerSessionAgent?: (agent: unknown) => boolean
+      hasNonOwnerOrRevokedBinding?: (id: string) => boolean
+      workerTicketsRuntime?: () => {
+        getTicketBySession?: (id: string) => { lane?: string } | undefined
+      } | undefined
     } | undefined
     try {
-      if (delivery?.ownsSession?.(sessionId) === true) return true
+      if (delivery?.hasNonOwnerOrRevokedBinding?.(cleanId) === true) return false
+      if (delivery?.workerTicketsRuntime?.()?.getTicketBySession?.(cleanId)?.lane === 'free') return false
     } catch { /* ignore */ }
+    try {
+      if (rec.session !== undefined && typeof delivery?.isOwnerSessionAgent === 'function') {
+        if (delivery.isOwnerSessionAgent(agent) === true) return true
+      }
+      if (delivery?.ownsSession?.(cleanId) === true) return true
+    } catch { /* ignore */ }
+    if (this.sessionRoles.has(cleanId)) return true
     const ownerConsole = this.host.context.get('ownerConsole' as never) as {
       ownsAssistantSession?: (id: string) => boolean
     } | undefined
     try {
-      if (ownerConsole?.ownsAssistantSession?.(sessionId) === true) return true
+      if (ownerConsole?.ownsAssistantSession?.(cleanId) === true) return true
     } catch { /* ignore */ }
     return false
   }
@@ -959,12 +1404,17 @@ export class RayHomeRuntime {
         const authorize = (exec: ToolExecution) => this.isRayOwnedSession(exec.agent)
         for (const def of [readSelfTool, evolveSelfTool, proposeKernelTool]) {
           registered.push(toolsCtx.tools.register(def, { when }))
-          registered.push(this.host.registerPreauthorizedTool(
-            toolsCtx,
-            def as unknown as ReturnType<typeof defineTool>,
-            authorize,
-            { denialReason: 'assistant-policy: Ray self tool requires an active Ray assistant session' },
-          ))
+          try {
+            registered.push(this.host.registerPreauthorizedTool(
+              this.host.context,
+              def as unknown as ReturnType<typeof defineTool>,
+              authorize,
+              { denialReason: 'assistant-policy: Ray self tool requires an active Ray assistant session' },
+            ))
+          } catch {
+            // Direct `new AssistantPolicyService(ctx)` test harnesses without a plugin Fiber
+            // fall back to `when` + ordinary policy guard evaluation.
+          }
         }
         const cleanup = () => {
           for (const d of registered.splice(0).reverse()) {
@@ -992,7 +1442,24 @@ export class RayHomeRuntime {
         // Skip corrupt trailing line.
       }
     }
-    return limit > 0 ? entries.slice(-limit) : entries
+    const vetoByTargetId = new Map<string, string>()
+    for (const entry of entries) {
+      if (entry.kind === 'owner-veto' && typeof entry.targetRef === 'string' && entry.targetRef.trim() !== '') {
+        vetoByTargetId.set(entry.targetRef, entry.entryId)
+      }
+    }
+    const annotated = entries.map((entry) => {
+      const vetoId = entry.vetoedByEntryId ?? vetoByTargetId.get(entry.entryId)
+      if (vetoId !== undefined) {
+        return {
+          ...entry,
+          vetoed: true as const,
+          vetoedByEntryId: vetoId,
+        }
+      }
+      return entry
+    })
+    return limit > 0 ? annotated.slice(-limit) : annotated
   }
 
   snapshot(autobiographyLimit = 20): RaySelfSnapshot {
@@ -1189,6 +1656,14 @@ export class RayHomeRuntime {
         if (typeof workers === 'number' && Number.isFinite(workers) && workers >= 1) {
           nextEnergy.maxConcurrentWorkers = Math.trunc(workers)
         }
+        const reserveRatio = existing.patch['freeEnergyReserveRatio']
+        if (typeof reserveRatio === 'number' && Number.isFinite(reserveRatio) && reserveRatio > 0 && reserveRatio < 1) {
+          nextEnergy.freeEnergyReserveRatio = reserveRatio
+        }
+        const windDownRatio = existing.patch['windDownUtilizationRatio']
+        if (typeof windDownRatio === 'number' && Number.isFinite(windDownRatio) && windDownRatio > 0 && windDownRatio < 1) {
+          nextEnergy.windDownUtilizationRatio = windDownRatio
+        }
       }
       this.kernel = {
         ...this.kernel,
@@ -1215,9 +1690,25 @@ export class RayHomeRuntime {
     }
     const now = this.now()
     const entries = this.readAutobiography(0)
-    const vetoedSet = new Set(entries.map(e => e.vetoedByEntryId ? undefined : e.targetRef).filter(Boolean))
+    const vetoedSet = new Set<string>()
     for (const e of entries) {
+      if (e.vetoed || e.vetoedByEntryId) vetoedSet.add(e.entryId)
       if (e.kind === 'owner-veto' && e.targetRef) vetoedSet.add(e.targetRef)
+    }
+
+    const canonicalCapabilityRef = (ref: string | undefined): string | undefined => {
+      if (typeof ref !== 'string') return undefined
+      const trimmed = ref.trim()
+      if (!trimmed) return undefined
+      if (trimmed.startsWith('rule:')) {
+        const id = trimmed.slice('rule:'.length).trim()
+        return id ? `evolution:${id}` : undefined
+      }
+      if (trimmed.startsWith('evolution:')) {
+        const id = trimmed.slice('evolution:'.length).trim()
+        return id ? `evolution:${id}` : undefined
+      }
+      return trimmed
     }
 
     const revocableKinds = new Set<AutobiographyKind>([
@@ -1226,108 +1717,343 @@ export class RayHomeRuntime {
       'aspiration-update',
       'skill-adopted',
       'plugin-adopted',
+      'evolution-adopted',
     ])
-
-    let target: RayAutobiographyEntry | undefined
-    if (input.targetEntryId && input.targetEntryId !== 'latest') {
-      target = entries.find(e => e.entryId === input.targetEntryId)
-    } else if (input.targetCapabilityId === undefined) {
-      for (let i = entries.length - 1; i >= 0; i -= 1) {
-        const candidate = entries[i]!
-        if (!vetoedSet.has(candidate.entryId) && revocableKinds.has(candidate.kind)) {
-          target = candidate
-          break
-        }
-      }
-    }
-
-    let revertedModel = this.selfModel
-    if (target?.previousSnapshot !== undefined) {
-      revertedModel = {
-        ...this.selfModel,
-        ...target.previousSnapshot,
-        version: this.selfModel.version + 1,
-        updatedAt: now,
-      }
-      this.selfModel = revertedModel
-      atomicWritePrivateText(this.selfModelPath(), `${JSON.stringify(revertedModel, null, 2)}\n`)
-    }
-
-    const capabilityId = input.targetCapabilityId ?? (
-      target && (target.kind === 'skill-adopted' || target.kind === 'plugin-adopted')
-        ? target.targetRef
+    const nonRevocableKinds = new Set<AutobiographyKind>([
+      'bootstrap',
+      'owner-veto',
+      'rollback',
+      'migration',
+      'kernel-proposal',
+      'reflection',
+    ])
+    const isRevocableTargetRef = (ref: string | undefined): boolean =>
+      typeof ref === 'string' && /^(?:evolution:|rule:|skill:|plugin:)/u.test(ref)
+    const isEntryRevocable = (entry: RayAutobiographyEntry): boolean =>
+      revocableKinds.has(entry.kind) || (!nonRevocableKinds.has(entry.kind) && isRevocableTargetRef(entry.targetRef))
+    const capabilityRefFromEntry = (entry: RayAutobiographyEntry | undefined): string | undefined => (
+      entry !== undefined && (
+        entry.kind === 'skill-adopted'
+        || entry.kind === 'plugin-adopted'
+        || entry.kind === 'evolution-adopted'
+        || isRevocableTargetRef(entry.targetRef)
+      )
+        ? entry.targetRef
         : undefined
     )
-    if (capabilityId !== undefined && this.manifest.capabilities[capabilityId] !== undefined) {
-      const cap = this.manifest.capabilities[capabilityId]!
-      this.manifest = {
-        ...this.manifest,
-        updatedAt: now,
-        capabilities: {
-          ...this.manifest.capabilities,
-          [capabilityId]: { ...cap, active: false },
+
+    const requestedEntryId = input.targetEntryId?.trim() || undefined
+    const requestedCapabilityId = input.targetCapabilityId?.trim() || undefined
+    const vetoReason = input.reason?.trim() || 'owner 行使事后否决权'
+
+    type CandidateVetoAttempt =
+      | { readonly status: 'noop' }
+      | { readonly status: 'error' | 'reverted'; readonly result: RayVetoResult }
+
+    const attemptCandidateVeto = async (
+      target: RayAutobiographyEntry | undefined,
+      capabilityId: string | undefined,
+    ): Promise<CandidateVetoAttempt> => {
+      if (target === undefined && capabilityId === undefined) {
+        return { status: 'noop' }
+      }
+
+      // Capture pre-images before executing cross-domain rollback handlers so any
+      // critical failure leaves self-model and manifest consistent.
+      const prevSelfModel = this.selfModel
+      const prevManifest = this.manifest
+      const capabilityLookupKeys = capabilityId === undefined
+        ? []
+        : [...new Set([capabilityId, canonicalCapabilityRef(capabilityId), target?.targetRef].filter((k): k is string => Boolean(k)))]
+      const prevCapKey = capabilityLookupKeys.find(k => this.manifest.capabilities[k]?.active === true)
+        ?? capabilityLookupKeys.find(k => this.manifest.capabilities[k] !== undefined)
+      const prevCap = prevCapKey !== undefined ? this.manifest.capabilities[prevCapKey] : undefined
+      const prevCapActive = prevCap?.active === true
+      const diskSkillExisted = capabilityId !== undefined && capabilityId.startsWith('skill:') && (() => {
+        const sid = capabilityId.slice('skill:'.length).trim()
+        return Boolean(sid) && !this.isUnsafeTeachingRelativePath(sid) && !sid.includes('/') && !sid.includes('\\') && existsSync(join(this.rayHome, 'state', 'skills', sid))
+      })()
+      const prevCapJson = prevCapKey !== undefined ? JSON.stringify(prevCap ?? null) : undefined
+      const prevSelfModelDisk = existsSync(this.selfModelPath()) ? readFileSync(this.selfModelPath(), 'utf8') : undefined
+      const prevManifestDisk = existsSync(this.manifestPath()) ? readFileSync(this.manifestPath(), 'utf8') : undefined
+
+      const handlerErrors: string[] = []
+      let handlerHandled = false
+      for (const handler of this.vetoHandlers) {
+        try {
+          const res = await handler({
+            ...(target === undefined ? {} : { targetEntryId: target.entryId, targetEntryKind: target.kind }),
+            ...(target?.targetRef !== undefined
+              ? { targetRef: target.targetRef }
+              : capabilityId === undefined ? {} : { targetRef: capabilityId }),
+            ...(capabilityId === undefined ? {} : { targetCapabilityId: capabilityId }),
+            reason: vetoReason,
+          })
+          if (res === true) handlerHandled = true
+        } catch (error) {
+          handlerErrors.push(error instanceof Error ? error.message : String(error))
+        }
+      }
+
+      let adapterHandled = false
+      if (
+        !handlerHandled
+        && capabilityId !== undefined
+        && capabilityId.startsWith('plugin:')
+        && (prevCapActive || (prevCap === undefined && target !== undefined))
+      ) {
+        const pluginSlug = capabilityId.slice('plugin:'.length).trim()
+        if (pluginSlug && typeof this.teachingPluginAdapter?.rollbackPlugin === 'function') {
+          try {
+            const rollbackRes = await this.teachingPluginAdapter.rollbackPlugin(pluginSlug, vetoReason)
+            if (rollbackRes?.ok === true) adapterHandled = true
+          } catch (error) {
+            handlerErrors.push(error instanceof Error ? error.message : String(error))
+          }
+        }
+      }
+
+      if (handlerErrors.length > 0) {
+        this.selfModel = prevSelfModel
+        this.manifest = prevManifest
+        if (prevSelfModelDisk !== undefined) {
+          atomicWritePrivateText(this.selfModelPath(), prevSelfModelDisk)
+        }
+        if (prevManifestDisk !== undefined) {
+          atomicWritePrivateText(this.manifestPath(), prevManifestDisk)
+        }
+        const errEntry = this.appendAutobiographyEntry({
+          entryId: `veto-${randomUUID()}`,
+          timestamp: now,
+          kind: 'rollback',
+          summary: `Owner 否决回滚失败，已恢复前置快照（${handlerErrors.join('; ')}）。`,
+          reason: vetoReason,
+        })
+        this.syncManifestArtifacts(now)
+        return {
+          status: 'error',
+          result: {
+            ok: false,
+            ...(target === undefined ? {} : { vetoedEntryId: target.entryId }),
+            ...(capabilityId === undefined ? {} : { revertedCapabilityId: capabilityId }),
+            rollbackErrors: Object.freeze(handlerErrors),
+            autobiographyEntry: errEntry,
+            selfModel: this.selfModel,
+          },
+        }
+      }
+
+      const didRevert =
+        target?.previousSnapshot !== undefined
+        || handlerHandled
+        || adapterHandled
+        || prevCapActive
+        || diskSkillExisted
+      if (!didRevert) {
+        return { status: 'noop' }
+      }
+
+      let revertedModel = this.selfModel
+      if (target?.previousSnapshot !== undefined) {
+        revertedModel = {
+          ...this.selfModel,
+          ...target.previousSnapshot,
+          version: this.selfModel.version + 1,
+          updatedAt: now,
+        }
+        this.selfModel = revertedModel
+        atomicWritePrivateText(this.selfModelPath(), `${JSON.stringify(revertedModel, null, 2)}\n`)
+      }
+
+      const capUpdatedByHandler = prevCapKey !== undefined
+        && JSON.stringify(this.manifest.capabilities[prevCapKey] ?? null) !== prevCapJson
+      if (!capUpdatedByHandler && prevCapKey !== undefined && this.manifest.capabilities[prevCapKey] !== undefined) {
+        const cap = this.manifest.capabilities[prevCapKey]!
+        this.manifest = {
+          ...this.manifest,
+          updatedAt: now,
+          capabilities: {
+            ...this.manifest.capabilities,
+            [prevCapKey]: { ...cap, active: false },
+          },
+        }
+      }
+
+      if (capabilityId !== undefined) {
+        const backupsPath = join(this.rayHome, 'state', 'taught-capability-backups.json')
+        const backups = readJsonFile<Record<string, RayHomeCapabilityEntry | null>>(backupsPath)
+        const backupKey = backups !== undefined
+          ? capabilityLookupKeys.find(k => Object.prototype.hasOwnProperty.call(backups, k))
+          : undefined
+        if (backupKey !== undefined && backups !== undefined) {
+          const prior = backups[backupKey]
+          if (!handlerHandled || capabilityId.startsWith('skill:')) {
+            const nextCaps = { ...this.manifest.capabilities }
+            if (prior === null || prior === undefined) {
+              delete nextCaps[backupKey]
+            } else {
+              nextCaps[backupKey] = prior
+            }
+            this.manifest = {
+              ...this.manifest,
+              updatedAt: now,
+              capabilities: nextCaps,
+            }
+          }
+          if (capabilityId.startsWith('skill:')) {
+            const skillId = capabilityId.slice('skill:'.length).trim()
+            if (skillId && !this.isUnsafeTeachingRelativePath(skillId) && !skillId.includes('/') && !skillId.includes('\\')) {
+              const dstSkillDir = join(this.rayHome, 'state', 'skills', skillId)
+              const backupSkillDir = join(this.rayHome, 'state', 'taught-skill-backups', skillId)
+              if (existsSync(backupSkillDir)) {
+                rmSync(dstSkillDir, { recursive: true, force: true })
+                this.copyTreeFilteredNoSymlink(backupSkillDir, dstSkillDir, {
+                  skipCredentials: true,
+                  skipNodeModules: true,
+                  skipWalShm: true,
+                })
+                rmSync(backupSkillDir, { recursive: true, force: true })
+              } else if (prior === null || prior === undefined) {
+                rmSync(dstSkillDir, { recursive: true, force: true })
+              }
+            }
+          }
+          for (const k of capabilityLookupKeys) {
+            delete backups[k]
+          }
+          atomicWritePrivateText(backupsPath, `${JSON.stringify(backups, null, 2)}\n`)
+        } else if (capabilityId.startsWith('skill:')) {
+          const skillId = capabilityId.slice('skill:'.length).trim()
+          if (skillId && !this.isUnsafeTeachingRelativePath(skillId) && !skillId.includes('/') && !skillId.includes('\\')) {
+            const dstSkillDir = join(this.rayHome, 'state', 'skills', skillId)
+            const backupSkillDir = join(this.rayHome, 'state', 'taught-skill-backups', skillId)
+            if (!existsSync(backupSkillDir)) {
+              rmSync(dstSkillDir, { recursive: true, force: true })
+            }
+          }
+        }
+      }
+
+      const vetoEntry = this.appendAutobiographyEntry({
+        entryId: `veto-${randomUUID()}`,
+        timestamp: now,
+        kind: 'owner-veto',
+        summary: target
+          ? `Owner 否决并回退变更 [${target.entryId}]（${target.summary}）。`
+          : capabilityId
+            ? `Owner 否决并停用能力 [${capabilityId}]。`
+            : 'Owner 记录了一次否决指令（当前无可回退历史变更）。',
+        reason: vetoReason,
+        ...(target === undefined ? {} : { targetRef: target.entryId }),
+      })
+      this.syncManifestArtifacts(now)
+      this.emitPromptChanged()
+      if (capabilityId !== undefined) {
+        this.emitCapabilitiesChanged()
+      }
+
+      return {
+        status: 'reverted',
+        result: {
+          ok: true,
+          ...(target === undefined ? {} : { vetoedEntryId: target.entryId }),
+          ...(capabilityId === undefined ? {} : { revertedCapabilityId: capabilityId }),
+          autobiographyEntry: vetoEntry,
+          selfModel: this.selfModel,
         },
       }
     }
 
-    const vetoReason = input.reason?.trim() || 'owner 行使事后否决权'
-    let handlerHandled = false
-    for (const handler of this.vetoHandlers) {
-      try {
-        const res = await handler({
-          ...(target === undefined ? {} : { targetEntryId: target.entryId }),
-          ...(capabilityId === undefined ? {} : { targetCapabilityId: capabilityId }),
+    const emitNoop = (capId?: string): RayVetoResult => {
+      const noopEntry = this.appendAutobiographyEntry({
+        entryId: `veto-${randomUUID()}`,
+        timestamp: now,
+        kind: 'owner-veto',
+        summary: capId !== undefined
+          ? `Owner 否决能力 [${capId}] 已处于停用/回退状态或不存在（本次忽略）。`
+          : 'Owner 记录了一次否决指令（当前无可回退历史变更）。',
+        reason: vetoReason,
+      })
+      this.syncManifestArtifacts(now)
+      return {
+        ok: false,
+        autobiographyEntry: noopEntry,
+        selfModel: this.selfModel,
+      }
+    }
+
+    if (requestedEntryId !== undefined && requestedEntryId !== 'latest') {
+      const matched = entries.find(e => e.entryId === requestedEntryId)
+      if (matched !== undefined && vetoedSet.has(matched.entryId)) {
+        const dupEntry = this.appendAutobiographyEntry({
+          entryId: `veto-${randomUUID()}`,
+          timestamp: now,
+          kind: 'owner-veto',
+          summary: `Owner 重复否决已忽略 [${matched.entryId}]（该条目此前已完成回退）。`,
           reason: vetoReason,
         })
-        if (res === true) handlerHandled = true
-      } catch {
-        // Keep veto rollback best-effort across handlers while preserving self-model revert.
+        this.syncManifestArtifacts(now)
+        return {
+          ok: false,
+          vetoedEntryId: matched.entryId,
+          autobiographyEntry: dupEntry,
+          selfModel: this.selfModel,
+        }
+      }
+      if (matched !== undefined && !isEntryRevocable(matched)) {
+        const nonRevocableEntry = this.appendAutobiographyEntry({
+          entryId: `veto-${randomUUID()}`,
+          timestamp: now,
+          kind: 'owner-veto',
+          summary: `Owner 否决不可回退条目 [${matched.entryId}]（类型：${matched.kind}），已忽略（未改动内核/历史）。`,
+          reason: vetoReason,
+        })
+        this.syncManifestArtifacts(now)
+        return {
+          ok: false,
+          autobiographyEntry: nonRevocableEntry,
+          selfModel: this.selfModel,
+        }
+      }
+      const capabilityId = requestedCapabilityId ?? capabilityRefFromEntry(matched)
+      const attempt = await attemptCandidateVeto(matched, capabilityId)
+      return attempt.status === 'noop' ? emitNoop(capabilityId) : attempt.result
+    }
+
+    if (requestedCapabilityId !== undefined) {
+      const requestedCanonicalCap = canonicalCapabilityRef(requestedCapabilityId)
+      let matched: RayAutobiographyEntry | undefined
+      for (let i = entries.length - 1; i >= 0; i -= 1) {
+        const candidate = entries[i]!
+        if (vetoedSet.has(candidate.entryId)) continue
+        if (
+          (candidate.kind === 'skill-adopted'
+            || candidate.kind === 'plugin-adopted'
+            || candidate.kind === 'evolution-adopted'
+            || (!nonRevocableKinds.has(candidate.kind) && isRevocableTargetRef(candidate.targetRef)))
+          && (
+            (requestedCanonicalCap !== undefined && canonicalCapabilityRef(candidate.targetRef) === requestedCanonicalCap)
+            || candidate.targetRef === requestedCapabilityId
+          )
+        ) {
+          matched = candidate
+          break
+        }
+      }
+      const attempt = await attemptCandidateVeto(matched, requestedCapabilityId)
+      return attempt.status === 'noop' ? emitNoop(requestedCapabilityId) : attempt.result
+    }
+
+    for (let i = entries.length - 1; i >= 0; i -= 1) {
+      const candidate = entries[i]!
+      if (vetoedSet.has(candidate.entryId) || !isEntryRevocable(candidate)) continue
+      const attempt = await attemptCandidateVeto(candidate, capabilityRefFromEntry(candidate))
+      if (attempt.status !== 'noop') {
+        return attempt.result
       }
     }
 
-    if (capabilityId !== undefined && !handlerHandled) {
-      const backupsPath = join(this.rayHome, 'state', 'taught-capability-backups.json')
-      const backups = readJsonFile<Record<string, RayHomeCapabilityEntry | null>>(backupsPath)
-      if (backups && Object.prototype.hasOwnProperty.call(backups, capabilityId)) {
-        const prior = backups[capabilityId]
-        const nextCaps = { ...this.manifest.capabilities }
-        if (prior === null || prior === undefined) {
-          delete nextCaps[capabilityId]
-        } else {
-          nextCaps[capabilityId] = prior
-        }
-        delete backups[capabilityId]
-        atomicWritePrivateText(backupsPath, `${JSON.stringify(backups, null, 2)}\n`)
-        this.manifest = {
-          ...this.manifest,
-          updatedAt: now,
-          capabilities: nextCaps,
-        }
-      }
-    }
-
-    const vetoEntry = this.appendAutobiographyEntry({
-      entryId: `veto-${randomUUID()}`,
-      timestamp: now,
-      kind: 'owner-veto',
-      summary: target
-        ? `Owner 否决并回退变更 [${target.entryId}]（${target.summary}）。`
-        : capabilityId
-          ? `Owner 否决并停用能力 [${capabilityId}]。`
-          : 'Owner 记录了一次否决指令（当前无可回退历史变更）。',
-      reason: vetoReason,
-      ...(target === undefined ? {} : { targetRef: target.entryId }),
-    })
-    this.syncManifestArtifacts(now)
-    this.emitPromptChanged()
-
-    return {
-      ok: target !== undefined || capabilityId !== undefined,
-      ...(target === undefined ? {} : { vetoedEntryId: target.entryId }),
-      ...(capabilityId === undefined ? {} : { revertedCapabilityId: capabilityId }),
-      autobiographyEntry: vetoEntry,
-      selfModel: this.selfModel,
-    }
+    return emitNoop()
   }
 
   recordAutobiography(input: Omit<RayAutobiographyEntry, 'protocol' | 'entryId' | 'timestamp'>): RayAutobiographyEntry {
@@ -1444,6 +2170,10 @@ export class RayHomeRuntime {
     if (target === this.rayHome || isPathInsideRoot(this.rayHome, target)) {
       throw new Error('assistant-policy: clone destination cannot be inside source Ray Home')
     }
+    this.energy.checkpoint()
+    for (const participant of this.databaseParticipants.values()) {
+      try { participant.checkpoint?.() } catch { /* ignore */ }
+    }
     this.syncManifestArtifacts()
     ensurePrivateDir(target)
     const copyDirs = ['kernel', 'self', 'state', 'life-stream', 'episodes', 'ideas', 'reflections', 'energy', 'plugins']
@@ -1452,8 +2182,11 @@ export class RayHomeRuntime {
       const srcDir = join(this.rayHome, dir)
       if (!existsSync(srcDir)) continue
       const dstDir = join(target, dir)
-      cpSync(srcDir, dstDir, { recursive: true, force: true })
-      this.walkFiles(dstDir, () => { fileCount += 1 })
+      fileCount += this.copyTreeFilteredNoSymlink(srcDir, dstDir, {
+        skipCredentials: true,
+        skipNodeModules: true,
+        skipWalShm: true,
+      })
     }
     atomicWritePrivateText(join(target, RAY_MANIFEST_FILENAME), `${JSON.stringify(this.manifest, null, 2)}\n`)
     fileCount += 1
@@ -1473,12 +2206,21 @@ export class RayHomeRuntime {
       throw new Error(`assistant-policy: clone source must be absolute: ${sourceDir}`)
     }
     const source = canonicalAllowMissingLeaf(sourceDir)
+    const cloneMeta = readJsonFile<{ protocol?: string }>(join(source, 'clone-meta.json'))
+    if (cloneMeta?.protocol === RAY_TEACHING_PACK_PROTOCOL) {
+      throw new Error('assistant-policy: source directory is a teaching pack (ray-teaching-pack/v1); use importTeachingPack instead')
+    }
     const manifestFile = join(source, RAY_MANIFEST_FILENAME)
     const sourceManifest = readJsonFile<RayHomeManifest>(manifestFile)
-    if (sourceManifest === undefined || sourceManifest.protocol !== RAY_HOME_MANIFEST_PROTOCOL) {
+    const sourceManifestProtocol = sourceManifest?.protocol as string | undefined
+    if (sourceManifest === undefined || (
+      sourceManifestProtocol !== RAY_HOME_MANIFEST_PROTOCOL
+      && sourceManifestProtocol !== LEGACY_RAY_HOME_MANIFEST_PROTOCOL
+    )) {
       throw new Error(`assistant-policy: invalid Ray Home clone manifest at ${manifestFile}`)
     }
-    for (const [rel, expected] of Object.entries(sourceManifest.artifacts)) {
+    this.walkFilesStrictNoSymlink(source, () => {})
+    for (const [rel, expected] of Object.entries(sourceManifest.artifacts ?? {})) {
       const candidate = resolve(source, rel)
       if (!isPathInsideRoot(source, candidate)) {
         throw new Error(`assistant-policy: Ray Home manifest path escapes source root: ${rel}`)
@@ -1496,7 +2238,11 @@ export class RayHomeRuntime {
     if (sourceKernel === undefined || sourceKernel.protocol !== RAY_BODY_KERNEL_PROTOCOL
       || sourceKernel.fundamentalStance?.strictOwnerPrecedence !== true
       || sourceKernel.fundamentalStance?.noOwnerHarm !== true
-      || sourceKernel.fundamentalStance?.aspirationsUseFreeEnergyOnly !== true) {
+      || sourceKernel.fundamentalStance?.aspirationsUseFreeEnergyOnly !== true
+      || (sourceKernel as { credentialsExcludedFromRayHome?: unknown }).credentialsExcludedFromRayHome === false
+      || sourceKernel.externalSideEffectsRequireAuthorization !== true
+      || sourceKernel.independentVerifierRequired !== true
+      || sourceKernel.rollbackEnabled !== true) {
       throw new Error('assistant-policy: source Ray Home Body Kernel failed validation')
     }
     const sourceSelf = readJsonFile<RaySelfModel>(join(source, RAY_SELF_DIRNAME, RAY_SELF_MODEL_FILENAME))
@@ -1504,21 +2250,73 @@ export class RayHomeRuntime {
       throw new Error('assistant-policy: source Ray Home Self Model is missing or invalid')
     }
 
+    // Phase 1: Close live hotplug Fibers & SQLite DB handles (hotplug first, then stores)
+    const allParticipants = [...this.databaseParticipants.values()]
+    const hotplugId = 'plugin-control-plane:hotplug'
+    const closeOrder = [
+      ...allParticipants.filter(p => p.id === hotplugId),
+      ...allParticipants.filter(p => p.id !== hotplugId).reverse(),
+    ]
+    for (const participant of closeOrder) {
+      try { participant.beforeCloneImport() } catch { /* ignore */ }
+    }
+    this.energy.closeForReload()
+
+    for (const dir of ['kernel', 'self', 'state', 'life-stream', 'episodes', 'ideas', 'reflections', 'energy']) {
+      const dst = join(this.rayHome, dir)
+      rmSync(dst, { recursive: true, force: true })
+      ensurePrivateDir(dst)
+    }
+    const pluginsDir = join(this.rayHome, 'plugins')
+    if (existsSync(pluginsDir)) {
+      for (const entry of readdirSync(pluginsDir, { withFileTypes: true })) {
+        if (entry.name === '.deps-cache') continue
+        rmSync(join(pluginsDir, entry.name), { recursive: true, force: true })
+      }
+    }
+    ensurePrivateDir(pluginsDir)
+    ensurePrivateDir(join(pluginsDir, 'sources'))
+    ensurePrivateDir(join(pluginsDir, 'artifacts'))
+
+    // Phase 2: Copy regular non-credential files & swap in-memory state
     let importedFiles = 0
     for (const dir of ['kernel', 'self', 'state', 'life-stream', 'episodes', 'ideas', 'reflections', 'energy', 'plugins']) {
       const srcDir = join(source, dir)
       if (!existsSync(srcDir)) continue
       const dstDir = join(this.rayHome, dir)
-      cpSync(srcDir, dstDir, { recursive: true, force: true })
-      this.walkFiles(dstDir, () => { importedFiles += 1 })
+      importedFiles += this.copyTreeFilteredNoSymlink(srcDir, dstDir, {
+        skipCredentials: true,
+        skipNodeModules: true,
+        skipWalShm: true,
+      })
     }
-    this.kernel = sourceKernel
+    const normalizedKernel = normalizeLoadedBodyKernel(sourceKernel)
+    this.kernel = normalizedKernel
+    if (normalizedKernel !== sourceKernel) {
+      atomicWritePrivateText(this.kernelPath(), `${JSON.stringify(this.kernel, null, 2)}\n`)
+    }
     const importedProposals = readJsonFile<{ proposals?: RayKernelChangeProposal[] }>(this.proposalsPath())
     this.proposals = Array.isArray(importedProposals?.proposals) ? [...importedProposals.proposals] : []
     this.selfModel = sourceSelf
     this.manifest = {
       ...sourceManifest,
+      protocol: RAY_HOME_MANIFEST_PROTOCOL,
+      schemaVersion: 1,
+      artifacts: sourceManifest.artifacts ?? {},
+      databases: sourceManifest.databases ?? {},
+      credentialHandles: Array.isArray(sourceManifest.credentialHandles) ? sourceManifest.credentialHandles : [],
+      capabilities: sourceManifest.capabilities ?? {},
       updatedAt: this.now(),
+    }
+
+    // Phase 3: Reopen energy & all registered SQLite handles, then remount hotplug plugins
+    this.energy.reopen()
+    const reopenOrder = [
+      ...allParticipants.filter(p => p.id !== hotplugId),
+      ...allParticipants.filter(p => p.id === hotplugId),
+    ]
+    for (const participant of reopenOrder) {
+      participant.afterCloneImport()
     }
 
     const entry = this.appendAutobiographyEntry({
@@ -1531,6 +2329,16 @@ export class RayHomeRuntime {
     })
     this.syncManifestArtifacts(this.now())
     this.emitPromptChanged()
+    this.emitCapabilitiesChanged()
+    const importedEvent: RayCloneImportedEvent = {
+      source,
+      rayHome: this.rayHome,
+      rayId: this.selfModel.rayId,
+      importedFiles,
+    }
+    for (const listener of Array.from(this.cloneImportedListeners)) {
+      try { listener(importedEvent) } catch { /* ignore */ }
+    }
 
     return {
       ok: true,
@@ -1544,21 +2352,27 @@ export class RayHomeRuntime {
     }
   }
 
-  setPluginVerifier(verifier: RayPluginVerifier): () => void {
-    this.pluginVerifier = verifier
+  setTeachingPluginAdapter(adapter: RayTeachingPluginAdapter): () => void {
+    this.teachingPluginAdapter = adapter
+    this.pluginVerifier = adapter.verifyPlugin
     return () => {
-      if (this.pluginVerifier === verifier) {
+      if (this.teachingPluginAdapter === adapter) {
+        this.teachingPluginAdapter = undefined
         this.pluginVerifier = undefined
       }
     }
   }
 
+  setPluginVerifier(verifier: RayPluginVerifier): () => void {
+    return this.setTeachingPluginAdapter({ verifyPlugin: verifier })
+  }
+
   private isUnsafeTeachingRelativePath(rel: string): boolean {
-    const clean = rel.replaceAll('\\', '/')
+    const clean = rel.replaceAll('\\', '/').replace(/^\.\//u, '')
     if (clean === '' || clean.startsWith('/') || clean.includes('\0') || clean.split('/').some(seg => seg === '..' || seg === '.')) {
       return true
     }
-    if (TEACHING_CREDENTIAL_NAME_RE.test(clean)) return true
+    if (TEACHING_CREDENTIAL_NAME_RE.test(clean) || TEACHING_PROTECTED_PATH_RE.test(clean)) return true
     return false
   }
 
@@ -1579,25 +2393,49 @@ export class RayHomeRuntime {
   }
 
   private assertPluginCodeSafe(slug: string, pkgName: string | undefined, files: readonly { path: string; content: string }[]): void {
-    const lowerSlug = slug.trim().toLowerCase()
-    if (TEACHING_SPINE_DENYLIST.has(lowerSlug) || TEACHING_SPINE_DENYLIST.has(`@dsh-ray/${lowerSlug}`) || lowerSlug.includes('body-kernel')) {
+    if (isDeniedTeachingIdentifier(slug)) {
       throw new Error(`RAY_HOTPLUG_DENIED: 传授插件 ${slug} 属于受保护脊髓/内核范围，禁止导入`)
     }
-    if (pkgName && TEACHING_SPINE_DENYLIST.has(pkgName)) {
+    if (pkgName && isDeniedTeachingIdentifier(pkgName)) {
       throw new Error(`RAY_HOTPLUG_DENIED: 传授插件包名 ${pkgName} 属于受保护脊髓/内核范围，禁止导入`)
     }
+    const pkgFile = files.find(f => f.path === 'package.json')
+    if (pkgFile !== undefined) {
+      try {
+        const parsed = JSON.parse(pkgFile.content) as { dependencies?: unknown; peerDependencies?: unknown }
+        for (const section of [parsed?.dependencies, parsed?.peerDependencies]) {
+          if (section !== null && typeof section === 'object' && !Array.isArray(section)) {
+            for (const depKey of Object.keys(section as Record<string, unknown>)) {
+              if (isDeniedTeachingIdentifier(depKey)) {
+                throw new Error(`RAY_HOTPLUG_DENIED: 传授插件依赖 ${depKey} 属于受保护脊髓/内核范围，禁止导入`)
+              }
+            }
+          }
+        }
+      } catch (error) {
+        if (error instanceof Error && error.message.includes('RAY_HOTPLUG_DENIED')) {
+          throw error
+        }
+      }
+    }
     const kernelRoot = join(this.rayHome, RAY_KERNEL_DIRNAME).replaceAll('\\', '/')
-    const energyRoot = join(this.rayHome, 'energy').replaceAll('\\', '/')
+    const energyRoot = join(this.rayHome, RAY_ENERGY_DIRNAME).replaceAll('\\', '/')
+    const credentialsRoot = join(this.rayHome, RAY_CREDENTIALS_DIRNAME).replaceAll('\\', '/')
     for (const file of files) {
       if (this.isUnsafeTeachingRelativePath(file.path)) {
         throw new Error(`assistant-policy: invalid file path in taught plugin ${slug}: ${file.path}`)
       }
-      if (commandReferencesRayKernel(file.content, this.rayHome)
-        || file.content.replaceAll('\\', '/').includes(kernelRoot)
+      const normContent = file.content.replaceAll('\\', '/')
+      if (
+        commandReferencesRayProtectedPath(file.content, this.rayHome)
+        || normContent.includes(kernelRoot)
         || /\bkernel\.json\b/iu.test(file.content)
-        || file.content.replaceAll('\\', '/').includes(energyRoot)
+        || normContent.includes(energyRoot)
+        || normContent.includes(RAY_ENERGY_DB_FILENAME)
         || /\benergy\.sqlite\b/iu.test(file.content)
-        || /credentials-keychain/iu.test(file.content)) {
+        || normContent.includes(credentialsRoot)
+        || /credentials-keychain/iu.test(file.content)
+      ) {
         throw new Error(`RAY_KERNEL_WRITE_DENIED: 传授插件 ${slug}/${file.path} 触及受保护身体内核/精力/凭据边界，拒绝导入`)
       }
     }
@@ -1611,40 +2449,25 @@ export class RayHomeRuntime {
     files: readonly { path: string; content: string }[]
     config?: Readonly<Record<string, unknown>>
   }>): Promise<{ ok: boolean; verificationDigest?: string; reason?: string }> {
-    const { Context } = await import('@deepseek-ai/cordis')
+    if (isDeniedTeachingIdentifier(spec.slug)) {
+      return { ok: false, reason: `RAY_HOTPLUG_DENIED: 传授插件 ${spec.slug} 属于受保护脊髓/内核范围，禁止导入` }
+    }
     const trialDir = join(this.rayHome, 'tmp', `teach-verify-${spec.slug}-${randomUUID()}`)
     ensurePrivateDir(trialDir)
-    const trialCtx = new Context()
-    let fiber: { state?: number; dispose?: () => Promise<void>; inertia?: Promise<void> } | undefined
     try {
       for (const file of spec.files) {
         atomicWritePrivateText(join(trialDir, file.path), file.content)
       }
-      trialCtx.baseUrl = pathToFileURL(`${trialDir}/`).href
-      trialCtx.provide('tools' as never, { register: () => () => {} } as never)
-      const modUrl = `${pathToFileURL(join(trialDir, spec.entryFile)).href}?teach=${encodeURIComponent(randomUUID())}`
-      const mod = await import(modUrl) as Record<string, unknown>
-      const pluginExport = mod.default ?? mod
-      const isPlugin = typeof pluginExport === 'function'
-        || (pluginExport !== null && typeof pluginExport === 'object' && typeof (pluginExport as { apply?: unknown }).apply === 'function')
-      if (!isPlugin) {
-        return { ok: false, reason: `taught plugin ${spec.slug} does not export a Cordis plugin` }
-      }
-      fiber = trialCtx.plugin(pluginExport as never, (spec.config ?? {}) as never) as unknown as {
-        state?: number
-        dispose?: () => Promise<void>
-        inertia?: Promise<void>
-      }
-      if (fiber.inertia !== undefined) await fiber.inertia
-      await Promise.resolve(fiber as unknown as PromiseLike<unknown>).catch(() => undefined)
-      if (fiber.state === 3) {
-        return { ok: false, reason: `taught plugin ${spec.slug} failed startup in isolated Stage 1 trial` }
-      }
-      if (typeof mod.verifyTrial === 'function') {
-        const res = await (mod.verifyTrial as (c: unknown) => unknown)(trialCtx)
-        if (res === false || (res !== null && typeof res === 'object' && (res as { ok?: unknown }).ok === false)) {
-          return { ok: false, reason: `taught plugin ${spec.slug} verifyTrial returned false` }
-        }
+      const trialRes = await runOsIsolatedTeachingPluginTrial({
+        rayHome: this.rayHome,
+        trialDir,
+        entryFile: spec.entryFile,
+        slug: spec.slug,
+        ...(spec.config !== undefined ? { config: spec.config } : {}),
+        deniedCanonicalIdentifiers: [...TEACHING_SPINE_CANONICAL_DENYLIST],
+      })
+      if (!trialRes.ok) {
+        return { ok: false, ...(trialRes.reason ? { reason: trialRes.reason } : {}) }
       }
       const digest = createHash('sha256')
         .update(JSON.stringify({ slug: spec.slug, version: spec.version, kind: spec.kind, files: spec.files }))
@@ -1653,11 +2476,8 @@ export class RayHomeRuntime {
     } catch (error) {
       return { ok: false, reason: error instanceof Error ? error.message : String(error) }
     } finally {
-      try { await fiber?.dispose?.() } catch { /* ignore */ }
-      try { await trialCtx.fiber.dispose() } catch { /* ignore */ }
       try {
-        const fsPromises = await import('node:fs/promises')
-        await fsPromises.rm(trialDir, { recursive: true, force: true })
+        rmSync(trialDir, { recursive: true, force: true })
       } catch { /* ignore */ }
     }
   }
@@ -1727,7 +2547,7 @@ export class RayHomeRuntime {
       for (const entry of readdirSync(sourcesRoot, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
         if (!entry.isDirectory() || entry.isSymbolicLink()) continue
         const slug = entry.name
-        if (TEACHING_SPINE_DENYLIST.has(slug)) continue
+        if (isDeniedTeachingIdentifier(slug)) continue
         const srcSlugDir = join(sourcesRoot, slug)
         const dstSlugRel = `plugins/sources/${slug}`
         const dstSlugDir = join(target, dstSlugRel)
@@ -1747,7 +2567,15 @@ export class RayHomeRuntime {
         const capMeta = this.manifest.capabilities[`plugin:${slug}`]
         const version = capMeta?.version ?? hotMeta?.version ?? pkgJson?.version ?? '1.0.0'
         const rawMain = hotMeta?.entryFile ?? pkgJson?.main?.replace(/^\.\//u, '') ?? 'index.mjs'
-        const entryFile = filesCopied.includes(rawMain) ? rawMain : (filesCopied.find(f => f.endsWith('.mjs') || f.endsWith('.js')) ?? filesCopied[0]!)
+        const sourceCandidates = [
+          rawMain,
+          rawMain.replace(/\.mjs$/iu, '.mts'),
+          rawMain.replace(/\.cjs$/iu, '.cts'),
+          rawMain.replace(/\.js$/iu, '.ts'),
+        ]
+        const entryFile = sourceCandidates.find(c => filesCopied.includes(c))
+          ?? filesCopied.find(f => /\.(?:mjs|js|mts|ts)$/iu.test(f))
+          ?? filesCopied[0]!
         pluginDescriptors.push({
           slug,
           version,
@@ -1944,7 +2772,13 @@ export class RayHomeRuntime {
     const source = canonicalAllowMissingLeaf(sourceDir)
     const packFile = join(source, RAY_TEACHING_PACK_FILENAME)
     const pack = readJsonFile<RayTeachingPackManifest>(packFile)
-    if (pack === undefined || pack.protocol !== RAY_TEACHING_PACK_PROTOCOL || !pack.teacher?.rayId || !pack.packId) {
+    if (
+      pack === undefined
+      || pack.protocol !== RAY_TEACHING_PACK_PROTOCOL
+      || pack.credentialsExcluded !== true
+      || !pack.teacher?.rayId
+      || !pack.packId
+    ) {
       throw new Error(`assistant-policy: invalid teaching pack manifest at ${packFile}`)
     }
 
@@ -1977,14 +2811,43 @@ export class RayHomeRuntime {
       }
     })
 
+    // Reject protected paths or spine/kernel identifiers declared in pack.capabilities
+    if (pack.capabilities !== undefined && pack.capabilities !== null && typeof pack.capabilities === 'object') {
+      for (const [capKey, capEntry] of Object.entries(pack.capabilities)) {
+        const colonIdx = capKey.indexOf(':')
+        const capTarget = colonIdx >= 0 ? capKey.slice(colonIdx + 1) : capKey
+        if (isDeniedTeachingIdentifier(capKey) || isDeniedTeachingIdentifier(capTarget) || TEACHING_PROTECTED_PATH_RE.test(capKey) || TEACHING_CREDENTIAL_NAME_RE.test(capKey)) {
+          throw new Error(`assistant-policy: teaching pack capability references protected scope: ${capKey}`)
+        }
+        const capStrings: string[] = []
+        collectStringValues(capEntry, capStrings)
+        for (const value of capStrings) {
+          const cleanVal = value.trim().replaceAll('\\', '/').replace(/^\.\//u, '')
+          if (TEACHING_PROTECTED_PATH_RE.test(cleanVal) || TEACHING_CREDENTIAL_NAME_RE.test(cleanVal) || isDeniedTeachingIdentifier(cleanVal)) {
+            throw new Error(`assistant-policy: teaching pack capability ${capKey} contains protected path or identifier: ${value}`)
+          }
+        }
+      }
+    }
+
     // Pre-scan all taught plugins & skills BEFORE any state mutation
+    const SLUG_RE = /^[a-z0-9][a-z0-9._-]{1,62}$/u
+    const SKILL_ID_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/iu
     const preparedPlugins: Array<{
       desc: RayTeachingPluginDescriptor
+      entryFile: string
       files: { path: string; content: string }[]
     }> = []
     for (const desc of pack.plugins) {
+      if (!SLUG_RE.test(desc.slug)) {
+        throw new Error(`assistant-policy: invalid plugin slug in teaching pack: ${desc.slug}`)
+      }
       if (this.isUnsafeTeachingRelativePath(desc.sourceRelDir)) {
         throw new Error(`assistant-policy: invalid plugin sourceRelDir: ${desc.sourceRelDir}`)
+      }
+      const normEntry = desc.entryFile.replaceAll('\\', '/').replace(/^\.\//u, '').trim()
+      if (this.isUnsafeTeachingRelativePath(normEntry)) {
+        throw new Error(`assistant-policy: invalid plugin entryFile in teaching pack: ${desc.entryFile}`)
       }
       const pluginDir = resolve(source, desc.sourceRelDir)
       if (!isPathInsideRoot(source, pluginDir) || !existsSync(pluginDir)) {
@@ -2003,11 +2866,21 @@ export class RayHomeRuntime {
           } catch { /* ignore */ }
         }
       })
+      if (!files.some(f => f.path === normEntry)) {
+        throw new Error(`assistant-policy: missing plugin entryFile ${normEntry} in teaching pack for ${desc.slug}`)
+      }
       this.assertPluginCodeSafe(desc.slug, pkgName, files)
-      preparedPlugins.push({ desc, files })
+      preparedPlugins.push({ desc, entryFile: normEntry, files })
     }
 
     for (const skillDesc of pack.skills) {
+      if (
+        this.isUnsafeTeachingRelativePath(skillDesc.skillId)
+        || skillDesc.skillId.includes('/')
+        || !SKILL_ID_RE.test(skillDesc.skillId)
+      ) {
+        throw new Error(`assistant-policy: invalid skillId in teaching pack: ${skillDesc.skillId}`)
+      }
       if (this.isUnsafeTeachingRelativePath(skillDesc.relDir)) {
         throw new Error(`assistant-policy: invalid skill relDir: ${skillDesc.relDir}`)
       }
@@ -2052,8 +2925,16 @@ export class RayHomeRuntime {
     const keptExistingCapabilities: string[] = []
     const verifiedPlugins: string[] = []
 
-    // Independently re-verify & merge plugins (without downgrading existing newer/equal versions)
-    for (const { desc, files } of preparedPlugins) {
+    // Phase 1: Independently re-verify ALL candidate plugins BEFORE mutating manifest, skills, memories, or live host
+    const pluginsToAdopt: Array<{
+      desc: RayTeachingPluginDescriptor
+      entryFile: string
+      files: { path: string; content: string }[]
+      existingCap: RayHomeCapabilityEntry | undefined
+      verificationDigest: string | undefined
+    }> = []
+
+    for (const { desc, entryFile, files } of preparedPlugins) {
       const capId = `plugin:${desc.slug}`
       const existingCap = this.manifest.capabilities[capId]
       if (existingCap !== undefined && existingCap.active && compareRayCapabilityVersions(existingCap.version, desc.version) >= 0) {
@@ -2061,108 +2942,284 @@ export class RayHomeRuntime {
         continue
       }
 
-      const verifyRes = this.pluginVerifier !== undefined
-        ? await this.pluginVerifier({
-          slug: desc.slug,
-          version: desc.version,
-          kind: desc.kind,
-          entryFile: desc.entryFile,
-          files,
-          ...(desc.config === undefined ? {} : { config: desc.config }),
-        })
-        : await this.verifyPluginStandalone({
-          slug: desc.slug,
-          version: desc.version,
-          kind: desc.kind,
-          entryFile: desc.entryFile,
-          files,
-          ...(desc.config === undefined ? {} : { config: desc.config }),
-        })
+      const verifySpec: RayTeachingPluginSpec = {
+        slug: desc.slug,
+        version: desc.version,
+        kind: desc.kind,
+        entryFile,
+        files,
+        ...(desc.config === undefined ? {} : { config: desc.config }),
+        ...(desc.precondition === undefined ? {} : { precondition: desc.precondition }),
+      }
+      const verifyFn = this.teachingPluginAdapter?.verifyPlugin ?? this.pluginVerifier
+      const verifyRes = verifyFn !== undefined
+        ? await verifyFn(verifySpec)
+        : await this.verifyPluginStandalone(verifySpec)
 
       if (!verifyRes.ok) {
         throw new Error(`assistant-policy: taught plugin ${desc.slug}@${desc.version} failed independent Stage 1 verification on recipient: ${verifyRes.reason ?? 'unknown'}`)
       }
       verifiedPlugins.push(capId)
-      if (!Object.prototype.hasOwnProperty.call(capabilityBackups, capId)) {
-        capabilityBackups[capId] = existingCap ?? null
-      }
+      pluginsToAdopt.push({
+        desc,
+        entryFile,
+        files,
+        existingCap,
+        verificationDigest: verifyRes.verificationDigest,
+      })
+    }
 
-      const targetSourceDir = join(this.rayHome, 'plugins', 'sources', desc.slug)
-      ensurePrivateDir(targetSourceDir)
-      for (const file of files) {
-        atomicWritePrivateText(join(targetSourceDir, file.path), file.content)
-      }
+    // Phase 2: Write verified sources, live-mount plugins, back up & copy skills, merge capabilities/memories/episodes/reflections
+    const initialCapabilities = { ...this.manifest.capabilities }
+    const initialManifestUpdatedAt = this.manifest.updatedAt
+    const autoPath = this.autobiographyPath()
+    const initialAutoExisted = existsSync(autoPath)
+    const initialAutoContent = initialAutoExisted ? readFileSync(autoPath, 'utf8') : undefined
+    const initialBackupsExisted = existsSync(backupsPath)
+    const initialBackupsContent = initialBackupsExisted ? readFileSync(backupsPath, 'utf8') : undefined
 
-      this.registerCapability(capId, {
-        kind: 'plugin',
-        version: desc.version,
-        active: true,
-        provenance: {
+    const activatedPluginsInPhase2: Array<{ slug: string; capId: string; prior: RayHomeCapabilityEntry | undefined }> = []
+    const standalonePluginSnapshots: Array<{
+      slug: string
+      targetSourceDir: string
+      existed: boolean
+      files: Array<{ rel: string; data: Buffer }>
+    }> = []
+    const copiedSkillsInPhase2: Array<{
+      skillId: string
+      dstSkillDir: string
+      backupSkillDir: string
+      backupCreatedNow: boolean
+      existed: boolean
+      priorFiles: Array<{ rel: string; data: Buffer }>
+    }> = []
+
+    const captureDirRegularFiles = (dir: string): Array<{ rel: string; data: Buffer }> => {
+      const captured: Array<{ rel: string; data: Buffer }> = []
+      if (!existsSync(dir)) return captured
+      this.walkFilesStrictNoSymlink(dir, (fp) => {
+        captured.push({
+          rel: relative(dir, fp).replaceAll('\\', '/'),
+          data: readFileSync(fp),
+        })
+      })
+      return captured
+    }
+
+    const restoreDirRegularFiles = (dir: string, existed: boolean, files: readonly { rel: string; data: Buffer }[]): void => {
+      rmSync(dir, { recursive: true, force: true })
+      if (!existed) return
+      ensurePrivateDir(dir)
+      for (const f of files) {
+        const dst = join(dir, f.rel)
+        ensurePrivateDir(dirname(dst))
+        writeFileSync(dst, f.data, { mode: 0o600 })
+        chmodSync(dst, 0o600)
+      }
+    }
+
+    await this.teachingPluginAdapter?.beginTeachingPhase2?.()
+    try {
+      for (const item of pluginsToAdopt) {
+        const { desc, files, existingCap, verificationDigest } = item
+        const capId = `plugin:${desc.slug}`
+        if (!Object.prototype.hasOwnProperty.call(capabilityBackups, capId)) {
+          capabilityBackups[capId] = existingCap ?? null
+        }
+
+        const provenance: RayCapabilityProvenance = {
           origin: 'taught',
           teacherRayId: pack.teacher.rayId,
           importedAt: now,
-          ...(verifyRes.verificationDigest ? { verificationDigest: verifyRes.verificationDigest } : {}),
-        },
-      })
-      adoptedCapabilities.push(capId)
-    }
+          ...(verificationDigest ? { verificationDigest } : {}),
+        }
 
-    // Merge taught skills (with same-name version check & backup for 1-turn /veto)
-    for (const skillDesc of pack.skills) {
-      const capId = `skill:${skillDesc.skillId}`
-      const existingCap = this.manifest.capabilities[capId]
-      if (existingCap !== undefined && existingCap.active && compareRayCapabilityVersions(existingCap.version, skillDesc.version) >= 0) {
-        keptExistingCapabilities.push(capId)
-        continue
-      }
-      if (!Object.prototype.hasOwnProperty.call(capabilityBackups, capId)) {
-        capabilityBackups[capId] = existingCap ?? null
-      }
-      const srcSkillDir = resolve(source, skillDesc.relDir)
-      const dstSkillDir = join(this.rayHome, 'state', 'skills', skillDesc.skillId)
-      this.walkFilesStrictNoSymlink(srcSkillDir, (fp) => {
-        const rel = relative(srcSkillDir, fp).replaceAll('\\', '/')
-        const dstPath = join(dstSkillDir, rel)
-        ensurePrivateDir(dirname(dstPath))
-        cpSync(fp, dstPath, { force: true })
-        chmodSync(dstPath, 0o600)
-      })
-      this.registerCapability(capId, {
-        kind: 'skill',
-        version: skillDesc.version,
-        active: true,
-        provenance: {
-          origin: 'taught',
-          teacherRayId: pack.teacher.rayId,
-          importedAt: now,
-        },
-      })
-      adoptedCapabilities.push(capId)
-    }
+        const prevEntryCount = this.readAutobiography(0).length
+        if (this.teachingPluginAdapter?.activatePlugin !== undefined) {
+          let activation: { ok: boolean; reason?: string }
+          let activationError: unknown
+          try {
+            activation = await this.teachingPluginAdapter.activatePlugin({
+              slug: desc.slug,
+              version: desc.version,
+              kind: desc.kind,
+              entryFile: item.entryFile,
+              files,
+              ...(desc.config === undefined ? {} : { config: desc.config }),
+              ...(desc.precondition === undefined ? {} : { precondition: desc.precondition }),
+              provenance,
+              reason: `导入传授包 ${pack.packId}（来自 ${pack.teacher.name}）并活载插件 plugin:${desc.slug}@${desc.version}`,
+            })
+          } catch (err) {
+            activation = { ok: false, reason: err instanceof Error ? err.message : String(err) }
+            activationError = err
+          }
+          if (!activation.ok) {
+            if (activationError !== undefined) throw activationError
+            throw new Error(`assistant-policy: taught plugin ${desc.slug}@${desc.version} failed live activation: ${activation.reason ?? 'unknown'}`)
+          }
+          activatedPluginsInPhase2.push({ slug: desc.slug, capId, prior: existingCap })
+        } else {
+          const targetSourceDir = join(this.rayHome, 'plugins', 'sources', desc.slug)
+          const existed = existsSync(targetSourceDir)
+          standalonePluginSnapshots.push({
+            slug: desc.slug,
+            targetSourceDir,
+            existed,
+            files: existed ? captureDirRegularFiles(targetSourceDir) : [],
+          })
+          ensurePrivateDir(targetSourceDir)
+          for (const file of files) {
+            atomicWritePrivateText(join(targetSourceDir, file.path), file.content)
+          }
+          this.registerCapability(capId, {
+            kind: 'plugin',
+            version: desc.version,
+            active: true,
+            provenance,
+          })
+        }
 
-    // Merge remaining non-plugin/non-skill capability entries without overwriting higher existing versions
-    for (const [capId, cap] of Object.entries(pack.capabilities)) {
-      if (capId.startsWith('plugin:') || capId.startsWith('skill:')) continue
-      const existingCap = this.manifest.capabilities[capId]
-      if (existingCap !== undefined && existingCap.active && compareRayCapabilityVersions(existingCap.version, cap.version) >= 0) {
-        keptExistingCapabilities.push(capId)
-        continue
+        const newAutoEntries = this.readAutobiography(0).slice(prevEntryCount)
+        if (!newAutoEntries.some(e => e.kind === 'plugin-adopted' && e.targetRef === capId)) {
+          this.appendAutobiographyEntry({
+            entryId: `plugin-${randomUUID()}`,
+            timestamp: now,
+            kind: 'plugin-adopted',
+            summary: `通过传授包 ${pack.packId}（来自 ${pack.teacher.name}）采纳插件 ${capId}@${desc.version}。`,
+            reason: '传授包插件通过接收端独立验证并采纳（保留可一轮否决回退）。',
+            targetRef: capId,
+          })
+        }
+        adoptedCapabilities.push(capId)
       }
-      if (!Object.prototype.hasOwnProperty.call(capabilityBackups, capId)) {
-        capabilityBackups[capId] = existingCap ?? null
+
+      // Merge taught skills (with same-name version check & disk/manifest backup for 1-turn /veto)
+      for (const skillDesc of pack.skills) {
+        const capId = `skill:${skillDesc.skillId}`
+        const existingCap = this.manifest.capabilities[capId]
+        if (existingCap !== undefined && existingCap.active && compareRayCapabilityVersions(existingCap.version, skillDesc.version) >= 0) {
+          keptExistingCapabilities.push(capId)
+          continue
+        }
+        if (!Object.prototype.hasOwnProperty.call(capabilityBackups, capId)) {
+          capabilityBackups[capId] = existingCap ?? null
+        }
+        const srcSkillDir = resolve(source, skillDesc.relDir)
+        const dstSkillDir = join(this.rayHome, 'state', 'skills', skillDesc.skillId)
+        const backupSkillDir = join(this.rayHome, 'state', 'taught-skill-backups', skillDesc.skillId)
+        const dstExisted = existsSync(dstSkillDir)
+        const backupExistedBefore = existsSync(backupSkillDir)
+        copiedSkillsInPhase2.push({
+          skillId: skillDesc.skillId,
+          dstSkillDir,
+          backupSkillDir,
+          backupCreatedNow: dstExisted && !backupExistedBefore,
+          existed: dstExisted,
+          priorFiles: dstExisted ? captureDirRegularFiles(dstSkillDir) : [],
+        })
+        if (dstExisted && !backupExistedBefore) {
+          this.copyTreeFilteredNoSymlink(dstSkillDir, backupSkillDir, {
+            skipCredentials: true,
+            skipNodeModules: true,
+            skipWalShm: true,
+          })
+        }
+        this.walkFilesStrictNoSymlink(srcSkillDir, (fp) => {
+          const rel = relative(srcSkillDir, fp).replaceAll('\\', '/')
+          const dstPath = join(dstSkillDir, rel)
+          ensurePrivateDir(dirname(dstPath))
+          cpSync(fp, dstPath, { force: true })
+          chmodSync(dstPath, 0o600)
+        })
+        this.registerCapability(capId, {
+          kind: 'skill',
+          version: skillDesc.version,
+          active: true,
+          provenance: {
+            origin: 'taught',
+            teacherRayId: pack.teacher.rayId,
+            importedAt: now,
+          },
+        })
+        this.appendAutobiographyEntry({
+          entryId: `skill-${randomUUID()}`,
+          timestamp: now,
+          kind: 'skill-adopted',
+          summary: `通过传授包 ${pack.packId}（来自 ${pack.teacher.name}）采纳技能 ${capId}@${skillDesc.version}。`,
+          reason: '传授包技能通过安全校验并写入本地技能库（保留可一轮否决回退）。',
+          targetRef: capId,
+        })
+        adoptedCapabilities.push(capId)
       }
-      this.registerCapability(capId, {
-        ...cap,
-        provenance: {
-          origin: 'taught',
-          teacherRayId: pack.teacher.rayId,
-          importedAt: now,
-          ...(cap.provenance?.verificationDigest ? { verificationDigest: cap.provenance.verificationDigest } : {}),
-        },
-      })
-      adoptedCapabilities.push(capId)
+
+      // Merge remaining non-plugin/non-skill capability entries without overwriting higher existing versions
+      for (const [capId, cap] of Object.entries(pack.capabilities)) {
+        if (capId.startsWith('plugin:') || capId.startsWith('skill:')) continue
+        const existingCap = this.manifest.capabilities[capId]
+        if (existingCap !== undefined && existingCap.active && compareRayCapabilityVersions(existingCap.version, cap.version) >= 0) {
+          keptExistingCapabilities.push(capId)
+          continue
+        }
+        if (!Object.prototype.hasOwnProperty.call(capabilityBackups, capId)) {
+          capabilityBackups[capId] = existingCap ?? null
+        }
+        this.registerCapability(capId, {
+          ...cap,
+          provenance: {
+            origin: 'taught',
+            teacherRayId: pack.teacher.rayId,
+            importedAt: now,
+            ...(cap.provenance?.verificationDigest ? { verificationDigest: cap.provenance.verificationDigest } : {}),
+          },
+        })
+        adoptedCapabilities.push(capId)
+      }
+      atomicWritePrivateText(backupsPath, `${JSON.stringify(capabilityBackups, null, 2)}\n`)
+      await this.teachingPluginAdapter?.commitTeachingPhase2?.()
+    } catch (phase2Error) {
+      for (const skillSnap of copiedSkillsInPhase2.slice().reverse()) {
+        try {
+          restoreDirRegularFiles(skillSnap.dstSkillDir, skillSnap.existed, skillSnap.priorFiles)
+          if (skillSnap.backupCreatedNow) {
+            rmSync(skillSnap.backupSkillDir, { recursive: true, force: true })
+          }
+        } catch { /* best-effort skill rollback */ }
+      }
+      for (const prev of activatedPluginsInPhase2.slice().reverse()) {
+        try {
+          await this.teachingPluginAdapter?.rollbackPlugin?.(
+            prev.slug,
+            `传授包 Phase 2 活载失败，原子回退`,
+          )
+        } catch { /* best-effort rollback */ }
+      }
+      for (const standaloneSnap of standalonePluginSnapshots.slice().reverse()) {
+        try {
+          restoreDirRegularFiles(standaloneSnap.targetSourceDir, standaloneSnap.existed, standaloneSnap.files)
+        } catch { /* best-effort standalone source rollback */ }
+      }
+      try {
+        await this.teachingPluginAdapter?.commitTeachingPhase2?.()
+      } catch { /* ignore */ }
+      if (initialAutoExisted && initialAutoContent !== undefined) {
+        atomicWritePrivateText(autoPath, initialAutoContent)
+      } else if (!initialAutoExisted && existsSync(autoPath)) {
+        rmSync(autoPath, { force: true })
+      }
+      if (initialBackupsExisted && initialBackupsContent !== undefined) {
+        atomicWritePrivateText(backupsPath, initialBackupsContent)
+      } else if (!initialBackupsExisted && existsSync(backupsPath)) {
+        rmSync(backupsPath, { force: true })
+      }
+      this.manifest = {
+        ...this.manifest,
+        updatedAt: initialManifestUpdatedAt,
+        capabilities: initialCapabilities,
+      }
+      this.syncManifestArtifacts(this.now())
+      throw phase2Error
     }
-    atomicWritePrivateText(backupsPath, `${JSON.stringify(capabilityBackups, null, 2)}\n`)
 
     // Merge episodes, turns, memories & reflections idempotently with taught provenance
     let importedEpisodes = 0
@@ -2179,14 +3236,93 @@ export class RayHomeRuntime {
       ? readFileSync(join(source, 'taught', 'memories.jsonl'), 'utf8').split('\n').filter(Boolean)
       : []
 
-    if (episodesRaw.length > 0 || turnsRaw.length > 0 || memoriesRaw.length > 0) {
+    const reflSrcPath = join(source, 'taught', 'reflections.jsonl')
+    const newRefls: Array<{ line: string; summaryText: string; createdAt: number; hash: string }> = []
+    if (existsSync(reflSrcPath)) {
+      const reflDstPath = join(this.rayHome, 'reflections', 'taught.jsonl')
+      const seenRefl = new Set<string>()
+      const reflectionBaseHash = (rawLine: string): string => {
+        try {
+          const parsed = JSON.parse(rawLine) as Record<string, unknown>
+          if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
+            const copy = { ...parsed }
+            delete copy['provenance']
+            return sha256Text(JSON.stringify(copy))
+          }
+        } catch { /* non-JSON line */ }
+        return sha256Text(rawLine)
+      }
+      if (existsSync(reflDstPath)) {
+        for (const l of readFileSync(reflDstPath, 'utf8').split('\n')) {
+          const clean = l.trim()
+          if (!clean) continue
+          seenRefl.add(sha256Text(clean))
+          seenRefl.add(reflectionBaseHash(clean))
+        }
+      }
+      for (const l of readFileSync(reflSrcPath, 'utf8').split('\n')) {
+        const clean = l.trim()
+        if (!clean) continue
+        const h = sha256Text(clean)
+        const baseH = reflectionBaseHash(clean)
+        if (seenRefl.has(h) || seenRefl.has(baseH)) continue
+        seenRefl.add(h)
+        seenRefl.add(baseH)
+
+        let stampedLine = clean
+        let summaryText = clean
+        let createdAt = now
+        try {
+          const parsed = JSON.parse(clean) as Record<string, unknown>
+          if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
+            if (parsed['provenance'] === undefined) {
+              parsed['provenance'] = {
+                origin: 'taught',
+                teacherRayId: pack.teacher.rayId,
+                teacherName: pack.teacher.name,
+                importedAt: now,
+              }
+            }
+            stampedLine = JSON.stringify(parsed)
+            const summaryField = typeof parsed['summary'] === 'string'
+              ? parsed['summary']
+              : typeof parsed['text'] === 'string'
+                ? parsed['text']
+                : typeof parsed['title'] === 'string'
+                  ? parsed['title']
+                  : clean
+            summaryText = summaryField
+            if (typeof parsed['createdAt'] === 'number' && Number.isFinite(parsed['createdAt'])) {
+              createdAt = parsed['createdAt']
+            }
+          }
+        } catch { /* keep raw clean line */ }
+
+        newRefls.push({
+          line: stampedLine,
+          summaryText,
+          createdAt,
+          hash: baseH,
+        })
+        importedReflections += 1
+      }
+      if (newRefls.length > 0) {
+        const prev = existsSync(reflDstPath) ? readFileSync(reflDstPath, 'utf8') : ''
+        atomicWritePrivateText(
+          reflDstPath,
+          `${prev}${prev && !prev.endsWith('\n') ? '\n' : ''}${newRefls.map(r => r.line).join('\n')}\n`,
+        )
+      }
+    }
+
+    if (episodesRaw.length > 0 || turnsRaw.length > 0 || memoriesRaw.length > 0 || newRefls.length > 0) {
       const epDbPath = join(this.rayHome, 'episodes', 'episodes.sqlite')
       ensurePrivateDir(dirname(epDbPath))
       const edb = new DatabaseSync(epDbPath)
       let hasFts = false
       try {
-        edb.exec('PRAGMA journal_mode = WAL;')
         edb.exec('PRAGMA busy_timeout = 5000;')
+        edb.exec('PRAGMA journal_mode = WAL;')
         edb.exec(`
           CREATE TABLE IF NOT EXISTS ray_episodes (
             episode_id TEXT PRIMARY KEY,
@@ -2373,33 +3509,53 @@ export class RayHomeRuntime {
             }
           }
         }
+
+        // Index taught reflections into episodes.sqlite so episodic recall surfaces them immediately
+        if (newRefls.length > 0) {
+          const reflEpId = `ep-taught-refl-${pack.packId}`
+          const reflTurnItems = newRefls.map((item, idx) => ({
+            turnId: `trefl-${item.hash.slice(0, 20)}`,
+            text: `[传授反思自 ${pack.teacher.name}] ${item.summaryText}`,
+            createdAt: item.createdAt,
+            seq: idx + 1,
+          }))
+          insertEp.run(
+            reflEpId,
+            `[传授自 ${pack.teacher.name}] 复盘与反思（${pack.packId}）`,
+            JSON.stringify(['传授反思', pack.teacher.name]),
+            JSON.stringify([`taught:${pack.teacher.rayId}`]),
+            JSON.stringify([`teach-pack:${pack.packId}`]),
+            null,
+            reflTurnItems.length,
+            reflTurnItems.reduce((s, item) => s + item.text.length, 0),
+            reflTurnItems[0]!.turnId,
+            reflTurnItems[reflTurnItems.length - 1]!.turnId,
+            reflTurnItems[0]!.text.slice(0, 120),
+            now,
+            now,
+            now,
+          )
+          for (const rt of reflTurnItems) {
+            const tRes = insertTurn.run(
+              rt.turnId,
+              reflEpId,
+              `teach-pack:${pack.packId}`,
+              `taught:${pack.teacher.rayId}`,
+              rt.seq,
+              rt.seq,
+              rt.seq,
+              'assistant',
+              rt.text,
+              null,
+              rt.createdAt,
+            )
+            if (Number(tRes.changes) > 0) {
+              insertFts?.run(rt.turnId, reflEpId, rt.text)
+            }
+          }
+        }
       } finally {
         edb.close()
-      }
-    }
-
-    const reflSrcPath = join(source, 'taught', 'reflections.jsonl')
-    if (existsSync(reflSrcPath)) {
-      const reflDstPath = join(this.rayHome, 'reflections', 'taught.jsonl')
-      const seenRefl = new Set<string>()
-      if (existsSync(reflDstPath)) {
-        for (const l of readFileSync(reflDstPath, 'utf8').split('\n')) {
-          if (l.trim()) seenRefl.add(sha256Text(l.trim()))
-        }
-      }
-      const newRefls: string[] = []
-      for (const l of readFileSync(reflSrcPath, 'utf8').split('\n')) {
-        const clean = l.trim()
-        if (!clean) continue
-        const h = sha256Text(clean)
-        if (seenRefl.has(h)) continue
-        seenRefl.add(h)
-        newRefls.push(clean)
-        importedReflections += 1
-      }
-      if (newRefls.length > 0) {
-        const prev = existsSync(reflDstPath) ? readFileSync(reflDstPath, 'utf8') : ''
-        atomicWritePrivateText(reflDstPath, `${prev}${prev && !prev.endsWith('\n') ? '\n' : ''}${newRefls.join('\n')}\n`)
       }
     }
 
@@ -2416,6 +3572,21 @@ export class RayHomeRuntime {
     })
     this.syncManifestArtifacts(now)
     this.emitPromptChanged()
+    this.emitCapabilitiesChanged()
+    const teachEvent: RayTeachingPackImportedEvent = {
+      source,
+      rayHome: this.rayHome,
+      packId: pack.packId,
+      teacher: { rayId: pack.teacher.rayId, name: pack.teacher.name },
+      adoptedCapabilities,
+      keptExistingCapabilities,
+      importedMemories,
+      importedEpisodes,
+      importedReflections,
+    }
+    for (const listener of Array.from(this.teachingPackListeners)) {
+      try { listener(teachEvent) } catch { /* ignore */ }
+    }
 
     return {
       ok: true,

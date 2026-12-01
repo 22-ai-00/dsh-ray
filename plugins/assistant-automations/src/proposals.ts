@@ -149,11 +149,13 @@ function stored(row: ProposalRow): StoredAutomationProposal {
 }
 
 export class AutomationProposalStore {
-  private readonly database: DatabaseSync
+  private database: DatabaseSync
+  private readonly path: string
   private readonly now: () => number
   private closed = false
 
   constructor(options: { path: string; now?: () => number }) {
+    this.path = options.path
     this.now = options.now ?? Date.now
     try {
       this.database = openAutomationDatabase(options.path)
@@ -169,6 +171,28 @@ export class AutomationProposalStore {
     if (this.closed) return
     this.closed = true
     this.database.close()
+  }
+
+  checkpoint(): void {
+    if (this.closed || this.path === ':memory:') return
+    this.database.exec('PRAGMA wal_checkpoint(TRUNCATE)')
+  }
+
+  closeForReload(): void {
+    this.close()
+  }
+
+  reopen(): void {
+    if (!this.closed) return
+    try {
+      this.database = openAutomationDatabase(this.path)
+      this.closed = false
+    } catch (error) {
+      if (error instanceof AutomationDatabaseError) {
+        throw new AutomationProposalStoreError(error.code, error.message)
+      }
+      throw error
+    }
   }
 
   get(proposalId: string): StoredAutomationProposal | undefined {

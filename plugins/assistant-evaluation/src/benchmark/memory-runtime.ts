@@ -39,6 +39,7 @@ export async function installBenchmarkMemory(ctx: Context, workspace: string, sn
   const Memory = memoryModule.PersonalMemoryService as new (ctx: Context, config: unknown) => MemoryService
   new Policy(ctx, {
     databasePath: join(workspace, 'policy.sqlite'),
+    rayHome: false,
     rules: [workspace, join(workspace, 'other-workspace')].map((cwd, index) => ({
       id: `benchmark-memory-${index}`, effect: 'allow',
       subject: { kind: 'agent', id: memoryRuntimeConfig.preset, workspace: cwd },

@@ -26,7 +26,8 @@ export const WORKFLOW_FAMILY_IDS = [
   'dependency-config-audit',
 ] as const
 
-export type WorkflowFamilyId = (typeof WORKFLOW_FAMILY_IDS)[number]
+export type BuiltinWorkflowFamilyId = (typeof WORKFLOW_FAMILY_IDS)[number]
+export type WorkflowFamilyId = BuiltinWorkflowFamilyId | (string & {})
 
 /**
  * Closed, fail-closed precondition families a captured skill may require at
@@ -506,7 +507,10 @@ export function validateStepGraph(steps: readonly Pick<SkillStep, 'id' | 'depend
 
 /** Supported closed precondition families; unknown values always fail closed. */
 const preconditionKinds = new Set<SkillPreconditionKind>(SUPPORTED_SKILL_PRECONDITIONS)
-const workflowFamilyIds = new Set<WorkflowFamilyId>(WORKFLOW_FAMILY_IDS)
+const OPEN_WORKFLOW_FAMILY_RE = /^[a-z0-9][a-z0-9._:-]{0,127}$/iu
+export function isValidWorkflowFamily(value: unknown): value is WorkflowFamilyId {
+  return text(value, 128) && OPEN_WORKFLOW_FAMILY_RE.test(value)
+}
 const preconditionCheckKinds = new Set<SkillPreconditionCheckKind>([
   'path-exists',
   'path-absent',
@@ -542,7 +546,7 @@ function validatePreconditionPlanShape(
     fail('assistant-skills: invalid precondition plan')
   }
   if (candidate.workflowFamily !== undefined) {
-    if (typeof candidate.workflowFamily !== 'string' || !workflowFamilyIds.has(candidate.workflowFamily as WorkflowFamilyId)) {
+    if (!isValidWorkflowFamily(candidate.workflowFamily)) {
       fail('assistant-skills: unsupported workflow family in precondition plan')
     }
     if (declaredFamily !== undefined && candidate.workflowFamily !== declaredFamily) {
@@ -598,7 +602,7 @@ function validatePreconditionPlanShape(
         fail('assistant-skills: invalid time-window precondition check')
       }
     } else if (checkKind === 'workflow-family') {
-      if (typeof check.workflowFamily !== 'string' || !workflowFamilyIds.has(check.workflowFamily as WorkflowFamilyId)
+      if (!isValidWorkflowFamily(check.workflowFamily)
         || check.path !== undefined || check.toolName !== undefined || check.inputName !== undefined || check.notBefore !== undefined || check.notAfter !== undefined) {
         fail('assistant-skills: invalid workflow-family precondition check')
       }
@@ -690,7 +694,7 @@ export function assertDefinitionProtocolFamilies(
   },
 ): void {
   if (!preconditionKinds.has(definition.preconditions as SkillPreconditionKind)) fail('assistant-skills: unsupported skill preconditions')
-  if (definition.workflowFamily !== undefined && !workflowFamilyIds.has(definition.workflowFamily)) {
+  if (definition.workflowFamily !== undefined && !isValidWorkflowFamily(definition.workflowFamily)) {
     fail('assistant-skills: unsupported workflow family')
   }
   if (definition.preconditionPlan !== undefined) {
@@ -1049,7 +1053,7 @@ export function createDefinition(source: VerifiedWorkflowSource, options: Create
     || !Array.isArray(allowedTools) || allowedTools.some(tool => !text(tool, 256))) fail()
   const preconditions = options.preconditions ?? 'current-owner-policy-and-fresh-goal'
   if (!preconditionKinds.has(preconditions)) fail('assistant-skills: unsupported skill preconditions')
-  if (options.workflowFamily !== undefined && !workflowFamilyIds.has(options.workflowFamily)) {
+  if (options.workflowFamily !== undefined && !isValidWorkflowFamily(options.workflowFamily)) {
     fail('assistant-skills: unsupported workflow family')
   }
   let preconditionPlan: SkillPreconditionPlan | undefined

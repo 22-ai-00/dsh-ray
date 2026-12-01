@@ -27,7 +27,7 @@ describe('dsh-ray-personal-memory entrypoint', () => {
   })
 
   test('ships bounded private defaults and verified rc.1 peers', () => {
-    expect(bundle).toContain("dshHomePath('personal-memory/memory.sqlite')")
+    expect(bundle).not.toContain('dshHomePath(')
     expect(bundle).toContain('snapshotMaxTokens: 2048')
     expect(bundle).toContain('maxImportRecords: 100')
     expect(bundle).toContain('- assistantPolicy')

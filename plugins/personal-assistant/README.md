@@ -26,7 +26,7 @@ patch 会完整覆盖上游 `permission` 行，并挂载唯一的 `dsh-ray-perso
 - policy 默认写入一条 `dsh-ray-foreground-capability-*`：本机 Web/direct 的 foreground Agent 可访问 profile 已挂载的全部技能、工具与插件动作，后续动态挂载也无需逐项补 allow；它不会安装尚未安装的插件，也不授权 background 或飞书 external 身份。显式 deny、紧急停止、身份/预算检查仍优先。`budgets` 默认留空。
 - automations scheduler 默认关闭；创建并审批 automation 后仍需由部署者显式启用 scheduler。
 - Memory、Wiki、Policy、Automations 使用各自的 DSH home 私有路径和独立真源；内嵌 `personalMemory` 默认以 `automaticLearning: true` 开启自动学习（在绑定 owner 签发的有限采用授权前保持 fail-closed，可通过 `personalMemory.automaticLearning: false` 显式关闭，或传入完整 `MemoryLearningAdoptionGrant` 激活采用）。
-- meta 入口先等待 Policy 完成激活，再依次挂载 Memory、Wiki 与 Automations；启动不依赖同步构造或 YAML 行序碰巧成功。
+- meta 入口先等待 Policy 完成激活，再依次挂载 Memory、Wiki 与 Automations；启动不依赖同步构造或 YAML 行序碰巧成功。配置热更新时，仅调整 `assistantPolicy.rules`、`budgets`、`proposalMaintenanceIntervalMs` 或仅更新 `personalMemory` / `personalWiki` / `assistantAutomations` 会在原子校验后原地或按子插件粒度更新，保持 `assistantPolicy` 与下游 `assistant-delivery` / `lark-channel` 持续在线；修改 `rayHome`、`databasePath`、`toolDefaultEffect` 或 `autoReview` 等结构/安全边界字段时仍触发完整重启。
 
 需要收紧时可添加显式 deny，或使用安装器的 `--agent-tools disable` 移除托管的 foreground grant；先在测试 profile 使用 `--dump-config` 检查最终 patch。
 
@@ -42,7 +42,7 @@ patch 会完整覆盖上游 `permission` 行，并挂载唯一的 `dsh-ray-perso
 
 ## 权限与数据
 
-meta-bundle 不引入一套独立于上游 Host 的 OS capability、网络 API、凭据、浏览器或安装脚本权限；四个子包的实际权限和数据边界分别见其 README。没有用户覆盖的新 session 从 `danger-full-access + never` 开始，reviewer 为 `none`。完全访问允许 Host sandbox 访问任意文件与网络且不逐次询问；请仅在信任的运行环境使用。已有兼容的用户设置和已记录的会话权限不会被升级或重启覆盖。用户可在原生 Web Permission selector 切换当前会话；飞书发送 `/permission` 打开交互卡片，或使用 `/permission ask`、`/permission auto`、`/permission full confirm`。安装时用 `--permission workspace-write` 设置更严格的后续会话默认值；原生 Auto 只在当前会话选择，助手 Auto 由上述已认证命令选择；显式覆盖既有默认为完全访问仍使用 `--permission danger-full-access --confirm-dangerous-full-access`。权限档位不绕过 Policy 显式拒绝、紧急停止、身份校验和预算硬门。
+meta-bundle 不引入一套独立于上游 Host 的 OS capability、网络 API、凭据、浏览器或安装脚本权限；四个子包的实际权限和数据边界分别见其 README。当 `assistantPolicy` 激活 Ray Home 时，meta-bundle 通过 `@dsh-ray/assistant-isolation` 的 `installRayHostKernelIsolation` 自动在 OS/进程级（Linux `bwrap`、macOS `sandbox-exec`、Windows AppContainer）约束宿主 `ctx.subprocess`（覆盖 Host `bash`/`pwsh`、PTC 子进程、子代理与 `danger-full-access` 执行），使其无法在进程级读取或改写 `<rayHome>/kernel`、`energy` 与 `credentials`。没有用户覆盖的新 session 从 `danger-full-access + never` 开始，reviewer 为 `none`。完全访问允许 Host sandbox 访问除 Ray 受保护内核/精力/凭据目录外的普通文件与网络且不逐次询问；请仅在信任的运行环境使用。已有兼容的用户设置和已记录的会话权限不会被升级或重启覆盖。用户可在原生 Web Permission selector 切换当前会话；飞书发送 `/permission` 打开交互卡片，或使用 `/permission ask`、`/permission auto`、`/permission full confirm`。安装时用 `--permission workspace-write` 设置更严格的后续会话默认值；原生 Auto 只在当前会话选择，助手 Auto 由上述已认证命令选择；显式覆盖既有默认为完全访问仍使用 `--permission danger-full-access --confirm-dangerous-full-access`。权限档位不绕过 Policy 显式拒绝、紧急停止、身份校验和预算硬门。
 
 ## 兼容性
 

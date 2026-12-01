@@ -11,7 +11,7 @@ export default defineConfig({
   test: {
     dir: here,
     include: ['tier*.spec.ts'],
-    setupFiles: [resolve(here, '../vitest.setup.ts')],
+    setupFiles: [resolve(here, '../vitest.root-setup.ts')],
     testTimeout: 15_000,
   },
 })

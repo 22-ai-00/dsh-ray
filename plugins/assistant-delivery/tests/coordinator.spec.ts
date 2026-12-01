@@ -254,7 +254,7 @@ describe('adapter registry and delivery coordinator', () => {
     const f = await fixture()
     const first = f.store.acceptInbound({ channel: 'lark', account: 'bot-1', eventId: 'evt-long', occurredAt: 1,
       principal: f.makeIntent('x').target.principal, conversation: f.makeIntent('x').target.conversation,
-      kind: 'text', text: 'long' }).record
+      kind: 'command', text: '/model' }).record
     const second = f.store.acceptInbound({ channel: 'lark', account: 'bot-1', eventId: 'evt-next', occurredAt: 2,
       principal: f.makeIntent('x').target.principal, conversation: f.makeIntent('x').target.conversation,
       kind: 'text', text: 'next' }).record
@@ -1489,4 +1489,65 @@ describe('adapter registry and delivery coordinator', () => {
     await f.registry.stop()
     f.store.close()
   })
+
+  test('upgrades an in-flight stop() with a concurrent stop(reloadCode) and settles all unsettled rows cleanly', async () => {
+    for (const dispatched of [true, false]) {
+      const f = await fixture()
+      const target = f.makeIntent(`upgrade-stop-${dispatched}`).target
+      const record = f.store.acceptInbound({
+        channel: 'lark',
+        account: 'bot-1',
+        eventId: `evt-upgrade-stop-${dispatched}`,
+        occurredAt: 1,
+        principal: target.principal,
+        conversation: target.conversation,
+        kind: 'text',
+        text: 'concurrent stop upgrade',
+      }).record
+      f.store.queueInbox(record.id, f.binding.id)
+
+      const entered = Promise.withResolvers<void>()
+      const release = Promise.withResolvers<void>()
+      const coordinator = new InboundCoordinator({
+        store: f.store,
+        ownerId: 'inbound-worker',
+        leaseMs: 1_200,
+        shutdownGraceMs: 20,
+        maxAttempts: 3,
+        maxConcurrency: 1,
+        retryBaseMs: 100,
+        retryMaxMs: 1_000,
+        processor: () => ({
+          dispatchControl: 'explicit',
+          prepare: async () => ({ outcome: 'prepared', message: { imageAttachments: [] } }),
+          process: async (_b, _env, _sig, _prep, markDispatching) => {
+            if (dispatched) markDispatching?.()
+            entered.resolve()
+            await release.promise
+            return { outcome: 'processed' as const }
+          },
+        }),
+      })
+
+      try {
+        await coordinator.tick()
+        await entered.promise
+
+        const reloadCode = dispatched ? 'service-reload-interrupted' : 'config-reload-interrupted'
+        await Promise.all([
+          coordinator.stop(),
+          coordinator.stop(reloadCode),
+        ])
+
+        expect(f.store.getInbox(record.id)).toMatchObject(
+          dispatched
+            ? { status: 'dead_letter', failureCode: reloadCode }
+            : { status: 'retry_wait', failureCode: reloadCode },
+        )
+      } finally {
+        release.resolve()
+        f.store.close()
+      }
+    }
+  }, 8_000)
 })

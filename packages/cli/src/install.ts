@@ -176,6 +176,20 @@ export async function runInstall(options: RunInstallOptions): Promise<number> {
   }
   const operation = value('--operation') ?? 'install'
   const selector = value('--dsh-version') ?? 'latest'
+  const rayHomeOption = value('--ray-home')
+  if (rayHomeOption !== undefined) {
+    if (!isAbsolute(rayHomeOption)) {
+      throw new PurgeError(`--ray-home 必须是绝对路径：${rayHomeOption}`)
+    }
+    env.RAY_HOME = resolve(rayHomeOption)
+  } else if (typeof env.RAY_HOME === 'string' && env.RAY_HOME.trim() !== '') {
+    const trimmedRayHome = env.RAY_HOME.trim()
+    const normalized = trimmedRayHome.toLowerCase()
+    if (!['false', 'disabled', 'off'].includes(normalized) && !isAbsolute(trimmedRayHome)) {
+      throw new PurgeError(`RAY_HOME 必须是绝对路径：${env.RAY_HOME}`)
+    }
+    env.RAY_HOME = ['false', 'disabled', 'off'].includes(normalized) ? normalized : resolve(trimmedRayHome)
+  }
   const help = options.passthrough.includes('--help') || options.passthrough.includes('-h')
   const explicitlySet = (name: string): boolean => {
     let present = false

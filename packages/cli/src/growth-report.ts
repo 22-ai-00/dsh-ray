@@ -436,14 +436,19 @@ async function collectPatchDbPaths(
         if (pmPath) into.memory.add(pmPath)
       }
       if (Array.isArray(row.insert)) walkRows(row.insert)
+      if (Array.isArray(row.update)) walkRows(row.update)
+      else if (row.update && typeof row.update === 'object') walkRows([row.update])
+      if (Array.isArray(row.entries)) walkRows(row.entries)
       if (Array.isArray(row.config)) walkRows(row.config)
       if (Array.isArray(row.plugins)) walkRows(row.plugins)
     }
   }
   if (Array.isArray(root)) {
     walkRows(root)
-  } else if (root && typeof root === 'object' && Array.isArray((root as Record<string, unknown>).plugins)) {
-    walkRows((root as Record<string, unknown>).plugins)
+  } else if (root && typeof root === 'object') {
+    const rootObj = root as Record<string, unknown>
+    if (Array.isArray(rootObj.plugins)) walkRows(rootObj.plugins)
+    if (Array.isArray(rootObj.entries)) walkRows(rootObj.entries)
   }
 }
 
@@ -803,6 +808,32 @@ export async function collectGrowthReport(options: GrowthReportOptions): Promise
       if (allowFamily('evolution')) dbMap.evolution.add(join(dshHome, 'assistant-evolution', `${prof}.sqlite`))
       if (allowFamily('growthExperiments')) dbMap.growthExperiments.add(join(dshHome, 'assistant-growth-experiments', `${prof}.sqlite`))
       if (allowFamily('association')) dbMap.association.add(join(dshHome, 'assistant-association', `${prof}.sqlite`))
+    }
+
+    for (const rh of extraHomes) {
+      const rayRoot = rh.raw
+      if (allowFamily('evaluation')) dbMap.evaluation.add(join(rayRoot, 'state', 'assistant-evaluation', 'evaluation.sqlite'))
+      if (allowFamily('memory')) dbMap.memory.add(join(rayRoot, 'state', 'personal-memory', 'memory.sqlite'))
+      if (allowFamily('preference')) dbMap.preference.add(join(rayRoot, 'state', 'preference-learning', 'preferences.sqlite'))
+      if (allowFamily('memoryLearning')) {
+        dbMap.memoryLearning.add(join(rayRoot, 'state', 'assistant-memory-learning', 'learning.sqlite'))
+        dbMap.memoryLearning.add(join(rayRoot, 'state', 'assistant-memory-learning', 'state.sqlite'))
+      }
+      if (allowFamily('growthDriver')) {
+        dbMap.growthDriver.add(join(rayRoot, 'state', 'assistant-growth-driver', 'usage.sqlite'))
+        dbMap.growthDriver.add(join(rayRoot, 'state', 'assistant-growth-driver', 'state.sqlite'))
+      }
+      if (allowFamily('controlPlane')) {
+        dbMap.controlPlane.add(join(rayRoot, 'state', 'plugin-control-plane', 'control.sqlite'))
+        dbMap.controlPlane.add(join(rayRoot, 'state', 'plugin-control-plane', 'creation-adoptions.sqlite'))
+        dbMap.controlPlane.add(join(rayRoot, 'state', 'plugin-control-plane', 'revision-adoptions.sqlite'))
+        dbMap.controlPlane.add(join(rayRoot, 'plugins', 'hotplug.sqlite'))
+      }
+      if (allowFamily('skills')) dbMap.skills.add(join(rayRoot, 'state', 'assistant-skills', 'skills.sqlite'))
+      if (allowFamily('workItems')) dbMap.workItems.add(join(rayRoot, 'state', 'assistant-work-items', 'state.sqlite'))
+      if (allowFamily('evolution')) dbMap.evolution.add(join(rayRoot, 'state', 'assistant-evolution', 'evolution.sqlite'))
+      if (allowFamily('growthExperiments')) dbMap.growthExperiments.add(join(rayRoot, 'state', 'assistant-growth-experiments', 'growth.sqlite'))
+      if (allowFamily('association')) dbMap.association.add(join(rayRoot, 'state', 'assistant-association', 'state.sqlite'))
     }
   }
 

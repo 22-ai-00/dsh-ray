@@ -22,15 +22,22 @@ export {
   type RayKernelGrowthReport,
 } from './ray-energy-runtime.js'
 export {
+  LEGACY_RAY_HOME_MANIFEST_PROTOCOL,
   RayHomeRuntime,
   defaultUserRayHome,
+  isExplicitlyDisabledRayHome,
   resolveConfiguredRayHome,
   type RayCloneExportResult,
   type RayCloneImportResult,
+  type RayCloneImportedEvent,
+  type RayDatabaseParticipant,
   type RayMissingCredentialItem,
   type RayPluginVerifier,
   type RaySelfEvolutionInput,
   type RaySelfSnapshot,
+  type RayTeachingPackImportedEvent,
+  type RayTeachingPluginAdapter,
+  type RayTeachingPluginSpec,
   type RayVetoHandler,
   type RayVetoInput,
   type RayVetoResult,
@@ -50,7 +57,7 @@ export { isAutoReviewEscalation } from './auto-review.js'
 export type { AutoReviewAssessment, AutoReviewConfig } from './auto-review.js'
 export { AUTO_REVIEW_APPROVAL_REASON, HUMAN_APPROVAL_REASON } from './tool-risk.js'
 export type { AuthorizationOptions, NativeFullReviewerReconciliation, OwnerRequestedChangeContext, OwnerRequestedChangeInput, PolicyBudgetConfig, PolicyHostConfiguration, PolicyPreDispatchRollbackInput, PrincipalAuthorizationOptions } from './service.js'
-export { principalPartitionScope } from './service.js'
+export { principalPartitionScope, requiresAssistantPolicyRestart } from './service.js'
 export { APPROVAL_DISPLAY_BUDGET } from './ledger.js'
 export { ApprovalSettlementConflict, validateApprovalSettlement } from './settlement.js'
 export type {

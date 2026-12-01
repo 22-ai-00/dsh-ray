@@ -1,8 +1,9 @@
 import { spawn } from 'node:child_process'
-import { accessSync, constants, existsSync } from 'node:fs'
+import { accessSync, chmodSync, constants, existsSync, lstatSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { lstat, realpath } from 'node:fs/promises'
-import { dirname, posix, win32 } from 'node:path'
-import { canonicalAbsolutePath, isPathWithinOrEqual, isPrivateDirectoryStats, safeWorkspaceTree } from './fs-ownership.js'
+import { homedir, tmpdir } from 'node:os'
+import { dirname, join, posix, win32 } from 'node:path'
+import { canonicalAbsolutePath, isPathWithinOrEqual, isPrivateDirectoryStats, matchesOwnerUid, safeWorkspaceTree } from './fs-ownership.js'
 import {
   buildMacosSeatbeltCommandProfile,
   buildScrubbedMacosEnv,
@@ -17,6 +18,7 @@ import {
   buildWindowsJobSpec,
   DEFAULT_WINDOWS_POWERSHELL,
   runWindowsJobProcess,
+  type WindowsIsolationTokenMode,
   type WindowsJobAdapter,
   type WindowsJobObjectLimits,
 } from './windows-job.js'
@@ -43,6 +45,9 @@ export interface IsolatedSubprocessRequest {
   readonly network?: IsolatedSubprocessNetworkMode
   readonly readOnlyPaths?: readonly string[]
   readonly writablePaths?: readonly string[]
+  readonly denyPaths?: readonly string[]
+  readonly fullHostAccess?: boolean
+  readonly allowOwnedSharedCwd?: boolean
   readonly limits?: IsolatedSubprocessLimits
   readonly signal?: AbortSignal
 }
@@ -74,6 +79,8 @@ export interface IsolatedSubprocessPlan {
   readonly env: Readonly<Record<string, string>>
   readonly readOnlyPaths: readonly string[]
   readonly writablePaths: readonly string[]
+  readonly denyPaths?: readonly string[]
+  readonly isolationTokenMode?: WindowsIsolationTokenMode
   readonly seatbeltProfile?: string
   readonly windowsJobLimits?: WindowsJobObjectLimits
   readonly limitsEnforced?: IsolatedSubprocessLimitsEnforced
@@ -98,6 +105,9 @@ export interface IsolatedSubprocessPlanOptions {
   readonly bwrapPath?: string
   readonly sandboxExecPath?: string
   readonly powershellPath?: string
+  readonly maskDirPath?: string
+  readonly maskFilePath?: string
+  readonly skipMissingHostDenyPaths?: boolean
 }
 
 export const DEFAULT_BWRAP_PATH = '/usr/bin/bwrap'
@@ -173,7 +183,20 @@ function sanitizeSubprocessEnv(
   network: IsolatedSubprocessNetworkMode,
   platform: NodeJS.Platform,
   readOnlyRoots?: readonly string[],
+  fullHostAccess = false,
 ): Record<string, string> {
+  if (fullHostAccess && platform === 'linux') {
+    const hostEnv: Record<string, string> = {}
+    for (const [key, value] of Object.entries(env)) {
+      if (key.length === 0 || key.includes('=') || key.includes('\0')) continue
+      if (typeof value !== 'string' || value.includes('\0')) continue
+      const upper = key.toUpperCase()
+      if (upper === 'NODE_OPTIONS' || upper.startsWith('LD_') || upper.startsWith('DYLD_')) continue
+      if (network === 'none' && ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY', 'FTP_PROXY'].includes(upper)) continue
+      hostEnv[key] = value
+    }
+    return hostEnv
+  }
   if (platform === 'win32') {
     return buildScrubbedWindowsEnv({ workspacePath: cwd, tmpPath: cwd, networkMode: network, env })
   }
@@ -224,6 +247,150 @@ async function linuxPrivateDirOk(path: string, uid: number | undefined): Promise
   }
 }
 
+async function linuxOwnedSharedDirOk(path: string, uid: number | undefined, allowAnyOwner: boolean): Promise<boolean> {
+  if (!canonicalAbsolutePath(path, 'linux')) return false
+  try {
+    const resolved = await realpath(path)
+    const info = await lstat(resolved)
+    if (!info.isDirectory() || info.isSymbolicLink()) return false
+    return allowAnyOwner || matchesOwnerUid(info.uid, 'linux', uid)
+  } catch {
+    return false
+  }
+}
+
+function resolvePathAllowMissingLeaf(target: string, platform: NodeJS.Platform): string {
+  if (platform !== process.platform || platform === 'win32') return target
+  try {
+    return realpathSync(target)
+  } catch {
+    const api = posix
+    let cur = target
+    const tail: string[] = []
+    while (cur !== '/' && cur !== '.' && !existsSync(cur)) {
+      const parent = api.dirname(cur)
+      if (parent === cur) break
+      tail.unshift(api.basename(cur))
+      cur = parent
+    }
+    try {
+      const resolvedBase = realpathSync(cur)
+      return tail.length > 0 ? api.join(resolvedBase, ...tail) : resolvedBase
+    } catch {
+      return target
+    }
+  }
+}
+
+function expandSubprocessDenyPaths(
+  paths: readonly string[] | undefined,
+  platform: NodeJS.Platform,
+  resolveHostPaths: boolean,
+): { expanded: string[]; explicitSet: Set<string> } {
+  const normalized = normalizeExtraPaths(paths, platform, 'denyPath')
+  const explicitSet = new Set<string>(normalized)
+  const set = new Set<string>()
+  const addWithSidecars = (p: string): void => {
+    set.add(p)
+    if (p.endsWith('.sqlite')) {
+      set.add(`${p}-wal`)
+      set.add(`${p}-shm`)
+      set.add(`${p}-journal`)
+    }
+  }
+  for (const entry of normalized) {
+    addWithSidecars(entry)
+    if (resolveHostPaths) {
+      const resolved = resolvePathAllowMissingLeaf(entry, platform)
+      if (canonicalAbsolutePath(resolved, platform)) {
+        addWithSidecars(resolved)
+      }
+    }
+  }
+  const expanded = [...set].sort((a, b) => a.length - b.length || a.localeCompare(b))
+  return { expanded, explicitSet }
+}
+
+function hasDenyPathConflict(
+  cwd: string,
+  command: string,
+  writablePaths: readonly string[],
+  fullHostAccess: boolean,
+  denyPaths: readonly string[],
+  platform: NodeJS.Platform,
+  resolveHostPaths: boolean,
+): boolean {
+  if (denyPaths.length === 0) return false
+  const candidates = [cwd, command, ...(fullHostAccess ? [] : writablePaths)]
+  for (const candidate of candidates) {
+    const resolvedCandidate = resolveHostPaths ? resolvePathAllowMissingLeaf(candidate, platform) : candidate
+    for (const denied of denyPaths) {
+      if (isPathWithinOrEqual(candidate, denied, platform) || isPathWithinOrEqual(resolvedCandidate, denied, platform)) {
+        return true
+      }
+    }
+  }
+  return false
+}
+
+function findReadOnlyFallbackAncestor(
+  missingPath: string,
+  writableRoots: readonly string[],
+  denyRoots: readonly string[],
+  maskedDirs: readonly string[],
+): string | undefined {
+  let broadRoots: Set<string>
+  {
+    const rawBroad = [
+      '/',
+      '/tmp',
+      '/var',
+      '/home',
+      '/Users',
+      '/data00',
+      '/etc',
+      '/usr',
+      '/opt',
+      '/bin',
+      '/lib',
+      '/lib64',
+      homedir(),
+      tmpdir(),
+    ]
+    broadRoots = new Set<string>()
+    for (const r of rawBroad) {
+      broadRoots.add(r)
+      broadRoots.add(resolvePathAllowMissingLeaf(r, 'linux'))
+    }
+  }
+  let cursor = posix.dirname(missingPath)
+  while (cursor && cursor !== '/' && cursor !== '.') {
+    try {
+      const info = lstatSync(cursor)
+      if (info.isDirectory()) {
+        const realAnc = realpathSync(cursor)
+        if (broadRoots.has(cursor) || broadRoots.has(realAnc)) return undefined
+        if (writableRoots.some(w => realAnc === w || cursor === w)) {
+          return undefined
+        }
+        if (denyRoots.some(d => isPathWithinOrEqual(realAnc, d, 'linux') || isPathWithinOrEqual(cursor, d, 'linux'))) {
+          return undefined
+        }
+        if (maskedDirs.some(dir => isPathWithinOrEqual(realAnc, dir, 'linux') || isPathWithinOrEqual(cursor, dir, 'linux'))) {
+          return undefined
+        }
+        return realAnc
+      }
+    } catch {
+      // Walk up until an existing ancestor directory is found.
+    }
+    const parent = posix.dirname(cursor)
+    if (parent === cursor) break
+    cursor = parent
+  }
+  return undefined
+}
+
 function normalizeExtraPaths(
   paths: readonly string[] | undefined,
   platform: NodeJS.Platform,
@@ -255,6 +422,8 @@ export function buildIsolatedSubprocessPlan(
   const network: IsolatedSubprocessNetworkMode = request.network ?? 'none'
   const pathApi = expectedPlatform === 'win32' ? win32 : posix
   const commandDir = pathApi.dirname(request.command)
+  const fullHostAccess = request.fullHostAccess === true
+  const resolveHostPaths = process.platform === expectedPlatform
   const readOnlyPaths = normalizeExtraPaths(
     [commandDir, ...(request.readOnlyPaths ?? [])],
     expectedPlatform,
@@ -265,18 +434,24 @@ export function buildIsolatedSubprocessPlan(
     expectedPlatform,
     'writable',
   )
+  const denyInfo = expandSubprocessDenyPaths(request.denyPaths, expectedPlatform, resolveHostPaths)
+  if (hasDenyPathConflict(request.cwd, request.command, writablePaths, fullHostAccess, denyInfo.expanded, expectedPlatform, resolveHostPaths)) {
+    throw new Error('assistant-isolation: denied path conflicts with cwd, command, or writable paths')
+  }
 
   if (backend === 'linux-native') {
-    const env = sanitizeSubprocessEnv(request.env, request.cwd, network, expectedPlatform)
+    const env = sanitizeSubprocessEnv(request.env, request.cwd, network, expectedPlatform, undefined, fullHostAccess)
     const bwrap = options.bwrapPath ?? DEFAULT_BWRAP_PATH
     const checkLocalFs = process.platform === 'linux'
-    const baseBinds = LINUX_BASE_RO_BINDS.filter(dir => !checkLocalFs || existsSync(dir))
-    const netBinds = network === 'outbound-https'
+    const baseBinds = fullHostAccess ? [] : LINUX_BASE_RO_BINDS.filter(dir => !checkLocalFs || existsSync(dir))
+    const netBinds = !fullHostAccess && network === 'outbound-https'
       ? LINUX_NETWORK_RO_BINDS.filter(file => !checkLocalFs || existsSync(file))
       : []
-    const extraRoBinds = readOnlyPaths.filter(entry =>
-      !baseBinds.some(base => isPathWithinOrEqual(entry, base, 'linux'))
-      && !writablePaths.some(writable => isPathWithinOrEqual(entry, writable, 'linux')))
+    const extraRoBinds = fullHostAccess
+      ? []
+      : readOnlyPaths.filter(entry =>
+        !baseBinds.some(base => isPathWithinOrEqual(entry, base, 'linux'))
+        && !writablePaths.some(writable => isPathWithinOrEqual(entry, writable, 'linux')))
     const args: string[] = [
       '--unshare-user-try',
       '--unshare-ipc',
@@ -288,15 +463,98 @@ export function buildIsolatedSubprocessPlan(
       '--new-session',
       '--clearenv',
     ]
-    for (const dir of baseBinds) args.push('--ro-bind', dir, dir)
-    if (checkLocalFs && existsSync('/etc/ld.so.cache')) args.push('--ro-bind', '/etc/ld.so.cache', '/etc/ld.so.cache')
-    for (const entry of netBinds) args.push('--ro-bind', entry, entry)
-    for (const entry of extraRoBinds) args.push('--ro-bind', entry, entry)
-    args.push('--proc', '/proc', '--dev', '/dev', '--tmpfs', '/tmp')
-    for (const entry of writablePaths) {
-      args.push('--dir', entry, '--bind', entry, entry)
+    if (fullHostAccess) {
+      args.push('--bind', '/', '/', '--proc', '/proc', '--dev', '/dev')
+    } else {
+      for (const dir of baseBinds) args.push('--ro-bind', dir, dir)
+      if (checkLocalFs && existsSync('/etc/ld.so.cache')) args.push('--ro-bind', '/etc/ld.so.cache', '/etc/ld.so.cache')
+      for (const entry of netBinds) args.push('--ro-bind', entry, entry)
+      args.push('--proc', '/proc', '--dev', '/dev', '--tmpfs', '/tmp')
+      for (const entry of extraRoBinds) args.push('--ro-bind', entry, entry)
+      for (const entry of writablePaths) {
+        args.push('--dir', entry, '--bind', entry, entry)
+      }
     }
-    args.push('--chdir', request.cwd)
+    const chdirTarget = checkLocalFs && (fullHostAccess || request.allowOwnedSharedCwd)
+      ? resolvePathAllowMissingLeaf(request.cwd, 'linux')
+      : request.cwd
+    if (denyInfo.expanded.length > 0) {
+      const maskDir = options.maskDirPath ?? '/var/empty'
+      const maskFile = options.maskFilePath ?? '/dev/null'
+      const maskedDirs: string[] = []
+      const hostWritableRoots = fullHostAccess
+        ? [...new Set([chdirTarget, ...(request.writablePaths ?? []).map(w => (checkLocalFs ? resolvePathAllowMissingLeaf(w, 'linux') : w))])]
+        : writablePaths.map(w => (checkLocalFs ? resolvePathAllowMissingLeaf(w, 'linux') : w))
+      const missingAncestors = new Set<string>()
+      const pendingMasks: Array<{ src: string; dst: string; isDir: boolean }> = []
+
+      for (const denied of denyInfo.expanded) {
+        const realDenied = checkLocalFs ? resolvePathAllowMissingLeaf(denied, 'linux') : denied
+        if (maskedDirs.some(dir => isPathWithinOrEqual(denied, dir, 'linux') || isPathWithinOrEqual(realDenied, dir, 'linux'))) {
+          continue
+        }
+        if (checkLocalFs) {
+          let info: ReturnType<typeof lstatSync> | undefined
+          try {
+            info = lstatSync(denied)
+          } catch {
+            info = undefined
+          }
+          if (!info) {
+            if (options.skipMissingHostDenyPaths || !denyInfo.explicitSet.has(denied)) {
+              if (fullHostAccess || hostWritableRoots.some(w => isPathWithinOrEqual(realDenied, w, 'linux'))) {
+                const anc = findReadOnlyFallbackAncestor(realDenied, hostWritableRoots, denyInfo.expanded, maskedDirs)
+                if (anc) missingAncestors.add(anc)
+              }
+              continue
+            }
+            const looksLikeFile = denied.endsWith('.sqlite')
+              || denied.endsWith('.sqlite-wal')
+              || denied.endsWith('.sqlite-shm')
+              || denied.endsWith('.sqlite-journal')
+              || /\.[A-Za-z0-9]{1,8}$/u.test(posix.basename(denied))
+            pendingMasks.push({ src: looksLikeFile ? maskFile : maskDir, dst: denied, isDir: !looksLikeFile })
+            if (!looksLikeFile) maskedDirs.push(denied)
+            continue
+          }
+          if (info.isSymbolicLink()) {
+            continue
+          }
+          if (info.isDirectory()) {
+            pendingMasks.push({ src: maskDir, dst: denied, isDir: true })
+            maskedDirs.push(denied)
+          } else {
+            pendingMasks.push({ src: maskFile, dst: denied, isDir: false })
+          }
+        } else {
+          const looksLikeFile = denied.endsWith('.sqlite')
+            || denied.endsWith('.sqlite-wal')
+            || denied.endsWith('.sqlite-shm')
+            || denied.endsWith('.sqlite-journal')
+            || /\.[A-Za-z0-9]{1,8}$/u.test(posix.basename(denied))
+          pendingMasks.push({ src: looksLikeFile ? maskFile : maskDir, dst: denied, isDir: !looksLikeFile })
+          if (!looksLikeFile) maskedDirs.push(denied)
+        }
+      }
+
+      const sortedAncestors = [...missingAncestors].sort((a, b) => a.length - b.length || a.localeCompare(b))
+      const mountOps: Array<{ path: string; op: 'ro' | 'rw' }> = sortedAncestors.map(anc => ({ path: anc, op: 'ro' }))
+      if (sortedAncestors.length > 0) {
+        for (const w of hostWritableRoots) {
+          if (sortedAncestors.some(anc => w !== anc && isPathWithinOrEqual(w, anc, 'linux'))) {
+            mountOps.push({ path: w, op: 'rw' })
+          }
+        }
+      }
+      mountOps.sort((a, b) => a.path.length - b.path.length || a.path.localeCompare(b.path))
+      for (const m of mountOps) {
+        args.push(m.op === 'ro' ? '--ro-bind' : '--bind', m.path, m.path)
+      }
+      for (const m of pendingMasks) {
+        args.push('--ro-bind', m.src, m.dst)
+      }
+    }
+    args.push('--chdir', chdirTarget)
     for (const [key, value] of Object.entries(env).sort(([a], [b]) => a.localeCompare(b))) {
       args.push('--setenv', key, value)
     }
@@ -314,10 +572,11 @@ export function buildIsolatedSubprocessPlan(
       network,
       executable: bwrap,
       args,
-      cwd: request.cwd,
+      cwd: chdirTarget,
       env,
-      readOnlyPaths: [...baseBinds, ...netBinds, ...extraRoBinds],
-      writablePaths,
+      readOnlyPaths: fullHostAccess ? [] : [...baseBinds, ...netBinds, ...extraRoBinds],
+      writablePaths: fullHostAccess ? ['/'] : writablePaths,
+      ...(denyInfo.expanded.length > 0 ? { denyPaths: denyInfo.expanded } : {}),
       limitsEnforced: {
         memoryMiB: false,
         pidsLimit: false,
@@ -338,8 +597,10 @@ export function buildIsolatedSubprocessPlan(
       readOnlyRoots: filteredRo,
       writablePaths,
       executablePaths: [request.command],
+      ...(denyInfo.expanded.length > 0 ? { denyPaths: denyInfo.expanded } : {}),
       workspaceWritable: true,
       allowNetwork: network === 'outbound-https',
+      ...(fullHostAccess ? { allowDefaultHostAccess: true } : {}),
     })
     return {
       backend,
@@ -351,6 +612,7 @@ export function buildIsolatedSubprocessPlan(
       env,
       readOnlyPaths: filteredRo,
       writablePaths,
+      ...(denyInfo.expanded.length > 0 ? { denyPaths: denyInfo.expanded } : {}),
       seatbeltProfile,
       limitsEnforced: {
         memoryMiB: false,
@@ -368,6 +630,9 @@ export function buildIsolatedSubprocessPlan(
     argv: [request.command, ...request.args],
     powershellPath,
     networkMode: network,
+    ...(denyInfo.expanded.length > 0 ? { denyPaths: denyInfo.expanded } : {}),
+    readOnlyPaths,
+    writablePaths,
     env,
     ...(request.stdin !== undefined ? { stdin: request.stdin } : {}),
     deadline: Date.now() + request.timeoutMs,
@@ -386,6 +651,8 @@ export function buildIsolatedSubprocessPlan(
     env: spec.env,
     readOnlyPaths,
     writablePaths,
+    ...(spec.denyPaths.length > 0 ? { denyPaths: spec.denyPaths } : {}),
+    isolationTokenMode: spec.isolationTokenMode,
     windowsJobLimits: spec.limits,
     limitsEnforced: {
       memoryMiB: spec.limits.memoryLimitBytes > 0,
@@ -472,8 +739,11 @@ export async function runIsolatedSubprocess(
       readOnlyRoots,
       writablePaths,
       executablePaths: [request.command],
+      ...(request.denyPaths !== undefined ? { denyPaths: request.denyPaths } : {}),
       workspaceWritable: true,
       allowNetwork: network === 'outbound-https',
+      ...(request.fullHostAccess ? { allowDefaultHostAccess: true } : {}),
+      ...(request.allowOwnedSharedCwd || request.fullHostAccess ? { allowOwnedSharedCwd: true } : {}),
       env: request.env,
       ...(request.stdin !== undefined ? { stdin: request.stdin } : {}),
       ...(request.maxStdinBytes !== undefined ? { maxStdinBytes: request.maxStdinBytes } : {}),
@@ -497,6 +767,8 @@ export async function runIsolatedSubprocess(
       'invalid-writable-paths',
       'overbroad-writable-path',
       'invalid-executable-paths',
+      'invalid-deny-paths',
+      'denied-path-conflict',
       'invalid-stdin',
       'invalid-deadline',
       'invalid-output-limit',
@@ -520,6 +792,18 @@ export async function runIsolatedSubprocess(
   if (backend === 'windows-job') {
     const winPowershellPath = adapter?.windows?.powershellPath ?? adapter?.powershellPath
     const winSpawn = adapter?.windows?.spawn ?? adapter?.spawn
+    const pathPlatform = allowHostPaths ? process.platform : 'win32'
+    const winWritablePaths = normalizeExtraPaths(
+      request.writablePaths && request.writablePaths.length > 0 ? request.writablePaths : [request.cwd],
+      pathPlatform,
+      'writable',
+    )
+    const cmdDir = (pathPlatform === 'win32' ? win32 : posix).dirname(request.command)
+    const winReadOnlyPaths = normalizeExtraPaths(
+      [...(canonicalAbsolutePath(cmdDir, pathPlatform) ? [cmdDir] : []), ...(request.readOnlyPaths ?? [])],
+      pathPlatform,
+      'readOnly',
+    )
     const winAdapter: WindowsJobAdapter = {
       ...adapter?.windows,
       platform: adapter?.windows?.platform ?? platform,
@@ -532,6 +816,10 @@ export async function runIsolatedSubprocess(
       argv: [request.command, ...request.args],
       ...(winPowershellPath !== undefined ? { powershellPath: winPowershellPath } : {}),
       networkMode: network,
+      ...(request.denyPaths !== undefined ? { denyPaths: request.denyPaths } : {}),
+      readOnlyPaths: winReadOnlyPaths,
+      writablePaths: winWritablePaths,
+      ...(request.allowOwnedSharedCwd || request.fullHostAccess ? { allowOwnedSharedCwd: true } : {}),
       env: request.env,
       ...(request.stdin !== undefined ? { stdin: request.stdin } : {}),
       ...(request.maxStdinBytes !== undefined ? { maxStdinBytes: request.maxStdinBytes } : {}),
@@ -547,6 +835,8 @@ export async function runIsolatedSubprocess(
       'invalid-command',
       'invalid-private-workspace',
       'invalid-private-tmp',
+      'invalid-deny-paths',
+      'denied-path-conflict',
       'invalid-stdin',
       'invalid-deadline',
       'invalid-output-limit',
@@ -554,6 +844,8 @@ export async function runIsolatedSubprocess(
       'deadline-expired-before-spawn',
       'windows-job-runner-unavailable',
       'windows-job-spawn-failed',
+      'appcontainer-failed',
+      'deny-path-acl-failed',
     ])
     const sandboxFailedBeforeSpawn = winResult.reason !== undefined && winPreSpawnReasons.has(winResult.reason)
     return {
@@ -585,7 +877,11 @@ export async function runIsolatedSubprocess(
   }
 
   const linuxUid = adapter?.uid ?? process.getuid?.()
-  if (!await linuxPrivateDirOk(request.cwd, linuxUid) || !await safeWorkspaceTree(request.cwd)) {
+  const allowSharedCwd = request.allowOwnedSharedCwd === true || request.fullHostAccess === true
+  const cwdOk = allowSharedCwd
+    ? await linuxOwnedSharedDirOk(request.cwd, linuxUid, request.fullHostAccess === true)
+    : await linuxPrivateDirOk(request.cwd, linuxUid) && await safeWorkspaceTree(request.cwd)
+  if (!cwdOk) {
     return {
       backend,
       sandboxed: false,
@@ -598,10 +894,55 @@ export async function runIsolatedSubprocess(
     }
   }
 
+  const denyCheck = expandSubprocessDenyPaths(request.denyPaths, 'linux', true)
+  const linuxWritables = normalizeExtraPaths(
+    request.writablePaths && request.writablePaths.length > 0 ? request.writablePaths : [request.cwd],
+    'linux',
+    'writable',
+  )
+  if (hasDenyPathConflict(request.cwd, request.command, linuxWritables, request.fullHostAccess === true, denyCheck.expanded, 'linux', true)) {
+    return {
+      backend,
+      sandboxed: false,
+      status: 'failed',
+      exitCode: null,
+      processSignal: null,
+      stdout: '',
+      stderr: '',
+      reason: 'denied-path-conflict',
+    }
+  }
+
+  let maskRoot: string | undefined
+  let maskDirPath: string | undefined
+  let maskFilePath: string | undefined
+  if (denyCheck.expanded.length > 0) {
+    maskRoot = mkdtempSync(join(tmpdir(), 'ray-iso-mask-'))
+    chmodSync(maskRoot, 0o700)
+    maskDirPath = join(maskRoot, 'd')
+    maskFilePath = join(maskRoot, 'f')
+    mkdirSync(maskDirPath, { mode: 0o555 })
+    chmodSync(maskDirPath, 0o555)
+    writeFileSync(maskFilePath, '', { mode: 0o000 })
+    chmodSync(maskFilePath, 0o000)
+  }
+  const cleanupMask = (): void => {
+    if (!maskRoot) return
+    try {
+      rmSync(maskRoot, { recursive: true, force: true })
+    } catch {
+      // Ignore cleanup errors on temp mask root.
+    }
+    maskRoot = undefined
+  }
+
   const plan = buildIsolatedSubprocessPlan(request, {
     backend: 'linux-native',
     platform: 'linux',
     bwrapPath: bwrap,
+    ...(maskDirPath !== undefined ? { maskDirPath } : {}),
+    ...(maskFilePath !== undefined ? { maskFilePath } : {}),
+    skipMissingHostDenyPaths: adapter?.spawn === undefined && process.platform === 'linux',
   })
   const spawnImpl = adapter?.spawn ?? spawn
   const killGroup = adapter?.killProcessGroup ?? ((pid: number, sig: NodeJS.Signals) => {
@@ -626,6 +967,7 @@ export async function runIsolatedSubprocess(
         windowsHide: true,
       })
     } catch (error) {
+      cleanupMask()
       resolveResult({
         backend,
         sandboxed: false,
@@ -645,6 +987,7 @@ export async function runIsolatedSubprocess(
       clearTimeout(deadlineTimer)
       if (graceTimer) clearTimeout(graceTimer)
       signal.removeEventListener('abort', onAbort)
+      cleanupMask()
       resolveResult(result)
     }
 

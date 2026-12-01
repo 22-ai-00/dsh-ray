@@ -1,5 +1,6 @@
 import { isIP } from 'node:net'
-import { isAbsolute, relative, resolve } from 'node:path'
+import { homedir } from 'node:os'
+import { isAbsolute, join, relative, resolve } from 'node:path'
 import Schema from '@deepseek-ai/schemastery'
 import type { EventObserverConfig } from './observer.js'
 
@@ -202,7 +203,7 @@ export type EventTriggerConfig =
   | EmailTriggerConfig
 
 export interface Config {
-  databasePath: string
+  databasePath?: string
   allowedFileRoots?: string[]
   allowedHttpOrigins?: string[]
   /** @deprecated Use allowedHttpOrigins. Legacy hosts authorize HTTPS port 443 only. */
@@ -379,7 +380,7 @@ const triggerSchema = Schema.union([
 ])
 
 export const ConfigSchema = Schema.object({
-  databasePath: Schema.string().required(),
+  databasePath: Schema.string(),
   allowedFileRoots: Schema.array(Schema.string()).default([]),
   allowedHttpOrigins: Schema.array(Schema.string()).default([]),
   allowedHttpHosts: Schema.array(Schema.string()).default([]),
@@ -650,8 +651,11 @@ function normalizeCalendarWindowParams(raw: unknown, hasWindow: boolean): Readon
   return Object.freeze({ startParam, endParam, format })
 }
 
-export function normalizeEventTriggersConfig(input: Config): NormalizedConfig {
-  const webhookListen = input !== null && typeof input === 'object' && input.webhookListen !== undefined
+export function normalizeEventTriggersConfig(input: Config, defaultRayHome?: string | null): NormalizedConfig {
+  if (input === undefined || input === null || typeof input !== 'object' || Array.isArray(input)) {
+    throw new Error('event-triggers: invalid configuration: configuration object is required')
+  }
+  const webhookListen = input.webhookListen !== undefined
     ? normalizeWebhookListenConfig(input.webhookListen)
     : undefined
   // Schemas intentionally discard unrelated keys for compatibility.  In direct
@@ -668,6 +672,34 @@ export function normalizeEventTriggersConfig(input: Config): NormalizedConfig {
     parsed = ConfigSchema(input) as typeof parsed
   } catch (error) {
     throw new Error(`event-triggers: invalid configuration: ${String(error)}`, { cause: error })
+  }
+  if (parsed.databasePath === undefined) {
+    let rayHome: string | undefined
+    if (defaultRayHome !== undefined) {
+      rayHome = defaultRayHome === null ? undefined : defaultRayHome
+    } else {
+      const envRay = process.env['RAY_HOME']
+      if (typeof envRay === 'string' && envRay.trim() !== '') {
+        const trimmed = envRay.trim()
+        const lower = trimmed.toLowerCase()
+        if (lower !== 'false' && lower !== 'disabled' && lower !== 'off' && isAbsolute(trimmed)) {
+          rayHome = resolve(trimmed)
+        }
+      } else {
+        const home = process.env['HOME']
+        rayHome = resolve(home && isAbsolute(home) ? home : homedir(), '.ray')
+      }
+    }
+    const envDsh = process.env['DSH_HOME']
+    const dshHome = typeof envDsh === 'string' && envDsh.trim() !== '' && isAbsolute(envDsh.trim())
+      ? resolve(envDsh.trim())
+      : join(homedir(), '.dsh')
+    parsed = {
+      ...parsed,
+      databasePath: rayHome !== undefined && rayHome.trim() !== ''
+        ? join(rayHome, 'state', 'event-triggers', 'state.sqlite')
+        : join(dshHome, 'event-triggers', 'state.sqlite'),
+    }
   }
   if (!isAbsolute(parsed.databasePath)) throw new Error('event-triggers: databasePath must be absolute')
   const roots = parsed.allowedFileRoots.map(root => {

@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url'
 import {
   canonicalAbsolutePath,
   collectSafeArtifacts,
+  isPathWithinOrEqual,
   isPosixOwnershipEnforced,
   isPrivateDirectoryStats,
   noFollowFlag,
@@ -107,6 +108,8 @@ function readValidEnvValueCaseInsensitive(
   return undefined
 }
 
+export type WindowsIsolationTokenMode = 'job-only' | 'restricted-appcontainer'
+
 export interface WindowsJobObjectLimits {
   readonly killOnJobClose: true
   readonly dieOnUnhandledException: true
@@ -132,6 +135,10 @@ export interface WindowsJobSpec {
   readonly networkMode: 'none' | 'outbound-https'
   readonly controlOnStdin: boolean
   readonly cancelFilePath?: string
+  readonly denyPaths: readonly string[]
+  readonly readOnlyPaths: readonly string[]
+  readonly writablePaths: readonly string[]
+  readonly isolationTokenMode: WindowsIsolationTokenMode
   readonly limits: WindowsJobObjectLimits
 }
 
@@ -144,6 +151,11 @@ export interface WindowsJobProcessInput {
   shellPath?: string
   powershellPath?: string
   networkMode?: 'none' | 'outbound-https'
+  denyPaths?: readonly string[]
+  readOnlyPaths?: readonly string[]
+  writablePaths?: readonly string[]
+  isolationTokenMode?: WindowsIsolationTokenMode
+  allowOwnedSharedCwd?: boolean
   env?: Readonly<Record<string, string>>
   stdin?: string
   maxStdinBytes?: number
@@ -359,6 +371,34 @@ export function computeWindowsJobLimits(input: {
   }
 }
 
+function normalizeWindowsDenyPaths(
+  rawPaths: readonly string[] | undefined,
+  workspacePath: string,
+  tmpPath: string,
+): string[] {
+  if (!rawPaths || rawPaths.length === 0) return []
+  const pathPlatform: NodeJS.Platform = canonicalAbsolutePath(workspacePath, 'win32') ? 'win32' : process.platform
+  const set = new Set<string>()
+  const addWithSidecars = (p: string): void => {
+    set.add(p)
+    if (p.toLowerCase().endsWith('.sqlite')) {
+      set.add(`${p}-wal`)
+      set.add(`${p}-shm`)
+      set.add(`${p}-journal`)
+    }
+  }
+  for (const entry of rawPaths) {
+    if (!canonicalAbsolutePath(entry, pathPlatform)) {
+      throw new Error(`assistant-isolation: canonical absolute Windows denyPath required: ${String(entry)}`)
+    }
+    if (isPathWithinOrEqual(workspacePath, entry, pathPlatform) || isPathWithinOrEqual(tmpPath, entry, pathPlatform)) {
+      throw new Error(`assistant-isolation: workspace or tmp overlaps Windows denyPath: ${entry}`)
+    }
+    addWithSidecars(entry)
+  }
+  return [...set].sort((a, b) => a.length - b.length || a.localeCompare(b))
+}
+
 export function buildWindowsJobSpec(
   input: Omit<WindowsJobProcessInput, 'signal'> & { timeoutMs?: number; cpuCount?: number },
 ): WindowsJobSpec {
@@ -367,6 +407,11 @@ export function buildWindowsJobSpec(
   const shell = input.shell ?? 'cmd'
   const powershellPath = input.powershellPath ?? DEFAULT_WINDOWS_POWERSHELL
   const shellPath = input.shellPath ?? (shell === 'powershell' ? powershellPath : DEFAULT_WINDOWS_CMD)
+  const denyPaths = normalizeWindowsDenyPaths(input.denyPaths, input.workspacePath, input.tmpPath)
+  const readOnlyPaths = [...new Set(input.readOnlyPaths ?? [])].sort()
+  const writablePaths = [...new Set(input.writablePaths && input.writablePaths.length > 0 ? input.writablePaths : [input.workspacePath, input.tmpPath])].sort()
+  const isolationTokenMode: WindowsIsolationTokenMode = input.isolationTokenMode
+    ?? (denyPaths.length > 0 ? 'restricted-appcontainer' : 'job-only')
 
   let applicationName: string | null
   let commandLine: string
@@ -401,6 +446,10 @@ export function buildWindowsJobSpec(
     maxOutputBytes: input.maxOutputBytes,
     networkMode,
     controlOnStdin: true,
+    denyPaths,
+    readOnlyPaths,
+    writablePaths,
+    isolationTokenMode,
     limits: computeWindowsJobLimits({
       timeoutMs,
       ...(input.limits?.memoryMiB !== undefined ? { memoryMiB: input.limits.memoryMiB } : {}),
@@ -472,10 +521,17 @@ export async function runWindowsJobProcess(
   const hasArgv = Array.isArray(input.argv) && input.argv.length > 0 && input.argv.every(arg => typeof arg === 'string' && !arg.includes('\0'))
   if (!hasCommand && !hasArgv) return failure('invalid-command')
 
-  if (!await localPrivateDirOk(input.workspacePath) || !await safeWorkspaceTree(input.workspacePath)) {
+  const allowSharedWorkspace = input.allowOwnedSharedCwd === true
+  const workspaceOk = allowSharedWorkspace
+    ? canonicalAbsolutePath(input.workspacePath, process.platform) && await lstat(input.workspacePath).then(s => s.isDirectory() && !s.isSymbolicLink(), () => false)
+    : await localPrivateDirOk(input.workspacePath) && await safeWorkspaceTree(input.workspacePath)
+  if (!workspaceOk) {
     return failure('invalid-private-workspace')
   }
-  if (!await localPrivateDirOk(input.tmpPath) || !await safeWorkspaceTree(input.tmpPath)) {
+  const tmpOk = allowSharedWorkspace
+    ? canonicalAbsolutePath(input.tmpPath, process.platform) && await lstat(input.tmpPath).then(s => s.isDirectory() && !s.isSymbolicLink(), () => false)
+    : await localPrivateDirOk(input.tmpPath) && await safeWorkspaceTree(input.tmpPath)
+  if (!tmpOk) {
     return failure('invalid-private-tmp')
   }
 
@@ -500,12 +556,18 @@ export async function runWindowsJobProcess(
     return failure('windows-job-runner-unavailable')
   }
 
-  const spec = buildWindowsJobSpec({
-    ...input,
-    powershellPath,
-    timeoutMs,
-    ...(adapter?.cpuCount !== undefined ? { cpuCount: adapter.cpuCount } : {}),
-  })
+  let spec: WindowsJobSpec
+  try {
+    spec = buildWindowsJobSpec({
+      ...input,
+      powershellPath,
+      timeoutMs,
+      ...(adapter?.cpuCount !== undefined ? { cpuCount: adapter.cpuCount } : {}),
+    })
+  } catch (error) {
+    const msg = error instanceof Error ? error.message : String(error)
+    return failure(msg.includes('overlaps Windows denyPath') ? 'denied-path-conflict' : 'invalid-deny-paths')
+  }
 
   let rawResult: WindowsJobProcessResult
   if (adapter?.runJob) {

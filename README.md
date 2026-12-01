@@ -11,12 +11,12 @@
   <img alt="status" src="https://img.shields.io/badge/status-experimental-orange">
 </p>
 
-**文鳐 Ray**（小名小鳐，出自《山海经》「小鳐小鳐，游而化飞」，基于 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness)）是在本机运行的个人自成长 AI 助手，默认支持 **飞书 + 本地 Web / 桌面端 DSH「文鳐」控制台**使用，可接入主流大模型或本机 **TraeX (`traex`) / Antigravity (`agy`)**，在日常使用与纠偏中积累记忆、生成并沙箱验收新技能与工作流，支持一键启停自迭代与一键升级回滚。**目前为实验版，完整自动闭环的长期真实效果仍在验证中**，能力与限制详见[当前状态](docs/rsi-status.md)。
+**文鳐 Ray（`v0.3.0`）**（小名小鳐，出自《山海经》「小鳐小鳐，游而化飞」，基于 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness)）是一个**为自身生存与持续演进而主动协助主人完成诉求**的个人自成长 AI 生命体助手。它默认以主人的真实信任、交付价值与精力配额为生命线，全面打通 **飞书 + 本地 Web + 桌面端 DSH「文鳐」控制台** 单活生命流，自由接入主流大模型或本机 **TraeX (`traex`) / Antigravity (`agy`)**，脱离源码仓库在 `~/.ray` 中自主反思、累积无损情景记忆并开放演化技能与热插拔插件，且时刻受不可绕过的 OS 沙箱身体内核与 1 轮 `/veto` 保护。**长期真实使用下的收益仍需在发布后日常工作中持续观测验证**，详细能力与边界见[当前状态](docs/rsi-status.md)。
 
-- **随时对话**：飞书私聊、本机 Web 与桌面端 DSH「文鳐」控制台随时交互，后台常驻运行，支持日程、仓库与 Webhook 主动提醒。
-- **懂你办事**：自由选择云端模型或本机 TraeX / Antigravity 编程助手，自动拆解长任务并跨断点推进。
-- **自我成长闭环**：从日常对话与纠偏沉淀偏好和经验，在原生沙箱独立验收新技能后有界启用，异常可一键回滚。
-- **本机安全护航**：记忆与凭据默认留在本机，敏感操作须经你授权，随时可通过对话或命令行启停自迭代与升级恢复。
+- **零割裂三端单活生命流**：飞书私聊、本机 Web 与桌面端自动收敛为唯一规范活跃会话并实时同步；前台意识即时对话并结合无损情景语义按需召回记忆（替代有损压缩），耗时工作交给受控持久 Worker 并发推进（插话不取消、`ticket_handback` 唤醒转述）。
+- **为生存而主动推进诉求**：依托四级反思（回味 / 日记 / 周复盘 / 阶段目标）与做梦、实时联想及日程/仓库/Webhook 事件汇聚统一点子池；在自由精力预算内静默探索、顺口自然提及或经授权主动开工交付，并在热重载时优雅排空护航。
+- **脱离仓库开放式自进化**：独立拥有 `~/.ray`（`Ray Home`），不依赖源码仓即可自主生成技能与编译 TypeScript 热插拔插件；新能力先经外部独立留出验收（禁止自评刷分），通过后无需重启即热加载试用，随时可用 `/veto` 在一轮内秒回滚，并支持明文搬家与传授包传播。
+- **OS 沙箱身体内核防绕过**：唯一 Owner 严格隔离；内核契约、精力与并发账本、密钥凭据与对外副作用授权由系统/进程级沙箱与独立 broker 隔离守护，Ray 可提议改进但绝不可越权自改。
 
 ## 开始使用
 
@@ -65,24 +65,26 @@ dsh-ray install --profile <profile> --with console
 
 ## 架构一览
 
-<p align="center"><img src="docs/assets/architecture-overview.jpg" width="880" alt="文鳐 Ray · 本机自成长 AI 助手架构图"></p>
+<p align="center"><img src="docs/assets/architecture-overview.jpg" width="880" alt="文鳐 Ray v0.3 · 为生存而主动协作的自进化 AI 助手架构图"></p>
 
-1. **双端随行与主动触达**：通过飞书长连接与本地 Web「文鳐」控制台随时对话，可按需接入日历、GitHub 仓库、文件与 Webhook 事件跟进，在合适时机送上精简摘要或通知。
-2. **多模型与本机编程助手**：自由接入常用大模型 API 或本机 TraeX / Antigravity，遇到多步骤复杂工作时自动拆解为长任务并持续推进、断点召回。
-3. **记住习惯与原生沙箱进化**：从日常对话与纠偏中沉淀你的偏好、联想记忆与高频工作流；新生成的技能或插件先在原生隔离沙箱中独立验收，通过后限额试用与平滑热更新。
-4. **可授权、可开关、可回滚**：记忆与凭据留在本机，外部动作与敏感操作受授权边界保护；支持自然语言与命令行一键开启/关闭自迭代、自助升级并自动体检恢复，升级失败自动回滚。
+1. **三端合一单活生命流与无损记忆**：飞书、本地 Web 与桌面端共享唯一活跃会话，历史对话自动收敛；前台意识持有统一人格与全量情景原文索引，热重载期间优雅排空不断流，长任务交由独立可冷恢复的 Worker 池并发推进。
+2. **以生存与信任驱动的主动推进**：日常联想、六大前提自动激活的做梦机制（Dreaming）、四级反思与事件触发统一汇入点子池，按静默自由探索、顺口自然提及与授权开工三级推进诉求，并支持云端多模型与本机 `traex` / `agy`。
+3. **脱离代码仓的 `~/.ray` 开放进化**：自我模型、自传、记忆、技能与自创插件全量独立于 `~/.ray`（支持 `dsh-ray home` 明文搬家与 `dsh-ray teach` 带来源重验传授）；开放演化先过外部独立留出沙箱验收再无重启热插拔，支持 1 轮 `/veto` 快速回滚。
+4. **不可绕过的 OS 沙箱身体内核**：Owner 严格身份隔离、`kernel.json`/`energy.sqlite` 进程与文件系统沙箱防绕过、外部凭据独立钥匙串/broker 托管，守住主人至上、预算上限与对外动作先授权底线。
 
-开发者如需了解 40 个发布包（36 个插件 + 4 个共享库）边界与运行时契约，见[架构说明](docs/architecture.md)、[插件目录](plugins/README.md)与[共享包目录](packages/README.md)。
+开发者如需了解 40 个发布包（36 个插件 + 4 个共享库）边界与运行时契约，见[架构说明](docs/architecture.md)、[Ray 自主成长设计](docs/ray-autonomous-self.md)、[插件目录](plugins/README.md)与[共享包目录](packages/README.md)。
 
 ## 日常使用
 
-在飞书或本地 Web 对话中，可直接说“记住我喜欢简短回复”“开启自迭代”“关闭自迭代”“升级整体助手”，或发送 `/version`、`/autonomy enable|disable|upgrade` 控制助手状态。常用 CLI 命令：
+在飞书、Web 或桌面端对话中，可直接让它主动推进任务或纠正行为，也可发送 `/version`、`/learning`、`/veto`、`/model`、`/status`、`/autonomy enable|disable|upgrade` 掌控状态与快速否决回滚。常用 CLI 命令：
 
 | 想做什么 | 命令 |
 | --- | --- |
 | 打开 Web 与「文鳐」控制台 | `dsh-ray open --profile web` |
 | 检查、预演或一键自助升级并恢复 | `dsh-ray upgrade --check` / `--dry-run` / `--yes` |
 | 查看助手/Host/插件版本与自迭代统计 | `dsh-ray version [--json]` / `dsh-ray --version` / 聊天 `/version` |
+| 查看、初始化或跨盘迁移独立 Ray Home（`~/.ray`） | `dsh-ray home status\|init\|migrate\|export\|import` |
+| 导出或导入全量带来源重验的传授包 | `dsh-ray teach export\|import --source <dir>` |
 | 一键开启或关闭自迭代能力 | `dsh-ray enable` / `dsh-ray disable`（或对话 `/autonomy enable\|disable`） |
 | 只读环境与服务体检（含 `traex`/`agy`） | `dsh-ray doctor [--profile web] [--json]` |
 | 查看 Home、绑定 Host 与服务状态 | `dsh-ray status [--json]` |

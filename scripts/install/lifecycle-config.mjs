@@ -2,6 +2,7 @@ import { createRequire } from 'node:module'
 import { createHash } from 'node:crypto'
 import { constants } from 'node:fs'
 import { lstat, open, readFile, realpath } from 'node:fs/promises'
+import { homedir, userInfo } from 'node:os'
 import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { isDeepStrictEqual } from 'node:util'
@@ -246,44 +247,149 @@ function fail(row, field, problem) {
   throw new Error(`lifecycle configuration rejects ${row}.${field}: ${problem}`)
 }
 
-async function validatePath(node, row, field, home, yaml) {
+function isDisabledRayHome(value) {
+  if (value === false) return true
+  if (typeof value !== 'string') return false
+  const lower = value.trim().toLowerCase()
+  return lower === 'false' || lower === 'disabled' || lower === 'off'
+}
+
+function safeOsUserHomeDir() {
+  try {
+    const dir = userInfo().homedir
+    return dir && isAbsolute(dir) ? resolve(dir) : undefined
+  } catch {
+    return undefined
+  }
+}
+
+function isAllowedAncestorSymlink(candidate, resolved) {
+  if (candidate === resolved) return false
+  if (process.platform === 'darwin' && (candidate === '/tmp' || candidate === '/var' || candidate === '/etc')) {
+    return true
+  }
+  const osHome = safeOsUserHomeDir()
+  return osHome !== undefined && candidate === osHome
+}
+
+async function assertNoSymlinkPath(targetPath, label) {
+  const resolved = resolve(targetPath)
+  let cursor = resolved
+  for (;;) {
+    try {
+      const stat = await lstat(cursor)
+      if (stat.isSymbolicLink() && !isAllowedAncestorSymlink(cursor, resolved)) {
+        throw new Error(`${label} must not be or traverse a symbolic link: ${cursor}`)
+      }
+    } catch (error) {
+      if (error?.code !== 'ENOENT') throw error
+    }
+    const parent = dirname(cursor)
+    if (parent === cursor) break
+    cursor = parent
+  }
+}
+
+async function resolveAllowedRayHome({ rayHome, env = process.env }) {
+  if (rayHome !== undefined) {
+    if (isDisabledRayHome(rayHome)) return undefined
+    if (typeof rayHome !== 'string' || !isAbsolute(rayHome.trim())) {
+      throw new Error('lifecycle configuration validation requires an absolute RAY_HOME when specified')
+    }
+    const trimmed = rayHome.trim()
+    await assertNoSymlinkPath(trimmed, 'RAY_HOME')
+    return await canonicalPath(trimmed)
+  }
+  const envRay = env.RAY_HOME
+  if (isDisabledRayHome(envRay)) return undefined
+  if (typeof envRay === 'string' && envRay.trim() !== '') {
+    if (!isAbsolute(envRay.trim())) {
+      throw new Error('lifecycle configuration validation requires an absolute RAY_HOME when set')
+    }
+    const trimmed = envRay.trim()
+    await assertNoSymlinkPath(trimmed, 'RAY_HOME')
+    return await canonicalPath(trimmed)
+  }
+  const homeDir = env.HOME && isAbsolute(env.HOME) ? env.HOME : homedir()
+  const defaultRay = join(homeDir, '.ray')
+  await assertNoSymlinkPath(defaultRay, 'RAY_HOME')
+  return await canonicalPath(defaultRay)
+}
+
+async function validateDeclaredRayHomeNode(rawNode, rowId, field, allowedRayHome, yaml) {
+  if (rawNode === undefined) return
+  if (yaml.isAlias(rawNode) || rawNode?.tag === 'tag:yaml.org,2002:js' || rawNode?.tag === '!!js') {
+    fail(rowId, field, 'must be a literal absolute path or disabled')
+  }
+  const val = yaml.isScalar(rawNode) ? rawNode.value : rawNode
+  if (isDisabledRayHome(val)) return
+  if (typeof val !== 'string' || !isAbsolute(val.trim())) {
+    fail(rowId, field, 'must be an absolute path or disabled')
+  }
+  const trimmed = val.trim()
+  let canonical
+  try {
+    await assertNoSymlinkPath(trimmed, `${rowId}.${field}`)
+    canonical = await canonicalPath(trimmed)
+  } catch {
+    fail(rowId, field, 'must not be a symbolic link or unresolved path')
+  }
+  if (allowedRayHome === undefined || canonical !== allowedRayHome) {
+    fail(rowId, field, 'resolves outside allowed RAY_HOME')
+  }
+}
+
+async function validatePath(node, rowId, rowName, field, home, rayHome, yaml) {
   const taggedJs = node?.tag === 'tag:yaml.org,2002:js' || node?.tag === '!!js'
   const value = yaml.isScalar(node) ? node.value : undefined
   let target
   if (taggedJs) {
     const relative = typeof value === 'string' ? expressionRelative(value) : undefined
-    if (relative === undefined) fail(row, field, 'only a non-empty relative dshHomePath expression is allowed')
+    if (relative === undefined) fail(rowId, field, 'only a non-empty relative dshHomePath expression is allowed')
     target = resolve(home, relative)
   } else {
-    if ((field.endsWith('databasePath') || row === 'session-query-sqlite' && field === 'path') && value === ':memory:') return
-    if (typeof value !== 'string' || !isAbsolute(value)) fail(row, field, 'must be an absolute path inside DSH_HOME or an approved dshHomePath expression')
+    if ((field.endsWith('databasePath') || (rowId === 'session-query-sqlite' || rowName === '@deepseek-ai/dsh-session-query-sqlite') && field === 'path') && value === ':memory:') return
+    if (typeof value !== 'string' || !isAbsolute(value)) fail(rowId, field, 'must be an absolute path inside DSH_HOME or an approved dshHomePath expression')
     target = value
   }
   let canonical
   try {
     canonical = await canonicalPath(target)
   } catch {
-    fail(row, field, 'contains an unresolved or broken filesystem path')
+    fail(rowId, field, 'contains an unresolved or broken filesystem path')
   }
-  if (!inside(home, canonical)) fail(row, field, 'resolves outside canonical DSH_HOME')
+  const credentialsOnly = rowId === 'dsh-ray-credentials-keychain'
+    || rowId.includes('credentials-keychain')
+    || rowName === '@dsh-ray/credentials-keychain'
+    || (typeof rowName === 'string' && rowName.includes('credentials-keychain'))
+  if (credentialsOnly) {
+    if (!inside(home, canonical)) fail(rowId, field, 'resolves outside canonical DSH_HOME')
+    return
+  }
+  if (!inside(home, canonical) && !(rayHome !== undefined && inside(rayHome, canonical))) {
+    fail(rowId, field, 'resolves outside canonical DSH_HOME or RAY_HOME')
+  }
 }
 
-function relevantField(row, field) {
-  return storageFields.has(field) || (row === 'session-persistence-jsonl' || row === 'storage-json') && field === 'root' || row === 'session-query-sqlite' && field === 'path'
+function relevantField(rowId, rowName, field) {
+  return storageFields.has(field)
+    || (rowId === 'session-persistence-jsonl' || rowId === 'storage-json'
+      || rowName === '@deepseek-ai/dsh-session-persistence-jsonl' || rowName === '@deepseek-ai/dsh-storage-json') && field === 'root'
+    || (rowId === 'session-query-sqlite' || rowName === '@deepseek-ai/dsh-session-query-sqlite') && field === 'path'
 }
 
-async function walk(node, row, prefix, home, yaml) {
-  if (yaml.isAlias(node)) fail(row, prefix === '' ? 'config' : prefix, 'must not use YAML aliases')
+async function walk(node, rowId, rowName, prefix, home, rayHome, yaml) {
+  if (yaml.isAlias(node)) fail(rowId, prefix === '' ? 'config' : prefix, 'must not use YAML aliases')
   if (yaml.isMap(node)) {
     for (const pair of node.items) {
       const key = yaml.isScalar(pair.key) ? pair.key.value : undefined
       if (typeof key !== 'string') continue
       const field = prefix === '' ? key : `${prefix}.${key}`
-      if (relevantField(row, key)) await validatePath(pair.value, row, field, home, yaml)
-      await walk(pair.value, row, field, home, yaml)
+      if (relevantField(rowId, rowName, key)) await validatePath(pair.value, rowId, rowName, field, home, rayHome, yaml)
+      await walk(pair.value, rowId, rowName, field, home, rayHome, yaml)
     }
   } else if (yaml.isSeq(node)) {
-    for (const item of node.items) await walk(item, row, prefix, home, yaml)
+    for (const item of node.items) await walk(item, rowId, rowName, prefix, home, rayHome, yaml)
   }
 }
 
@@ -322,7 +428,7 @@ export async function lifecycleWorkspacePaths(source, { dshExecutable } = {}) {
   return [...paths].sort()
 }
 
-export async function validateLifecycleConfig(source, { dshHome, dshExecutable } = {}) {
+export async function validateLifecycleConfig(source, { dshHome, rayHome, dshExecutable } = {}) {
   const yaml = await yamlModule(dshExecutable)
   let home
   try {
@@ -337,6 +443,7 @@ export async function validateLifecycleConfig(source, { dshHome, dshExecutable }
   if (document.errors.length > 0 || document.warnings.length > 0 || !yaml.isSeq(document.contents)) {
     throw new Error('lifecycle configuration is not structurally valid YAML')
   }
+  const allowedRayHome = await resolveAllowedRayHome({ rayHome })
   for (const item of document.contents.items) {
     if (!yaml.isMap(item)) throw new Error('lifecycle configuration rows must be mappings and must not use YAML aliases')
     const id = item.get('id'), name = item.get('name'), disabled = item.get('disabled')
@@ -350,7 +457,21 @@ export async function validateLifecycleConfig(source, { dshHome, dshExecutable }
       throw new Error(`lifecycle configuration rejects enabled non-first-party row ${id}`)
     }
     const config = item.get('config')
-    if (config !== undefined) await walk(config, id, '', home, yaml)
+    if (config !== undefined) {
+      if (yaml.isMap(config)) {
+        if (id === 'dsh-ray-assistant-policy' || name === '@dsh-ray/assistant-policy') {
+          await validateDeclaredRayHomeNode(config.get('rayHome', true), id, 'rayHome', allowedRayHome, yaml)
+        }
+        if (id === 'dsh-ray-personal-assistant' || name === '@dsh-ray/personal-assistant') {
+          await validateDeclaredRayHomeNode(config.get('rayHome', true), id, 'rayHome', allowedRayHome, yaml)
+          const policyCfg = config.get('assistantPolicy', true)
+          if (yaml.isMap(policyCfg)) {
+            await validateDeclaredRayHomeNode(policyCfg.get('rayHome', true), id, 'assistantPolicy.rayHome', allowedRayHome, yaml)
+          }
+        }
+      }
+      await walk(config, id, name, '', home, allowedRayHome, yaml)
+    }
   }
 }
 
@@ -410,11 +531,21 @@ export async function classifyLifecycleScenario(source, { dshExecutable } = {}) 
 }
 
 if (process.argv[1] !== undefined && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  const args = process.argv.slice(2)
+  const rawArgs = process.argv.slice(2)
+  let cliRayHome = process.env.RAY_HOME
+  const args = []
+  for (let i = 0; i < rawArgs.length; i += 1) {
+    if (rawArgs[i] === '--ray-home' && i + 1 < rawArgs.length) {
+      cliRayHome = rawArgs[i + 1]
+      i += 1
+    } else {
+      args.push(rawArgs[i])
+    }
+  }
   const classify = args[0] === 'classify'
   const [sourcePath, dshHome, dshExecutable] = classify ? [args[1], undefined, args[2]] : args
   if (sourcePath === undefined || dshExecutable === undefined || (!classify && dshHome === undefined)) {
-    process.stderr.write('usage: lifecycle-config.mjs [classify] <dump-config.yml> [<dsh-home>] <dsh-executable>\n')
+    process.stderr.write('usage: lifecycle-config.mjs [classify] <dump-config.yml> [<dsh-home>] <dsh-executable> [--ray-home <path>]\n')
     process.exitCode = 2
   } else if (classify) {
     classifyLifecycleScenario(await readFile(sourcePath, 'utf8'), { dshExecutable }).then(scenario => {
@@ -424,7 +555,7 @@ if (process.argv[1] !== undefined && resolve(process.argv[1]) === fileURLToPath(
       process.exitCode = 1
     })
   } else {
-    validateLifecycleConfig(await readFile(sourcePath, 'utf8'), { dshHome, dshExecutable }).catch(error => {
+    validateLifecycleConfig(await readFile(sourcePath, 'utf8'), { dshHome, rayHome: cliRayHome, dshExecutable }).catch(error => {
       process.stderr.write(`${error instanceof Error ? error.message : 'lifecycle configuration validation failed'}\n`)
       process.exitCode = 1
     })
