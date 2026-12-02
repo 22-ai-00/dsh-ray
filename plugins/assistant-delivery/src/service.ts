@@ -75,6 +75,7 @@ import {
   type OwnerRouteDispatchGuard,
 } from './store.js'
 import { DshDeliveryRuntime, redactOwnerLearningReply } from './agent-runtime.js'
+import { listLarkSlashCommandSpecs, type LarkSlashCommandDescriptor } from './command-catalog.js'
 import { parseOwnerVetoArgs } from './session-commands.js'
 import { RayWorkerTicketRuntime, type RayWorkerTicketSnapshot } from './ray-worker-runtime.js'
 import type { OwnerApprovalStatusRead } from './approval-status-context.js'
@@ -3120,6 +3121,21 @@ export class AssistantDeliveryService extends Service {
       throw new AssistantDeliveryError('runtime-conflict', 'required task acceptance verifier is unavailable after Host completion')
     }
     if (sink !== undefined) await sink.registration.completed(handle)
+  }
+
+  listSlashCommands(): readonly LarkSlashCommandDescriptor[] {
+    let activeNativeCommandNames: string[] | undefined
+    try {
+      const commands = this.ctx.get('commands' as never) as { list?: (agent?: unknown) => readonly { name: string }[] } | undefined
+      if (typeof commands?.list === 'function') {
+        activeNativeCommandNames = commands.list(undefined).map(entry => entry.name)
+      }
+    } catch {
+      activeNativeCommandNames = undefined
+    }
+    return listLarkSlashCommandSpecs(
+      activeNativeCommandNames === undefined ? undefined : { activeNativeCommandNames },
+    )
   }
 
   registerAdapter(adapter: DeliveryAdapter): Promise<() => Promise<void>> {

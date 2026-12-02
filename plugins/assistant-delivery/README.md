@@ -82,7 +82,7 @@ Host-only 工程来源使用独立 `assistant-delivery/work-item-engineering-con
 | `agentTaskTimeoutMs` | `1800000` | 每个入站前台执行的总时间上限，范围 `1000`–`86400000` 毫秒；超时取消原生 Agent 并结束等待，未确认的操作保持 unknown，不自动重放 |
 | `shutdownGraceMs` | `1500` | 非用户主动取消的 Cordis 重载/停止时的有界优雅排空窗口，范围 `0`–`10000` 毫秒；窗口内完成可正常结算并投递，超时中止后立即以 `service-reload-interrupted` / `config-reload-interrupted` 结案并附脱敏工具变更摘要，不留作 `lease-expired` / `dispatch-ambiguous` |
 | `modelPickerTtlMs` | `900000` | `/model` 选择卡片的签名提交有效期；范围 1 分钟至 24 小时 |
-| `permissionPickerTtlMs` | `900000` | `/permissions` 三档权限卡片的签名提交有效期；范围 1 分钟至 24 小时 |
+| `permissionPickerTtlMs` | `900000` | `/permission`（别名 `/permissions`）三档权限卡片的签名提交有效期；范围 1 分钟至 24 小时 |
 | `toolApprovalTtlMs` | `300000` | 当前 open turn 的即时工具审批有效期；范围 1 秒至 5 分钟 |
 | `toolApprovalPreparationTimeoutMs` | `10000` | 卡片前持久化准备上限；范围 100–30000 毫秒，且不超过即时审批总有效期；超时不出卡、不执行 |
 | `attentionAttachOverCap` | `true` | 默认开启：超出所属目的字数或字素上限的后台/主人通知转为短正文加文本附件，并拦截拆条规避；设为 `false` 可回退到第 1 阶段 |
@@ -351,7 +351,7 @@ Profile 还必须为当前 owner principal 添加精确授权，例如：`subjec
 /model use codex-subscription/default
 /model use agy-agent/gemini-4-neon xhigh
 /model reset
-/permissions
+/permission
 /permission ask
 /permission auto
 /permission full confirm
@@ -361,9 +361,9 @@ Profile 还必须为当前 owner principal 添加精确授权，例如：`subjec
 
 卡片提交后，Delivery 会再次核对 active binding、精确 principal/chat、原始 provider message id 和 Policy，并用实时 `resolveModelInfo()` 验证 provider/model 及该模型支持的 effort（若冷启动或缓存过期导致显式 effort 尚未载入，会先在原租约 deadline 内调用一次无 prompt 的 `listModels()` 预热并重检）；通过后把三项选择按 canonical conversation 持久化到 Delivery SQLite。渠道可以等待该 durable settlement：同实例由完成通知即时唤醒，共享数据库的另一实例完成时由有界轮询感知，从而把原卡更新成不可交互的最终结果。选择从下一条普通消息生效，保留当前 session 上下文，跨 `/new` 和 Host 重启仍有效。卡片可选择“默认（由模型决定）”；`/model use <provider/model> [effort]` 保留为无卡片渠道和排错时的文字后备（省略 effort 时清除显式 effort，恢复模型默认档位），`/model reset` 删除会话覆盖并恢复 `agentProvider` / `agentModel`。模型目录按宿主约定是建议性的，最终调用是否成功仍由对应 adapter 和账号认证决定。若某个已持久化的显式 effort 在下一条普通消息前被 DSH 核心判为不支持，Delivery 会先尝试通过一次 `listModels()` 预热目录并重新校验；确认仍不支持后，才在任何 prompt 或 durable dispatch 标记之前，以 version CAS 仅清除该 effort、重新预检同一 provider/model 的默认档位；CAS 冲突会重试而不会覆盖更晚的 `/model` 选择。模型不会被静默替换，也不会重放或重复计费。
 
-`/permissions`（别名 `/permission`）只允许当前 active binding 的精确 owner 使用，命令本身不进入 Agent 或触发 LLM。私聊权限卡片提供“请求批准（ask）/帮我批准（auto）/完全访问权限（full）”。助手的 `auto` 使用 `workspace-write + ask` 并持久写入项目专属 reviewer 事件，既不选择也不注册 Harness 保留的原生 `auto`；两套功能可共存。切换仍核验身份、预算和状态指纹，失败时持久回退 ask。`full` 使用 `danger-full-access + never + none`；卡片需要风险确认，文字入口需再次发送 `/permission full confirm`。
+`/permission`（别名 `/permissions`）只允许当前 active binding 的精确 owner 使用，命令本身不进入 Agent 或触发 LLM。私聊权限卡片提供“请求批准（ask）/帮我批准（auto）/完全访问权限（full）”。助手的 `auto` 使用 `workspace-write + ask` 并持久写入项目专属 reviewer 事件，既不选择也不注册 Harness 保留的原生 `auto`；两套功能可共存。切换仍核验身份、预算和状态指纹，失败时持久回退 ask。`full` 使用 `danger-full-access + never + none`；卡片需要风险确认，文字入口需再次发送 `/permission full confirm`。
 
-权限卡片作为受限 Outbox intent 持久化，并用独立 HMAC 域绑定原始 route、精确 owner、binding version、session、权限状态指纹、Policy 紧急停止版本、目标档位和有效期。点击时还必须匹配原卡的 provider message id，并重新核对 active owner/binding、DM、Policy 与 session；转发、错人、跨 chat、篡改、过期、`/new` 后的旧卡，以及权限状态或紧急停止版本变化后的旧卡都会明确提示失效。最终提交在权限 mutation 前、reviewer 等待后和 session flush 后重复核对紧急停止版本，因此紧急停止开→关的 ABA 也只会触发 ask 补偿，不会完成旧卡提权。同一张卡的第一次选择进入原 binding 的 durable Inbox 串行队列；点击 Toast 只表示“已受理”，真正切换成功会另发持久回复。平台重投同一选择幂等，相反选择冲突而不会晚到覆盖；需要再次切档时应重新发送 `/permissions`。
+权限卡片作为受限 Outbox intent 持久化，并用独立 HMAC 域绑定原始 route、精确 owner、binding version、session、权限状态指纹、Policy 紧急停止版本、目标档位和有效期。点击时还必须匹配原卡的 provider message id，并重新核对 active owner/binding、DM、Policy 与 session；转发、错人、跨 chat、篡改、过期、`/new` 后的旧卡，以及权限状态或紧急停止版本变化后的旧卡都会明确提示失效。最终提交在权限 mutation 前、reviewer 等待后和 session flush 后重复核对紧急停止版本，因此紧急停止开→关的 ABA 也只会触发 ask 补偿，不会完成旧卡提权。同一张卡的第一次选择进入原 binding 的 durable Inbox 串行队列；点击 Toast 只表示“已受理”，真正切换成功会另发持久回复。平台重投同一选择幂等，相反选择冲突而不会晚到覆盖；需要再次切档时应重新发送 `/permission`。
 
 原生 DSH 设置与 Web 权限面板写入的最新 preset 会覆盖较早的助手 reviewer 意图。官方 Auto 的工具审查与人工接管由 Harness 负责，不会调用助手模型；再次使用助手 `/permission auto` 会先恢复 workspace 沙箱和 ask，再写显式项目事件。旧项目事件继续可读；未知会话格式失败关闭，非 canonical legacy full 仍经过严格迁移与 flush barrier。
 

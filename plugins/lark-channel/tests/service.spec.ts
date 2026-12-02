@@ -395,4 +395,58 @@ describe('Lark Cordis service', () => {
     expect(disconnects[1]).toHaveBeenCalledOnce()
     await ctx.fiber.dispose()
   })
+
+  test('reconciles Feishu slash commands fire-and-forget on connect and degrades gracefully on permission_denied', async () => {
+    const ctx = new Context()
+    let handlersRef: LarkTransportHandlers | undefined
+    const listSlashCommands = vi.fn(async () => [
+      { commandId: 'dead_1', command: 'sessions', description: { defaultValue: 'dead' } },
+      { commandId: 'keep_1', command: 'compact', description: { defaultValue: 'Compact' } },
+    ])
+    const deleteSlashCommand = vi.fn(async () => {})
+    const createSlashCommand = vi.fn(async (spec: { command: string; description: string }) => ({
+      commandId: `id_${spec.command}`,
+      command: spec.command,
+      description: { defaultValue: spec.description },
+    }))
+    const updateSlashCommand = vi.fn(async () => {})
+
+    const channel: LarkTransport = {
+      ...transport(),
+      subscribe: (handlers: LarkTransportHandlers) => {
+        handlersRef = handlers
+        return () => { handlersRef = undefined }
+      },
+      listSlashCommands,
+      createSlashCommand,
+      updateSlashCommand,
+      deleteSlashCommand,
+    }
+    ctx.provide('assistantDelivery', {
+      listSlashCommands: () => [
+        { name: 'new', description: '开始空白新会话，旧会话保留' },
+        { name: 'help', description: '显示当前实际可用命令' },
+      ],
+      registerAdapter: async (adapter: DeliveryAdapter) => {
+        const dispose = await adapter.start({ accept: vi.fn(), receipt: vi.fn() } as unknown as DeliveryAdapterContext)
+        return async () => { await dispose?.() }
+      },
+    })
+    const service = new LarkChannelService(ctx, {
+      enabled: true, account: 'primary', tenant: 'tenant-a', appId: 'cli_0123456789abcdef',
+      appSecretEnv: 'LARK_APP_SECRET',
+    }, { env: { LARK_APP_SECRET: 'secret' }, createTransport: () => channel })
+
+    await service.whenReady()
+    expect(handlersRef).toBeDefined()
+    await vi.waitFor(() => expect(listSlashCommands).toHaveBeenCalledOnce())
+    await vi.waitFor(() => expect(deleteSlashCommand).toHaveBeenCalledWith('dead_1', expect.any(AbortSignal)))
+    await vi.waitFor(() => expect(createSlashCommand).toHaveBeenCalledTimes(2))
+
+    // Permission denied during reconnect must not crash or throw
+    listSlashCommands.mockRejectedValueOnce(new (await import('../src/types.ts')).LarkTransportError('permission_denied', 'missing scope'))
+    handlersRef?.reconnected()
+    await vi.waitFor(() => expect(listSlashCommands).toHaveBeenCalledTimes(2))
+    await ctx.fiber.dispose()
+  })
 })

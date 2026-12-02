@@ -15,6 +15,7 @@ export * from './launchd.js'
 export * from './resident.js'
 export * from './systemd.js'
 export * from './windows-task.js'
+export * from './slash-commands.js'
 export {
   createKeychainWriteRequest,
   createLarkRegistrationOptions,

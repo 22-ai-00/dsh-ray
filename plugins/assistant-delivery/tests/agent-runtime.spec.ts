@@ -13713,3 +13713,60 @@ test.each([
     await fixture.ctx.fiber.restart()
   }
 }, 20_000)
+
+test('/help, dead preset shortcuts, /permission error copy, and listSlashCommands stay aligned with canonical catalog', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'assistant-delivery-help-catalog-align-'))
+  roots.push(root)
+  const fixture = await runtimeHarness(root, new Map())
+  try {
+    const pairing = fixture.service.issuePairing('test', principal)
+    fixture.service.confirmPairing({ challengeId: pairing.challenge.id, principal, code: pairing.code })
+
+    await fixture.service.acceptInbound(message('evt-help-canonical', '/help', 'command'))
+    await drive(fixture.service)
+    const helpText = fixture.sends.at(-1)?.text ?? ''
+    for (const cmd of [
+      '/new', '/stop', '/status', '/model', '/permission', '/tickets', '/help',
+      '/feedback', '/workflow', '/learning', '/autonomy', '/update', '/veto', '/version',
+    ]) {
+      expect(helpText).toContain(cmd)
+    }
+    expect(helpText).not.toContain('/config')
+
+    for (const dead of ['sessions', 'cd', 'ws', 'get', 'goal', 'plan']) {
+      await fixture.service.acceptInbound(message(`evt-dead-${dead}`, `/${dead}`, 'command'))
+      await drive(fixture.service)
+      expect(fixture.sends.at(-1)?.text).toContain(`未知命令 /${dead}`)
+    }
+    expect(fixture.llm.requests).toEqual([])
+
+    // /permissions remains accepted as an input alias and guides users with /permission
+    await fixture.service.acceptInbound(message('evt-perm-alias', '/permissions invalid', 'command'))
+    await drive(fixture.service)
+    expect(fixture.sends.at(-1)?.text).toContain('/permission')
+    expect(fixture.sends.at(-1)?.text).not.toContain('/permissions')
+
+    // Expired/invalid permission card reply directs users to /permission (not /permissions)
+    await fixture.service.acceptInbound({
+      ...message('evt-perm-expired', '/permission ask', 'command'),
+      metadata: {
+        'permission-picker-operation': `permission-picker-${'a'.repeat(32)}`,
+        'permission-picker-state': 'b'.repeat(64),
+        'permission-picker-expires-at': '2',
+        'permission-picker-emergency-version': '0',
+      },
+    })
+    await drive(fixture.service)
+    expect(fixture.sends.at(-1)?.text).toContain('请重新发送 /permission。')
+    expect(fixture.sends.at(-1)?.text).not.toContain('/permissions')
+
+    const specs = fixture.service.listSlashCommands()
+    expect(specs.map(s => s.name)).toEqual([
+      'new', 'stop', 'status', 'model', 'permission', 'tickets', 'help',
+      'feedback', 'workflow', 'learning', 'autonomy', 'update', 'veto', 'version',
+    ])
+    expect(specs.find(s => s.name === 'new')?.description).toBe('开始空白新会话，旧会话保留')
+  } finally {
+    await fixture.ctx.fiber.restart()
+  }
+}, 20_000)

@@ -5,6 +5,7 @@ import { Context, Service } from '@deepseek-ai/cordis'
 import {
   type AssistantDeliveryService,
   DeliveryAdapterRegistryStoppedError,
+  type LarkSlashCommandDescriptor,
   type OwnerSelfIterationControlRequest,
   type OwnerSelfIterationControlResult,
 } from '@dsh-ray/assistant-delivery'
@@ -20,6 +21,11 @@ import {
   type OfficialLarkTransportOptions,
 } from './sdk.js'
 import { withDshHomeLifecycleLock } from './setup.js'
+import {
+  getCanonicalLarkSlashCommandSpecs,
+  reconcileLarkSlashCommands,
+  toLarkSlashCommandSpecs,
+} from './slash-commands.js'
 import { LarkTransportError, type LarkChannelHealth, type LarkSendInput, type LarkTransport } from './types.js'
 
 const SELF_ITERATION_TOGGLE_SPECS = [
@@ -206,6 +212,7 @@ export class LarkChannelService extends Service {
   private readonly deliveryRef: AssistantDeliveryService
   private readonly optionsRef: LarkChannelServiceOptions
   private autoUpdateReconcileFlight: Promise<void> | undefined
+  private slashCommandsReconcileFlight: Promise<void> | undefined
   private autoUpdatePollTimer: ReturnType<typeof setTimeout> | undefined
   private autoUpdatePollCount = 0
   private readonly allowedCalendarIds: ReadonlySet<string>
@@ -346,6 +353,7 @@ export class LarkChannelService extends Service {
       onConnected: () => {
         lifecycleMarker('lark-channel: connected')
         void this.reconcileAutoUpdateStatus(this.ctx)
+        void this.reconcileSlashCommands(this.ctx)
       },
       onDisconnected: () => lifecycleMarker('lark-channel: disconnected'),
       approvalSecret: appSecret,
@@ -441,6 +449,48 @@ export class LarkChannelService extends Service {
       })
     this.autoUpdateReconcileFlight = flight
     return flight
+  }
+
+  private reconcileSlashCommands(ctx: Context): Promise<void> {
+    if (this.slashCommandsReconcileFlight !== undefined) return this.slashCommandsReconcileFlight
+    const flight = this.runSlashCommandsReconcile(ctx)
+      .catch(error => {
+        ctx.logger.warn(`lark-channel: slash command reconcile failed: ${error instanceof Error ? error.message : String(error)}`)
+      })
+      .finally(() => {
+        if (this.slashCommandsReconcileFlight === flight) this.slashCommandsReconcileFlight = undefined
+      })
+    this.slashCommandsReconcileFlight = flight
+    return flight
+  }
+
+  private async runSlashCommandsReconcile(ctx: Context): Promise<void> {
+    const transport = this.transport
+    const transportSignal = this.transportSignal
+    if (transport === undefined || transportSignal === undefined || transportSignal.aborted || this.stopController.signal.aborted) {
+      return
+    }
+    if (typeof transport.listSlashCommands !== 'function') return
+    const delivery = this.deliveryRef as { listSlashCommands?: () => readonly LarkSlashCommandDescriptor[] }
+    const desired = typeof delivery.listSlashCommands === 'function'
+      ? toLarkSlashCommandSpecs(delivery.listSlashCommands())
+      : getCanonicalLarkSlashCommandSpecs()
+    const signal = AbortSignal.any([this.stopController.signal, transportSignal])
+    const result = await reconcileLarkSlashCommands(transport, { desired, signal })
+    if (result.status === 'skipped-permission-denied') {
+      ctx.logger.info('lark-channel: skipped slash command reconciliation (missing application:app_slash_command scope)')
+      return
+    }
+    if (result.status === 'failed') {
+      ctx.logger.warn(`lark-channel: slash command reconcile incomplete (${result.errorCode ?? 'unknown'}): ${result.errorMessage ?? 'failed'}`)
+      return
+    }
+    if (result.status === 'reconciled'
+      && (result.created.length > 0 || result.updated.length > 0 || result.deleted.length > 0)) {
+      ctx.logger.info(
+        `lark-channel: reconciled slash commands created=${result.created.length} updated=${result.updated.length} deleted=${result.deleted.length}`,
+      )
+    }
   }
 
   private scheduleAutoUpdatePoll(ctx: Context): void {

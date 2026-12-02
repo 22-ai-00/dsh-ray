@@ -42,6 +42,11 @@ import {
   type AssistantPolicyService,
 } from '@dsh-ray/assistant-policy'
 import { resolveLlmRouteCapability } from '@dsh-ray/llm-route-capabilities'
+import {
+  findDeliveryCommandDescriptor,
+  formatDeliverySessionHelp,
+  SAFE_NATIVE_COMMANDS,
+} from './command-catalog.js'
 import type {
   InboundPrepareContext,
   InboundPrepareResult,
@@ -282,8 +287,6 @@ interface ModelCommandReply {
   permissionPicker?: PermissionPickerIntent
   fallbackText?: string
 }
-
-const SAFE_NATIVE_COMMANDS = new Set(['compact'])
 
 const ownerSelfIterationUsage = [
   '自迭代控制命令（仅限 owner，不进入模型）：',
@@ -2775,11 +2778,11 @@ export class DshDeliveryRuntime implements DeliveryInboundRuntime {
     if (recovery === undefined && action.kind === 'warn-full') return reply(PERMISSION_FULL_WARNING)
     const parsedPickerGuard = permissionPickerGuard(envelope)
     if (parsedPickerGuard === 'invalid' && recovery === undefined) {
-      return reply({ text: '权限卡片来源无效；当前权限未改变。请重新发送 /permissions。', format: 'plain' })
+      return reply({ text: '权限卡片来源无效；当前权限未改变。请重新发送 /permission。', format: 'plain' })
     }
     const pickerGuard = parsedPickerGuard === 'invalid' ? undefined : parsedPickerGuard
     if (pickerGuard !== undefined && Date.now() >= pickerGuard.expiresAt && recovery === undefined) {
-      return reply({ text: '权限卡片已过期；当前权限未改变。请重新发送 /permissions。', format: 'plain' })
+      return reply({ text: '权限卡片已过期；当前权限未改变。请重新发送 /permission。', format: 'plain' })
     }
 
     const agents = this.ctx.get('agents')
@@ -2891,7 +2894,7 @@ export class DshDeliveryRuntime implements DeliveryInboundRuntime {
       const reportPermissionFailure = (safeAskPersisted: boolean): InboundProcessResult => {
         if (!safeAskPersisted) return retryPermissionRecovery('failure-notice')
         return preservePermissionRecovery(reply({
-          text: '权限切换失败；已安全恢复并持久化为请求批准（ask）。请重新发送 /permissions 核对。',
+          text: '权限切换失败；已安全恢复并持久化为请求批准（ask）。请重新发送 /permission 核对。',
           format: 'plain',
         }, true), 'failure-notice')
       }
@@ -2902,7 +2905,7 @@ export class DshDeliveryRuntime implements DeliveryInboundRuntime {
         signal.throwIfAborted()
         try {
           this.options.replyCommand(binding, envelope.eventId, {
-            text: '权限切换的成功回复入队失败；为避免静默保留新权限，已安全恢复并持久化为请求批准（ask）。请重新发送 /permissions 核对。',
+            text: '权限切换的成功回复入队失败；为避免静默保留新权限，已安全恢复并持久化为请求批准（ask）。请重新发送 /permission 核对。',
             format: 'plain',
           }, `inbound:${envelope.eventId}:reply`)
           return { outcome: 'processed' }
@@ -2918,7 +2921,7 @@ export class DshDeliveryRuntime implements DeliveryInboundRuntime {
         return recoveryReply({
           text: recovery === 'cancelled'
             ? '权限切换已停止；已安全恢复并持久化为请求批准（ask）。'
-            : '权限切换未完成；已安全恢复并持久化为请求批准（ask）。请重新发送 /permissions 核对。',
+            : '权限切换未完成；已安全恢复并持久化为请求批准（ask）。请重新发送 /permission 核对。',
           format: 'plain',
         }, recovery)
       }
@@ -2975,7 +2978,7 @@ export class DshDeliveryRuntime implements DeliveryInboundRuntime {
       }
       if (pickerGuard !== undefined && !recoveredCommittedTarget
         && currentStateHash !== pickerGuard.expectedStateHash) {
-        return reply({ text: '权限卡片已过期或状态已变化；当前权限未改变。请重新发送 /permissions。', format: 'plain' })
+        return reply({ text: '权限卡片已过期或状态已变化；当前权限未改变。请重新发送 /permission。', format: 'plain' })
       }
       if (action.kind === 'show') {
         const level = currentPermissionLevel(permissionPresets, targets, session)
@@ -2998,7 +3001,7 @@ export class DshDeliveryRuntime implements DeliveryInboundRuntime {
       }
 
       if (pickerGuard !== undefined && !recoveredCommittedTarget && Date.now() >= pickerGuard.expiresAt) {
-        return reply({ text: '权限卡片已过期；当前权限未改变。请重新发送 /permissions。', format: 'plain' })
+        return reply({ text: '权限卡片已过期；当前权限未改变。请重新发送 /permission。', format: 'plain' })
       }
       const beforeMutationAuthorization = checkController()
       if (beforeMutationAuthorization !== 'authorized') return authorizationFailure(beforeMutationAuthorization)
@@ -3012,7 +3015,7 @@ export class DshDeliveryRuntime implements DeliveryInboundRuntime {
       // then wait on workspace/preset/session I/O. Recheck at the final fence,
       // immediately before any permission event is appended.
       if (pickerGuard !== undefined && Date.now() >= pickerGuard.expiresAt) {
-        return reply({ text: '权限卡片已过期；当前权限未改变。请重新发送 /permissions。', format: 'plain' })
+        return reply({ text: '权限卡片已过期；当前权限未改变。请重新发送 /permission。', format: 'plain' })
       }
       mutationAttempted = true
       if (action.level === 'full') {
@@ -3094,7 +3097,7 @@ export class DshDeliveryRuntime implements DeliveryInboundRuntime {
         }
         if (!safeAskPersisted) return retryPermissionRecovery('failure-notice')
         return preservePermissionRecovery(reply({
-          text: '权限切换失败；已安全恢复并持久化为请求批准（ask）。请重新发送 /permissions 核对。',
+          text: '权限切换失败；已安全恢复并持久化为请求批准（ask）。请重新发送 /permission 核对。',
           format: 'plain',
         }, true), 'failure-notice')
       }
@@ -4166,28 +4169,7 @@ export class DshDeliveryRuntime implements DeliveryInboundRuntime {
   }
 
   private sessionHelp(native: readonly CommandDescriptor[]): string {
-    const lines = [
-      '会话命令：',
-      '- /new（/clear）：开始空白新会话；旧会话保留。',
-      '- /stop：停止当前任务；当前会话与已完成上下文保留。',
-      '- /status（/session）：查看当前 session、上下文与模型。',
-      '- /model：查看或切换模型；上下文保留。',
-      '- /permission：查看或切换运行权限。',
-      '- /feedback：提交结构化偏好；回复自动化结果可记录 achieved/partial/not-achieved；不进入模型。',
-      '- /learning：查看、导出、暂停、恢复或清除当前 scope 的偏好学习；不进入模型。',
-      '- /autonomy：开启、关闭或升级整体助手自迭代能力；不进入模型。',
-      '- /update（/upgrade）：在后台升级整体助手并自动重启恢复（仅限 owner）；不进入模型。',
-      '- /veto [条目ID] [原因]：立即推翻并回滚最近一次自主演化或能力变更（仅限 owner）；下一轮生效。',
-      '- /tickets：查看文鳐持久后台 Worker 工单状态；不进入模型。',
-      '- /version：查看当前助手、Host、插件版本与自迭代演进统计；不进入模型。',
-      '- /help：显示当前实际可用命令。',
-    ]
-    const visible = native.filter(command => SAFE_NATIVE_COMMANDS.has(command.name))
-    if (visible.length > 0) {
-      lines.push('', 'DSH / 当前 preset 命令：')
-      for (const command of visible) lines.push(`- /${command.name}：${command.description}`)
-    }
-    return lines.join('\n')
+    return formatDeliverySessionHelp(native)
   }
 
   private async runSessionCommand(
@@ -4198,8 +4180,9 @@ export class DshDeliveryRuntime implements DeliveryInboundRuntime {
     markDispatching: MarkInboundDispatching | undefined,
   ): Promise<InboundProcessResult> {
     const args = command.rawInput.trim()
-    const local = new Set(['clear', 'help', 'new', 'session', 'status', 'stop', 'tickets'])
-    if (local.has(command.name) && args !== '') {
+    const knownDescriptor = findDeliveryCommandDescriptor(command.name)
+    if (knownDescriptor !== undefined && knownDescriptor.zeroArgs
+      && !['version', 'update'].includes(knownDescriptor.name) && args !== '') {
       return this.replySessionCommand(binding, envelope, {
         text: `/${command.name} 不接受参数。发送 /help 查看用法。`,
         format: 'plain',

@@ -119,6 +119,8 @@ describe('Feishu official QR onboarding (RFC 8628)', () => {
       callbacks: { items: string[] }
     }
     expect(decoded.preset).toBe(true)
+    expect(decoded.scopes.tenant).toContain('application:app_slash_command:read')
+    expect(decoded.scopes.tenant).toContain('application:app_slash_command:write')
     expect(decoded.scopes.tenant).toContain('im:message:send_as_bot')
     expect(decoded.scopes.tenant).toContain('calendar:calendar:readonly')
     expect(decoded.events.items.tenant).toEqual(['im.message.receive_v1'])

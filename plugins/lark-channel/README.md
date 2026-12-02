@@ -134,7 +134,7 @@ Calendar v4 读取默认关闭；每页响应上限为 1 MiB，超限请求失�
 /model              # 打开 provider/model/effort 选择卡片
 /model use <route>  # 文字方式切换模型
 /model reset        # 恢复部署默认模型
-/permissions        # 查看并选择权限档位
+/permission         # 查看并选择权限档位（/permissions 同义）
 /permission ask
 /permission auto
 /permission full confirm

@@ -28,6 +28,8 @@ import {
   type LarkSendInput,
   type LarkSendOptions,
   type LarkSendResult,
+  type LarkSlashCommandItem,
+  type LarkSlashCommandSpec,
   type LarkTextFileUploadInput,
   type LarkTransport,
   type LarkTransportErrorCode,
@@ -42,6 +44,10 @@ const LARK_PROGRESS_API = '/open-apis/im/v1/message_cot'
 const LARK_MESSAGE_RESOURCE_API = '/open-apis/im/v1/messages'
 const LARK_MESSAGE_API = '/open-apis/im/v1/messages'
 const LARK_FILE_API = '/open-apis/im/v1/files'
+const LARK_APP_SLASH_COMMANDS_API = '/open-apis/application/v7/app_slash_commands'
+const larkSlashCommandNamePattern = /^[a-z][a-z0-9_-]{0,63}$/u
+const larkSlashCommandIdPattern = /^[A-Za-z0-9_-]{1,128}$/u
+const larkSlashCommandIconKeyPattern = /^[A-Za-z0-9_-]{1,64}$/u
 const LARK_ERROR_BODY_MAX_BYTES = 16 * 1_024
 export const LARK_TEXT_FILE_MAX_BYTES = 1_048_576
 const LARK_FILE_UPLOAD_RESPONSE_MAX_BYTES = 65_536
@@ -436,7 +442,7 @@ function providerFailureCode(code: unknown): LarkTransportErrorCode | undefined 
   if (code === 230027 || code === 234009 || code === 99991663
     || code === 99991672 || code === 99991676 || code === 99991679) return 'permission_denied'
   if (code === 200530 || code === 234001 || code === 234006
-    || code === 234007 || code === 234008 || code === 234011) return 'format_error'
+    || code === 234007 || code === 234008 || code === 234011 || code === 40000031) return 'format_error'
   return undefined
 }
 
@@ -708,6 +714,154 @@ export function createLarkRawCardUpdateRequest(
     url: `${LARK_MESSAGE_API}/${encodeURIComponent(message)}`,
     data: { content: JSON.stringify(card) },
     signal,
+  }
+}
+
+function assertValidSlashCommandName(command: string): string {
+  if (!larkSlashCommandNamePattern.test(command)) {
+    throw new LarkTransportError('format_error', 'Lark slash command name is invalid')
+  }
+  return command
+}
+
+function assertValidSlashCommandId(commandId: string): string {
+  if (!larkSlashCommandIdPattern.test(commandId)) {
+    throw new LarkTransportError('format_error', 'Lark slash command id is invalid')
+  }
+  return commandId
+}
+
+function assertValidSlashCommandDescription(description: string): string {
+  const trimmed = description.trim()
+  if (trimmed.length === 0 || trimmed.length > 256 || /[\p{Cc}]/u.test(trimmed)) {
+    throw new LarkTransportError('format_error', 'Lark slash command description is invalid')
+  }
+  return trimmed
+}
+
+function buildSlashCommandDescriptionPayload(
+  description: string,
+  i18n?: Readonly<Record<string, string>>,
+): { default_value: string; i18n?: Record<string, string> } {
+  const defaultValue = assertValidSlashCommandDescription(description)
+  if (i18n === undefined) return { default_value: defaultValue }
+  const normalizedEntries: Array<[string, string]> = []
+  for (const [locale, value] of Object.entries(i18n)) {
+    if (!/^[a-z]{2}(?:_[a-z]{2})?$/iu.test(locale)) {
+      throw new LarkTransportError('format_error', 'Lark slash command i18n locale is invalid')
+    }
+    normalizedEntries.push([locale, assertValidSlashCommandDescription(value)])
+  }
+  return normalizedEntries.length === 0
+    ? { default_value: defaultValue }
+    : { default_value: defaultValue, i18n: Object.fromEntries(normalizedEntries) }
+}
+
+function buildSlashCommandIconPayload(iconKey: string | undefined): { icon_key: string } | undefined {
+  if (iconKey === undefined) return undefined
+  const trimmed = iconKey.trim()
+  if (!larkSlashCommandIconKeyPattern.test(trimmed)) {
+    throw new LarkTransportError('format_error', 'Lark slash command icon_key is invalid')
+  }
+  return { icon_key: trimmed }
+}
+
+function normalizeSlashCommandItem(raw: unknown): LarkSlashCommandItem | undefined {
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return undefined
+  const record = raw as Record<string, unknown>
+  const commandId = typeof record.command_id === 'string' ? record.command_id.trim() : ''
+  const command = typeof record.command === 'string' ? record.command.trim() : ''
+  if (commandId === '' || command === '') return undefined
+  const desc = record.description !== null && typeof record.description === 'object' && !Array.isArray(record.description)
+    ? record.description as Record<string, unknown>
+    : undefined
+  const defaultValue = typeof desc?.default_value === 'string' ? desc.default_value : ''
+  const rawI18n = desc?.i18n !== null && typeof desc?.i18n === 'object' && !Array.isArray(desc?.i18n)
+    ? desc.i18n as Record<string, unknown>
+    : undefined
+  const i18nEntries = rawI18n === undefined
+    ? []
+    : Object.entries(rawI18n).filter((entry): entry is [string, string] => typeof entry[1] === 'string')
+  const icon = record.icon !== null && typeof record.icon === 'object' && !Array.isArray(record.icon)
+    ? record.icon as Record<string, unknown>
+    : undefined
+  const iconKey = typeof icon?.icon_key === 'string' && icon.icon_key.trim() !== ''
+    ? icon.icon_key.trim()
+    : undefined
+  return {
+    commandId,
+    command,
+    description: {
+      defaultValue,
+      ...(i18nEntries.length > 0 ? { i18n: Object.fromEntries(i18nEntries) } : {}),
+    },
+    ...(iconKey === undefined ? {} : { iconKey }),
+  }
+}
+
+export function createLarkSlashCommandListRequest(signal?: AbortSignal) {
+  return {
+    method: 'GET' as const,
+    url: LARK_APP_SLASH_COMMANDS_API,
+    maxContentLength: 1_048_576,
+    maxBodyLength: 1_048_576,
+    ...(signal === undefined ? {} : { signal }),
+  }
+}
+
+export function createLarkSlashCommandCreateRequest(
+  spec: LarkSlashCommandSpec,
+  signal?: AbortSignal,
+) {
+  const command = assertValidSlashCommandName(spec.command)
+  const description = buildSlashCommandDescriptionPayload(spec.description, spec.i18n)
+  const icon = buildSlashCommandIconPayload(spec.iconKey)
+  return {
+    method: 'POST' as const,
+    url: LARK_APP_SLASH_COMMANDS_API,
+    data: {
+      command,
+      description,
+      ...(icon === undefined ? {} : { icon }),
+    },
+    maxContentLength: 1_048_576,
+    maxBodyLength: 1_048_576,
+    ...(signal === undefined ? {} : { signal }),
+  }
+}
+
+export function createLarkSlashCommandUpdateRequest(
+  commandId: string,
+  spec: Omit<LarkSlashCommandSpec, 'command'>,
+  signal?: AbortSignal,
+) {
+  const normalizedId = assertValidSlashCommandId(commandId)
+  const description = buildSlashCommandDescriptionPayload(spec.description, spec.i18n)
+  const icon = buildSlashCommandIconPayload(spec.iconKey)
+  return {
+    method: 'PATCH' as const,
+    url: `${LARK_APP_SLASH_COMMANDS_API}/${encodeURIComponent(normalizedId)}`,
+    data: {
+      description,
+      ...(icon === undefined ? {} : { icon }),
+    },
+    maxContentLength: 1_048_576,
+    maxBodyLength: 1_048_576,
+    ...(signal === undefined ? {} : { signal }),
+  }
+}
+
+export function createLarkSlashCommandDeleteRequest(
+  commandId: string,
+  signal?: AbortSignal,
+) {
+  const normalizedId = assertValidSlashCommandId(commandId)
+  return {
+    method: 'DELETE' as const,
+    url: `${LARK_APP_SLASH_COMMANDS_API}/${encodeURIComponent(normalizedId)}`,
+    maxContentLength: 1_048_576,
+    maxBodyLength: 1_048_576,
+    ...(signal === undefined ? {} : { signal }),
   }
 }
 
@@ -2114,6 +2268,96 @@ export class OfficialLarkTransport implements LarkTransport {
       }
       throw new LarkTransportError('upload_failed', 'Lark file upload failed')
     }
+  }
+
+  async listSlashCommands(signal?: AbortSignal): Promise<readonly LarkSlashCommandItem[]> {
+    if (signal?.aborted || this.lifecycleController.signal.aborted) {
+      throw new LarkTransportError('not_connected', 'Lark slash command list was cancelled')
+    }
+    return await this.boundedSdkRequest(async deadlineSignal => {
+      const response = await this.client.request<{
+        code?: number
+        msg?: string
+        data?: { items?: unknown[] }
+      }>(createLarkSlashCommandListRequest(deadlineSignal))
+      if (response.code !== undefined && response.code !== 0) {
+        throw providerError({ code: response.code, msg: response.msg })
+      }
+      const rawItems = Array.isArray(response.data?.items) ? response.data.items : []
+      return rawItems
+        .map(normalizeSlashCommandItem)
+        .filter((item): item is LarkSlashCommandItem => item !== undefined)
+    }, 'Lark slash command list', signal)
+  }
+
+  async createSlashCommand(spec: LarkSlashCommandSpec, signal?: AbortSignal): Promise<LarkSlashCommandItem> {
+    if (signal?.aborted || this.lifecycleController.signal.aborted) {
+      throw new LarkTransportError('not_connected', 'Lark slash command create was cancelled')
+    }
+    const baseRequest = createLarkSlashCommandCreateRequest(spec)
+    return await this.boundedSdkRequest(async deadlineSignal => {
+      const response = await this.client.request<{
+        code?: number
+        msg?: string
+        data?: Record<string, unknown>
+      }>({ ...baseRequest, signal: deadlineSignal })
+      if (response.code !== undefined && response.code !== 0) {
+        throw providerError({ code: response.code, msg: response.msg })
+      }
+      const data = response.data
+      const normalized = normalizeSlashCommandItem(data)
+        ?? normalizeSlashCommandItem(data?.command)
+      if (normalized !== undefined) return normalized
+      const commandId = typeof data?.command_id === 'string' ? data.command_id.trim() : ''
+      if (commandId === '') {
+        throw new LarkTransportError('unknown', 'Lark slash command create response omitted command_id')
+      }
+      return {
+        commandId,
+        command: baseRequest.data.command,
+        description: {
+          defaultValue: baseRequest.data.description.default_value,
+          ...(baseRequest.data.description.i18n === undefined ? {} : { i18n: baseRequest.data.description.i18n }),
+        },
+        ...(baseRequest.data.icon === undefined ? {} : { iconKey: baseRequest.data.icon.icon_key }),
+      }
+    }, 'Lark slash command create', signal)
+  }
+
+  async updateSlashCommand(
+    commandId: string,
+    spec: Omit<LarkSlashCommandSpec, 'command'>,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    if (signal?.aborted || this.lifecycleController.signal.aborted) {
+      throw new LarkTransportError('not_connected', 'Lark slash command update was cancelled')
+    }
+    const baseRequest = createLarkSlashCommandUpdateRequest(commandId, spec)
+    await this.boundedSdkRequest(async deadlineSignal => {
+      const response = await this.client.request<{ code?: number; msg?: string }>({
+        ...baseRequest,
+        signal: deadlineSignal,
+      })
+      if (response.code !== undefined && response.code !== 0) {
+        throw providerError({ code: response.code, msg: response.msg })
+      }
+    }, 'Lark slash command update', signal)
+  }
+
+  async deleteSlashCommand(commandId: string, signal?: AbortSignal): Promise<void> {
+    if (signal?.aborted || this.lifecycleController.signal.aborted) {
+      throw new LarkTransportError('not_connected', 'Lark slash command delete was cancelled')
+    }
+    const baseRequest = createLarkSlashCommandDeleteRequest(commandId)
+    await this.boundedSdkRequest(async deadlineSignal => {
+      const response = await this.client.request<{ code?: number; msg?: string }>({
+        ...baseRequest,
+        signal: deadlineSignal,
+      })
+      if (response.code !== undefined && response.code !== 0) {
+        throw providerError({ code: response.code, msg: response.msg })
+      }
+    }, 'Lark slash command delete', signal)
   }
 
   async send(chatId: string, input: LarkSendInput, options: LarkSendOptions = {}): Promise<LarkSendResult> {

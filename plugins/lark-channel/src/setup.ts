@@ -15,6 +15,7 @@ import { registerApp } from '@larksuiteoapi/node-sdk'
 import * as QRCode from 'qrcode'
 import { isMap, isSeq, parseDocument, type Node, type YAMLMap, type YAMLSeq } from 'yaml'
 import { createOfficialLarkTransport } from './sdk.js'
+import { getCanonicalLarkSlashCommandSpecs, reconcileLarkSlashCommands } from './slash-commands.js'
 import { installDshResidentService } from './resident.js'
 import { prepareDshSystemdUserService } from './systemd.js'
 import { configureLarkProfilePatch, refreshLarkAgentPolicyPatch } from './setup-profile.js'
@@ -189,6 +190,8 @@ export function createLarkRegistrationOptions(input: LarkRegistrationOptionsInpu
       preset: input.businessTools !== false,
       scopes: { tenant: [
         'application:bot.basic_info:read',
+        'application:app_slash_command:read',
+        'application:app_slash_command:write',
         'im:message.group_at_msg:readonly',
         'im:message.p2p_msg:readonly',
         'im:message.reactions:write_only',
@@ -3462,6 +3465,7 @@ export async function executeLarkSetupProfileTransaction(
 export interface LarkSetupRuntime {
   ensureBusinessCli?: typeof ensureLarkBusinessCli
   setupBusinessTools?: typeof setupLarkBusinessTools
+  reconcileSlashCommands?: typeof reconcileLarkSlashCommands
   registerApplication?: typeof registerLarkApplication
   discoverOwner?: LarkSetupProfileTransactionOperations['discoverOwner']
   ownerSetupOperations?: Pick<LarkSetupProfileTransactionOperations,
@@ -3702,6 +3706,7 @@ export async function runLarkSetup(
   const configuredAppId = appId
   let installedService: Awaited<ReturnType<typeof installDshResidentService>> | undefined
   let businessBinding: { appSecret: string; owner: ExternalPrincipalKey } | undefined
+  let resolvedAppSecret: string | undefined
   await executeLarkSetupProfileTransaction({
     args,
     dshHome,
@@ -3758,6 +3763,7 @@ export async function runLarkSetup(
           })
           owner = await discoverOwner(transport, phrase, ownerInput.account, ownerInput.tenant, ownerInput.timeoutMs)
         }
+        resolvedAppSecret = ownerInput.appSecret
         if (args.businessTools) businessBinding = { appSecret: ownerInput.appSecret, owner }
         const previousDocument = parseDocument(await readEffectiveProfile(args.profile), { uniqueKeys: true })
         const previousRow = isSeq(previousDocument.contents)
@@ -3802,6 +3808,40 @@ export async function runLarkSetup(
     } else if (business.permissionCompletion === 'unknown') {
       process.stdout.write('已验证 owner 登录；当前授权证据不足以确认完整权限清单，具体操作仍以平台当前授权为准。\n')
     }
+  }
+  if (resolvedAppSecret !== undefined
+    && (runtime.reconcileSlashCommands !== undefined || runtime.discoverOwner === undefined)) {
+    const reconcile = runtime.reconcileSlashCommands ?? reconcileLarkSlashCommands
+    const transport = createOfficialLarkTransport({
+      appId: configuredAppId,
+      appSecret: resolvedAppSecret,
+      domain: resolvedDomain,
+      handshakeTimeoutMs: 15_000,
+      requestTimeoutMs: 15_000,
+      imageDownloadTimeoutMs: 15_000,
+    })
+    try {
+      const slashResult = await reconcile(transport, {
+        desired: getCanonicalLarkSlashCommandSpecs(),
+      })
+      if (slashResult.status === 'reconciled'
+        && (slashResult.created.length > 0 || slashResult.updated.length > 0 || slashResult.deleted.length > 0)) {
+        process.stdout.write(
+          `已同步飞书斜杠快捷指令（新增 ${slashResult.created.length}，更新 ${slashResult.updated.length}，清理 ${slashResult.deleted.length}）。\n`,
+        )
+      } else if (slashResult.status === 'skipped-permission-denied') {
+        process.stdout.write('当前应用暂未获得 application:app_slash_command 权限，已跳过飞书斜杠指令同步（不影响消息收发）。\n')
+      } else if (slashResult.status === 'failed') {
+        process.stdout.write(`飞书斜杠快捷指令同步未完成（不影响消息收发）：${slashResult.errorMessage ?? slashResult.errorCode ?? 'unknown'}\n`)
+      }
+    } catch (error) {
+      process.stdout.write(`飞书斜杠快捷指令同步未完成（不影响消息收发）：${error instanceof Error ? error.message : String(error)}\n`)
+    } finally {
+      resolvedAppSecret = undefined
+      await transport.disconnect().catch(() => {})
+    }
+  } else {
+    resolvedAppSecret = undefined
   }
   if (args.manageService) {
     const service = installedService

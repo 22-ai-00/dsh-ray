@@ -14,7 +14,7 @@
 /model              # 打开模型选择卡片
 /model use <route>  # 使用 provider/model 文字 route
 /model reset        # 恢复部署默认模型
-/permissions        # 查看并选择 ask / auto / full
+/permission         # 查看并选择 ask / auto / full（/permissions 同义）
 /permission ask
 /permission auto
 /permission full confirm
@@ -54,11 +54,11 @@ adapter 与 Delivery 两层都会拒绝分组/模型错配，并校验目标模�
 
 ## 权限选择卡片
 
-`/permissions` 返回 ask、auto、full 三档卡片，当前档位带勾选，full 使用 danger 样式和飞书原生二次确认。卡片关闭转发互动，每个按钮携带独立 HMAC capability；token 绑定 channel/account/tenant/chat、精确 owner、binding/version/session、权限状态指纹、目标档位与 TTL。
+`/permission`（别名 `/permissions`）返回 ask、auto、full 三档卡片，当前档位带勾选，full 使用 danger 样式和飞书原生二次确认。卡片关闭转发互动，每个按钮携带独立 HMAC capability；token 绑定 channel/account/tenant/chat、精确 owner、binding/version/session、权限状态指纹、目标档位与 TTL。
 
 adapter 先拒绝错人、跨 chat、篡改和过期，Delivery 再核对原 Outbox、provider message id、active owner/binding/session、Policy 与当前权限状态。通过后只把固定 `/permission` 命令写入同一 durable Inbox 串行路径，不在 adapter 内直接修改权限。旧卡、复制卡和晚到的相反选择不能覆盖新状态；卡片 4xx、缺少签名或 settlement 能力时退回完整文字说明。
 
-权限卡只在 active owner 私聊中生效，并绑定原 chat、原卡 message id、binding/session、权限状态和默认 15 分钟 TTL。群聊、过期卡、`/new` 后旧卡或期间已经用文字切档都会失败关闭；请重新发送 `/permissions`。点击 Toast“已受理”后，以机器人随后发送的“已切换”回复为准。
+权限卡只在 active owner 私聊中生效，并绑定原 chat、原卡 message id、binding/session、权限状态和默认 15 分钟 TTL。群聊、过期卡、`/new` 后旧卡或期间已经用文字切档都会失败关闭；请重新发送 `/permission`。点击 Toast“已受理”后，以机器人随后发送的“已切换”回复为准。
 
 ## 入站与会话 lane
 
@@ -126,7 +126,7 @@ Web 会话可调用 `assistant_health`。正常长连接状态为 `larkChannel.s
 - **收到消息但无回复：**先发送 `/model`，选择目录中可用且已登录的 route，再查看 `assistant_health`。未授权身份会 fail closed，不会自动成为 owner。
 - **工具或技能被拒绝：**先确认对应技能/插件已安装并挂载到 profile，并升级重启 `assistant-delivery`，确认 session 的 preset 在 create/resume 时已挂载。需要执行时运行 `dsh-lark-setup --profile web --refresh-agent-policy --allow-agent-tools`，或手工添加 exact preset/workspace/initiator 的 capability 与工具规则。refresh 不重启服务；`--install-service` 只重启，不改能力规则。
 - **没有审批卡却反复显示 `the user rejected tool`：**旧 native full session 可能只有 `danger-full-access + never`，缺少 reviewer，导致保守回落到 user、工具进入 ask-review，随后被 `approval=never` 自动拒绝。这不表示用户点过拒绝。升级构建并重启 `assistant-policy` 所在 profile；它会为 legacy full 状态持久补齐 `reviewer=none`。非 full 的 never 状态会返回 `[approval-disabled] ... no user approval was requested`。若随后出现 `default-deny`，刷新 Agent Policy。不要在 ask/auto 中无条件允许 `run_code`，它仍是 bash-equivalent 执行面。
-- **权限卡不显示或点击失效：**卡片仅用于 active owner 私聊，并绑定原 chat/card、binding/session、权限状态和 15 分钟默认 TTL。群聊、过期、`/new` 后旧卡或已经文字切档都会失效；重新发送 `/permissions`。
+- **权限卡不显示或点击失效：**卡片仅用于 active owner 私聊，并绑定原 chat/card、binding/session、权限状态和 15 分钟默认 TTL。群聊、过期、`/new` 后旧卡或已经文字切档都会失效；重新发送 `/permission`。
 - **最终回复正常但没有 `Get` / `DONE`：**旧应用通常缺少 `im:message.reactions:write_only`。重跑一键向导，选择当前 App ID，确认权限增量并发布新版本。reaction 失败不会阻断回答。
 - **文字能回复但图片不能处理：**确认应用已有 `im:resource` 且发布新版本，profile 安装了 AttachmentStore，当前 route 声明图片输入。可用 `dsh-lark-setup --profile web --create-app --app-id <App ID>` 增量补权限。路径型 key、重定向、超限、MIME/magic 不一致或非 PNG/JPEG/GIF/WebP 会按预期 fail closed。
 - **看不到进度但能回答：**确认 `showProgress: true`。`message_cot` 是可降级能力；检查 `assistant_health` 的 `larkChannel.lastErrorCode` 和 Host 错误日志。私聊详情还要求 `progressDetails: direct`；群聊始终只显示状态。原生 Goal 续跑等后台轮次的进度默认不显示，需要时设 `showBackgroundProgress: true`。

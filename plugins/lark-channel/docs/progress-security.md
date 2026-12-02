@@ -73,7 +73,7 @@ action/resource 使用通配而非静态枚举，是因为模型工具和插件�
 
 这些规则决定 Policy 层可达性，不会安装或挂载插件。模型工具仍经过 sandbox、approval reviewer 和 `assistant-policy` 的 `tools/pre-execute`；插件内部动作仍经过身份、参数、预算和业务硬门。显式 deny、紧急停止与这些硬门不会被通配 allow 绕过。ask/auto 中，文件写入、网络访问和危险命令仍可能要求审批。
 
-owner 可用 `/permissions` 查看档位，用 `/permission ask`、`/permission auto` 或 `/permission full confirm` 切换：
+owner 可用 `/permission`（别名 `/permissions`）查看档位，用 `/permission ask`、`/permission auto` 或 `/permission full confirm` 切换：
 
 - `ask`：需要审阅的调用向 owner 私聊发一次性审批卡；
 - `auto`：低风险自动允许，敏感、reviewer 失败或原生 sandbox escalation 发审批卡；

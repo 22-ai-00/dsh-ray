@@ -1,3 +1,13 @@
+import {
+  DELIVERY_COMMAND_CATALOG,
+  DELIVERY_COMMAND_CATEGORIES,
+  DELIVERY_HELP_HEADER,
+  DELIVERY_HELP_PRESET_HEADER,
+  findDeliveryCommandDescriptor,
+  formatDeliveryCommandCardMarkdown,
+  type DeliveryCommandCategory,
+  type DeliveryCommandDescriptor,
+} from '@dsh-ray/assistant-delivery'
 import type { LarkCommandCard, LarkCommandCardItem, LarkCommandCardSection } from './types.js'
 
 const COMMAND_CARD_TEXT_MAX_BYTES = 20 * 1_024
@@ -13,9 +23,16 @@ function stripBullet(line: string): string {
 }
 
 function tryBuildHelpCard(text: string): LarkCommandCard | undefined {
-  if (!text.startsWith('会话命令：\n- /new（/clear）：')) return undefined
-  const presetMarker = '\n\nDSH / 当前 preset 命令：\n'
+  if (!text.startsWith(`${DELIVERY_HELP_HEADER}\n- /new`)) return undefined
+  const presetMarker = `\n\n${DELIVERY_HELP_PRESET_HEADER}\n`
   const presetIndex = text.indexOf(presetMarker)
+  const deliveryText = (presetIndex >= 0 ? text.slice(0, presetIndex) : text)
+    .slice(DELIVERY_HELP_HEADER.length)
+  const deliveryLines = deliveryText
+    .split('\n')
+    .map(line => line.trim())
+    .filter(line => line.length > 0)
+    .map(stripBullet)
   const presetLines = presetIndex >= 0
     ? text.slice(presetIndex + presetMarker.length)
         .split('\n')
@@ -24,32 +41,42 @@ function tryBuildHelpCard(text: string): LarkCommandCard | undefined {
         .map(stripBullet)
     : []
 
-  const sections: LarkCommandCardSection[] = [
-    {
-      heading: '会话与模型控制',
-      tone: 'blue',
-      items: [
-        { kind: 'markdown', content: '`/new`（`/clear`）：开始空白新会话，旧会话保留' },
-        { kind: 'markdown', content: '`/stop`：停止当前任务，保留会话与已完成上下文' },
-        { kind: 'markdown', content: '`/status`（`/session`）：查看当前 session、上下文与模型' },
-        { kind: 'markdown', content: '`/model`：查看或切换模型，上下文保留' },
-        { kind: 'markdown', content: '`/permission`：查看或切换运行权限' },
-        { kind: 'markdown', content: '`/help`：显示当前实际可用命令' },
-      ],
-    },
-    {
-      heading: '反馈、学习与演进控制',
-      tone: 'grey',
-      items: [
-        { kind: 'markdown', content: '`/feedback`：提交结构化偏好；回复任务结果可记录 achieved/partial/not-achieved' },
-        { kind: 'markdown', content: '`/learning`：查看、导出、暂停、恢复或清除当前 scope 的偏好学习' },
-        { kind: 'markdown', content: '`/autonomy`：开启、关闭或升级整体助手自迭代能力' },
-        { kind: 'markdown', content: '`/update`（`/upgrade`）：在后台升级整体助手并自动重启恢复（仅限 owner）' },
-        { kind: 'markdown', content: '`/version`：查看当前助手、Host、插件版本与自迭代演进统计' },
-      ],
-    },
-  ]
+  const matchedNames = new Set<string>()
+  const unknownDeliveryLines: string[] = []
+  for (const line of deliveryLines) {
+    const match = /^\/([a-z][a-z0-9_-]*)(?:$|[\t （(：:])/u.exec(line)
+    const descriptor = match === null ? undefined : findDeliveryCommandDescriptor(match[1]!)
+    if (descriptor !== undefined) {
+      matchedNames.add(descriptor.name)
+    } else {
+      unknownDeliveryLines.push(line)
+    }
+  }
 
+  const categorySpecs: ReadonlyArray<{ category: DeliveryCommandCategory; tone: 'blue' | 'grey' }> = [
+    { category: 'session', tone: 'blue' },
+    { category: 'evolution', tone: 'grey' },
+  ]
+  const sections: LarkCommandCardSection[] = []
+  for (const { category, tone } of categorySpecs) {
+    const items: LarkCommandCardItem[] = DELIVERY_COMMAND_CATALOG
+      .filter((cmd: DeliveryCommandDescriptor) => cmd.category === category && matchedNames.has(cmd.name))
+      .map(cmd => ({ kind: 'markdown', content: formatDeliveryCommandCardMarkdown(cmd) }))
+    if (items.length > 0) {
+      sections.push({
+        heading: DELIVERY_COMMAND_CATEGORIES[category],
+        tone,
+        items,
+      })
+    }
+  }
+  if (unknownDeliveryLines.length > 0) {
+    sections.push({
+      heading: '其他可用命令',
+      tone: 'grey',
+      items: plainLines(unknownDeliveryLines),
+    })
+  }
   if (presetLines.length > 0) {
     sections.push({
       heading: 'DSH / 当前 preset 命令',

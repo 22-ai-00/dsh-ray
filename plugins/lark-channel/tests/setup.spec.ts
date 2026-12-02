@@ -3296,6 +3296,8 @@ setInterval(() => {}, 1000)`,
         preset: true,
         scopes: { tenant: [
           'application:bot.basic_info:read',
+          'application:app_slash_command:read',
+          'application:app_slash_command:write',
           'im:message.group_at_msg:readonly',
           'im:message.p2p_msg:readonly',
           'im:message.reactions:write_only',
@@ -3910,5 +3912,68 @@ setInterval(() => {}, 1000)`,
 
     expect(isMainEntry).toBeTypeOf('function')
     expect((isMainEntry as (moduleUrl: string, argvPath: string) => boolean)(pathToFileURL(target).href, executable)).toBe(true)
+  })
+
+  test('runs best-effort slash command reconciliation during setup without failing onboarding on permission denial', async () => {
+    const root = await realpath(await mkdtemp(join(tmpdir(), 'lark-setup-slash-reconcile-')))
+    const dshHome = join(root, 'dsh-home')
+    const profileDirectory = join(dshHome, 'profiles', 'web')
+    await mkdir(profileDirectory, { recursive: true })
+    const patchPath = join(profileDirectory, 'cordis.patch.yml')
+    const base = baseAssistantProfile(dshHome, join(dshHome, 'assistant-delivery', 'state.sqlite'))
+    await writeFile(patchPath, base, 'utf8')
+    const bundledChannel = parse(await readFile(new URL('../cordis.patch.yml', import.meta.url), 'utf8'))[0].insert
+    const effectiveBase = `${asEffectiveProfile(base)}\n${stringify(bundledChannel)}`
+    const previousHome = process.env.DSH_HOME
+    process.env.DSH_HOME = dshHome
+    const output = vi.spyOn(process.stdout, 'write').mockImplementation(() => true)
+    let reconcileCalls = 0
+    try {
+      await lark.runLarkSetup([
+        '--profile', 'web', '--account', 'primary', '--tenant', 'personal',
+        '--create-app', '--app-id', 'cli_0123456789abcdef', '--no-service', '--no-business-tools', '--disable-agent-tools',
+      ], {
+        preflightCredentialProvider: () => 'macos-keychain',
+        registerApplication: async () => ({
+          client_id: 'cli_0123456789abcdef',
+          client_secret: 'fixture-secret',
+          user_info: { tenant_brand: 'feishu' as const },
+        }),
+        readEffectiveProfile() {
+          const patch = readFileSync(patchPath, 'utf8')
+          return patch === base ? effectiveBase : asEffectiveProfile(patch)
+        },
+        validateProfile() {},
+        ownerSetupOperations: {
+          storeCredential() {},
+          readCredential() { return 'fixture-secret' },
+          pairPrincipal() {},
+          removeCredential() {},
+        },
+        discoverOwner: async () => ({ channel: 'lark', account: 'primary', tenant: 'personal', user: 'ou_owner' }),
+        reconcileSlashCommands: async (_transport, options) => {
+          reconcileCalls += 1
+          expect(options?.desired?.some(item => item.command === 'workflow')).toBe(true)
+          expect(options?.desired?.some(item => item.command === 'config')).toBe(false)
+          return {
+            status: 'skipped-permission-denied',
+            created: [],
+            updated: [],
+            deleted: [],
+            unchanged: [],
+            preserved: [],
+            skippedDueToCap: [],
+            errorCode: 'permission_denied',
+            errorMessage: 'missing scope',
+          }
+        },
+      })
+      expect(reconcileCalls).toBe(1)
+    } finally {
+      output.mockRestore()
+      if (previousHome === undefined) delete process.env.DSH_HOME
+      else process.env.DSH_HOME = previousHome
+      await rm(root, { recursive: true, force: true })
+    }
   })
 })

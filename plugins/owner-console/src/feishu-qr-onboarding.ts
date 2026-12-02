@@ -43,6 +43,8 @@ const REQUIRED_FEISHU_BUNDLES = [
 
 const BASE_TENANT_SCOPES = [
   'application:bot.basic_info:read',
+  'application:app_slash_command:read',
+  'application:app_slash_command:write',
   'im:message.group_at_msg:readonly',
   'im:message.p2p_msg:readonly',
   'im:message.reactions:write_only',

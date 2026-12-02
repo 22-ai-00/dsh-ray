@@ -320,6 +320,23 @@ export interface LarkCardAction {
   option?: string
 }
 
+export interface LarkSlashCommandItem {
+  readonly commandId: string
+  readonly command: string
+  readonly description: {
+    readonly defaultValue: string
+    readonly i18n?: Readonly<Record<string, string>>
+  }
+  readonly iconKey?: string
+}
+
+export interface LarkSlashCommandSpec {
+  readonly command: string
+  readonly description: string
+  readonly i18n?: Readonly<Record<string, string>>
+  readonly iconKey?: string
+}
+
 export interface LarkTransport {
   subscribe(handlers: LarkTransportHandlers): () => void
   connect(): Promise<void>
@@ -346,6 +363,14 @@ export interface LarkTransport {
     input: Readonly<{ calendarId: string; startTime: number; endTime: number; pageSize: number; pageToken?: string; signal: AbortSignal }>,
   ): Promise<unknown>
   uploadTextFile?(input: LarkTextFileUploadInput): Promise<string>
+  listSlashCommands?(signal?: AbortSignal): Promise<readonly LarkSlashCommandItem[]>
+  createSlashCommand?(spec: LarkSlashCommandSpec, signal?: AbortSignal): Promise<LarkSlashCommandItem>
+  updateSlashCommand?(
+    commandId: string,
+    spec: Omit<LarkSlashCommandSpec, 'command'>,
+    signal?: AbortSignal,
+  ): Promise<void>
+  deleteSlashCommand?(commandId: string, signal?: AbortSignal): Promise<void>
   send(chatId: string, input: LarkSendInput, options?: LarkSendOptions): Promise<LarkSendResult>
 }
 

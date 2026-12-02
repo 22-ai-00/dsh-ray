@@ -1,6 +1,11 @@
 import { createHash } from 'node:crypto'
 import { describe, expect, test, vi } from 'vitest'
-import type { DeliveryAdapterContext, OutboundIntent } from '@dsh-ray/assistant-delivery'
+import {
+  DELIVERY_COMMAND_CATALOG,
+  formatDeliverySessionHelp,
+  type DeliveryAdapterContext,
+  type OutboundIntent,
+} from '@dsh-ray/assistant-delivery'
 import { LarkDeliveryAdapter } from '../src/adapter.ts'
 import { tryBuildLarkCommandCard } from '../src/command-card.ts'
 import { LARK_APPROVAL_CARD_MAX_BYTES, renderLarkMessage } from '../src/sdk.ts'
@@ -412,5 +417,41 @@ describe('LarkDeliveryAdapter command card routing & fallback', () => {
     expect(rendered).toContain('文鳐（v1）')
     expect(rendered).toContain('/data/ray')
     expect(rendered).toContain('成为真正陪伴并替你分担事务的助手')
+  })
+
+  test('renders every canonical Delivery command including /workflow, /veto, /tickets and keeps unknown bullets in plain_text', () => {
+    const helpText = formatDeliverySessionHelp([])
+    const card = tryBuildLarkCommandCard(helpText)
+    expect(card).toBeDefined()
+    const rendered = renderLarkMessage({ commandCard: card! }).content
+    for (const descriptor of DELIVERY_COMMAND_CATALOG) {
+      expect(rendered).toContain(`\`/${descriptor.name}\``)
+    }
+    expect(rendered).toContain('`/workflow`')
+    expect(rendered).toContain('`/veto`')
+    expect(rendered).toContain('`/tickets`')
+    expect(rendered).toContain('`/permission`')
+    expect(rendered).not.toContain('/config')
+
+    const hostileUnknown = '**evil** [click](https://evil.invalid)'
+    const cardWithUnknown = tryBuildLarkCommandCard([
+      '会话命令：',
+      '- /new（/clear）：开始空白新会话，旧会话保留',
+      `- /unknown_cmd：${hostileUnknown}`,
+    ].join('\n'))
+    expect(cardWithUnknown).toBeDefined()
+    const parsed = JSON.parse(renderLarkMessage({ commandCard: cardWithUnknown! }).content) as {
+      body: { elements: Array<Record<string, unknown>> }
+    }
+    const elements = cardElements(parsed.body.elements)
+    const markdownText = elements
+      .filter(el => el.tag === 'markdown')
+      .map(el => String(el.content ?? ''))
+      .join('\n')
+    expect(markdownText).toContain('`/new`')
+    expect(markdownText).not.toContain(hostileUnknown)
+    expect(elements.some(el => el.tag === 'div'
+      && (el.text as { tag?: unknown; content?: unknown } | undefined)?.tag === 'plain_text'
+      && (el.text as { content?: unknown } | undefined)?.content === `/unknown_cmd：${hostileUnknown}`)).toBe(true)
   })
 })
