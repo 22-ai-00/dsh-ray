@@ -4612,5 +4612,69 @@ describe('one-click installers', () => {
     const manifest = JSON.parse(await readFile(join(transaction, 'manifest.json'), 'utf8'))
     expect(manifest).toMatchObject({ version: 2, operation: 'upgrade', profile: 'web' })
   }, 15_000)
+
+  test('npm upgrade and direct lifecycle upgrade enforce umask 077 even when launched under umask 0002', async () => {
+    const assertTreePrivate = async (rootDir: string): Promise<void> => {
+      const entries = await readdir(rootDir, { withFileTypes: true })
+      for (const entry of entries) {
+        const full = join(rootDir, entry.name)
+        const info = await lstat(full)
+        if (info.isSymbolicLink()) continue
+        expect(info.mode & 0o022, `${full} mode ${(info.mode & 0o777).toString(8)}`).toBe(0)
+        if (info.isDirectory()) await assertTreePrivate(full)
+      }
+    }
+
+    const patchFakePnpm = async (fakeBinDir: string): Promise<void> => {
+      const pnpmPath = join(fakeBinDir, 'pnpm')
+      const pnpmContent = await readFile(pnpmPath, 'utf8')
+      const target = '> "$directory/upgraded"'
+      const updated = pnpmContent.replace(
+        target,
+        '> "$directory/upgraded"\n    mkdir -p "$directory/node_modules/@dsh-ray/personal-assistant"',
+      )
+      expect(updated).not.toBe(pnpmContent)
+      await writeFile(pnpmPath, updated)
+    }
+
+    const f1 = await lifecycleFixture()
+    await patchFakePnpm(f1.fakeBin)
+    const version = '1.4.0'
+    let installerRes: ReturnType<typeof runInstaller>
+    const prevUmask1 = process.umask(0o002)
+    try {
+      installerRes = runInstaller(npmInstaller, [
+        '--operation', 'upgrade', '--scenario', 'web', '--confirm-dsh-home-stopped',
+        '--plugin-version', version,
+      ], f1.dshHome, undefined, lifecycleEnvironment(f1.dshHome, f1.fakeBin, { npmVersion: version }))
+    } finally {
+      process.umask(prevUmask1)
+    }
+    expect(installerRes.status, installerRes.stderr).toBe(0)
+    await assertTreePrivate(f1.dshHome)
+    expect(existsSync(join(f1.profileDirectory, 'upgraded'))).toBe(true)
+    expect(existsSync(join(f1.profileDirectory, 'node_modules', '@dsh-ray', 'personal-assistant'))).toBe(true)
+
+    const f2 = await lifecycleFixture()
+    const dshPath = await realpath(join(f2.fakeBin, 'dsh'))
+    const dshContent = await readFile(dshPath, 'utf8')
+    const updatedDsh = dshContent.replace(
+      '> "$DSH_HOME/profiles/web/upgraded"',
+      '> "$DSH_HOME/profiles/web/upgraded"\n  mkdir -p "$DSH_HOME/profiles/web/node_modules/@dsh-ray/personal-assistant"',
+    )
+    expect(updatedDsh).not.toBe(dshContent)
+    await writeFile(dshPath, updatedDsh)
+    let lifecycleRes: ReturnType<typeof runLifecycle>
+    const prevUmask2 = process.umask(0o002)
+    try {
+      lifecycleRes = runLifecycle(['upgrade', 'web', f2.dshHome, '0', f2.lifecycleTarget], f2.dshHome, f2.fakeBin)
+    } finally {
+      process.umask(prevUmask2)
+    }
+    expect(lifecycleRes.status, lifecycleRes.stderr).toBe(0)
+    await assertTreePrivate(f2.dshHome)
+    expect(existsSync(join(f2.profileDirectory, 'upgraded'))).toBe(true)
+    expect(existsSync(join(f2.profileDirectory, 'node_modules', '@dsh-ray', 'personal-assistant'))).toBe(true)
+  }, 20_000)
   })
 })

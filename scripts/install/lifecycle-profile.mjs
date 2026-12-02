@@ -1056,20 +1056,33 @@ function rendezvousLockPath(homePath) {
   return `/tmp/.dsh-ray-lifecycle-${currentUid()}-${sha256(homePath)}.lock`
 }
 
-function assertOwnedPrivateEntry(entry, path, kind) {
+function assertOwnedPrivateEntry(entry, path, kind, repairRoot) {
+  if (entry.isSymbolicLink()) {
+    fail(`生命周期路径不能是符号链接：${path}`)
+  }
   const kindMatches = kind === 'directory' ? entry.isDirectory() : entry.isFile()
-  if (!kindMatches || entry.isSymbolicLink() || entry.uid !== currentUid() || isGroupOrOtherWritable(entry)) {
-    fail(`生命周期路径必须由当前用户拥有、不是符号链接且 group/other 不可写：${path}`)
+  if (!kindMatches) {
+    fail(`生命周期路径类型不匹配（期望${kind === 'directory' ? '目录' : '普通文件'}）：${path}`)
+  }
+  if (entry.uid !== currentUid()) {
+    fail(`生命周期路径必须由当前用户拥有（uid=${entry.uid}，期望 ${currentUid()}）：${path}`)
+  }
+  if (isGroupOrOtherWritable(entry)) {
+    const octalMode = (entry.mode & 0o777).toString(8).padStart(4, '0')
+    const repairHint = repairRoot !== undefined
+      ? `；可先执行：chmod -R go-w ${JSON.stringify(repairRoot)}`
+      : ''
+    fail(`生命周期路径对 group/other 可写（权限 ${octalMode}，必须 group/other 不可写）：${path}${repairHint}`)
   }
 }
 
-async function assertOwnedPrivateDirectory(path) {
+async function assertOwnedPrivateDirectory(path, repairRoot, displayPath = path) {
   const descriptorMatch = /^\/proc\/self\/fd\/(\d+)$/u.exec(path)
   const entry = descriptorMatch === null
     ? await lstat(path).catch(() => undefined)
     : (() => { try { return fstatSync(Number(descriptorMatch[1])) } catch { return undefined } })()
-  if (entry === undefined) fail(`生命周期目录不存在：${path}`)
-  assertOwnedPrivateEntry(entry, path, 'directory')
+  if (entry === undefined) fail(`生命周期目录不存在：${displayPath}`)
+  assertOwnedPrivateEntry(entry, displayPath, 'directory', repairRoot)
   return entry
 }
 
@@ -1312,7 +1325,7 @@ async function captureOwnerRepairObserverSocket(sourceProof, homePath, profile) 
 async function assertSnapshotTreeSafe(homePath, logicalHome = homePath, allowPackageHardlinks = false,
   packageSymlinkWhitelist, ownerObserverSocket) {
   const canonicalHome = await realpath(homePath)
-  const homeStat = await assertOwnedPrivateDirectory(homePath)
+  const homeStat = await assertOwnedPrivateDirectory(homePath, logicalHome, logicalHome)
   const hardlinks = new Map()
   const observedPackageSymlinks = new Map()
   let sawOwnerObserverSocket = false
@@ -1321,6 +1334,7 @@ async function assertSnapshotTreeSafe(homePath, logicalHome = homePath, allowPac
     for await (const entry of entries) {
       const path = join(directory, entry.name)
       const relative = path.slice(homePath.length + 1)
+      const displayPath = logicalHome === homePath ? path : join(logicalHome, relative)
       if (relative === ownerObserverSocket?.relative && !entry.isSocket()) {
         fail(`owner repair observer socket changed type before snapshot: ${relative}`)
       }
@@ -1354,12 +1368,12 @@ async function assertSnapshotTreeSafe(homePath, logicalHome = homePath, allowPac
       }
       if (entry.isDirectory()) {
         const directoryStat = await lstat(path)
-        assertOwnedPrivateEntry(directoryStat, path, 'directory')
+        assertOwnedPrivateEntry(directoryStat, displayPath, 'directory', logicalHome)
         if (String(directoryStat.dev) !== String(homeStat.dev)) fail(`DSH_HOME 包含其它文件系统的挂载点，拒绝快照：${relative}`)
         await visit(path)
       } else if (entry.isFile()) {
         const fileStat = await lstat(path)
-        assertOwnedPrivateEntry(fileStat, path, 'file')
+        assertOwnedPrivateEntry(fileStat, displayPath, 'file', logicalHome)
         if (fileStat.nlink > 1 && !(allowPackageHardlinks && relative.split(sep).includes('node_modules'))) {
           const key = `${fileStat.dev}:${fileStat.ino}`
           const observed = hardlinks.get(key) ?? { count: 0, expected: fileStat.nlink, first: relative }
@@ -9806,6 +9820,9 @@ async function recoverHostUpdate({ manifest: initial, homePath, physicalHomePath
 }
 
 async function main() {
+  if (process.platform !== 'win32' && typeof process.umask === 'function') {
+    process.umask(0o077)
+  }
   const sqliteWarningFiltered = Symbol.for('dsh-ray.sqlite-warning-filtered')
   if (!Reflect.get(process.emitWarning, sqliteWarningFiltered)) {
     const originalEmitWarning = process.emitWarning

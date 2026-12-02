@@ -4505,6 +4505,7 @@ dsh_ray_install() {
   local source_mode="$1"
   local repo_root="$2"
   shift 2
+  umask 077
 
   local profile="${DSH_RAY_PROFILE:-web}"
   local operation='install'

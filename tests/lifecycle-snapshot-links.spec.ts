@@ -1,5 +1,5 @@
 import { constants } from 'node:fs'
-import { mkdir, mkdtemp, open, rm, symlink, writeFile } from 'node:fs/promises'
+import { chmod, mkdir, mkdtemp, open, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, test } from 'vitest'
@@ -169,5 +169,43 @@ describe.skipIf(process.platform !== 'linux')('lifecycle snapshot links through 
     await writeFile(join(stage, 'node_modules/link-41'), 'target', { mode: 0o600 })
     await expect(lifecycleProfileTest.assertSnapshotTreeSafe(stage, original, false, new Map()))
       .rejects.toThrow('不可安全解析的符号链接')
+  })
+
+  test('reports exact logical path, octal mode, and chmod hint for group/other-writable entries without mentioning symlinks', async () => {
+    const { original, stage } = await fixture()
+    const badDir = join(stage, 'profiles', 'web', 'node_modules', '@dsh-ray', 'assistant-health')
+    await mkdir(badDir, { recursive: true, mode: 0o700 })
+    await chmod(badDir, 0o775)
+
+    let dirErr = ''
+    try {
+      await lifecycleProfileTest.assertSnapshotTreeSafe(stage, original)
+    } catch (error) {
+      dirErr = error instanceof Error ? error.message : String(error)
+    }
+    expect(dirErr).toContain('对 group/other 可写')
+    expect(dirErr).toContain('0775')
+    expect(dirErr).toContain(join(original, 'profiles', 'web', 'node_modules', '@dsh-ray', 'assistant-health'))
+    expect(dirErr).toContain(`chmod -R go-w ${JSON.stringify(original)}`)
+    expect(dirErr).not.toContain('符号链接')
+    expect(dirErr).not.toContain('/proc/self/fd/')
+
+    await chmod(badDir, 0o700)
+    const badFile = join(badDir, 'package.json')
+    await writeFile(badFile, '{"name":"@dsh-ray/assistant-health"}\n', { mode: 0o600 })
+    await chmod(badFile, 0o664)
+
+    let fileErr = ''
+    try {
+      await lifecycleProfileTest.assertSnapshotTreeSafe(stage, original)
+    } catch (error) {
+      fileErr = error instanceof Error ? error.message : String(error)
+    }
+    expect(fileErr).toContain('对 group/other 可写')
+    expect(fileErr).toContain('0664')
+    expect(fileErr).toContain(join(original, 'profiles', 'web', 'node_modules', '@dsh-ray', 'assistant-health', 'package.json'))
+    expect(fileErr).toContain(`chmod -R go-w ${JSON.stringify(original)}`)
+    expect(fileErr).not.toContain('符号链接')
+    expect(fileErr).not.toContain('/proc/self/fd/')
   })
 })

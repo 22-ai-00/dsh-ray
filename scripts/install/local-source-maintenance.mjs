@@ -844,6 +844,9 @@ export async function installLocalSourceCandidatePackages(input) {
 }
 
 async function main() {
+  if (process.platform !== 'win32' && typeof process.umask === 'function') {
+    process.umask(0o077)
+  }
   const [action, inputPath] = process.argv.slice(2)
   const input = JSON.parse((await bytes(inputPath, 20_971_520)).toString('utf8'))
   let result

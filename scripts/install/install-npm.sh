@@ -492,6 +492,8 @@ if [[ -n "${DSH_RAY_HOST_UPDATE_PLAN:-}" || "${DSH_RAY_HOST_RECOVERY_ONLY:-}" ==
   INSTALL_NEEDS_HOST_HELPERS='1'
 fi
 
+umask 077
+
 if [[ -n "$SCRIPT_DIRECTORY" && -r "$SCRIPT_DIRECTORY/common.sh" ]]; then
   # shellcheck source=./common.sh
   source "$SCRIPT_DIRECTORY/common.sh"
@@ -499,7 +501,6 @@ if [[ -n "$SCRIPT_DIRECTORY" && -r "$SCRIPT_DIRECTORY/common.sh" ]]; then
   # release constants above apply only to the downloaded release assets below.
   unset DSH_RAY_PINNED_HOST_VERSION
 else
-  umask 077
   select_temporary_parent
   TEMPORARY_DIRECTORY="$(mktemp -d "${TEMPORARY_PARENT%/}/dsh-ray-install.XXXXXX")"
   chmod 0700 "$TEMPORARY_DIRECTORY"

@@ -2246,4 +2246,62 @@ minimumReleaseAgeExclude:
     expect(second.report.execution?.executed).toBe(false)
     expect(pnpmInstallCalls).toBe(1)
   })
+
+  test('defaultUpgradeProfilePackages tightens umask to 0o077 for child package managers under caller umask 0002 and restores it', async () => {
+    if (process.platform === 'win32' || typeof process.umask !== 'function') return
+    const f = await createHomeFixture({ profile: 'web', hostVersion: '0.2.2-rc.5', enhancedVersion: '0.2.3' })
+    await writeFile(join(f.profileDir, 'pnpm-workspace.yaml'), 'nodeLinker: hoisted\n', { mode: 0o600 })
+    await writeFile(join(f.profileDir, 'package.json'), JSON.stringify({
+      name: 'dsh-profile-web',
+      private: true,
+      dependencies: {
+        '@dsh-ray/hello': '0.2.3',
+      },
+    }, null, 2), { mode: 0o600 })
+
+    const fakeBinDir = join(f.root, 'fake-pnpm-umask')
+    await mkdir(fakeBinDir, { recursive: true, mode: 0o700 })
+    await writeFile(join(fakeBinDir, 'pnpm'), '#!/usr/bin/env sh\nexit 0\n', { mode: 0o700 })
+
+    const targetDir = join(f.profileDir, 'node_modules', '@dsh-ray', 'hello')
+    const targetFile = join(targetDir, 'package.json')
+    let observedUmaskInChild = -1
+
+    const previousUmask = process.umask(0o002)
+    try {
+      await defaultUpgradeProfilePackages({
+        dshHome: f.dshHome,
+        profile: 'web',
+        targetVersion: '0.2.4',
+        registryUrl: 'https://registry.npmjs.org',
+        npmPlugins: ['@dsh-ray/hello'],
+        platform: 'linux',
+        osHome: f.osHome,
+        env: { PATH: fakeBinDir },
+        runner: () => {
+          const child = spawnSync(
+            process.execPath,
+            [
+              '-e',
+              `const fs = require('node:fs'); fs.mkdirSync(${JSON.stringify(targetDir)}, { recursive: true }); fs.writeFileSync(${JSON.stringify(targetFile)}, '{"name":"@dsh-ray/hello"}'); process.stdout.write(String(process.umask()));`,
+            ],
+            { encoding: 'utf8' },
+          )
+          expect(child.status, child.stderr).toBe(0)
+          observedUmaskInChild = Number(child.stdout.trim())
+          return { status: 0, stdout: '', stderr: '' }
+        },
+      })
+      const restored = process.umask(previousUmask)
+      expect(restored).toBe(0o002)
+    } finally {
+      process.umask(previousUmask)
+    }
+
+    expect(observedUmaskInChild).toBe(0o077)
+    const dirStat = await stat(targetDir)
+    const fileStat = await stat(targetFile)
+    expect(dirStat.mode & 0o022).toBe(0)
+    expect(fileStat.mode & 0o022).toBe(0)
+  })
 })

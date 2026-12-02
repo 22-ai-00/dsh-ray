@@ -1216,9 +1216,18 @@ export async function defaultUpgradeProfilePackages(input: {
   ) => {
     const basePmEnv = await buildPackageManagerEnv(env, osHome, platform, extraBinDirs)
     const pmEnv: NodeJS.ProcessEnv = { ...basePmEnv, ...envOverrides }
-    if (input.detailedRunner) return input.detailedRunner(command, args, { env: pmEnv })
-    if (input.runner === defaultRunner) return defaultDetailedRunner(command, args, { env: pmEnv })
-    return input.runner(command, args)
+    const restoreUmask = process.platform !== 'win32' && typeof process.umask === 'function'
+      ? process.umask(0o077)
+      : undefined
+    try {
+      if (input.detailedRunner) return input.detailedRunner(command, args, { env: pmEnv })
+      if (input.runner === defaultRunner) return defaultDetailedRunner(command, args, { env: pmEnv })
+      return input.runner(command, args)
+    } finally {
+      if (restoreUmask !== undefined) {
+        process.umask(restoreUmask)
+      }
+    }
   }
 
   if (isPnpmProfile) {
@@ -1920,14 +1929,14 @@ async function restoreUpgradeBackup(
       }
       const modulesYamlDst = join(item.profileDir, 'node_modules', '.modules.yaml')
       if (item.hasModulesYaml) {
-        await mkdir(join(item.profileDir, 'node_modules'), { recursive: true })
+        await mkdir(join(item.profileDir, 'node_modules'), { recursive: true, mode: 0o700 })
         await restoreRegularFileFromBackup(join(item.backupDir, '.modules.yaml'), modulesYamlDst)
       } else if (item.pnpmDirExisted) {
         await rm(modulesYamlDst, { force: true })
       }
       if (item.pnpmDirExisted) {
         const pnpmDir = join(item.profileDir, 'node_modules', '.pnpm')
-        await mkdir(pnpmDir, { recursive: true })
+        await mkdir(pnpmDir, { recursive: true, mode: 0o700 })
         const currentEntries = await readdir(pnpmDir).catch(() => [] as string[])
         for (const entry of currentEntries) {
           if (entry.startsWith('@dsh-ray+')) {
@@ -1945,7 +1954,7 @@ async function restoreUpgradeBackup(
       const enhancedDst = join(item.profileDir, 'node_modules', '@dsh-ray')
       await rm(enhancedDst, { recursive: true, force: true })
       if (item.hasEnhancedModules) {
-        await mkdir(join(item.profileDir, 'node_modules'), { recursive: true })
+        await mkdir(join(item.profileDir, 'node_modules'), { recursive: true, mode: 0o700 })
         await cp(join(item.backupDir, '@dsh-ray'), enhancedDst, {
           recursive: true,
           force: true,
