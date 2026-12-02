@@ -5,19 +5,21 @@
  * completely decoupled from the native `conversation.content` coding layout while sharing the
  * Host's durable session log, permission presets, and `/model` catalog.
  */
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { jsx } from 'react/jsx-runtime'
 import { KAI_FONT, QUIET_PHRASE } from './art.js'
 import { WENYAO_BACKDROP_DATA_URI, WENYAO_BACKDROP_HEIGHT, WENYAO_BACKDROP_WIDTH, WENYAO_ICON_DATA_URI, WENYAO_SEAL_DATA_URI } from './artwork.js'
 import { codeFont, renderChatMarkdown } from './chat-markdown.js'
 import {
-  boundedText, chatMessages, chatUserAttachmentsByKey, extractClipboardFiles, forgetChatSession, formatFileSize,
+  boundedText, chatMessages, chatUserAttachmentsByKey, extractClipboardFiles, formatFileSize,
   isAuthChatError, isImageBlob, modelSelectionFromProjection, openDedicatedChatSession, pendingUserMessages,
-  permissionLabel, permissionOptions, permissionValue, remoteFailureSummary, requiresPermissionConfirmation,
-  sendChatMessage, streamingAssistantText,
+  permissionLabel, permissionOptions, permissionValue, rememberShowProcessLogs, remoteFailureSummary,
+  requiresPermissionConfirmation, sendChatMessage, storedShowProcessLogs, streamingAssistantText,
+  streamingProcessState,
   type ChatBinding, type ChatEventWindow, type ChatMessage, type ChatPendingInteraction, type ChatPendingQuestion,
   type ChatPendingToolApproval, type ChatQuestionAnswer, type ChatReference, type ChatRuntime,
-  type ChatSessionSnapshot, type ChatUserAttachment, type PermissionCatalog, type SpeechRecognitionLike,
+  type ChatSessionSnapshot, type ChatUserAttachment, type PermissionCatalog, type ProcessStep,
+  type SpeechRecognitionLike,
 } from './chat.js'
 import { ModelRouteSelects, resolveEffectiveModelCatalog } from './model-route-ui.js'
 import {
@@ -27,6 +29,7 @@ import {
   parseOwnerVersionQuery,
   parseOwnerVetoCommand,
 } from './nl-control.js'
+import { formatDurationMs } from './process-trace.js'
 import type { AssistantChatContext, OwnerConsoleApprovalItem, OwnerConsoleModelCatalog } from './typert.js'
 import {
   accent, backdropImageStyle, backdropStyle, border, borderStrong, buttonStyle, caption, danger,
@@ -91,7 +94,7 @@ const CHAT_SCOPED_CSS = `
 [data-owner-console-chat] [data-owner-console-welcome] img,
 [data-owner-console-chat] [data-chat-round],
 [data-owner-console-chat] [data-chat-pulse],
-[data-owner-console-chat] [data-chat-message-kind="tool"] {
+[data-owner-console-chat] [data-chat-process-badge] {
   corner-shape: round;
 }
 [data-owner-console-chat] [data-owner-console-chat-header] button {
@@ -422,20 +425,34 @@ const assistantRowStyle = {
   overflowWrap: 'anywhere',
 } as const
 
-const toolRowStyle = {
-  justifySelf: 'start',
-  display: 'inline-flex',
-  alignItems: 'center',
-  gap: 7,
-  margin: '-4px 0',
-  padding: '3px 10px',
-  borderRadius: 999,
+const processCardStyle = {
+  justifySelf: 'stretch',
+  width: '100%',
+  minWidth: 0,
+  borderRadius: 12,
   border: `var(--dsh-hairline-width, 1px) solid ${hairline}`,
   background: sunken,
-  color: muted,
-  fontFamily: codeFont,
-  fontSize: 11.5,
-  lineHeight: 1.5,
+  padding: '6px 10px',
+  boxSizing: 'border-box',
+  display: 'grid',
+  gap: 8,
+} as const
+
+const processToggleButtonStyle = {
+  display: 'flex',
+  alignItems: 'center',
+  justifyContent: 'space-between',
+  gap: 8,
+  width: '100%',
+  minWidth: 0,
+  padding: '2px 2px',
+  border: 'none',
+  background: 'transparent',
+  color: ink,
+  fontSize: 12.5,
+  lineHeight: 1.45,
+  textAlign: 'left',
+  cursor: 'pointer',
 } as const
 
 const errorRowStyle = {
@@ -464,24 +481,6 @@ const ghostIconButtonStyle = {
   color: `var(--oc-btn-fg, ${muted})`,
   cursor: 'pointer',
   flex: 'none',
-  transition: 'background 140ms ease, color 140ms ease',
-} as const
-
-const headerActionButtonStyle = {
-  display: 'inline-flex',
-  alignItems: 'center',
-  gap: 5,
-  height: 28,
-  padding: '0 10px',
-  borderRadius: 8,
-  border: 'var(--dsh-hairline-width, 1px) solid var(--dsw-alias-border-l3, rgba(0, 0, 0, 0.1))',
-  background: 'var(--oc-btn-bg, transparent)',
-  color: `var(--oc-btn-fg, ${ink})`,
-  fontSize: 12,
-  fontWeight: 500,
-  lineHeight: 1,
-  cursor: 'pointer',
-  whiteSpace: 'nowrap',
   transition: 'background 140ms ease, color 140ms ease',
 } as const
 
@@ -1064,6 +1063,165 @@ function PolicyApprovalDeck({
   }))
 }
 
+function ProcessStatusGlyph({ status }: Readonly<{ status: 'running' | 'ok' | 'error' }>) {
+  if (status === 'ok') {
+    return el('span', { style: { color: toneColor.ok, display: 'inline-flex', flex: 'none' } }, CheckIcon())
+  }
+  return el('span', {
+    'aria-hidden': true,
+    'data-chat-round': '',
+    ...(status === 'running' ? { 'data-chat-pulse': '' } : {}),
+    style: {
+      width: 6,
+      height: 6,
+      borderRadius: 999,
+      background: status === 'error' ? danger : accent,
+      flex: 'none',
+    },
+  })
+}
+
+function ProcessStepRow({ step }: Readonly<{ step: ProcessStep }>) {
+  const durationLabel = formatDurationMs(step.durationMs)
+  const detailText = step.errorText ?? step.resultPreview
+  return el('li', {
+    'data-chat-process-step': step.name,
+    'data-process-step-status': step.status,
+    style: {
+      display: 'grid',
+      gap: 4,
+      padding: '6px 8px',
+      borderRadius: 8,
+      background: surface,
+      border: `var(--dsh-hairline-width, 1px) solid ${step.status === 'error' ? tint(danger, 28) : hairline}`,
+      fontSize: 12,
+      lineHeight: 1.45,
+    },
+  },
+  el('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' } },
+    el('div', { style: { display: 'inline-flex', alignItems: 'center', gap: 6, minWidth: 0, flexWrap: 'wrap' } },
+      jsx(ProcessStatusGlyph, { status: step.status }),
+      el('span', { style: { fontWeight: 500, color: ink } }, step.actionLabel),
+      step.targetHint !== undefined
+        ? el('span', { style: { color: muted, fontFamily: codeFont, fontSize: 11.5, overflowWrap: 'anywhere' } }, step.targetHint)
+        : null,
+      el('span', {
+        'data-chat-process-badge': '',
+        style: {
+          padding: '0 6px',
+          borderRadius: 999,
+          background: sunken,
+          border: `1px solid ${hairline}`,
+          color: caption,
+          fontFamily: codeFont,
+          fontSize: 10.5,
+        },
+      }, step.name)),
+    el('div', { style: { display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 11, color: step.status === 'error' ? danger : caption, flex: 'none' } },
+      step.crossPage === true ? el('span', {}, '早期步骤') : null,
+      durationLabel !== undefined ? el('span', { style: { fontFamily: codeFont } }, durationLabel) : null,
+      el('span', {}, TOOL_STATUS_LABELS[step.status]))),
+  step.argsPreview !== undefined && step.argsPreview !== ''
+    ? el('div', {
+      'data-chat-process-args': '',
+      style: {
+        fontFamily: codeFont,
+        fontSize: 11,
+        color: caption,
+        whiteSpace: 'pre-wrap',
+        overflowWrap: 'anywhere',
+        paddingLeft: 12,
+      },
+    }, step.argsPreview)
+    : null,
+  detailText !== undefined && detailText !== ''
+    ? el('pre', {
+      'data-chat-process-result': '',
+      style: {
+        margin: '2px 0 0 12px',
+        padding: '6px 8px',
+        borderRadius: 6,
+        background: sunken,
+        border: `1px solid ${hairline}`,
+        color: step.status === 'error' ? danger : muted,
+        fontFamily: codeFont,
+        fontSize: 11,
+        lineHeight: 1.45,
+        maxHeight: 140,
+        overflowY: 'auto',
+        whiteSpace: 'pre-wrap',
+        overflowWrap: 'anywhere',
+      },
+    }, detailText)
+    : null)
+}
+
+function ProcessTraceCard({ message }: Readonly<{ message: Extract<ChatMessage, { kind: 'process' }> }>) {
+  const [expanded, setExpanded] = useState(false)
+  const cardBorder = message.status === 'error' ? tint(danger, 28) : hairline
+  return el('div', {
+    'data-chat-message-kind': 'process',
+    'data-process-status': message.status,
+    'data-process-expanded': expanded ? 'true' : 'false',
+    style: { ...processCardStyle, border: `var(--dsh-hairline-width, 1px) solid ${cardBorder}` },
+  },
+  el('button', {
+    type: 'button',
+    'data-chat-process-toggle': '',
+    'aria-expanded': expanded,
+    style: processToggleButtonStyle,
+    onClick: () => setExpanded(prev => !prev),
+  },
+  el('span', { style: { display: 'inline-flex', alignItems: 'center', gap: 7, minWidth: 0, flex: '1 1 auto' } },
+    jsx(ProcessStatusGlyph, { status: message.status }),
+    el('span', { style: { color: message.status === 'error' ? ink : muted, fontWeight: 500, overflowWrap: 'anywhere' } }, message.summary)),
+  el('span', {
+    'aria-hidden': true,
+    style: {
+      display: 'inline-flex',
+      alignItems: 'center',
+      color: caption,
+      flex: 'none',
+      transform: expanded ? 'rotate(180deg)' : 'rotate(0deg)',
+      transition: 'transform 150ms ease',
+    },
+  }, ChevronDownIcon())),
+  expanded
+    ? el('div', { style: { display: 'grid', gap: 8, paddingTop: 4, borderTop: `1px solid ${hairline}` } },
+      message.reasoning !== undefined && message.reasoning !== ''
+        ? el('div', {
+          'data-chat-process-reasoning': '',
+          style: {
+            borderLeft: `2px solid ${border}`,
+            paddingLeft: 10,
+            color: muted,
+            fontSize: 12,
+            lineHeight: 1.55,
+            maxHeight: 180,
+            overflowY: 'auto',
+            whiteSpace: 'pre-wrap',
+            overflowWrap: 'anywhere',
+          },
+        },
+        el('div', { style: { fontSize: 11, fontWeight: 600, color: caption, marginBottom: 3 } }, '思考过程'),
+        message.reasoning)
+        : null,
+      message.steps.length > 0
+        ? el('ol', {
+          'data-chat-process-steps': '',
+          style: { margin: 0, padding: 0, listStyle: 'none', display: 'grid', gap: 6 },
+        },
+        ...message.steps.map(step => jsx(ProcessStepRow, { step }, step.key)))
+        : null)
+    : null)
+}
+
+function userChannelLabel(channel: string | undefined): string | undefined {
+  if (channel === undefined || channel === '') return undefined
+  if (channel === 'lark' || channel === 'feishu') return '来自飞书'
+  return `来自 ${channel}`
+}
+
 /** Open-canvas Markdown transcript row for 文鳐 assistant dialog. */
 function ChatMessageRow({
   message,
@@ -1076,31 +1234,8 @@ function ChatMessageRow({
   attachments?: readonly ChatUserAttachment[] | undefined
   authRecovery?: ChatAuthRecovery
 }>) {
-  if (message.kind === 'tool') {
-    const statusGlyph = message.status === 'ok'
-      ? el('span', { style: { color: toneColor.ok, display: 'inline-flex' } }, CheckIcon())
-      : el('span', {
-        'aria-hidden': true,
-        'data-chat-round': '',
-        ...(message.status === 'running' ? { 'data-chat-pulse': '' } : {}),
-        style: {
-          width: 6,
-          height: 6,
-          borderRadius: 999,
-          background: message.status === 'error' ? danger : accent,
-          flex: 'none',
-        },
-      })
-    return el('div', {
-      'data-chat-message-kind': 'tool',
-      style: toolRowStyle,
-      role: 'status',
-      'aria-label': `工具 ${message.name}：${TOOL_STATUS_LABELS[message.status]}`,
-    },
-    statusGlyph,
-    el('span', { style: { color: ink } }, message.name),
-    el('span', { 'aria-hidden': true, style: { color: caption } }, '·'),
-    el('span', { style: { color: caption } }, TOOL_STATUS_LABELS[message.status]))
+  if (message.kind === 'process') {
+    return jsx(ProcessTraceCard, { message })
   }
   if (message.kind === 'error') {
     const isAuth = isAuthChatError(message)
@@ -1147,7 +1282,7 @@ function ChatMessageRow({
         : !isLatestAuth
           ? `该次发送触发了模型鉴权失败${routeLabel === '' ? '' : `（${routeLabel}）`}；请在下方最新错误提示中一键切换模型。`
           : defaultDiffers
-            ? `模型鉴权失败${routeLabel === '' ? '' : `（${routeLabel}）`}：该 Provider 的 API Key 无效或已过期。当前系统默认模型已是 ${defaultRouteLabel}，但此会话仍锁定在旧模型；点击下方按钮一键切换当前会话，或点击右上角「+ 新对话」。`
+            ? `模型鉴权失败${routeLabel === '' ? '' : `（${routeLabel}）`}：该 Provider 的 API Key 无效或已过期。当前系统默认模型已是 ${defaultRouteLabel}，但此会话仍锁定在旧模型；点击下方按钮一键切换当前会话。`
             : `模型鉴权失败${routeLabel === '' ? '' : `（${routeLabel}）`}：该 Provider 的 API Key 无效或已过期。可在下方模型选择框切换其他可用模型，或前往设置更新默认模型与凭据。`
     return el('div', { 'data-chat-message-kind': 'error', role: 'alert', style: errorRowStyle },
       el('span', {
@@ -1192,9 +1327,17 @@ function ChatMessageRow({
           : null))
   }
   if (message.kind === 'user') {
-    return el('div', { 'data-chat-message-kind': 'user', style: userBubbleStyle },
-      message.text !== '' ? el('div', {}, message.text) : null,
-      renderUserAttachments(attachments))
+    const channelBadge = userChannelLabel(message.channel)
+    return el('div', {
+      'data-chat-message-kind': 'user',
+      ...(message.channel === undefined ? {} : { 'data-chat-user-channel': message.channel }),
+      style: userBubbleStyle,
+    },
+    channelBadge !== undefined
+      ? el('div', { style: { fontSize: 10.5, color: caption, marginBottom: 3 } }, channelBadge)
+      : null,
+    message.text !== '' ? el('div', {}, message.text) : null,
+    renderUserAttachments(attachments))
   }
   return el('div', { 'data-chat-message-kind': 'assistant', style: assistantRowStyle },
     renderChatMarkdown(message.text, onCopy),
@@ -1597,6 +1740,10 @@ export interface OwnerConsoleChatProps {
   readonly renderer?: OwnerConsoleRendererSeat
 }
 
+const INITIAL_VISIBLE_MESSAGES = 24
+const OLDER_PAGE_STEP = 30
+const TOP_LOAD_THRESHOLD_PX = 80
+
 /** The sidebar's 文鳐 panel: dedicated personal-assistant dialog decoupled from native coding conversation. */
 export function OwnerConsoleChat({ runtime, onOpenSettings }: OwnerConsoleChatProps) {
   useChatScopedStyles()
@@ -1604,6 +1751,8 @@ export function OwnerConsoleChat({ runtime, onOpenSettings }: OwnerConsoleChatPr
   const [state, setState] = useState<SessionState>({ phase: 'preparing' })
   const [attempt, setAttempt] = useState(0)
   const [assistantCtx, setAssistantCtx] = useState<AssistantChatContext>()
+  const [showProcessLogs, setShowProcessLogs] = useState<boolean>(() => storedShowProcessLogs(runtime.storage()) ?? false)
+  const [visibleCount, setVisibleCount] = useState(INITIAL_VISIBLE_MESSAGES)
   const [modelCatalog, setModelCatalog] = useState<OwnerConsoleModelCatalog>()
   const [modelSwitching, setModelSwitching] = useState(false)
   const [localSelection, setLocalSelection] = useState<{ provider: string; model: string; reasoningEffort: string }>()
@@ -1632,11 +1781,12 @@ export function OwnerConsoleChat({ runtime, onOpenSettings }: OwnerConsoleChatPr
   const [localMessages, setLocalMessages] = useState<readonly ChatMessage[]>([])
   const [listening, setListening] = useState(false)
   const [atBottom, setAtBottom] = useState(true)
-  const forceNewRef = useRef(false)
   const localSeqRef = useRef(0)
+  const latestSeqRef = useRef(0)
   const activeSessionIdRef = useRef<string | undefined>(undefined)
   const recognition = useRef<SpeechRecognitionLike | null>(null)
   const log = useRef<HTMLDivElement | null>(null)
+  const pendingAnchorRef = useRef<{ prevScrollHeight: number; prevScrollTop: number } | null>(null)
   const stick = useRef(true)
   const alive = useRef(true)
   useEffect(() => () => { alive.current = false }, [])
@@ -1661,8 +1811,6 @@ export function OwnerConsoleChat({ runtime, onOpenSettings }: OwnerConsoleChatPr
     let disposed = false
     let reference: ChatReference | undefined
     const controller = new AbortController()
-    const forceNew = forceNewRef.current
-    forceNewRef.current = false
     const sessions = runtime.sessions()
     if (sessions === undefined) {
       setState({ phase: 'unavailable' })
@@ -1679,6 +1827,10 @@ export function OwnerConsoleChat({ runtime, onOpenSettings }: OwnerConsoleChatPr
             if (ctxResult.ok) {
               setAssistantCtx(ctxResult.value)
               preferredSessionId = ctxResult.value.activeSessionId
+              if (typeof ctxResult.value.showProcessLogs === 'boolean') {
+                setShowProcessLogs(ctxResult.value.showProcessLogs)
+                rememberShowProcessLogs(runtime.storage(), ctxResult.value.showProcessLogs)
+              }
             }
           } catch {
             // Proceed cleanly even if Host hasn't exposed assistantChatContext yet.
@@ -1691,7 +1843,6 @@ export function OwnerConsoleChat({ runtime, onOpenSettings }: OwnerConsoleChatPr
           runtime.createSession,
           controller.signal,
           {
-            forceNew,
             preferredSessionId,
             onSessionReady: async (sid) => {
               await runtime.registerAssistantSession?.(sid, true)
@@ -1720,6 +1871,7 @@ export function OwnerConsoleChat({ runtime, onOpenSettings }: OwnerConsoleChatPr
     let disposed = false
     let catalogSeq = 0
     let ctxSeq = 0
+    let prefSeq = 0
     const fetchCatalog = () => {
       if (typeof runtime.modelCatalog !== 'function') return
       const seq = ++catalogSeq
@@ -1731,13 +1883,31 @@ export function OwnerConsoleChat({ runtime, onOpenSettings }: OwnerConsoleChatPr
       if (typeof runtime.assistantChatContext !== 'function') return
       const seq = ++ctxSeq
       void runtime.assistantChatContext().then(res => {
-        if (!disposed && seq === ctxSeq && res.ok) setAssistantCtx(res.value)
+        if (!disposed && seq === ctxSeq && res.ok) {
+          setAssistantCtx(res.value)
+          if (typeof res.value.showProcessLogs === 'boolean') {
+            setShowProcessLogs(res.value.showProcessLogs)
+            rememberShowProcessLogs(runtime.storage(), res.value.showProcessLogs)
+          }
+        }
+      }, () => undefined)
+    }
+    const fetchUiPreferences = () => {
+      if (typeof runtime.readUiPreferences !== 'function') return
+      const seq = ++prefSeq
+      void runtime.readUiPreferences().then(res => {
+        if (!disposed && seq === prefSeq && res.ok) {
+          setShowProcessLogs(res.value.showProcessLogs)
+          rememberShowProcessLogs(runtime.storage(), res.value.showProcessLogs)
+        }
       }, () => undefined)
     }
     fetchCatalog()
+    fetchUiPreferences()
     const unsubscribe = runtime.subscribeRefresh?.(() => {
       fetchCatalog()
       fetchContext()
+      fetchUiPreferences()
     })
     return () => {
       disposed = true
@@ -1808,6 +1978,8 @@ export function OwnerConsoleChat({ runtime, onOpenSettings }: OwnerConsoleChatPr
     setLocalMessages([])
     setModelSwitching(false)
     setLoadingOlder(false)
+    setVisibleCount(INITIAL_VISIBLE_MESSAGES)
+    pendingAnchorRef.current = null
     setAtBottom(true)
     stick.current = true
     if (binding === undefined) {
@@ -1869,20 +2041,56 @@ export function OwnerConsoleChat({ runtime, onOpenSettings }: OwnerConsoleChatPr
     return () => { disposed = true }
   }, [runtime])
 
-  const messages = chatMessages(window.entries)
-  const displayMessages = localMessages.length === 0 ? messages : [...messages, ...localMessages]
+  const messages = chatMessages(window.entries, { limit: null })
+  latestSeqRef.current = messages.at(-1)?.seq ?? 0
+  const displayMessages = localMessages.length === 0
+    ? messages
+    : [...messages.map((msg, idx) => ({ msg, source: 0, idx })), ...localMessages.map((msg, idx) => ({ msg, source: 1, idx }))]
+        .sort((a, b) => a.msg.seq - b.msg.seq || a.source - b.source || a.idx - b.idx)
+        .map(entry => entry.msg)
+  const visibleMessages = showProcessLogs
+    ? displayMessages
+    : displayMessages.filter(message => message.kind !== 'process')
+  let startIndex = Math.max(0, visibleMessages.length - visibleCount)
+  if (startIndex > 0) {
+    for (let idx = startIndex; idx >= 0; idx -= 1) {
+      if (visibleMessages[idx]?.kind === 'user') {
+        startIndex = idx
+        break
+      }
+    }
+  }
+  const renderedMessages = startIndex === 0 ? visibleMessages : visibleMessages.slice(startIndex)
+  const hasHiddenLocal = startIndex > 0
+  const canLoadOlder = hasHiddenLocal || window.hasMore === true
   const pending = pendingUserMessages(window.entries, snapshot.pendingSubmissions, inbox, snapshot.running === true)
   const userAttachments = chatUserAttachmentsByKey(window.entries, snapshot.pendingSubmissions, inbox)
   const streaming = streamingAssistantText(window.entries)
+  const liveProcess = streamingProcessState(window.entries)
   const lastAssistant = [...displayMessages].reverse().find(message => message.kind === 'assistant')
   const voiceAvailable = runtime.voiceAvailable()
   const speakAvailable = runtime.speakAvailable()
+
+  useLayoutEffect(() => {
+    const anchor = pendingAnchorRef.current
+    const node = log.current
+    if (anchor === null || node === null) return
+    const delta = node.scrollHeight - anchor.prevScrollHeight
+    if (delta > 0) {
+      node.scrollTop = anchor.prevScrollTop + delta
+      pendingAnchorRef.current = loadingOlder
+        ? { prevScrollHeight: node.scrollHeight, prevScrollTop: node.scrollTop }
+        : null
+    } else if (!loadingOlder) {
+      pendingAnchorRef.current = null
+    }
+  }, [renderedMessages.length, loadingOlder])
 
   // Follow new output only while the reader is already at the bottom.
   useEffect(() => {
     const node = log.current
     if (node !== null && stick.current) node.scrollTop = node.scrollHeight
-  }, [messages, localMessages, pending.transcript, pending.queued, streaming, snapshot.running, binding])
+  }, [renderedMessages.length, messages, localMessages, pending.transcript, pending.queued, streaming, snapshot.running, binding])
 
   useEffect(() => () => {
     const active = recognition.current
@@ -1915,7 +2123,7 @@ export function OwnerConsoleChat({ runtime, onOpenSettings }: OwnerConsoleChatPr
             return
           }
           const value = result.value
-          const seqBase = (messages.at(-1)?.seq ?? 0) + (++localSeqRef.current) * 2
+          const seqBase = latestSeqRef.current + (++localSeqRef.current) * 0.001
           const userMsg: ChatMessage = {
             kind: 'user',
             key: `local-veto-user-${seqBase}`,
@@ -1924,8 +2132,8 @@ export function OwnerConsoleChat({ runtime, onOpenSettings }: OwnerConsoleChatPr
           }
           const assistantMsg: ChatMessage = {
             kind: 'assistant',
-            key: `local-veto-assistant-${seqBase + 1}`,
-            seq: seqBase + 1,
+            key: `local-veto-assistant-${seqBase + 0.0005}`,
+            seq: seqBase + 0.0005,
             text: value.note,
           }
           setLocalMessages(prev => [...prev, userMsg, assistantMsg])
@@ -2000,7 +2208,7 @@ export function OwnerConsoleChat({ runtime, onOpenSettings }: OwnerConsoleChatPr
           setNotice({ tone: 'error', text: remoteFailureSummary(result.error) })
           return
         }
-        const seqBase = (messages.at(-1)?.seq ?? 0) + (++localSeqRef.current) * 2
+        const seqBase = latestSeqRef.current + (++localSeqRef.current) * 0.001
         const userMsg: ChatMessage = {
           kind: 'user',
           key: `local-version-user-${seqBase}`,
@@ -2009,8 +2217,8 @@ export function OwnerConsoleChat({ runtime, onOpenSettings }: OwnerConsoleChatPr
         }
         const assistantMsg: ChatMessage = {
           kind: 'assistant',
-          key: `local-version-assistant-${seqBase + 1}`,
-          seq: seqBase + 1,
+          key: `local-version-assistant-${seqBase + 0.0005}`,
+          seq: seqBase + 0.0005,
           text: formatOwnerConsoleVersionSummary(result.value),
         }
         setLocalMessages(prev => [...prev, userMsg, assistantMsg])
@@ -2107,16 +2315,6 @@ export function OwnerConsoleChat({ runtime, onOpenSettings }: OwnerConsoleChatPr
     applyPermission(value)
   }
 
-  const startFreshChat = () => {
-    if (sending || modelSwitching) return
-    setNotice(undefined)
-    setLocalSelection(undefined)
-    setLocalMessages([])
-    forgetChatSession(runtime.storage())
-    forceNewRef.current = true
-    setAttempt(v => v + 1)
-  }
-
   const handleModelRouteChange = (next: Readonly<{ provider: string; model: string; reasoningEffort: string }>) => {
     const provider = next.provider.trim()
     const model = next.model.trim()
@@ -2158,14 +2356,32 @@ export function OwnerConsoleChat({ runtime, onOpenSettings }: OwnerConsoleChatPr
 
   const loadOlder = () => {
     if (binding === undefined || loadingOlder) return
+    const node = log.current
+    if (node !== null) {
+      pendingAnchorRef.current = { prevScrollHeight: node.scrollHeight, prevScrollTop: node.scrollTop }
+    }
+    if (hasHiddenLocal) {
+      stick.current = false
+      setAtBottom(false)
+      setVisibleCount(prev => prev + OLDER_PAGE_STEP)
+      return
+    }
+    if (window.hasMore !== true) {
+      pendingAnchorRef.current = null
+      return
+    }
     const targetSessionId = binding.sessionId
+    stick.current = false
+    setAtBottom(false)
     setLoadingOlder(true)
     setNotice(undefined)
     void binding.session.loadOlder().then(() => {
       if (!alive.current || activeSessionIdRef.current !== targetSessionId) return
+      setVisibleCount(prev => prev + OLDER_PAGE_STEP)
       setLoadingOlder(false)
     }, (cause: unknown) => {
       if (!alive.current || activeSessionIdRef.current !== targetSessionId) return
+      pendingAnchorRef.current = null
       setLoadingOlder(false)
       setNotice({
         tone: 'error',
@@ -2254,9 +2470,13 @@ export function OwnerConsoleChat({ runtime, onOpenSettings }: OwnerConsoleChatPr
   const ready = binding !== undefined
   const disabled = !ready || sending
   const scroll = (event: { currentTarget: { scrollHeight: number; scrollTop: number; clientHeight: number } }) => {
-    const nearBottom = event.currentTarget.scrollHeight - event.currentTarget.scrollTop - event.currentTarget.clientHeight < 56
+    const target = event.currentTarget
+    const nearBottom = target.scrollHeight - target.scrollTop - target.clientHeight < 56
     stick.current = nearBottom
     setAtBottom(nearBottom)
+    if (!nearBottom && target.scrollTop <= TOP_LOAD_THRESHOLD_PX && canLoadOlder && !loadingOlder) {
+      loadOlder()
+    }
   }
 
   const scrollToBottom = () => {
@@ -2281,7 +2501,7 @@ export function OwnerConsoleChat({ runtime, onOpenSettings }: OwnerConsoleChatPr
   const caps = assistantCtx?.capabilities
   const hasMetadata = caps?.memory === true || caps?.wiki === true || caps?.feishuConnected === true
 
-  const hasTranscriptItems = displayMessages.length > 0 || pending.transcript.length > 0 || pending.queued.length > 0
+  const hasTranscriptItems = visibleMessages.length > 0 || pending.transcript.length > 0 || pending.queued.length > 0
   const isWelcome = state.phase === 'ready' && !hasTranscriptItems && streaming === '' && snapshot.running !== true && window.hasMore !== true
 
   let transcriptContent: unknown
@@ -2342,13 +2562,23 @@ export function OwnerConsoleChat({ runtime, onOpenSettings }: OwnerConsoleChatPr
     el('span', { style: { minWidth: 0 } }, textPrompt),
     el('span', { 'data-chat-starter-arrow': '', style: { color: caption, display: 'inline-flex', flex: 'none' } }, ArrowUpRightIcon())))))
   } else {
-    let lastAssistantIndex = -1
-    let lastAuthErrorIndex = -1
-    for (let idx = 0; idx < messages.length; idx += 1) {
-      const msg = messages[idx]!
-      if (msg.kind === 'assistant') lastAssistantIndex = idx
-      else if (msg.kind === 'error' && isAuthChatError(msg)) lastAuthErrorIndex = idx
+    let lastAssistantSeq = -Infinity
+    let lastAuthErrorSeq = -Infinity
+    for (const msg of displayMessages) {
+      if (msg.kind === 'assistant') lastAssistantSeq = Math.max(lastAssistantSeq, msg.seq)
+      else if (msg.kind === 'error' && isAuthChatError(msg)) lastAuthErrorSeq = Math.max(lastAuthErrorSeq, msg.seq)
     }
+    const activeRunningProcess = [...displayMessages].reverse().find(
+      (msg): msg is Extract<ChatMessage, { kind: 'process' }> => msg.kind === 'process' && msg.status === 'running',
+    )
+    const activeRunningStep = activeRunningProcess?.steps.slice().reverse().find(step => step.status === 'running')
+    const thinkingLabel = activeRunningStep !== undefined
+      ? `文鳐正在${activeRunningStep.actionLabel}${activeRunningStep.targetHint !== undefined ? `（${activeRunningStep.targetHint}）` : ''}…`
+      : liveProcess?.activeToolLabel !== undefined
+        ? `文鳐正在${liveProcess.activeToolLabel}${liveProcess.activeToolTarget !== undefined ? `（${liveProcess.activeToolTarget}）` : ''}…`
+        : liveProcess !== undefined && liveProcess.reasoningText !== ''
+          ? `文鳐正在思考：${boundedText(liveProcess.reasoningText, 64)}`
+          : '文鳐正在思考…'
     const authAlternatives: readonly ChatAuthAlternative[] = effectiveCatalog.providers
       .filter(p => p.active !== false && p.id !== ''
         && (p.kind === 'acp'
@@ -2361,9 +2591,10 @@ export function OwnerConsoleChat({ runtime, onOpenSettings }: OwnerConsoleChatPr
         kind: p.kind,
       }))
     transcriptContent = [
-      window.hasMore === true ? el('div', { key: 'older', style: { display: 'flex', justifyContent: 'center' } },
+      canLoadOlder ? el('div', { key: 'older', style: { display: 'flex', justifyContent: 'center' } },
         el('button', {
           type: 'button',
+          'data-owner-console-load-older': '',
           'data-chat-ghost-btn': '',
           'data-chat-round': '',
           style: idle({
@@ -2378,13 +2609,13 @@ export function OwnerConsoleChat({ runtime, onOpenSettings }: OwnerConsoleChatPr
           disabled: loadingOlder,
           onClick: loadOlder,
         }, loadingOlder ? '正在载入更早的消息…' : '载入更早的消息')) : null,
-      ...displayMessages.map((message, index) => {
+      ...renderedMessages.map(message => {
         const rowAttachments = message.kind === 'user' ? userAttachments.get(message.key) : undefined
         return jsx(ChatMessageRow, {
           message,
           onCopy: (value: string) => copyTextToClipboard(value, setNotice),
           ...(rowAttachments === undefined ? {} : { attachments: rowAttachments }),
-          ...(index < messages.length && message.kind === 'error'
+          ...(!message.key.startsWith('local-') && message.kind === 'error'
             ? {
               authRecovery: {
                 activeProvider: activeModelProvider,
@@ -2394,8 +2625,8 @@ export function OwnerConsoleChat({ runtime, onOpenSettings }: OwnerConsoleChatPr
                 defaultEffort: effectiveCatalog.defaultSelection.reasoningEffort ?? '',
                 alternatives: authAlternatives,
                 disabled: !ready || modelSwitching || typeof runtime.selectSessionModel !== 'function',
-                isLatestAuthError: index === lastAuthErrorIndex,
-                resolvedByLaterReply: index < lastAssistantIndex,
+                isLatestAuthError: message.seq === lastAuthErrorSeq,
+                resolvedByLaterReply: message.seq < lastAssistantSeq,
                 userSwitchedLocally: localSelection !== undefined,
                 ...(typeof runtime.selectSessionModel === 'function' ? { onSwitchModel: handleModelRouteChange } : {}),
                 onOpenSettings,
@@ -2404,14 +2635,21 @@ export function OwnerConsoleChat({ runtime, onOpenSettings }: OwnerConsoleChatPr
             : {}),
         }, message.key)
       }),
-      ...pending.transcript.map(item => el('div', {
-        key: item.key,
-        'data-chat-message-kind': 'user',
-        'data-chat-message-pending': 'transcript',
-        style: userBubbleStyle,
-      },
-      item.text !== '' ? el('div', {}, item.text) : null,
-      renderUserAttachments(userAttachments.get(item.key)))),
+      ...pending.transcript.map(item => {
+        const channelBadge = userChannelLabel(item.channel)
+        return el('div', {
+          key: item.key,
+          'data-chat-message-kind': 'user',
+          'data-chat-message-pending': 'transcript',
+          ...(item.channel === undefined ? {} : { 'data-chat-user-channel': item.channel }),
+          style: userBubbleStyle,
+        },
+        channelBadge !== undefined
+          ? el('div', { style: { fontSize: 10.5, color: caption, marginBottom: 3 } }, channelBadge)
+          : null,
+        item.text !== '' ? el('div', {}, item.text) : null,
+        renderUserAttachments(userAttachments.get(item.key)))
+      }),
       streaming !== ''
         ? el('div', { key: 'streaming', 'data-chat-message-kind': 'streaming', style: assistantRowStyle, 'aria-live': 'polite' },
           el('div', { style: { display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 11.5, color: caption, marginBottom: 4 } },
@@ -2427,17 +2665,24 @@ export function OwnerConsoleChat({ runtime, onOpenSettings }: OwnerConsoleChatPr
             style: { display: 'inline-flex', alignItems: 'center', gap: 8, color: muted, padding: '4px 0', fontSize: 13 },
           },
           el('span', { 'data-chat-pulse': '', 'aria-hidden': true, style: { width: 7, height: 7, borderRadius: 999, background: accent } }),
-          '文鳐正在思考…')
+          thinkingLabel)
           : null,
-      ...pending.queued.map(item => el('div', {
-        key: item.key,
-        'data-chat-message-kind': 'user',
-        'data-chat-message-pending': 'queued',
-        style: { ...userBubbleStyle, opacity: 0.82 },
-      },
-      item.text !== '' ? el('div', {}, item.text) : null,
-      renderUserAttachments(userAttachments.get(item.key)),
-      el('div', { style: { marginTop: 4, fontSize: 11, color: caption, textAlign: 'right' } }, '排队中'))),
+      ...pending.queued.map(item => {
+        const channelBadge = userChannelLabel(item.channel)
+        return el('div', {
+          key: item.key,
+          'data-chat-message-kind': 'user',
+          'data-chat-message-pending': 'queued',
+          ...(item.channel === undefined ? {} : { 'data-chat-user-channel': item.channel }),
+          style: { ...userBubbleStyle, opacity: 0.82 },
+        },
+        channelBadge !== undefined
+          ? el('div', { style: { fontSize: 10.5, color: caption, marginBottom: 3 } }, channelBadge)
+          : null,
+        item.text !== '' ? el('div', {}, item.text) : null,
+        renderUserAttachments(userAttachments.get(item.key)),
+        el('div', { style: { marginTop: 4, fontSize: 11, color: caption, textAlign: 'right' } }, '排队中'))
+      }),
     ]
   }
 
@@ -2720,15 +2965,6 @@ export function OwnerConsoleChat({ runtime, onOpenSettings }: OwnerConsoleChatPr
           caps?.wiki ? capabilityChip('Wiki') : null,
           caps?.feishuConnected ? capabilityChip('飞书在线', true) : null) : null),
       el('div', { style: { display: 'inline-flex', alignItems: 'center', gap: 5, flex: 'none', marginLeft: 'auto' } },
-        el('button', {
-          type: 'button',
-          'data-chat-ghost-btn': '',
-          style: idle(headerActionButtonStyle, sending || modelSwitching),
-          disabled: sending || modelSwitching,
-          onClick: startFreshChat,
-          'aria-label': '新对话',
-          title: '开启全新的文鳐助手对话（不影响原生编码会话）',
-        }, PlusIcon(13), '新对话'),
         el('button', {
           type: 'button',
           'data-chat-ghost-btn': '',

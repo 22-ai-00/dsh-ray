@@ -66,7 +66,7 @@ interface Harness {
   readonly release: ReturnType<typeof vi.fn>
   readonly create: ReturnType<typeof vi.fn>
   readonly recognition: SpeechRecognitionLike & { start: ReturnType<typeof vi.fn>, stop: ReturnType<typeof vi.fn> }
-  setEntries(entries: readonly ChatEntry[]): void
+  setEntries(entries: readonly ChatEntry[], hasMore?: boolean): void
   setSnapshot(snapshot: ChatSessionSnapshot): void
   setPermission(value: unknown): void
   setInbox(value: unknown): void
@@ -113,10 +113,12 @@ function harness(
     },
   }
   const binding: ChatBinding = { sessionId: 's1', session, eventSource: events }
-  const storage = { value: undefined as string | undefined,
-    getItem: () => storage.value ?? null,
-    setItem: (_key: string, value: string) => { storage.value = value },
-    removeItem: () => { storage.value = undefined } }
+  const storageMap = new Map<string, string>()
+  const storage = {
+    getItem: (key: string) => storageMap.get(key) ?? null,
+    setItem: (key: string, value: string) => { storageMap.set(key, value) },
+    removeItem: (key: string) => { storageMap.delete(key) },
+  }
   const uploads: ChatUploads = { upload, uploadImage }
   const runtime: ChatRuntime = {
     sessions: () => ({ create, retain: vi.fn(() => ({ sessionId: 's1', binding, ready: Promise.resolve(binding), release })) }),
@@ -133,7 +135,7 @@ function harness(
     ...overrides,
   }
   return { runtime, binding, prompt, command, cancel, upload, uploadImage, release, create, recognition,
-    setEntries: entries => events.set({ entries, hasMore: false }), setSnapshot: snapshot.set,
+    setEntries: (entries, hasMore = false) => events.set({ entries, hasMore }), setSnapshot: snapshot.set,
     setPermission: permission.set, setInbox: inbox.set }
 }
 
@@ -433,10 +435,10 @@ describe('文鳐 dedicated assistant dialog & slot compatibility', () => {
     await settle()
     expect(selectSessionModel).toHaveBeenCalledWith('s1', 'agy-agent', 'default', 'medium')
 
-    // 新对话 creates a dedicated session cleanly.
-    const newChatBtn = byLabel('新对话')
-    await click(newChatBtn)
-    expect(fake.runtime.createSession).toHaveBeenCalledOnce()
+    // Single continuous owner stream: + 新对话 button is omitted from the header.
+    expect(byLabel('新对话')).toBeNull()
+    expect(headerText).not.toContain('新对话')
+    expect(fake.runtime.createSession).not.toHaveBeenCalled()
   })
 
   it('computes the native phase from Session snapshots and selects the Chat view', async () => {
@@ -1658,5 +1660,381 @@ describe('文鳐 dedicated assistant dialog & slot compatibility', () => {
       if (origRevokeDesc !== undefined) Object.defineProperty(URL, 'revokeObjectURL', origRevokeDesc)
       else delete (URL as unknown as Record<string, unknown>)['revokeObjectURL']
     }
+  })
+
+  it('hides settled process logs by default while enriching thinking status, and renders collapsed expandable ProcessTraceCard when enabled', async () => {
+    const refreshListeners = new Set<() => void>()
+    let showLogs = false
+    const entries: ChatEntry[] = [
+      user(1, '帮我查入池过滤'),
+      {
+        type: 'event',
+        event: {
+          type: 'assistant/message',
+          seq: 2,
+          surfaceOp: 'append',
+          data: {
+            turn: 1,
+            step: 1,
+            message: { role: 'assistant', content: [{ type: 'reasoning', text: '先检查 chat.ts 中的过滤逻辑' }] },
+          },
+        },
+      },
+      {
+        type: 'event',
+        event: {
+          type: 'tool/call',
+          seq: 3,
+          time: 1_000,
+          data: { turn: 1, step: 1, callId: 'c1', name: 'read', arguments: '{"path":"src/chat.ts","token":"sk-hide-me-123456"}' },
+        },
+      },
+      {
+        type: 'event',
+        event: {
+          type: 'tool/result',
+          seq: 4,
+          time: 1_150,
+          surfaceOp: 'append',
+          data: {
+            turn: 1,
+            step: 1,
+            message: { role: 'tool', source: { kind: 'tool', callId: 'c1' }, content: [{ type: 'text', text: 'loaded chat.ts' }] },
+          },
+        },
+      },
+      assistant(5, '已核对入池过滤规则。', 1, 1),
+    ]
+
+    const fake = harness({
+      assistantChatContext: async () => ({
+        ok: true as const,
+        value: {
+          protocol: 'owner-console/assistant-chat/v1' as const,
+          workspace: '/ws/ray',
+          activeSessionId: 's1',
+          knownSessionIds: ['s1'],
+          capabilities: { memory: true, wiki: false, dreaming: false, proactive: false, growth: false, feishuConnected: false },
+          showProcessLogs: showLogs,
+        },
+      }),
+      readUiPreferences: async () => ({ ok: true as const, value: { showProcessLogs: showLogs } }),
+      subscribeRefresh: listener => {
+        refreshListeners.add(listener)
+        return () => { refreshListeners.delete(listener) }
+      },
+    }, entries)
+
+    await render(createElement(OwnerConsoleChat, { runtime: fake.runtime, onOpenSettings: vi.fn() }))
+
+    // Default false: no process card in transcript
+    expect(container.querySelector('[data-chat-message-kind="process"]')).toBeNull()
+    expect(container.textContent).toContain('已核对入池过滤规则。')
+
+    // Live running state shows concrete active step hint even when process logs are hidden
+    await act(async () => {
+      fake.setSnapshot({ openState: 'open', running: true })
+      fake.setEntries([
+        ...entries,
+        user(6, '继续查一下'),
+        { type: 'transient', event: { seq: 7, data: { attemptId: 'att-2', turn: 2, step: 1, chunk: { type: 'tool-call-delta', id: 'tc-2', name: 'grep', argumentsDelta: '{"pattern":"入池过滤"}' } } } },
+      ])
+    })
+    await settle()
+    expect(container.querySelector('[data-chat-message-kind="thinking"]')?.textContent).toContain('检索文件内容')
+    expect(container.querySelector('[data-chat-message-kind="thinking"]')?.textContent).toContain('入池过滤')
+
+    // Enable showProcessLogs via refresh notification
+    showLogs = true
+    await act(async () => {
+      fake.setSnapshot({ openState: 'open', running: false })
+      fake.setEntries(entries)
+      for (const listener of refreshListeners) listener()
+    })
+    await settle()
+
+    const procCard = container.querySelector('[data-chat-message-kind="process"]') as HTMLElement | null
+    expect(procCard).not.toBeNull()
+    expect(procCard!.getAttribute('data-process-expanded')).toBe('false')
+    expect(procCard!.textContent).toContain('思考与执行（1 步）')
+    expect(procCard!.textContent).toContain('读取 chat.ts')
+    expect(container.querySelector('[data-chat-process-steps]')).toBeNull()
+
+    // Click to expand structured details + reasoning + redacted arguments
+    const toggleBtn = container.querySelector('[data-chat-process-toggle]') as HTMLButtonElement | null
+    await click(toggleBtn)
+    expect(procCard!.getAttribute('data-process-expanded')).toBe('true')
+    expect(container.querySelector('[data-chat-process-reasoning]')?.textContent).toContain('先检查 chat.ts')
+    expect(container.querySelector('[data-chat-process-steps]')?.textContent).toContain('150ms')
+    expect(procCard!.textContent).toContain('[REDACTED]')
+    expect(procCard!.textContent).not.toContain('sk-hide-me-123456')
+  })
+
+  it('renders Lark delivery prompts with 来自飞书 badge and interleaves localMessages by seq', async () => {
+    const fake = harness({
+      versionInfo: async () => ({
+        ok: true as const,
+        value: {
+          schemaVersion: 1,
+          protocol: 'dsh-ray/version/v1',
+          generatedAt: Date.now(),
+          assistant: { packageName: '@dsh-ray/personal-assistant', version: '0.1.80' },
+          host: { packageName: '@deepseek-ai/dsh', boundVersion: '0.2.2-rc.5', runningVersion: '0.2.2-rc.5' },
+          plugins: { core: [], evolved: [], totalCount: 0 },
+          selfIteration: {
+            totalEvolutions: 0,
+            autobiographyEntries: 0,
+            evolvedPluginsCount: 0,
+            hotplugPromotions: 0,
+            upgradesApplied: 0,
+            memoryCount: 0,
+            skillsAdopted: 0,
+            candidatesPromoted: 0,
+          },
+        } as never,
+      }),
+    }, [
+      {
+        type: 'event',
+        event: {
+          type: 'user/message',
+          seq: 1,
+          surfaceOp: 'append',
+          data: {
+            id: 'msg-lark-1',
+            role: 'user',
+            source: { kind: 'delivery', channel: 'lark' },
+            content: [{ type: 'text', text: '飞书端的问题' }],
+          },
+        },
+      },
+      assistant(2, '飞书回复'),
+    ])
+
+    await render(createElement(OwnerConsoleChat, { runtime: fake.runtime, onOpenSettings: vi.fn() }))
+
+    const larkUser = container.querySelector('[data-chat-user-channel="lark"]')
+    expect(larkUser).not.toBeNull()
+    expect(larkUser!.textContent).toContain('来自飞书')
+    expect(larkUser!.textContent).toContain('飞书端的问题')
+
+    // Run local /version at seq 2.001 / 2.0015, then append a new durable turn at seq 10/11
+    await fillMessage('/version')
+    await click(byLabel('发送消息'))
+
+    await act(async () => {
+      fake.setEntries([
+        {
+          type: 'event',
+          event: {
+            type: 'user/message',
+            seq: 1,
+            surfaceOp: 'append',
+            data: {
+              id: 'msg-lark-1',
+              role: 'user',
+              source: { kind: 'delivery', channel: 'lark' },
+              content: [{ type: 'text', text: '飞书端的问题' }],
+            },
+          },
+        },
+        assistant(2, '飞书回复'),
+        user(10, '后面的问题'),
+        assistant(11, '后面的回答'),
+      ])
+    })
+    await settle()
+
+    const texts = [...container.querySelectorAll('[data-chat-message-kind]')].map(el => el.textContent ?? '')
+    const versionIdx = texts.findIndex(t => t.includes('/version'))
+    const laterUserIdx = texts.findIndex(t => t.includes('后面的问题'))
+    expect(versionIdx).toBeGreaterThan(-1)
+    expect(laterUserIdx).toBeGreaterThan(versionIdx)
+  })
+
+  it('bounds initial visible messages and supports two-tier upward pagination with scroll anchor preservation', async () => {
+    const allEntries: ChatEntry[] = []
+    for (let i = 1; i <= 20; i += 1) {
+      allEntries.push(user(i * 2 - 1, `第${i}轮问题`))
+      allEntries.push(assistant(i * 2, `第${i}轮回答`))
+    }
+    const olderEntries: ChatEntry[] = [
+      user(0, '更早的远端历史'),
+    ]
+
+    const fake = harness({}, allEntries)
+    const loadOlderSpy = vi.spyOn(fake.binding.session, 'loadOlder').mockImplementation(async () => {
+      fake.setEntries([...olderEntries, ...allEntries], false)
+    })
+
+    // Initially set hasMore = true alongside 40 buffered messages (20 turns)
+    await render(createElement(OwnerConsoleChat, { runtime: fake.runtime, onOpenSettings: vi.fn() }))
+    await act(async () => {
+      fake.setEntries(allEntries, true)
+    })
+    await settle()
+
+    // Initial bounded window (24 items = 12 turns) shows recent turns, hiding the earliest turns
+    const initialUserTexts = [...container.querySelectorAll('[data-chat-message-kind="user"]')].map(el => el.textContent)
+    expect(initialUserTexts).toContain('第20轮问题')
+    expect(initialUserTexts).not.toContain('第1轮问题')
+
+    const logEl = container.querySelector('[data-owner-console-chat-log]') as HTMLDivElement
+    Object.defineProperty(logEl, 'clientHeight', { configurable: true, value: 400 })
+    Object.defineProperty(logEl, 'scrollHeight', {
+      configurable: true,
+      get: () => 400 + logEl.querySelectorAll('[data-chat-message-kind]').length * 25,
+    })
+    const initialScrollHeight = logEl.scrollHeight
+    logEl.scrollTop = 100
+
+    // Tier 1: first click expands buffered local slice WITHOUT calling binding.session.loadOlder()
+    const loadOlderBtn = container.querySelector('[data-owner-console-load-older]') as HTMLButtonElement | null
+    expect(loadOlderBtn).not.toBeNull()
+    await click(loadOlderBtn)
+    expect(loadOlderSpy).not.toHaveBeenCalled()
+    const afterTier1UserTexts = [...container.querySelectorAll('[data-chat-message-kind="user"]')].map(el => el.textContent)
+    expect(afterTier1UserTexts).toContain('第1轮问题')
+    expect(logEl.scrollTop).toBe(100 + (logEl.scrollHeight - initialScrollHeight))
+
+    // Tier 2: scrolling near top (scrollTop <= 80) now triggers binding.session.loadOlder() because hasMore is still true
+    logEl.scrollTop = 40
+    await act(async () => {
+      logEl.dispatchEvent(new Event('scroll', { bubbles: true }))
+    })
+    await settle()
+    expect(loadOlderSpy).toHaveBeenCalledOnce()
+    expect(container.textContent).toContain('更早的远端历史')
+    expect(container.querySelector('[data-owner-console-load-older]')).toBeNull()
+  })
+
+  it('preserves scroll anchor during Tier-2 loadOlder() when eventSource updates before the promise resolves', async () => {
+    const initialEntries: ChatEntry[] = []
+    for (let i = 1; i <= 12; i += 1) {
+      initialEntries.push(user(100 + i * 2 - 1, `近期问题-${i}`))
+      initialEntries.push(assistant(100 + i * 2, `近期回答-${i}`))
+    }
+    const olderEntries: ChatEntry[] = []
+    for (let i = 1; i <= 10; i += 1) {
+      olderEntries.push(user(i * 2 - 1, `远端更早问题-${i}`))
+      olderEntries.push(assistant(i * 2, `远端更早回答-${i}`))
+    }
+
+    const fake = harness({}, initialEntries)
+    let resolveLoad!: () => void
+    const loadOlderSpy = vi.spyOn(fake.binding.session, 'loadOlder').mockImplementation(() => new Promise<void>(resolve => {
+      resolveLoad = resolve
+    }))
+
+    await render(createElement(OwnerConsoleChat, { runtime: fake.runtime, onOpenSettings: vi.fn() }))
+    await act(async () => {
+      fake.setEntries(initialEntries, true)
+    })
+    await settle()
+
+    const logEl = container.querySelector('[data-owner-console-chat-log]') as HTMLDivElement
+    Object.defineProperty(logEl, 'clientHeight', { configurable: true, value: 400 })
+    Object.defineProperty(logEl, 'scrollHeight', {
+      configurable: true,
+      get: () => 400 + logEl.querySelectorAll('[data-chat-message-kind]').length * 50,
+    })
+    const prevScrollHeight = logEl.scrollHeight
+    expect(prevScrollHeight).toBe(400 + 24 * 50)
+    logEl.scrollTop = 100
+
+    const loadOlderBtn = container.querySelector('[data-owner-console-load-older]') as HTMLButtonElement | null
+    expect(loadOlderBtn).not.toBeNull()
+    await click(loadOlderBtn)
+    expect(loadOlderSpy).toHaveBeenCalledOnce()
+
+    // Host prepends older entries via eventSource BEFORE loadOlder() resolves
+    await act(async () => {
+      fake.setEntries([...olderEntries, ...initialEntries], false)
+    })
+    await settle()
+
+    // Now resolve loadOlder() so setVisibleCount + setLoadingOlder(false) run on the next microtask
+    await act(async () => {
+      resolveLoad()
+    })
+    await settle()
+
+    expect(container.textContent).toContain('远端更早问题-1')
+    expect(logEl.scrollHeight).toBe(400 + 44 * 50)
+    expect(logEl.scrollTop).toBe(100 + (logEl.scrollHeight - prevScrollHeight))
+  })
+
+  it('aligns startIndex back to the turn user message even when the turn spans >8 rows, and orders /version with latest durable seq', async () => {
+    const entries: ChatEntry[] = [
+      user(1, '超长轮次的用户提问'),
+    ]
+    for (let s = 1; s <= 10; s += 1) {
+      entries.push(assistant(1 + s, `超长轮次步骤-${s}`, 1, s))
+    }
+    for (let t = 2; t <= 12; t += 1) {
+      entries.push(user(t * 10, `后续问题-${t}`))
+      entries.push(assistant(t * 10 + 1, `后续回答-${t}`, t, 1))
+    }
+
+    let resolveVersion!: (value: Awaited<ReturnType<NonNullable<ChatRuntime['versionInfo']>>>) => void
+    const fake = harness({
+      versionInfo: () => new Promise(resolve => {
+        resolveVersion = resolve
+      }),
+    }, entries)
+
+    await render(createElement(OwnerConsoleChat, { runtime: fake.runtime, onOpenSettings: vi.fn() }))
+    await settle()
+
+    // Initial slice starts at index 33 - 24 = 9 (inside turn 1's 10 assistant rows); scanning back past 8 rows finds user(1)
+    const renderedKinds = [...container.querySelectorAll('[data-chat-message-kind]')].map(
+      el => el.getAttribute('data-chat-message-kind'),
+    )
+    expect(renderedKinds[0]).toBe('user')
+    expect(container.querySelector('[data-chat-message-kind]')?.textContent).toContain('超长轮次的用户提问')
+
+    // Start async /version while durable messages advance in the background
+    await fillMessage('/version')
+    await click(byLabel('发送消息'))
+
+    await act(async () => {
+      fake.setEntries([
+        ...entries,
+        user(500, '并行到达的新消息'),
+        assistant(501, '并行到达的新回复', 13, 1),
+      ])
+    })
+    await settle()
+
+    await act(async () => {
+      resolveVersion({
+        ok: true,
+        value: {
+          schemaVersion: 1,
+          protocol: 'dsh-ray/version/v1',
+          generatedAt: Date.now(),
+          assistant: { name: 'dsh-ray', version: '0.1.80' },
+          host: { packageName: '@deepseek-ai/dsh', boundVersion: '0.2.2-rc.5', runningVersion: '0.2.2-rc.5' },
+          plugins: { core: [], evolved: [], totalCount: 0 },
+          selfIteration: {
+            totalEvolutions: 0,
+            autobiographyEntries: 0,
+            evolvedPluginsCount: 0,
+            hotplugPromotions: 0,
+            upgradesApplied: 0,
+            memoryCount: 0,
+            skillsAdopted: 0,
+            candidatesPromoted: 0,
+          },
+        } as never,
+      })
+    })
+    await settle()
+
+    const texts = [...container.querySelectorAll('[data-chat-message-kind]')].map(el => el.textContent ?? '')
+    const parallelIdx = texts.findIndex(t => t.includes('并行到达的新回复'))
+    const versionIdx = texts.findIndex(t => t.includes('/version'))
+    expect(parallelIdx).toBeGreaterThan(-1)
+    expect(versionIdx).toBeGreaterThan(parallelIdx)
   })
 })

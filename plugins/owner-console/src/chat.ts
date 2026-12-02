@@ -10,6 +10,10 @@
  */
 
 import type { OwnerSelfIterationAction } from './nl-control.js'
+import {
+  buildProcessSummary, extractToolTargetHint, formatToolArgsPreview, formatToolResultPreview,
+  localizeToolAction, redactTraceText, type ProcessTraceErrorInfo,
+} from './process-trace.js'
 import type {
   AssistantChatContext, AssistantVersionReport, OwnerConsoleControlActionResult, OwnerConsoleModelCatalog,
   OwnerConsolePendingApprovals, OwnerConsoleWriteResult,
@@ -91,6 +95,9 @@ export type ChatEntry =
 export type ChatContentBlock = Readonly<{
   type?: string
   text?: string
+  id?: string
+  name?: string
+  arguments?: string
   mediaType?: string
   mimeType?: string
   attachment?: Readonly<{ name?: string; bytes?: number }>
@@ -101,7 +108,7 @@ export type ChatMessagePayload = Readonly<{
   role?: string
   content?: readonly ChatContentBlock[]
   /** Tool results carry their paired call id here (`source.callId`); user RPC prompts carry `rpcId`. */
-  source?: Readonly<{ kind?: string; callId?: string; rpcId?: string }>
+  source?: Readonly<{ kind?: string; callId?: string; rpcId?: string; channel?: string; form?: string }>
   /** Provider-issued tool-call id on a `tool/result` message, mirroring `source.callId`. */
   toolCallId?: string
   isError?: boolean
@@ -122,7 +129,7 @@ export type DurableChatEvent = Readonly<{
     id?: string
     role?: string
     content?: readonly ChatContentBlock[]
-    source?: Readonly<{ kind?: string; callId?: string; rpcId?: string }>
+    source?: Readonly<{ kind?: string; callId?: string; rpcId?: string; channel?: string; form?: string }>
     /** Wrapped message payload on `assistant/message` and `tool/result` (`data.message`). */
     message?: ChatMessagePayload
     /** `agent/inbox/spliced` fields tracking pending/claimed human prompts until `user/message` lands. */
@@ -135,6 +142,9 @@ export type DurableChatEvent = Readonly<{
     name?: string
     /** Raw JSON argument string on `tool/call`. */
     arguments?: string
+    /** Structured error payload on `tool/result`. */
+    error?: ProcessTraceErrorInfo
+    meta?: unknown
     /** Request model metadata on `request/header` (`data.header.config`) or `request/context`. */
     header?: Readonly<{ config?: Readonly<{ provider?: string; model?: string; reasoningEffort?: string }> }>
     provider?: string
@@ -149,7 +159,14 @@ export type TransientChatEvent = Readonly<{
     attemptId?: string
     turn?: number
     step?: number
-    chunk?: Readonly<{ type?: string; text?: string }>
+    chunk?: Readonly<{
+      type?: string
+      text?: string
+      id?: string
+      name?: string
+      blockType?: string
+      argumentsDelta?: string
+    }>
   }>
 }>
 
@@ -207,10 +224,43 @@ export type ChatPendingQuestion = Readonly<{
 
 export type ChatPendingInteraction = ChatPendingToolApproval | ChatPendingQuestion
 
+export type ProcessStep = Readonly<{
+  key: string
+  callId?: string
+  name: string
+  actionLabel: string
+  targetHint?: string
+  argsPreview?: string
+  resultPreview?: string
+  errorText?: string
+  status: 'running' | 'ok' | 'error'
+  durationMs?: number
+  startedAt?: number
+  finishedAt?: number
+  crossPage?: boolean
+}>
+
+export type StreamingProcessState = Readonly<{
+  reasoningText: string
+  activeToolName?: string
+  activeToolLabel?: string
+  activeToolTarget?: string
+}>
+
 export type ChatMessage =
-  | Readonly<{ kind: 'user'; key: string; seq: number; text: string }>
+  | Readonly<{ kind: 'user'; key: string; seq: number; text: string; channel?: string }>
   | Readonly<{ kind: 'assistant'; key: string; seq: number; text: string }>
-  | Readonly<{ kind: 'tool'; key: string; seq: number; name: string; status: 'running' | 'ok' | 'error' }>
+  | Readonly<{
+      kind: 'process'
+      key: string
+      seq: number
+      turn?: number
+      reasoning?: string
+      steps: readonly ProcessStep[]
+      summary: string
+      status: 'running' | 'ok' | 'error'
+      failureCount: number
+    }>
   | Readonly<{ kind: 'error'; key: string; seq: number; text: string; code?: string; provider?: string; model?: string }>
 
 /** Pending/queued human prompt not yet committed as a durable `user/message` event. */
@@ -218,6 +268,7 @@ export type PendingChatUserMessage = Readonly<{
   key: string
   text: string
   queued: boolean
+  channel?: string
 }>
 
 /** Split pending user prompts by turn placement so idle sends stay above thinking/streaming and follow-ups stay below. */
@@ -339,10 +390,15 @@ export type ChatRuntime = Readonly<{
     decision: 'approved' | 'rejected',
     reason: string,
   ): Promise<RemoteResult<OwnerConsoleWriteResult>>
+  readUiPreferences?(): Promise<RemoteResult<Readonly<{ showProcessLogs: boolean }>>>
+  setShowProcessLogs?(enabled: boolean): Promise<RemoteResult<Readonly<{ applied: boolean; note?: string }>>>
 }>
 
 /** localStorage key for the panel's dedicated chat Session (browser-local only). */
 export const CHAT_SESSION_KEY = 'dsh.owner-console.assistant-chat-session.v2'
+
+/** localStorage key caching whether process/COT logs are visible on Desktop. */
+export const SHOW_PROCESS_LOGS_STORAGE_KEY = 'dsh.owner-console.show-process-logs.v1'
 
 /** Consumer label for the retained reference; a Session value survives page reloads. */
 export const CHAT_REFERENCE_SOURCE = 'ownerConsoleChat'
@@ -425,11 +481,102 @@ const isAppendOrigin = (event: DurableChatEvent): boolean =>
 const nonEmptyId = (value: unknown): string | undefined =>
   typeof value === 'string' && value !== '' ? value : undefined
 
+const SYNTHETIC_PROMPT_PREFIX_PATTERNS: readonly RegExp[] = [
+  /^Time sampled while preparing turn \d+(?:,\s*step \d+:?)?/u,
+  /^This is an automatically generated checkpoint\b/u,
+  /^<compacted-summary>/u,
+  /^<system-reminder>/u,
+  /^Current runtime context\./u,
+  /^tmux location \(turn \d+\):/u,
+  /^\[model changed:\s/u,
+  /^\[SCHEDULE REMINDER(?:\s+BATCH)?\]/u,
+  /^<(?:goal_round|goal_complete|goal_blocked)>/u,
+  /^<skill_content\b/u,
+  /^## Referenced sessions\b/u,
+  /^(?:You are repeating the exact same tool call\b|Repeated tool call detected:\n- tool:)/u,
+  /^Latest status of action cards from user actions\b/u,
+  /^\{"kind":"answer_to_pending_question","tool":"/u,
+  /^\[Ray 无LLM表面裁剪索引｜/u,
+  /^\[DSH automatic answer completion notice\]/u,
+]
+
+function isSyntheticPromptText(text: string): boolean {
+  const trimmed = text.trim()
+  if (trimmed === '') return false
+  return SYNTHETIC_PROMPT_PREFIX_PATTERNS.some(pattern => pattern.test(trimmed))
+}
+
+function isHumanChatPayload(message: ChatMessagePayload | undefined): message is ChatMessagePayload {
+  if (message === undefined || message === null) return false
+  if (message.role !== undefined && message.role !== 'user') return false
+  const kind = message.source?.kind
+  if (kind !== 'user' && kind !== 'delivery') return false
+  if (message.source?.form !== undefined) return false
+  const text = messageText(message)
+  if (text !== '' && isSyntheticPromptText(text)) return false
+  return true
+}
+
+function orderedDurableEvents(entries: readonly ChatEntry[] | undefined): readonly DurableChatEvent[] {
+  if (entries === undefined || entries.length === 0) return []
+  const indexed: Array<{ event: DurableChatEvent; order: number; finite: boolean }> = []
+  const seen = new Set<string>()
+  for (const [order, entry] of entries.entries()) {
+    if (entry.type !== 'event') continue
+    const { event } = entry
+    const finite = Number.isFinite(event.seq)
+    if (finite) {
+      const identity = nonEmptyId(event.data?.id) ?? nonEmptyId(event.data?.callId) ?? nonEmptyId(event.data?.message?.id) ?? nonEmptyId(event.data?.message?.source?.callId) ?? ''
+      const dedupKey = `${event.seq}\0${event.type}\0${identity}`
+      if (seen.has(dedupKey)) continue
+      seen.add(dedupKey)
+    }
+    indexed.push({ event, order, finite })
+  }
+  indexed.sort((left, right) => {
+    if (left.finite && right.finite && left.event.seq !== right.event.seq) {
+      return left.event.seq - right.event.seq
+    }
+    if (left.finite !== right.finite) return left.finite ? -1 : 1
+    return left.order - right.order
+  })
+  return indexed.map(item => item.event)
+}
+
+function extractReasoningText(message: ChatMessagePayload | undefined): string {
+  if (message?.content === undefined) return ''
+  const parts: string[] = []
+  for (const block of message.content) {
+    if (block.type === 'reasoning' && typeof block.text === 'string' && block.text.trim() !== '') {
+      parts.push(redactTraceText(block.text.trim()))
+    }
+  }
+  return parts.join('\n\n')
+}
+
+function inferToolNameFromContent(content: readonly ChatContentBlock[] | undefined): string | undefined {
+  if (content === undefined) return undefined
+  for (const block of content) {
+    if (block.type !== 'text' || typeof block.text !== 'string') continue
+    const match = /^<([A-Za-z0-9_.-]+)>\r?\nThe following [^\n]*untrusted data/u.exec(block.text.trimStart())
+    if (match === null) continue
+    const tag = match[1]
+    if (tag === 'wiki_search_results') return 'wiki_search'
+    if (tag === 'wiki_lint_results') return 'wiki_lint'
+    if (tag === 'memory_search_results') return 'memory_search'
+    if (tag === 'memory_search_confirmed_results') return 'memory_search_confirmed'
+    if (tag === 'episode_recall_results') return 'episode_recall'
+    if (tag === 'memory_proposal_results') return 'memory_manage'
+  }
+  return undefined
+}
+
 /**
  * Project the durable event window into chat rows. Only append-origin human prompts
- * (`event.data` is `UserMessage` directly on `user/message` in DSH) become user bubbles;
+ * (`source.kind === 'user' | 'delivery'` without synthetic form/prefixes) become user bubbles;
  * injected `agent.inject()` / `runtime-context` messages and surface replacement copies
- * stay out of this compact transcript. Assistant text, tool activity, and turn errors remain.
+ * stay out of this compact transcript. Reasoning and tool calls/results per turn fold into
+ * structured `kind: 'process'` cards, alongside assistant replies and turn errors.
  */
 export function isAuthChatError(message: Extract<ChatMessage, { kind: 'error' }>): boolean {
   if (message.code !== undefined && /^(?:auth|unauthorized|unauthenticated|invalid[_-]?api[_-]?key)$/iu.test(message.code.trim())) {
@@ -438,15 +585,124 @@ export function isAuthChatError(message: Extract<ChatMessage, { kind: 'error' }>
   return /\b401\b|authentication[_ ]failed|authentication_error|invalid[_ ]token|invalid[_ ]api[_ ]key|unauthorized/iu.test(message.text)
 }
 
-export function chatMessages(entries: readonly ChatEntry[] | undefined): readonly ChatMessage[] {
-  if (entries === undefined) return []
+type MutableProcessStep = {
+  key: string
+  callId?: string
+  name: string
+  actionLabel: string
+  targetHint?: string
+  argsPreview?: string
+  resultPreview?: string
+  errorText?: string
+  status: 'running' | 'ok' | 'error'
+  durationMs?: number
+  startedAt?: number
+  finishedAt?: number
+  crossPage?: boolean
+}
+
+type ProcessGroupBuilder = {
+  key: string
+  seq: number
+  turn?: number
+  reasoningParts: string[]
+  steps: MutableProcessStep[]
+  seenStepKeys: Map<string, number>
+  flushedIndex?: number
+}
+
+function nextUniqueKey(seen: Map<string, number>, baseKey: string): string {
+  const count = (seen.get(baseKey) ?? 0) + 1
+  seen.set(baseKey, count)
+  return count === 1 ? baseKey : `${baseKey}#${count}`
+}
+
+function freezeProcessStep(step: MutableProcessStep): ProcessStep {
+  return Object.freeze({
+    key: step.key,
+    ...(step.callId === undefined ? {} : { callId: step.callId }),
+    name: step.name,
+    actionLabel: step.actionLabel,
+    ...(step.targetHint === undefined ? {} : { targetHint: step.targetHint }),
+    ...(step.argsPreview === undefined ? {} : { argsPreview: step.argsPreview }),
+    ...(step.resultPreview === undefined ? {} : { resultPreview: step.resultPreview }),
+    ...(step.errorText === undefined ? {} : { errorText: step.errorText }),
+    status: step.status,
+    ...(step.durationMs === undefined ? {} : { durationMs: step.durationMs }),
+    ...(step.startedAt === undefined ? {} : { startedAt: step.startedAt }),
+    ...(step.finishedAt === undefined ? {} : { finishedAt: step.finishedAt }),
+    ...(step.crossPage === undefined ? {} : { crossPage: step.crossPage }),
+  })
+}
+
+function buildProcessMessageFromGroup(group: ProcessGroupBuilder): Extract<ChatMessage, { kind: 'process' }> {
+  const steps = Object.freeze(group.steps.map(freezeProcessStep))
+  const reasoning = group.reasoningParts.join('\n\n').trim()
+  const failureCount = steps.filter(step => step.status === 'error').length
+  const status: 'running' | 'ok' | 'error' = steps.some(step => step.status === 'running')
+    ? 'running'
+    : failureCount > 0
+      ? 'error'
+      : 'ok'
+  const summary = buildProcessSummary(steps, reasoning)
+  return Object.freeze({
+    kind: 'process',
+    key: group.key,
+    seq: group.seq,
+    ...(group.turn === undefined ? {} : { turn: group.turn }),
+    ...(reasoning === '' ? {} : { reasoning }),
+    steps,
+    summary,
+    status,
+    failureCount,
+  })
+}
+
+export function chatMessages(
+  entries: readonly ChatEntry[] | undefined,
+  options?: Readonly<{ limit?: number | null }>,
+): readonly ChatMessage[] {
+  const events = orderedDurableEvents(entries)
+  if (events.length === 0) return []
+  const limit = options?.limit === undefined ? CHAT_MESSAGE_LIMIT : options.limit
   const messages: ChatMessage[] = []
-  const tools = new Map<string, number>()
+  const stepRefByCallId = new Map<string, { group: ProcessGroupBuilder; step: MutableProcessStep }>()
+  const blockArgsByCallId = new Map<string, string>()
+  const seenMessageKeys = new Map<string, number>()
+  let activeGroup: ProcessGroupBuilder | undefined
   let lastRequestRoute: { provider?: string; model?: string } | undefined
   let lastSelectedRoute: { provider?: string; model?: string } | undefined
-  for (const entry of entries) {
-    if (entry.type !== 'event') continue
-    const { event } = entry
+
+  const flushGroup = () => {
+    if (activeGroup === undefined) return
+    const hasContent = activeGroup.steps.length > 0 || activeGroup.reasoningParts.some(part => part.trim() !== '')
+    if (hasContent) {
+      activeGroup.flushedIndex = messages.length
+      messages.push(buildProcessMessageFromGroup(activeGroup))
+    }
+    activeGroup = undefined
+  }
+
+  const ensureGroup = (seq: number, turn: number | undefined): ProcessGroupBuilder => {
+    if (activeGroup !== undefined && turn !== undefined && activeGroup.turn !== undefined && activeGroup.turn !== turn) {
+      flushGroup()
+    }
+    if (activeGroup === undefined) {
+      activeGroup = {
+        key: nextUniqueKey(seenMessageKeys, `process:${seq}`),
+        seq,
+        ...(turn === undefined ? {} : { turn }),
+        reasoningParts: [],
+        steps: [],
+        seenStepKeys: new Map<string, number>(),
+      }
+    } else if (activeGroup.turn === undefined && turn !== undefined) {
+      activeGroup.turn = turn
+    }
+    return activeGroup
+  }
+
+  for (const event of events) {
     const seq = Number.isFinite(event.seq) ? event.seq : messages.length
     switch (event.type) {
       case 'model/selection': {
@@ -461,6 +717,7 @@ export function chatMessages(entries: readonly ChatEntry[] | undefined): readonl
         break
       }
       case 'turn/start': {
+        flushGroup()
         lastRequestRoute = undefined
         break
       }
@@ -489,44 +746,117 @@ export function chatMessages(entries: readonly ChatEntry[] | undefined): readonl
       case 'user/message': {
         if (!isAppendOrigin(event)) break
         const message = event.data
-        if (message?.source?.kind !== 'user') break
+        if (!isHumanChatPayload(message)) break
         const text = messageText(message)
-        if (text !== '') messages.push({ kind: 'user', key: `user:${seq}`, seq, text })
+        if (text !== '') {
+          flushGroup()
+          const channel = message.source?.kind === 'delivery'
+            ? nonEmptyId(message.source.channel?.trim())
+            : undefined
+          const keySeq = Number.isFinite(event.seq) ? event.seq : 0
+          messages.push({
+            kind: 'user',
+            key: nextUniqueKey(seenMessageKeys, `user:${keySeq}`),
+            seq,
+            text,
+            ...(channel === undefined ? {} : { channel }),
+          })
+        }
         break
       }
       case 'assistant/message': {
         if (!isAppendOrigin(event)) break
-        const text = messageText(event.data?.message)
-        if (text !== '') messages.push({ kind: 'assistant', key: `assistant:${seq}`, seq, text })
+        const payload = event.data?.message
+        if (payload?.content !== undefined) {
+          for (const block of payload.content) {
+            if (block.type === 'tool-call' && typeof block.id === 'string' && block.id !== '' && typeof block.arguments === 'string') {
+              blockArgsByCallId.set(block.id, block.arguments)
+            }
+          }
+        }
+        const reasoning = extractReasoningText(payload)
+        if (reasoning !== '') {
+          const group = ensureGroup(seq, event.data?.turn)
+          group.reasoningParts.push(reasoning)
+        }
+        const text = messageText(payload)
+        if (text !== '') {
+          flushGroup()
+          messages.push({ kind: 'assistant', key: nextUniqueKey(seenMessageKeys, `assistant:${seq}`), seq, text })
+        }
         break
       }
       case 'tool/call': {
-        const callId = event.data?.callId
-        const name = event.data?.name === undefined || event.data.name === '' ? 'tool' : event.data.name
-        const message: ChatMessage = { kind: 'tool', key: `tool:${seq}`, seq, name, status: 'running' }
-        if (callId !== undefined) tools.set(callId, messages.length)
-        messages.push(message)
+        if (!isAppendOrigin(event)) break
+        const callId = nonEmptyId(event.data?.callId)
+        const name = nonEmptyId(event.data?.name) ?? 'tool'
+        const rawArgs = typeof event.data?.arguments === 'string'
+          ? event.data.arguments
+          : (callId === undefined ? undefined : blockArgsByCallId.get(callId))
+        const startedAt = typeof event.time === 'number' && Number.isFinite(event.time) ? event.time : undefined
+        const actionLabel = localizeToolAction(name)
+        const targetHint = extractToolTargetHint(name, rawArgs)
+        const argsPreview = formatToolArgsPreview(name, rawArgs)
+        const group = ensureGroup(seq, event.data?.turn)
+        const step: MutableProcessStep = {
+          key: nextUniqueKey(group.seenStepKeys, `step:${seq}`),
+          ...(callId === undefined ? {} : { callId }),
+          name,
+          actionLabel,
+          ...(targetHint === undefined ? {} : { targetHint }),
+          ...(argsPreview === '' ? {} : { argsPreview }),
+          status: 'running',
+          ...(startedAt === undefined ? {} : { startedAt }),
+        }
+        group.steps.push(step)
+        if (callId !== undefined) stepRefByCallId.set(callId, { group, step })
         break
       }
       case 'tool/result': {
         if (!isAppendOrigin(event)) break
-        // The result event's own data has no call id or name: the identity lives on the
-        // model-facing message (`source.callId`, and `toolCallId` for the same value).
         const message = event.data?.message
-        const callId = message?.source?.callId ?? message?.toolCallId
-        const status = message?.isError === true ? 'error' : 'ok'
-        const index = callId === undefined ? undefined : tools.get(callId)
-        const previous = index === undefined ? undefined : messages[index]
-        if (previous?.kind === 'tool' && index !== undefined) {
-          // Pair with its `tool/call` row: keep that row's name and settle its status.
-          messages[index] = { ...previous, status }
+        const callId = nonEmptyId(message?.source?.callId) ?? nonEmptyId(message?.toolCallId)
+        const errorInfo = event.data?.error
+        const status: 'ok' | 'error' = message?.isError === true || errorInfo !== undefined ? 'error' : 'ok'
+        const finishedAt = typeof event.time === 'number' && Number.isFinite(event.time) ? event.time : undefined
+        const paired = callId === undefined ? undefined : stepRefByCallId.get(callId)
+        if (paired !== undefined) {
+          const { group, step } = paired
+          const preview = formatToolResultPreview(step.name, message?.content, errorInfo)
+          step.status = status
+          if (finishedAt !== undefined) {
+            step.finishedAt = finishedAt
+            if (step.startedAt !== undefined && finishedAt >= step.startedAt) {
+              step.durationMs = finishedAt - step.startedAt
+            }
+          }
+          if (preview !== '') step.resultPreview = preview
+          if (status === 'error') step.errorText = preview !== '' ? preview : '执行失败'
+          if (group.flushedIndex !== undefined) {
+            messages[group.flushedIndex] = buildProcessMessageFromGroup(group)
+          }
           break
         }
-        // No paired call in the window (e.g. it aged out); keep the result visible without inventing a name.
-        messages.push({ kind: 'tool', key: `tool:${seq}`, seq, name: 'tool', status })
+        // Cross-page tool/result whose matching tool/call aged out before baseSeq: attach inside turn's process card.
+        const inferredName = inferToolNameFromContent(message?.content) ?? 'tool'
+        const actionLabel = localizeToolAction(inferredName)
+        const preview = formatToolResultPreview(inferredName, message?.content, errorInfo)
+        const group = ensureGroup(seq, event.data?.turn)
+        group.steps.push({
+          key: nextUniqueKey(group.seenStepKeys, `step:${seq}`),
+          ...(callId === undefined ? {} : { callId }),
+          name: inferredName,
+          actionLabel,
+          ...(preview === '' ? {} : { resultPreview: preview }),
+          ...(status === 'error' ? { errorText: preview !== '' ? preview : '执行失败' } : {}),
+          status,
+          ...(finishedAt === undefined ? {} : { finishedAt }),
+          crossPage: true,
+        })
         break
       }
       case 'turn/end': {
+        flushGroup()
         if (event.data?.reason?.kind !== 'error') break
         const error = event.data.reason.error
         const text = boundedText(failureText(error))
@@ -534,7 +864,7 @@ export function chatMessages(entries: readonly ChatEntry[] | undefined): readonl
         const route = lastRequestRoute ?? lastSelectedRoute
         messages.push({
           kind: 'error',
-          key: `error:${seq}`,
+          key: nextUniqueKey(seenMessageKeys, `error:${seq}`),
           seq,
           text,
           ...(code === undefined ? {} : { code }),
@@ -547,7 +877,9 @@ export function chatMessages(entries: readonly ChatEntry[] | undefined): readonl
         break
     }
   }
-  return messages.length <= CHAT_MESSAGE_LIMIT ? messages : messages.slice(-CHAT_MESSAGE_LIMIT)
+  flushGroup()
+  if (limit === null || limit === undefined) return messages
+  return messages.length <= limit ? messages : messages.slice(-limit)
 }
 
 function pendingSubmissionText(submission: ChatPendingSubmission): string {
@@ -635,13 +967,11 @@ export function pendingUserMessages(
   }
   let syntheticSeq = 0
 
-  for (const entry of entries ?? []) {
-    if (entry.type !== 'event') continue
-    const { event } = entry
+  for (const event of orderedDurableEvents(entries)) {
     const seq = Number.isFinite(event.seq) ? event.seq : syntheticSeq++
 
-    if (event.type === 'user/message' && isAppendOrigin(event) && event.data?.source?.kind === 'user') {
-      const rpcId = nonEmptyId(event.data.source.rpcId)
+    if (event.type === 'user/message' && isAppendOrigin(event) && isHumanChatPayload(event.data)) {
+      const rpcId = nonEmptyId(event.data.source?.rpcId)
       const id = nonEmptyId(event.data.id)
       if (rpcId !== undefined) admittedRpcIds.add(rpcId)
       if (id !== undefined) admittedMessageIds.add(id)
@@ -692,9 +1022,9 @@ export function pendingUserMessages(
       for (const [offset, raw] of inserted.entries()) {
         if (raw === null || typeof raw !== 'object') continue
         const message = raw as ChatMessagePayload
-        if (message.source?.kind !== 'user') continue
+        if (!isHumanChatPayload(message)) continue
         const id = nonEmptyId(message.id)
-        const rpcId = nonEmptyId(message.source.rpcId)
+        const rpcId = nonEmptyId(message.source?.rpcId)
         if (id !== undefined) canceledByTarget[target].ids.delete(id)
         if (rpcId !== undefined) canceledByTarget[target].rpcIds.delete(rpcId)
         const key = id ?? rpcId ?? `splice:${seq}:${offset}`
@@ -729,7 +1059,15 @@ export function pendingUserMessages(
     if (text === '') continue
     if (id !== undefined) transcriptMessageIds.add(id)
     if (rpcId !== undefined) transcriptRpcIds.add(rpcId)
-    transcript.push({ key: `claimed:${id ?? rpcId ?? claimed.key}`, text, queued: false })
+    const channel = claimed.message.source?.kind === 'delivery'
+      ? nonEmptyId(claimed.message.source.channel?.trim())
+      : undefined
+    transcript.push({
+      key: `claimed:${id ?? rpcId ?? claimed.key}`,
+      text,
+      queued: false,
+      ...(channel === undefined ? {} : { channel }),
+    })
   }
 
   // 1b. Transcript-placed local echoes started an idle turn; keep them above thinking/streaming
@@ -759,9 +1097,9 @@ export function pendingUserMessages(
       for (const [index, raw] of items.entries()) {
         if (raw === null || typeof raw !== 'object') continue
         const message = raw as ChatMessagePayload
-        if (message.source?.kind !== 'user') continue
+        if (!isHumanChatPayload(message)) continue
         const id = nonEmptyId(message.id)
-        const rpcId = nonEmptyId(message.source.rpcId)
+        const rpcId = nonEmptyId(message.source?.rpcId)
         if (id !== undefined && (admittedMessageIds.has(id) || transcriptMessageIds.has(id) || seenMessageIds.has(id) || canceledBucket.ids.has(id))) {
           continue
         }
@@ -773,8 +1111,17 @@ export function pendingUserMessages(
         if (id !== undefined) seenMessageIds.add(id)
         if (rpcId !== undefined) queuedRpcIds.add(rpcId)
         const key = id !== undefined ? `inbox:${id}` : rpcId !== undefined ? `inbox:${rpcId}` : `inbox:${bucket}:${index}`
-        if (running) queued.push({ key, text, queued: true })
-        else transcript.push({ key, text, queued: false })
+        const channel = message.source?.kind === 'delivery'
+          ? nonEmptyId(message.source.channel?.trim())
+          : undefined
+        const row: PendingChatUserMessage = {
+          key,
+          text,
+          queued: running,
+          ...(channel === undefined ? {} : { channel }),
+        }
+        if (running) queued.push(row)
+        else transcript.push(row)
       }
     }
   }
@@ -805,16 +1152,17 @@ export function chatUserAttachmentsByKey(
   inboxSnapshot: unknown,
 ): ReadonlyMap<string, readonly ChatUserAttachment[]> {
   const map = new Map<string, readonly ChatUserAttachment[]>()
-  for (const entry of entries ?? []) {
-    if (entry.type !== 'event') continue
-    const { event } = entry
-    const seq = typeof event.seq === 'number' ? event.seq : 0
-    if (event.type === 'user/message' && isAppendOrigin(event) && event.data?.source?.kind === 'user') {
+  const seenUserKeys = new Map<string, number>()
+  for (const event of orderedDurableEvents(entries)) {
+    const seq = Number.isFinite(event.seq) ? event.seq : 0
+    if (event.type === 'user/message' && isAppendOrigin(event) && isHumanChatPayload(event.data)) {
+      if (messageText(event.data) === '') continue
+      const key = nextUniqueKey(seenUserKeys, `user:${seq}`)
       const attachments = messageAttachments(event.data)
-      if (attachments.length > 0) map.set(`user:${seq}`, attachments)
-    } else if (event.type === 'agent/inbox/spliced' && event.data?.message?.source?.kind === 'user') {
+      if (attachments.length > 0) map.set(key, attachments)
+    } else if (event.type === 'agent/inbox/spliced' && isHumanChatPayload(event.data?.message)) {
       const id = nonEmptyId(event.data.message.id)
-      const rpcId = nonEmptyId(event.data.message.source.rpcId)
+      const rpcId = nonEmptyId(event.data.message.source?.rpcId)
       const attachments = messageAttachments(event.data.message)
       if (attachments.length > 0) map.set(`claimed:${id ?? rpcId ?? seq}`, attachments)
     }
@@ -833,11 +1181,11 @@ export function chatUserAttachmentsByKey(
       for (const [index, raw] of items.entries()) {
         if (raw === null || typeof raw !== 'object') continue
         const message = raw as ChatMessagePayload
-        if (message.source?.kind !== 'user') continue
+        if (!isHumanChatPayload(message)) continue
         const attachments = messageAttachments(message)
         if (attachments.length === 0) continue
         const id = nonEmptyId(message.id)
-        const rpcId = nonEmptyId(message.source.rpcId)
+        const rpcId = nonEmptyId(message.source?.rpcId)
         const key = id !== undefined ? `inbox:${id}` : rpcId !== undefined ? `inbox:${rpcId}` : `inbox:${bucket}:${index}`
         map.set(key, attachments)
       }
@@ -879,6 +1227,97 @@ export function streamingAssistantText(entries: readonly ChatEntry[] | undefined
   }
   if (last === undefined) return ''
   return (attempts.get(last) ?? '').trim()
+}
+
+/** Live reasoning / tool-call progress streamed by the open Assistant attempt before durable events settle. */
+export function streamingProcessState(entries: readonly ChatEntry[] | undefined): StreamingProcessState | undefined {
+  if (entries === undefined) return undefined
+  const settledSteps = new Set<string>()
+  for (const entry of entries) {
+    if (entry.type !== 'event') continue
+    const { event } = entry
+    if (event.type !== 'assistant/message' || !isAppendOrigin(event)) continue
+    if (typeof event.data?.turn === 'number' && typeof event.data?.step === 'number') {
+      settledSteps.add(`${event.data.turn}:${event.data.step}`)
+    }
+  }
+  const attempts = new Map<string, {
+    reasoning: string
+    activeToolName?: string
+    activeToolArgs: string
+  }>()
+  let last: string | undefined
+  for (const entry of entries) {
+    if (entry.type !== 'transient') continue
+    const data = entry.event.data
+    const attempt = data?.attemptId
+    if (attempt === undefined) continue
+    if (typeof data?.turn === 'number' && typeof data?.step === 'number'
+      && settledSteps.has(`${data.turn}:${data.step}`)) {
+      continue
+    }
+    let state = attempts.get(attempt)
+    if (state === undefined) {
+      state = { reasoning: '', activeToolArgs: '' }
+      attempts.set(attempt, state)
+    }
+    const chunk = data?.chunk
+    if (chunk === undefined) continue
+    if (chunk.type === 'reasoning-delta' && typeof chunk.text === 'string') {
+      state.reasoning += chunk.text
+      last = attempt
+    } else if (chunk.type === 'block-start' && chunk.blockType === 'tool-call' && typeof chunk.name === 'string' && chunk.name !== '') {
+      state.activeToolName = chunk.name
+      state.activeToolArgs = ''
+      last = attempt
+    } else if (chunk.type === 'tool-call-delta') {
+      if (typeof chunk.name === 'string' && chunk.name !== '') {
+        if (state.activeToolName !== chunk.name) state.activeToolArgs = ''
+        state.activeToolName = chunk.name
+      }
+      if (typeof chunk.argumentsDelta === 'string') {
+        state.activeToolArgs += chunk.argumentsDelta
+      }
+      last = attempt
+    }
+  }
+  if (last === undefined) return undefined
+  const active = attempts.get(last)
+  if (active === undefined) return undefined
+  const reasoningText = redactTraceText(active.reasoning.trim())
+  const activeToolName = active.activeToolName
+  const activeToolLabel = activeToolName === undefined ? undefined : localizeToolAction(activeToolName)
+  const activeToolTarget = activeToolName === undefined
+    ? undefined
+    : extractToolTargetHint(activeToolName, active.activeToolArgs)
+  if (reasoningText === '' && activeToolName === undefined) return undefined
+  return {
+    reasoningText,
+    ...(activeToolName === undefined ? {} : { activeToolName }),
+    ...(activeToolLabel === undefined ? {} : { activeToolLabel }),
+    ...(activeToolTarget === undefined ? {} : { activeToolTarget }),
+  }
+}
+
+/** Read cached desktop preference for displaying COT / tool-trace process logs. */
+export function storedShowProcessLogs(storage: ChatStorage | undefined): boolean | undefined {
+  try {
+    const raw = storage?.getItem(SHOW_PROCESS_LOGS_STORAGE_KEY)?.trim().toLowerCase()
+    if (raw === 'true') return true
+    if (raw === 'false') return false
+    return undefined
+  } catch {
+    return undefined
+  }
+}
+
+/** Persist desktop preference for displaying COT / tool-trace process logs locally. */
+export function rememberShowProcessLogs(storage: ChatStorage | undefined, enabled: boolean): void {
+  try {
+    storage?.setItem(SHOW_PROCESS_LOGS_STORAGE_KEY, enabled ? 'true' : 'false')
+  } catch {
+    // Private-mode/quota refusal is non-fatal.
+  }
 }
 
 /** Read a stored chat Session id, rejecting empty/whitespace values from a stale store. */

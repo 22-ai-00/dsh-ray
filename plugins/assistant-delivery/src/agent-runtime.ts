@@ -96,11 +96,15 @@ import {
 } from './session-commands.js'
 import {
   applyNonPreferenceConfigMutation,
+  applyOwnerConsoleConversationMutation,
   formatConfigPickerPlainSummary,
   isAllowedConfigField,
   isExcludedConfigTarget,
+  OWNER_CONSOLE_PROCESS_LOGS_KEY,
+  parseT1ConversationSelections,
   redactConfigSecret,
   T1_TEXT_KEY_ALIASES,
+  validateOwnerConsoleConversationMutation,
   type AgentDefaultModelLike,
   type CredentialsLike,
   type SettingsFormsLike,
@@ -4216,6 +4220,7 @@ export class DshDeliveryRuntime implements DeliveryInboundRuntime {
         })
         return { outcome: 'processed' }
       }
+      let normalizedKey = rawKey
       if (rawKey.includes('.')) {
         const dot = rawKey.indexOf('.')
         const ns = rawKey.slice(0, dot)
@@ -4227,12 +4232,15 @@ export class DshDeliveryRuntime implements DeliveryInboundRuntime {
           })
           return { outcome: 'processed' }
         }
+        if (/^dsh-ray-owner-console(?:$|[:@])/u.test(ns) && field === OWNER_CONSOLE_PROCESS_LOGS_KEY) {
+          normalizedKey = OWNER_CONSOLE_PROCESS_LOGS_KEY
+        }
       }
       let keyCategory: ConfigCommandCategory | undefined
-      if (Object.hasOwn(T1_TEXT_KEY_ALIASES, rawKey)) keyCategory = 'conversation'
-      else if (LARK_SET_KEYS.has(rawKey)) keyCategory = 'lark'
-      else if (ROUTING_SET_KEYS.has(rawKey)) keyCategory = 'routing'
-      else if (PROVIDER_SET_KEYS.has(rawKey)) keyCategory = 'providers'
+      if (Object.hasOwn(T1_TEXT_KEY_ALIASES, normalizedKey) || normalizedKey === OWNER_CONSOLE_PROCESS_LOGS_KEY) keyCategory = 'conversation'
+      else if (LARK_SET_KEYS.has(normalizedKey)) keyCategory = 'lark'
+      else if (ROUTING_SET_KEYS.has(normalizedKey)) keyCategory = 'routing'
+      else if (PROVIDER_SET_KEYS.has(normalizedKey)) keyCategory = 'providers'
       if (keyCategory === undefined) {
         this.options.replyCommand(binding, envelope.eventId, {
           text: `不支持或受保护的配置键：${rawKey}`,
@@ -4248,10 +4256,10 @@ export class DshDeliveryRuntime implements DeliveryInboundRuntime {
         })
         return { outcome: 'processed' }
       }
-      if (rawKey === 'apiKey') {
+      if (normalizedKey === 'apiKey') {
         ephemeralSecret = rawVal
       } else {
-        normalizedPairs[rawKey] = rawVal
+        normalizedPairs[normalizedKey] = rawVal
       }
     }
 
@@ -4272,17 +4280,70 @@ export class DshDeliveryRuntime implements DeliveryInboundRuntime {
     }
 
     if (category === 'conversation') {
-      if (this.options.applyConversationPreferenceMutation === undefined) {
+      const ctxAny = this.ctx as { get?: (key: string) => unknown }
+      const settingsSvc = ctxAny.get?.('settings') as SettingsFormsLike | undefined
+      const t1Pairs: Record<string, string> = {}
+      let rawShowProcessLogs: string | undefined
+      for (const [k, v] of Object.entries(normalizedPairs)) {
+        if (k === OWNER_CONSOLE_PROCESS_LOGS_KEY) rawShowProcessLogs = v
+        else t1Pairs[k] = v
+      }
+      const hasT1Pairs = Object.keys(t1Pairs).length > 0
+      if (!hasT1Pairs && rawShowProcessLogs === undefined) {
         this.options.replyCommand(binding, envelope.eventId, {
-          text: '偏好学习控制当前不可用。',
+          text: '未检测到可修改的对话偏好字段。',
           format: 'plain',
         })
         return { outcome: 'processed' }
       }
-      const outcome = await this.options.applyConversationPreferenceMutation(binding, envelope, normalizedPairs)
-      signal.throwIfAborted()
+      if (hasT1Pairs) {
+        if (this.options.applyConversationPreferenceMutation === undefined) {
+          this.options.replyCommand(binding, envelope.eventId, {
+            text: '偏好学习控制当前不可用。',
+            format: 'plain',
+          })
+          return { outcome: 'processed' }
+        }
+        const t1Validation = parseT1ConversationSelections(t1Pairs)
+        if (!t1Validation.ok) {
+          this.options.replyCommand(binding, envelope.eventId, {
+            text: t1Validation.message,
+            format: 'plain',
+          })
+          return { outcome: 'processed' }
+        }
+      }
+      if (rawShowProcessLogs !== undefined) {
+        const showValidation = validateOwnerConsoleConversationMutation({
+          values: { [OWNER_CONSOLE_PROCESS_LOGS_KEY]: rawShowProcessLogs },
+          ...(settingsSvc === undefined ? {} : { settings: settingsSvc }),
+        })
+        if (!showValidation.ok) {
+          this.options.replyCommand(binding, envelope.eventId, {
+            text: showValidation.message,
+            format: 'plain',
+          })
+          return { outcome: 'processed' }
+        }
+      }
+      const messages: string[] = []
+      let allOk = true
+      if (hasT1Pairs && this.options.applyConversationPreferenceMutation !== undefined) {
+        const outcome = await this.options.applyConversationPreferenceMutation(binding, envelope, t1Pairs)
+        signal.throwIfAborted()
+        allOk = allOk && outcome.ok
+        messages.push(outcome.message)
+      }
+      if (allOk && rawShowProcessLogs !== undefined) {
+        const showOutcome = await applyOwnerConsoleConversationMutation({
+          values: { [OWNER_CONSOLE_PROCESS_LOGS_KEY]: rawShowProcessLogs },
+          ...(settingsSvc === undefined ? {} : { settings: settingsSvc }),
+        })
+        signal.throwIfAborted()
+        messages.push(showOutcome.message)
+      }
       this.options.replyCommand(binding, envelope.eventId, {
-        text: outcome.message,
+        text: messages.join('；'),
         format: 'plain',
       })
       return { outcome: 'processed' }

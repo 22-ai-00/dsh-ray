@@ -57,6 +57,7 @@ import {
 const DEPENDENCIES = ['assistantPolicy', 'assistantDelivery', 'assistantSkills'] as const
 const LARK = /(^|[-_/])lark(-channel)?($|[-_/])/u
 const TRAEX = /traex/iu
+const OWNER_CONSOLE_NS = /^dsh-ray-owner-console(?:$|[:@])/u
 const DEFAULT_MODEL_NS = /^(?:agent[-_]?default[-_]?model|default[-_]?model)$/iu
 const PROVIDER_TOKEN = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,199}$/u
 const APP_ID_ENV = ['LARK_APP_ID', 'FEISHU_APP_ID'] as const
@@ -116,7 +117,7 @@ export class OwnerConsoleService extends TypertRemoteService {
 
   constructor(
     ctx: Context,
-    private readonly config: OwnerConsoleConfig,
+    private config: OwnerConsoleConfig,
     prober: CodingToolProber = new CodingToolProber(),
     upgradeProber: SelfUpgradeProber = new SelfUpgradeProber(),
     catalogReader: ModelCatalogReader = new ModelCatalogReader(),
@@ -141,6 +142,10 @@ export class OwnerConsoleService extends TypertRemoteService {
     this.installModelCatalogInvalidation()
     this.installCanonicalSessionListener()
     this.installFeishuQrDisposal()
+  }
+
+  updateConfig(next: OwnerConsoleConfig): void {
+    this.config = next
   }
 
   private isInternalNonOwnerSessionId(sessionId: string): boolean {
@@ -781,6 +786,37 @@ export class OwnerConsoleService extends TypertRemoteService {
     return undefined
   }
 
+  private ownerConsoleEntry(entries: readonly SettingsDescriptor[]): SettingsDescriptor | undefined {
+    const direct = findEntry(entries, ns => OWNER_CONSOLE_NS.test(ns))
+    if (direct !== undefined) return direct
+    const loader = this.host.get('loader' as never) as Partial<LoaderService> | undefined
+    if (typeof loader?.entries !== 'function') return undefined
+    try {
+      for (const entry of loader.entries()) {
+        if (entry.options.name === '@dsh-ray/owner-console') {
+          const found = findEntry(entries, ns => ns === entry.options.id)
+          if (found !== undefined) return found
+        }
+      }
+    } catch {
+      return undefined
+    }
+    return undefined
+  }
+
+  private readShowProcessLogs(entries?: readonly SettingsDescriptor[]): boolean {
+    const entry = this.ownerConsoleEntry(entries ?? this.descriptors())
+    if (entry !== undefined) {
+      const value = configFacts(entry.value)['showProcessLogs']
+      if (typeof value === 'boolean') return value
+    }
+    const raw = (this.config as unknown as { showProcessLogs?: unknown }).showProcessLogs
+    const unwrapped = raw !== null && typeof raw === 'object' && typeof (raw as { get?: unknown }).get === 'function'
+      ? (raw as { get(): unknown }).get()
+      : raw
+    return unwrapped === true
+  }
+
   /** Fallback read for lark-channel config when the plugin is pending/disabled and absent from `settings.describe()`. */
   private persistedLarkConfig(): Readonly<Record<string, unknown>> {
     let loaderCfg: Readonly<Record<string, unknown>> = {}
@@ -956,6 +992,9 @@ export class OwnerConsoleService extends TypertRemoteService {
         fiberPhase: plugin.fiberPhase,
         ...(plugin.diagnostic === undefined ? {} : { diagnostic: boundedText(plugin.diagnostic, 4_096) }),
       }))),
+      uiPreferences: Object.freeze({
+        showProcessLogs: this.readShowProcessLogs(entries),
+      }),
     })
   }
 
@@ -1171,6 +1210,9 @@ export class OwnerConsoleService extends TypertRemoteService {
       patch = boundedConfig(config)
     } catch (cause) {
       return refuse(entry, cause instanceof Error ? cause.message : '配置无效')
+    }
+    if (OWNER_CONSOLE_NS.test(entry) && Object.hasOwn(patch, 'showProcessLogs') && typeof patch['showProcessLogs'] !== 'boolean') {
+      return refuse(entry, 'showProcessLogs 必须为布尔值')
     }
     const ops: SettingsPathOp[] = Object.entries(patch).map(([key, value]) => ({ op: 'set', path: [key], value }))
     if (ops.length === 0) return refuse(entry, '配置为空，没有可写入的字段')
@@ -1489,7 +1531,9 @@ export class OwnerConsoleService extends TypertRemoteService {
         extraSessionIds: preSnap.knownSessionIds,
       }).catch(() => undefined)
     }
-    return resolveAssistantChatContext(this.host, this.assistantChat)
+    return resolveAssistantChatContext(this.host, this.assistantChat, process.env, {
+      showProcessLogs: this.readShowProcessLogs(),
+    })
   }
 
   /** Bind a Session ID to the dedicated 文鳐 persona so Host injects assistant prompt only for it. */

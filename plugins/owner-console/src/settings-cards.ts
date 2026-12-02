@@ -3839,6 +3839,26 @@ const SETTINGS_CATEGORIES: readonly Readonly<{ id: SettingsCategory; label: stri
 ])
 
 /** Categorized, prioritized card deck shared by `WenyaoSettingsSection` and `OwnerConsoleSettingsPanel`. */
+export function ChatPreferencesCard({ ctrl, remote }: Readonly<{ ctrl: ConsoleController; remote: ConsoleRemote }>) {
+  const showProcessLogs = ctrl.status?.uiPreferences?.showProcessLogs === true
+  const ownEntryId = ctrl.status?.plugins.find(p => p.moduleName === '@dsh-ray/owner-console' || p.entryId === 'dsh-ray-owner-console')?.entryId
+    ?? 'dsh-ray-owner-console'
+
+  return card('对话与过程日志',
+    el('p', { style: hintStyle }, '控制桌面端对话流是否保留思考（COT）与工具执行过程；与飞书 `/config` 中的过程日志开关同步。'),
+    el('div', { style: listStyle },
+      row('过程日志展示', pill(showProcessLogs ? '已开启（默认折叠，可展开）' : '默认隐藏（推荐）', showProcessLogs ? 'ok' : 'neutral'))),
+    el('div', { style: actionsStyle },
+      el('button', {
+        type: 'button',
+        'data-owner-console-toggle': 'show-process-logs',
+        'aria-pressed': showProcessLogs,
+        style: idle(showProcessLogs ? primaryButtonStyle : buttonStyle, ctrl.busy),
+        disabled: ctrl.busy,
+        onClick: () => void ctrl.run(() => remote.configureBundle(ownEntryId, { showProcessLogs: !showProcessLogs })),
+      }, showProcessLogs ? '隐藏过程日志（恢复默认）' : '开启过程日志展示')))
+}
+
 export function SettingsCardsDeck({ ctrl, remote }: Readonly<{ ctrl: ConsoleController; remote: ConsoleRemote }>) {
   const [category, setCategory] = useState<SettingsCategory>('all')
   const show = (target: Exclude<SettingsCategory, 'all'>) => category === 'all' || category === target
@@ -3863,6 +3883,7 @@ export function SettingsCardsDeck({ ctrl, remote }: Readonly<{ ctrl: ConsoleCont
     }, item.label))),
     show('doctor') ? jsx(DoctorRepairCard, { ctrl }) : null,
     show('models') ? jsx(CodingToolsCard, { ctrl }) : null,
+    show('models') ? jsx(ChatPreferencesCard, { ctrl, remote }) : null,
     show('autonomy') ? jsx(AutonomyWizardCard, { ctrl }) : null,
     show('channels') ? jsx(FeishuCard, { ctrl }) : null,
     show('autonomy') ? jsx(RaySelfPanelCard, { ctrl, remote }) : null,

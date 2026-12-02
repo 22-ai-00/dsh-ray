@@ -15,7 +15,7 @@ const manifest = JSON.parse(readFileSync(new URL('../package.json', import.meta.
   version: string
   peerDependencies: Record<string, string>
 }
-const defaults = { feishuAppId: '' }
+const defaults = { feishuAppId: '', showProcessLogs: false }
 
 type Entry = { ns: string, value: Record<string, unknown> }
 
@@ -57,7 +57,9 @@ describe('dsh-ray-owner-console', () => {
     expect(name).toBe('dsh-ray-owner-console')
     expect(version).toBe(manifest.version)
     expect(Config({} as never)).toEqual(defaults)
+    expect(Config({ showProcessLogs: true } as never)).toEqual({ feishuAppId: '', showProcessLogs: true })
     expect(() => Config({ feishuAppId: 5 } as never)).toThrow()
+    expect(() => Config({ showProcessLogs: 'yes' } as never)).toThrow()
   })
 
   it('declares the verified 0.2 DSH line so the live app can install it', () => {
@@ -1134,6 +1136,76 @@ describe('owner console intake agreement availability (scope-free)', () => {
     } finally {
       await ctx.fiber.dispose()
       await rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('persists volatile showProcessLogs via configureBundle, loader/volatile-update, and internal/update without fiber restart', async () => {
+    const { service: settingsSvc, entries } = fakeSettings([
+      { ns: 'dsh-ray-owner-console', value: { feishuAppId: '', showProcessLogs: false } },
+    ])
+    const mutateWithSync: SettingsService = {
+      describe: settingsSvc.describe,
+      mutate: vi.fn<SettingsService['mutate']>(async (ns, ops) => {
+        const target = entries.find(e => e.ns === ns)
+        if (target !== undefined) {
+          for (const op of ops) {
+            if (op.op === 'set' && op.path.length === 1) {
+              target.value[op.path[0]!] = op.value
+            }
+          }
+        }
+      }),
+    }
+    const { ctx, console: svc } = await mount(mutateWithSync)
+    try {
+      expect((await svc.status()).uiPreferences?.showProcessLogs).toBe(false)
+      expect((await svc.assistantChatContext()).showProcessLogs).toBe(false)
+
+      const rejected = await svc.configureBundle('dsh-ray-owner-console', { showProcessLogs: 'true' })
+      expect(rejected.applied).toBe(false)
+      expect(rejected.note).toContain('布尔值')
+
+      const updated = await svc.configureBundle('dsh-ray-owner-console', { showProcessLogs: true })
+      expect(updated.applied).toBe(true)
+      expect((await svc.status()).uiPreferences?.showProcessLogs).toBe(true)
+      expect((await svc.assistantChatContext()).showProcessLogs).toBe(true)
+    } finally {
+      await ctx.fiber.dispose()
+    }
+
+    // Real Cordis plugin fiber test for loader/volatile-update & internal/update
+    const realCtx = new Context()
+    await realCtx.plugin(TypertRegistry)
+    const fiber = await realCtx.plugin({ name, inject: ['typert'], Config, apply }, {
+      feishuAppId: '',
+      showProcessLogs: false,
+    })
+    try {
+      const realSvc = realCtx.get('ownerConsole' as never) as unknown as OwnerConsoleService
+      expect((await realSvc.status()).uiPreferences?.showProcessLogs).toBe(false)
+      expect((await realSvc.assistantChatContext()).showProcessLogs).toBe(false)
+
+      const effective = fiber.effectiveConfig as unknown as Record<string, unknown>
+      const ref = effective['showProcessLogs']
+      const writeSym = Object.getOwnPropertySymbols(ref).find(sym => sym.description === 'cosmokit.volatile.write')
+      expect(writeSym).toBeDefined()
+      ;(ref as Record<symbol, (value: unknown) => void>)[writeSym!]!(true)
+
+      const self = Object.create(fiber.ctx) as Record<symbol, unknown>
+      self[Context.filter] = (owner: Context) => owner.fiber === fiber
+      fiber.ctx.emit(self as unknown as Context, 'loader/volatile-update' as never, [['showProcessLogs']])
+
+      expect((await realSvc.status()).uiPreferences?.showProcessLogs).toBe(true)
+      expect((await realSvc.assistantChatContext()).showProcessLogs).toBe(true)
+
+      const initialUid = fiber.uid
+      await fiber.update({ feishuAppId: '', showProcessLogs: false })
+      expect(fiber.uid).toBe(initialUid)
+      expect((await realSvc.status()).uiPreferences?.showProcessLogs).toBe(false)
+      expect((await realSvc.assistantChatContext()).showProcessLogs).toBe(false)
+    } finally {
+      await fiber.dispose()
+      await realCtx.fiber.dispose()
     }
   })
 })

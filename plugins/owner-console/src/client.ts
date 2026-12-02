@@ -377,6 +377,33 @@ export async function apply(ctx: ClientContext): Promise<() => Promise<void>> {
           ? remote.modelCatalog(force)
           : Promise.resolve({ ok: false as const }),
         subscribeRefresh: listener => subscribeConsoleRefresh(remote, listener),
+        readUiPreferences: async () => {
+          if (typeof remote.status !== 'function') return { ok: false as const }
+          const res = await remote.status()
+          if (!res.ok) return res
+          return {
+            ok: true as const,
+            value: { showProcessLogs: res.value.uiPreferences?.showProcessLogs === true },
+          }
+        },
+        setShowProcessLogs: async (enabled: boolean) => {
+          if (typeof remote.configureBundle !== 'function') return { ok: false as const }
+          let entryId = 'dsh-ray-owner-console'
+          if (typeof remote.status === 'function') {
+            try {
+              const statusRes = await remote.status()
+              if (statusRes.ok) {
+                const matched = statusRes.value.plugins.find(p => p.moduleName === '@dsh-ray/owner-console' || p.entryId === 'dsh-ray-owner-console')
+                if (matched !== undefined) entryId = matched.entryId
+              }
+            } catch {
+              // Fallback to canonical id.
+            }
+          }
+          const result = await remote.configureBundle(entryId, { showProcessLogs: enabled })
+          if (result.ok && result.value.applied) notifyConsoleRefresh(remote)
+          return result
+        },
         ...(typeof remote.controlSelfIteration === 'function'
           ? {
               controlSelfIteration: async (action, confirmed) => {

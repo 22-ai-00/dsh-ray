@@ -74,6 +74,9 @@ export const OwnerConsoleStatusSchema = z.object({
   evaluation: z.object({ intakeAgreement: z.enum(INTAKE_AGREEMENT_AVAILABILITY) }).readonly(),
   bundles: z.array(bundle).readonly(),
   plugins: z.array(plugin).readonly(),
+  uiPreferences: z.object({
+    showProcessLogs: z.boolean(),
+  }).readonly().optional(),
 }).readonly()
 export type OwnerConsoleStatus = Readonly<z.infer<typeof OwnerConsoleStatusSchema>>
 
@@ -184,6 +187,7 @@ export const AssistantChatContextSchema = z.object({
   activeSessionId: z.string().max(200).nullable(),
   knownSessionIds: z.array(z.string().min(1).max(200)).max(32).readonly(),
   capabilities: AssistantChatCapabilitiesSchema,
+  showProcessLogs: z.boolean().optional(),
 }).readonly()
 export type AssistantChatContext = Readonly<z.infer<typeof AssistantChatContextSchema>>
 

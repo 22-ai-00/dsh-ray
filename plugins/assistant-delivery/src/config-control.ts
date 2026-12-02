@@ -77,7 +77,9 @@ const CREDENTIAL_REF_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/u
 const PROVIDER_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/u
 const LARK_NAMESPACE_PATTERN = /^dsh-ray-lark-channel(?:$|[:@])/u
 const TRAEX_NAMESPACE_PATTERN = /^dsh-ray-traex-acp-provider(?:$|[:@])/u
+const OWNER_CONSOLE_NAMESPACE_PATTERN = /^dsh-ray-owner-console(?:$|[:@])/u
 const DEFAULT_MODEL_NAMESPACE_PATTERN = /^agent-default-model(?:$|[:@])/u
+export const OWNER_CONSOLE_PROCESS_LOGS_KEY = 'showProcessLogs' as const
 const PI_AI_NAMESPACE_PATTERN = /^llm-pi-ai(?:$|[:@])/u
 const DEEPSEEK_NAMESPACE_PATTERN = /^(?:dsh-llm-deepseek|deepseek-official)(?:$|[:@])/u
 
@@ -226,6 +228,9 @@ export function isAllowedConfigField(namespace: string, field: string): boolean 
   }
   if (TRAEX_NAMESPACE_PATTERN.test(namespace)) {
     return ALLOWED_TRAEX_FIELDS.has(field)
+  }
+  if (OWNER_CONSOLE_NAMESPACE_PATTERN.test(namespace)) {
+    return field === OWNER_CONSOLE_PROCESS_LOGS_KEY
   }
   if (DEFAULT_MODEL_NAMESPACE_PATTERN.test(namespace)) {
     return field === 'provider' || field === 'model' || field === 'reasoningEffort'
@@ -393,8 +398,8 @@ export async function buildConfigPickerSnapshot(
 ): Promise<ConfigPickerIntent> {
   const descriptors = input.settings?.describe({ redactSecrets: true }) ?? []
 
-  // 1. Conversation (T1 Preferences via assistantPreferenceLearning)
-  const conversationCategory = buildConversationCategory(input)
+  // 1. Conversation (T1 Preferences via assistantPreferenceLearning + optional owner-console showProcessLogs)
+  const conversationCategory = buildConversationCategory(input, descriptors, input.settings !== undefined)
 
   // 2. Lark UX (dsh-ray-lark-channel)
   const larkCategory = buildLarkCategory(descriptors, input.settings !== undefined, input.categoryNotices?.lark)
@@ -473,7 +478,11 @@ export async function buildConfigPickerSnapshot(
   }
 }
 
-function buildConversationCategory(input: ConfigSnapshotBuildInput): ConfigPickerCategorySnapshot {
+function buildConversationCategory(
+  input: ConfigSnapshotBuildInput,
+  descriptors: readonly SettingsDescriptorLike[],
+  hasSettings: boolean,
+): ConfigPickerCategorySnapshot {
   const explain = input.learningExplainReceipt
   const health = input.preferenceLearning?.health?.()
   const activeValues = new Map<string, string>()
@@ -501,12 +510,17 @@ function buildConversationCategory(input: ConfigSnapshotBuildInput): ConfigPicke
   }
 
   const appliedExplain = explain?.outcome === 'applied' ? explain : undefined
-  const available = appliedExplain !== undefined || explain !== undefined || input.preferenceLearning !== undefined
+  const prefAvailable = appliedExplain !== undefined || explain !== undefined || input.preferenceLearning !== undefined
+  const ownerConsoleEntry = hasSettings ? findSettingsEntry(descriptors, OWNER_CONSOLE_NAMESPACE_PATTERN) : undefined
+  const available = prefAvailable || ownerConsoleEntry !== undefined
   const mode = appliedExplain?.state?.mode ?? (health?.enabled === false ? 'disabled' : 'active')
   const collectionMode = appliedExplain?.state?.collectionMode
   let subtitle = '调整助手回复风格与偏好（立即通过 T1 偏好账本生效）'
   let notice = input.categoryNotices?.conversation
-  if (!available) {
+  if (!prefAvailable && ownerConsoleEntry !== undefined) {
+    subtitle = '偏好学习服务（preference-learning）当前未挂载，仅可配置桌面端过程日志开关'
+    notice ??= '偏好学习服务（preference-learning）当前未挂载，仅可修改桌面端过程日志开关。'
+  } else if (!available) {
     subtitle = '偏好学习服务（preference-learning）当前未挂载'
   } else if (mode === 'disabled') {
     subtitle = '偏好学习服务当前已停用（enabled=false）'
@@ -516,7 +530,7 @@ function buildConversationCategory(input: ConfigSnapshotBuildInput): ConfigPicke
     notice ??= '当前偏好学习已暂停，新提交仅在恢复后激活。'
   }
 
-  const fields: ConfigPickerField[] = assistantT1PreferenceKeys.map(key => {
+  const t1Fields: ConfigPickerField[] = assistantT1PreferenceKeys.map(key => {
     const meta = T1_KEY_METADATA[key]
     const options: readonly ConfigPickerSelectOption[] = assistantT1PreferenceValues[key].map(val => ({
       value: val,
@@ -533,11 +547,29 @@ function buildConversationCategory(input: ConfigSnapshotBuildInput): ConfigPicke
     }
   })
 
+  const showProcessLogsField = ownerConsoleEntry === undefined
+    ? undefined
+    : boolSelect(
+        OWNER_CONSOLE_PROCESS_LOGS_KEY,
+        '桌面端过程日志（COT / 工具细节）',
+        '开启后在桌面端对话中保留可展开的思考与工具执行过程；关闭时默认隐藏仅保留简洁状态',
+        asRecord(ownerConsoleEntry.value)[OWNER_CONSOLE_PROCESS_LOGS_KEY] === true,
+        '开启展示（true）',
+        '默认隐藏（false）',
+      )
+
+  const fields: ConfigPickerField[] = showProcessLogsField === undefined
+    ? t1Fields
+    : prefAvailable
+      ? [...t1Fields, showProcessLogsField]
+      : [showProcessLogsField]
+
   return {
     id: 'conversation',
     label: '对话偏好',
     subtitle,
     available,
+    ...(ownerConsoleEntry === undefined ? {} : { namespace: ownerConsoleEntry.ns, revision: ownerConsoleEntry.revision }),
     ...(available ? {} : { unavailableReason: 'assistantPreferenceLearning 服务未挂载' }),
     ...(notice === undefined ? {} : { notice }),
     fields,
@@ -1085,6 +1117,134 @@ export interface ConfigMutationOutcome {
   readonly conflict?: boolean
   readonly message: string
   readonly activeProviderId?: string
+}
+
+export function readOwnerConsoleShowProcessLogs(settings?: SettingsFormsLike): boolean | undefined {
+  if (settings === undefined) return undefined
+  const descriptors = settings.describe({ redactSecrets: true })
+  const entry = findSettingsEntry(descriptors, OWNER_CONSOLE_NAMESPACE_PATTERN)
+  if (entry === undefined) return undefined
+  return asRecord(entry.value)[OWNER_CONSOLE_PROCESS_LOGS_KEY] === true
+}
+
+export type T1ConversationSelection = Readonly<{
+  preferenceKey: AssistantT1PreferenceKey
+  candidateValue: string
+}>
+
+export function parseT1ConversationSelections(
+  pairs: Readonly<Record<string, string>>,
+):
+  | Readonly<{ ok: true; selections: readonly T1ConversationSelection[] }>
+  | Readonly<{ ok: false; message: string }> {
+  const selections: T1ConversationSelection[] = []
+  for (const [rawKey, rawValue] of Object.entries(pairs)) {
+    const canonicalKey = Object.hasOwn(T1_TEXT_KEY_ALIASES, rawKey)
+      ? T1_TEXT_KEY_ALIASES[rawKey]
+      : undefined
+    if (canonicalKey === undefined) {
+      return { ok: false, message: `不支持的对话偏好字段：${rawKey}` }
+    }
+    const allowedValues = (assistantT1PreferenceValues as Readonly<Record<string, readonly string[]>>)[canonicalKey]
+    const cleanVal = rawValue.trim()
+    if (allowedValues === undefined || !allowedValues.includes(cleanVal)) {
+      return {
+        ok: false,
+        message: `字段 ${canonicalKey} 不支持取值 “${cleanVal}”（可选：${allowedValues?.join(' / ') ?? ''}）`,
+      }
+    }
+    selections.push({
+      preferenceKey: canonicalKey,
+      candidateValue: cleanVal,
+    })
+  }
+  if (selections.length === 0) {
+    return { ok: false, message: '未检测到可修改的对话偏好字段' }
+  }
+  return { ok: true, selections }
+}
+
+export type OwnerConsoleConversationValidation =
+  | Readonly<{
+      ok: true
+      entry: SettingsDescriptorLike
+      nextBool: boolean
+      prevBool: boolean
+    }>
+  | Readonly<{
+      ok: false
+      conflict?: boolean
+      message: string
+    }>
+
+export function validateOwnerConsoleConversationMutation(input: {
+  readonly values: Readonly<Record<string, string>>
+  readonly expectedRevisions?: Readonly<Record<string, number>>
+  readonly settings?: SettingsFormsLike
+}): OwnerConsoleConversationValidation {
+  if (input.settings === undefined) {
+    return { ok: false, message: 'Host settings 服务未挂载，无法修改桌面端过程日志开关' }
+  }
+  const descriptors = input.settings.describe({ redactSecrets: true })
+  const entry = findSettingsEntry(descriptors, OWNER_CONSOLE_NAMESPACE_PATTERN)
+  if (entry === undefined) {
+    return { ok: false, message: 'dsh-ray-owner-console 当前未挂载或未启用，无法修改桌面端过程日志开关' }
+  }
+  if (!isAllowedConfigField(entry.ns, OWNER_CONSOLE_PROCESS_LOGS_KEY)) {
+    return { ok: false, message: '拒绝修改受保护的 owner-console 字段' }
+  }
+  const expected = input.expectedRevisions?.[entry.ns]
+  if (expected !== undefined && expected !== entry.revision) {
+    return { ok: false, conflict: true, message: '桌面端过程日志配置已被其他操作更新，请确认最新值后重试' }
+  }
+  const rawVal = input.values[OWNER_CONSOLE_PROCESS_LOGS_KEY]
+  if (rawVal === undefined) {
+    return { ok: false, message: '缺少 showProcessLogs 参数值' }
+  }
+  try {
+    const nextBool = parseBoolString(rawVal, OWNER_CONSOLE_PROCESS_LOGS_KEY)
+    const prevBool = asRecord(entry.value)[OWNER_CONSOLE_PROCESS_LOGS_KEY] === true
+    return { ok: true, entry, nextBool, prevBool }
+  } catch (error) {
+    return {
+      ok: false,
+      message: error instanceof Error ? error.message : String(error),
+    }
+  }
+}
+
+export async function applyOwnerConsoleConversationMutation(input: {
+  readonly values: Readonly<Record<string, string>>
+  readonly expectedRevisions?: Readonly<Record<string, number>>
+  readonly settings?: SettingsFormsLike
+}): Promise<ConfigMutationOutcome & { readonly changed?: boolean }> {
+  const validated = validateOwnerConsoleConversationMutation(input)
+  if (!validated.ok) return validated
+  try {
+    await input.settings!.mutate(
+      validated.entry.ns,
+      [{ op: 'set', path: [OWNER_CONSOLE_PROCESS_LOGS_KEY], value: validated.nextBool }],
+      validated.entry.revision,
+    )
+    return {
+      ok: true,
+      changed: validated.prevBool !== validated.nextBool,
+      message: validated.nextBool
+        ? '桌面端思考与工具过程日志已开启（实时生效）'
+        : '桌面端思考与工具过程日志已关闭（默认隐藏，实时生效）',
+    }
+  } catch (error) {
+    const isConflict = typeof error === 'object' && error !== null
+      && ((error as { code?: unknown }).code === 'SETTINGS_CONFLICT'
+        || (error as { name?: unknown }).name === 'SettingsConflictError')
+    return {
+      ok: false,
+      ...(isConflict ? { conflict: true } : {}),
+      message: isConflict
+        ? '桌面端过程日志配置已被其他操作更新，已为您刷新最新状态，请确认后重试'
+        : (error instanceof Error ? error.message : String(error)),
+    }
+  }
 }
 
 export async function applyNonPreferenceConfigMutation(input: {

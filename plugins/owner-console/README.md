@@ -8,7 +8,7 @@
 
 当前切片：**文鳐专属个人助手对话窗口 + 分类优化设置页**。
 
-- **文鳐专属对话窗口**（左侧栏「文鳐」的默认视图）：独立于 DSH 原生编码界面的 `conversation.content`，由 `src/chat-view.ts` 提供专属个人助手体验：顶部显示文鳐身份徽章与已加载能力胶囊（记忆 / Wiki / 飞书），不暴露内部工作区路径（助手工作区固定默认 `$DSH_HOME/assistant-workspace`），支持一键开启「新对话」与打开 ⚙ 设置；内置同 `/model` 的级联模型与 Effort 下拉切换条、权限预设开关、推荐开场白、Markdown 代码块渲染与复制、流式预览、附件上传及浏览器语音转写/朗读；并在输入框中支持 `/veto`（经 `ownerConsole/vetoRaySelf` RPC 确定性 1 轮回退自主演化/技能/插件，不经过 LLM 且拒绝携带附件）、`/version`、`/autonomy version` 及「查看版本」「自己迭代了多少次？」等受限自然语言版本/自迭代次数本地即时查询（通过只读 `ownerConsole/versionInfo` RPC 返回结构化 Markdown 摘要，不消耗额外模型回合；自由表达的版本与迭代次数询问由已授权的 `owner_console_version_info` Host 工具处理）。底层仍直接复用 DSH 宿主 `sessions` 持久事件日志与 agent loop（不自建第二套 loop），且仅对文鳐助手注册表记录的会话在 `$DSH_HOME/assistant-workspace` 中注入 `owner-console:wenyao-persona` 身份提示，零干扰 DSH 原生编程对话。
+- **文鳐专属对话窗口**（左侧栏「文鳐」的默认视图）：独立于 DSH 原生编码界面的 `conversation.content`，由 `src/chat-view.ts` 提供专属个人助手体验：顶部显示文鳐身份徽章与已加载能力胶囊（记忆 / Wiki / 飞书），不暴露内部工作区路径（助手工作区固定默认 `$DSH_HOME/assistant-workspace`），始终以单一连续主人对话流运行并支持打开 ⚙ 设置；内置同 `/model` 的级联模型与 Effort 下拉切换条、权限预设开关、推荐开场白、Markdown 代码块渲染与复制、流式预览、默认隐藏且可设置开启的折叠式思考与工具执行过程卡、历史消息向上逐步分页加载、附件上传及浏览器语音转写/朗读；并在输入框中支持 `/veto`（经 `ownerConsole/vetoRaySelf` RPC 确定性 1 轮回退自主演化/技能/插件，不经过 LLM 且拒绝携带附件）、`/version`、`/autonomy version` 及「查看版本」「自己迭代了多少次？」等受限自然语言版本/自迭代次数本地即时查询（通过只读 `ownerConsole/versionInfo` RPC 返回结构化 Markdown 摘要，不消耗额外模型回合；自由表达的版本与迭代次数询问由已授权的 `owner_console_version_info` Host 工具处理）。底层仍直接复用 DSH 宿主 `sessions` 持久事件日志与 agent loop（不自建第二套 loop），且仅对文鳐助手注册表记录的会话在 `$DSH_HOME/assistant-workspace` 中注入 `owner-console:wenyao-persona` 身份提示，零干扰 DSH 原生编程对话。
 - **设置页与 DSH 原生设置槽**（右上角 ⚙ 及 DSH 左侧设置弹窗 `wenyao-assistant`）：按「全部 / 体检自愈 / 模型与工具 / 自主与成长 / 飞书与插件 / 只读诊断」分组浏览 `src/settings-cards.ts` 卡片，提供一键体检自愈、`/model` 级联模型/Effort 与 CLI 路径下拉选择器、自主能力一键授权向导与飞书极简安全接入。除「文鳐」⚙ 设置页外，
   客户端还向 DSH `0.2.2-rc.5` 注入原生设置扩展槽：左侧栏设置分组 `settings.section` / `settings.section.icon`
   （「文鳐助手」）、通用设置一行快捷切换 `settings.general.item`（默认编程工具 `TraeX` / `Antigravity` /
@@ -223,14 +223,14 @@ intake 吻合度卡片只读：两个输入框只决定查询哪个 Evaluation �
 并断言侧栏标签为「文鳐」、main 槽根容器填满固定高度、产物内联 4 个 webp、包含专属控制条与 `/model` 下拉标识且不含外部图片 URL。
 因此该测试依赖先运行 `pnpm --dir plugins/owner-console build`（根检查与 `pnpm check` 均先构建）。
 `tests/coding-tools-service.spec.ts`、`tests/autonomy-service.spec.ts` 与 `tests/model-catalog.spec.ts` 覆盖 `agy` 配置、`/model` 目录聚合（超时隔离/休眠回退/写后缓存失效）、文鳐会话严格作用域系统提示隔离、级联下拉筛选、默认路由切换、无交互 CLI 探测以及 Dreaming / Proactive / WP22 / WorkItems / MemoryLearning / GrowthDriver 读写入契约与 fail-closed 降级；`tests/growth-report.spec.ts` 覆盖只读成长计分卡；`tests/settings-slots.spec.ts` 与 `tests/doctor-ui.spec.ts` 在 jsdom 中渲染设置分组、通用设置行、模型设置卡片与 6 个插件详情槽。
-`tests/chat-dom.spec.ts` 在 jsdom 中真实挂载 React DOM，覆盖：专属助手对话窗口（GFM 表格/代码块 Markdown 渲染、macOS 顶栏避让、能力元信息与隐式固定工作区隔离、新对话、紧凑内嵌 `/model` 模型切换与缓冲自定义模型、`SessionFace.prompt` 发送、附件上传、语音识别/权限切换）、`OwnerConsoleConversation` 子槽相位计算以及齿轮打开设置页/返回对话；`tests/feishu-qr-onboarding.spec.ts` 与 `tests/feishu-qr-ui.spec.ts` 覆盖飞书官方扫码授权协议（`begin`/`poll`/切域/竞态/凭据脱敏与回滚/主主人移交与重启引导）及设置卡片交互。`tests/chat.spec.ts` 覆盖事件折叠、工具状态、会话创建/复用/过期、上传失败、权限标签等纯函数。`jsdom` / `react-dom` / `@types/react-dom` 只作为测试 devDependencies，不进入客户端产物。
+`tests/chat-dom.spec.ts` 在 jsdom 中真实挂载 React DOM，覆盖：专属助手对话窗口（GFM 表格/代码块 Markdown 渲染、macOS 顶栏避让、能力元信息与隐式固定工作区隔离、单一连续会话入口、默认隐藏与折叠展开过程日志卡、飞书同步消息与向上逐步分页加载、紧凑内嵌 `/model` 模型切换与缓冲自定义模型、`SessionFace.prompt` 发送、附件上传、语音识别/权限切换）、`OwnerConsoleConversation` 子槽相位计算以及齿轮打开设置页/返回对话；`tests/feishu-qr-onboarding.spec.ts` 与 `tests/feishu-qr-ui.spec.ts` 覆盖飞书官方扫码授权协议（`begin`/`poll`/切域/竞态/凭据脱敏与回滚/主主人移交与重启引导）及设置卡片交互。`tests/chat.spec.ts` 覆盖事件折叠、工具状态、会话创建/复用/过期、上传失败、权限标签等纯函数。`jsdom` / `react-dom` / `@types/react-dom` 只作为测试 devDependencies，不进入客户端产物。
 `tests/client-render.spec.ts` 不依赖 DOM，桩掉 React hooks 后展开设置页元素树，断言页头品牌、
 02 水墨化鹏主视觉/面板背景/印章/侧栏图标均为纯装饰（`alt=""` + `aria-hidden`）、状态胶囊带文字
 标签与空状态文案。
 
 ## 界面布局
 
-- **文鳐专属对话窗口**：遵循 Codex / DeepSeek 官方紧凑布局与 Apple 设计理念——顶部为单行 `48px` 毛玻璃标题栏（支持 `data-window-drag` 与 macOS `--dsh-frame-leading-clearance` 避让，含化鹏标、「文鳐 Ray」、状态点与精简元信息、右上角「+ 新对话」与 ⚙）；中部为无框通透阅读画布（居中欢迎卡片 + 2×2 推荐开场白、无框对齐用户气泡、全宽 Markdown/GFM 表格助手回复、回底悬浮按钮）；底部为单一悬浮 Composer 底座（柔和顶缘渐隐，内嵌边框归零输入框与单行紧凑工具栏：`+` 附件、权限芯片、`/model` 级联路由/模型/Effort、语音、朗读及圆形主发送/停止钮），字号联动 `--dsh-content-font-size`。
+- **文鳐专属对话窗口**：遵循 Codex / DeepSeek 官方紧凑布局与 Apple 设计理念——顶部为单行 `48px` 毛玻璃标题栏（支持 `data-window-drag` 与 macOS `--dsh-frame-leading-clearance` 避让，含化鹏标、「文鳐 Ray」、状态点与精简元信息、右上角 ⚙）；中部为无框通透阅读画布（居中欢迎卡片 + 2×2 推荐开场白、顶部「载入更早的消息」分页控件、无框对齐用户气泡、默认折叠的思考与工具过程卡、全宽 Markdown/GFM 表格助手回复、回底悬浮按钮）；底部为单一悬浮 Composer 底座（柔和顶缘渐隐，内嵌边框归零输入框与单行紧凑工具栏：`+` 附件、权限芯片、`/model` 级联路由/模型/Effort、语音、朗读及圆形主发送/停止钮），字号联动 `--dsh-content-font-size`。
 - **设置页与 DSH 设置弹窗共用分类卡片组（`SettingsCardsDeck`）**：支持「全部 / 体检自愈 / 模型与工具 / 自主与成长 / 飞书与插件 / 只读诊断」分组切换；共用 `--dsw-*` 样式与 `ModelRouteSelects`、CLI 路径下拉选择器。
 - 两个视图共用同一套背景：02 水墨化鹏宽幅图以低透明度铺在面板表面、内容之下，明暗主题对比度不变；颜色只取宿主 `--dsw-*` 变量并带回退值。
 

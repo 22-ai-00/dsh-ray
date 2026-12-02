@@ -333,6 +333,7 @@ export function resolveAssistantChatContext(
   host: Context,
   registry: AssistantChatRegistry,
   env: NodeJS.ProcessEnv = process.env,
+  options?: Readonly<{ showProcessLogs?: boolean }>,
 ): AssistantChatContext {
   const { workspace, agentPreset } = resolveAssistantWorkspace(host, env)
   const delivery = host.get('assistantDelivery' as never) as {
@@ -370,5 +371,6 @@ export function resolveAssistantChatContext(
     activeSessionId,
     knownSessionIds,
     capabilities,
+    ...(options?.showProcessLogs === undefined ? {} : { showProcessLogs: options.showProcessLogs }),
   })
 }

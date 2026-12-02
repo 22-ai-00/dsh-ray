@@ -177,6 +177,8 @@ function replyProviderMessageId(service: AssistantDeliveryService, eventId: stri
 
 async function mountConfigHarness(options: {
   withServices?: boolean
+  withOwnerConsole?: boolean
+  withPreferenceLearning?: boolean
   learningPaused?: boolean
   formats?: readonly OutboundFormat[]
   allowLinked?: boolean
@@ -301,6 +303,17 @@ async function mountConfigHarness(options: {
             },
           },
         },
+        ...(options.withOwnerConsole === true
+          ? {
+              'dsh-ray-owner-console': {
+                revision: 1,
+                value: {
+                  feishuAppId: '',
+                  showProcessLogs: false,
+                },
+              },
+            }
+          : {}),
       })
 
   const credentials = options.withServices === false
@@ -332,7 +345,7 @@ async function mountConfigHarness(options: {
     ['response.verbosity', { key: 'response.verbosity', value: 'balanced', state: 'active', version: 1 }],
   ])
   const recordedEvents: DeliveryPreferenceEvent[] = []
-  if (options.withServices !== false) {
+  if (options.withServices !== false && options.withPreferenceLearning !== false) {
     ctx.provide('assistantPreferenceLearning' as never, {
       health: () => ({ enabled: true }),
       hostReview: () => ({ hypotheses: [...hypotheses.values()] }),
@@ -379,7 +392,7 @@ async function mountConfigHarness(options: {
   await ctx.plugin(AgentLoop, { agents: [] })
 
   const service = ctx.assistantDelivery
-  if (options.withServices !== false) {
+  if (options.withServices !== false && options.withPreferenceLearning !== false) {
     const owned = new WeakSet<object>()
     const registration: Readonly<DeliveryPreferenceRegistration> = Object.freeze({
       protocol: DELIVERY_PREFERENCE_PROJECTION_PROTOCOL,
@@ -504,6 +517,8 @@ describe('/config delivery control plane, DM secret gate, and persistence', () =
     expect(isAllowedConfigField('dsh-ray-lark-channel', 'showProgress')).toBe(true)
     expect(isAllowedConfigField('dsh-ray-lark-channel', 'appId')).toBe(false)
     expect(isAllowedConfigField('dsh-ray-traex-acp-provider', 'agyMode')).toBe(true)
+    expect(isAllowedConfigField('dsh-ray-owner-console', 'showProcessLogs')).toBe(true)
+    expect(isAllowedConfigField('dsh-ray-owner-console', 'feishuAppId')).toBe(false)
     expect(isAllowedConfigField('llm-pi-ai', 'providers')).toBe(true)
     expect(isAllowedConfigField('assistant-policy', 'rules')).toBe(false)
 
@@ -1043,6 +1058,213 @@ describe('/config delivery control plane, DM secret gate, and persistence', () =
     expect(mismatched.ok).toBe(false)
     expect(mismatched.message).toContain('custom_openai')
     expect(mismatched.message).toContain('hijack_other')
+    expect(h.settings!.mutateCalls).toHaveLength(initialMutates)
+
+    await h.ctx.fiber.dispose()
+  })
+
+  test('exposes and mutates dsh-ray-owner-console showProcessLogs in /config conversation cards and text commands', async () => {
+    const h = await mountConfigHarness({ withOwnerConsole: true })
+    await h.service.acceptInbound(inbound('evt-oc-open', '/config conversation'))
+    await drive(h.service)
+    const picker = h.sends.at(-1)!.configPicker!
+    const convCat = picker.categories.find(c => c.id === 'conversation')!
+    expect(convCat.available).toBe(true)
+    expect(convCat.namespace).toBe('dsh-ray-owner-console')
+    const showField = convCat.fields.find(f => f.key === 'showProcessLogs')!
+    expect(showField).toBeDefined()
+    expect(showField.kind).toBe('select')
+    expect(showField.currentValue).toBe('false')
+
+    const store = (h.service as unknown as { deliveryStore: DeliveryStore }).deliveryStore
+    const binding = store.getActiveBinding(dmConversation)!
+    const cardId = replyProviderMessageId(h.service, 'evt-oc-open')
+
+    // 1. Submitting only a T1 edit while showProcessLogs stays 'false' skips redundant settings.mutate
+    const mutatesBeforeT1 = h.settings!.mutateCalls.length
+    const t1Only = await h.service.settleConfigAction({
+      operationId: picker.operationId,
+      callbackEventId: 'cb-oc-t1-only',
+      callbackChatId: dmConversation.chat,
+      cardMessageId: cardId,
+      bindingId: binding.id,
+      bindingVersion: binding.version,
+      sessionId: binding.sessionId,
+      conversationKind: 'dm',
+      principal: ownerPrincipal,
+      issuedAt: picker.issuedAt,
+      expiresAt: picker.expiresAt,
+      expectedStateHash: picker.stateHash,
+      category: 'conversation',
+      action: 'submit_form',
+      formValues: {
+        'response.verbosity': 'concise',
+        showProcessLogs: 'false',
+      },
+    })
+    expect(t1Only.ok).toBe(true)
+    expect(h.settings!.mutateCalls).toHaveLength(mutatesBeforeT1)
+    expect(h.settings!.descriptors.get('dsh-ray-owner-console')!.value.showProcessLogs).toBe(false)
+
+    // 2. Toggling showProcessLogs to 'true' updates dsh-ray-owner-console & bumps stateHash
+    const toggleOn = await h.service.settleConfigAction({
+      operationId: picker.operationId,
+      callbackEventId: 'cb-oc-show-on',
+      callbackChatId: dmConversation.chat,
+      cardMessageId: cardId,
+      bindingId: binding.id,
+      bindingVersion: binding.version,
+      sessionId: binding.sessionId,
+      conversationKind: 'dm',
+      principal: ownerPrincipal,
+      issuedAt: picker.issuedAt,
+      expiresAt: picker.expiresAt,
+      expectedStateHash: t1Only.configPicker!.stateHash,
+      category: 'conversation',
+      action: 'submit_form',
+      formValues: {
+        showProcessLogs: 'true',
+      },
+    })
+    expect(toggleOn.ok).toBe(true)
+    expect(toggleOn.toastMessage).toContain('已开启')
+    expect(h.settings!.descriptors.get('dsh-ray-owner-console')!.value.showProcessLogs).toBe(true)
+    expect(toggleOn.configPicker!.stateHash).not.toBe(t1Only.configPicker!.stateHash)
+
+    // 3. Text commands: `/config conversation set showProcessLogs=false` and `/config set dsh-ray-owner-console.showProcessLogs=true`
+    await h.service.acceptInbound(inbound('evt-oc-txt-1', '/config conversation set showProcessLogs=false'))
+    await drive(h.service)
+    expect(h.sends.at(-1)!.text).toContain('已关闭')
+    expect(h.settings!.descriptors.get('dsh-ray-owner-console')!.value.showProcessLogs).toBe(false)
+
+    await h.service.acceptInbound(inbound('evt-oc-txt-2', '/config set dsh-ray-owner-console.showProcessLogs=true'))
+    await drive(h.service)
+    expect(h.sends.at(-1)!.text).toContain('已开启')
+    expect(h.settings!.descriptors.get('dsh-ray-owner-console')!.value.showProcessLogs).toBe(true)
+
+    await h.ctx.fiber.dispose()
+  })
+
+  test('omits showProcessLogs when dsh-ray-owner-console is not mounted, and keeps conversation available when only owner-console is mounted', async () => {
+    // 1. Default harness (no dsh-ray-owner-console) omits showProcessLogs cleanly
+    const withoutOc = await mountConfigHarness()
+    await withoutOc.service.acceptInbound(inbound('evt-no-oc', '/config conversation'))
+    await drive(withoutOc.service)
+    const noOcConv = withoutOc.sends.at(-1)!.configPicker!.categories.find(c => c.id === 'conversation')!
+    expect(noOcConv.fields.some(f => f.key === 'showProcessLogs')).toBe(false)
+    await withoutOc.ctx.fiber.dispose()
+
+    // 2. When preference-learning is not mounted but dsh-ray-owner-console IS mounted, conversation exposes only showProcessLogs
+    const onlyOc = await mountConfigHarness({ withOwnerConsole: true, withPreferenceLearning: false })
+    await onlyOc.service.acceptInbound(inbound('evt-only-oc', '/config conversation'))
+    await drive(onlyOc.service)
+    const picker = onlyOc.sends.at(-1)!.configPicker!
+    const onlyOcConv = picker.categories.find(c => c.id === 'conversation')!
+    expect(onlyOcConv.available).toBe(true)
+    expect(onlyOcConv.fields.map(f => f.key)).toEqual(['showProcessLogs'])
+
+    const store = (onlyOc.service as unknown as { deliveryStore: DeliveryStore }).deliveryStore
+    const binding = store.getActiveBinding(dmConversation)!
+    const cardId = replyProviderMessageId(onlyOc.service, 'evt-only-oc')
+    const saved = await onlyOc.service.settleConfigAction({
+      operationId: picker.operationId,
+      callbackEventId: 'cb-only-oc',
+      callbackChatId: dmConversation.chat,
+      cardMessageId: cardId,
+      bindingId: binding.id,
+      bindingVersion: binding.version,
+      sessionId: binding.sessionId,
+      conversationKind: 'dm',
+      principal: ownerPrincipal,
+      issuedAt: picker.issuedAt,
+      expiresAt: picker.expiresAt,
+      expectedStateHash: picker.stateHash,
+      category: 'conversation',
+      action: 'submit_form',
+      formValues: { showProcessLogs: 'true' },
+    })
+    expect(saved.ok).toBe(true)
+    expect(onlyOc.settings!.descriptors.get('dsh-ray-owner-console')!.value.showProcessLogs).toBe(true)
+    await onlyOc.ctx.fiber.dispose()
+  })
+
+  test('validates mixed conversation /config inputs atomically with zero partial mutations', async () => {
+    const h = await mountConfigHarness({ withOwnerConsole: true })
+    await h.service.acceptInbound(inbound('evt-atomic-conv', '/config conversation'))
+    await drive(h.service)
+    const picker = h.sends.at(-1)!.configPicker!
+    const store = (h.service as unknown as { deliveryStore: DeliveryStore }).deliveryStore
+    const binding = store.getActiveBinding(dmConversation)!
+    const cardId = replyProviderMessageId(h.service, 'evt-atomic-conv')
+
+    const initialMutates = h.settings!.mutateCalls.length
+    const initialEvents = h.recordedEvents.length
+
+    // 1. Card form submit: valid T1 + invalid showProcessLogs -> zero T1 events, zero settings.mutate
+    const badShowMixed = await h.service.settleConfigAction({
+      operationId: picker.operationId,
+      callbackEventId: 'cb-atomic-bad-show',
+      callbackChatId: dmConversation.chat,
+      cardMessageId: cardId,
+      bindingId: binding.id,
+      bindingVersion: binding.version,
+      sessionId: binding.sessionId,
+      conversationKind: 'dm',
+      principal: ownerPrincipal,
+      issuedAt: picker.issuedAt,
+      expiresAt: picker.expiresAt,
+      expectedStateHash: picker.stateHash,
+      category: 'conversation',
+      action: 'submit_form',
+      formValues: {
+        'response.verbosity': 'concise',
+        showProcessLogs: 'bogus_value',
+      },
+    })
+    expect(badShowMixed.ok).toBe(false)
+    expect(h.recordedEvents).toHaveLength(initialEvents)
+    expect(h.settings!.mutateCalls).toHaveLength(initialMutates)
+    expect(h.settings!.descriptors.get('dsh-ray-owner-console')!.value.showProcessLogs).toBe(false)
+
+    // 2. Card form submit: invalid T1 + valid showProcessLogs -> zero T1 events, zero settings.mutate
+    const badT1Mixed = await h.service.settleConfigAction({
+      operationId: picker.operationId,
+      callbackEventId: 'cb-atomic-bad-t1',
+      callbackChatId: dmConversation.chat,
+      cardMessageId: cardId,
+      bindingId: binding.id,
+      bindingVersion: binding.version,
+      sessionId: binding.sessionId,
+      conversationKind: 'dm',
+      principal: ownerPrincipal,
+      issuedAt: picker.issuedAt,
+      expiresAt: picker.expiresAt,
+      expectedStateHash: picker.stateHash,
+      category: 'conversation',
+      action: 'submit_form',
+      formValues: {
+        'response.verbosity': 'bogus_verbosity',
+        showProcessLogs: 'true',
+      },
+    })
+    expect(badT1Mixed.ok).toBe(false)
+    expect(h.recordedEvents).toHaveLength(initialEvents)
+    expect(h.settings!.mutateCalls).toHaveLength(initialMutates)
+    expect(h.settings!.descriptors.get('dsh-ray-owner-console')!.value.showProcessLogs).toBe(false)
+
+    // 3. Text command: valid showProcessLogs=true + invalid verbosity=bogus -> zero settings.mutate
+    await h.service.acceptInbound(inbound('evt-atomic-txt-1', '/config conversation set showProcessLogs=true verbosity=bogus'))
+    await drive(h.service)
+    expect(h.sends.at(-1)!.text).toContain('response.verbosity')
+    expect(h.recordedEvents).toHaveLength(initialEvents)
+    expect(h.settings!.mutateCalls).toHaveLength(initialMutates)
+    expect(h.settings!.descriptors.get('dsh-ray-owner-console')!.value.showProcessLogs).toBe(false)
+
+    // 4. Text command: valid verbosity=concise + invalid showProcessLogs=bogus -> zero T1 events, zero settings.mutate
+    await h.service.acceptInbound(inbound('evt-atomic-txt-2', '/config conversation set verbosity=concise showProcessLogs=bogus'))
+    await drive(h.service)
+    expect(h.sends.at(-1)!.text).toContain('showProcessLogs')
+    expect(h.recordedEvents).toHaveLength(initialEvents)
     expect(h.settings!.mutateCalls).toHaveLength(initialMutates)
 
     await h.ctx.fiber.dispose()

@@ -160,6 +160,13 @@ describe('owner console upstream DSH settings slot components', () => {
     expect(container.textContent).toContain('would-admit')
     expect(container.textContent).toContain('Dreaming 想法输入')
 
+    const processToggle = container.querySelector('[data-owner-console-toggle="show-process-logs"]') as HTMLButtonElement | null
+    expect(processToggle).not.toBeNull()
+    expect(processToggle!.getAttribute('aria-pressed')).toBe('false')
+    await act(async () => { processToggle!.click() })
+    await act(async () => { await Promise.resolve() })
+    expect(remote.configureBundle).toHaveBeenCalledWith('dsh-ray-owner-console', { showProcessLogs: true })
+
     const clickButton = async (label: string) => {
       const btn = [...container.querySelectorAll('button')].find(b => b.textContent === label)
       expect(btn).toBeDefined()

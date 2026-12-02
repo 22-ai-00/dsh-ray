@@ -153,9 +153,14 @@ import {
 import type { WorkflowCommand } from './workflow-command.js'
 import {
   applyNonPreferenceConfigMutation,
+  applyOwnerConsoleConversationMutation,
   buildConfigPickerSnapshot,
+  OWNER_CONSOLE_PROCESS_LOGS_KEY,
+  parseT1ConversationSelections,
+  readOwnerConsoleShowProcessLogs,
   redactConfigSecret,
   T1_TEXT_KEY_ALIASES,
+  validateOwnerConsoleConversationMutation,
   type AgentDefaultModelLike,
   type CredentialsLike,
   type PreferenceLearningLike,
@@ -2627,29 +2632,15 @@ export class AssistantDeliveryService extends Service {
     envelope: Readonly<InboundEnvelope>,
     pairs: Readonly<Record<string, string>>,
   ): Promise<{ ok: boolean; message: string; explainReceipt?: import('./types.js').DeliveryLearningControlReceipt }> {
-    const selections: FeedbackSignalSelection[] = []
-    for (const [rawKey, rawValue] of Object.entries(pairs)) {
-      const canonicalKey = T1_TEXT_KEY_ALIASES[rawKey]
-      if (canonicalKey === undefined) {
-        return { ok: false, message: `不支持的对话偏好字段：${rawKey}` }
-      }
-      const allowedValues = (deliveryT1PreferenceValues as Readonly<Record<string, readonly string[]>>)[canonicalKey]
-      const cleanVal = rawValue.trim()
-      if (allowedValues === undefined || !allowedValues.includes(cleanVal)) {
-        return {
-          ok: false,
-          message: `字段 ${canonicalKey} 不支持取值 “${cleanVal}”（可选：${allowedValues?.join(' / ') ?? ''}）`,
-        }
-      }
-      selections.push({
-        preferenceKey: canonicalKey,
-        candidateValue: cleanVal,
-        interpretationTrust: 'explicit-selection',
-      } as FeedbackSignalSelection)
+    const parsed = parseT1ConversationSelections(pairs)
+    if (!parsed.ok) {
+      return { ok: false, message: parsed.message }
     }
-    if (selections.length === 0) {
-      return { ok: false, message: '未检测到可修改的对话偏好字段' }
-    }
+    const selections: FeedbackSignalSelection[] = parsed.selections.map(sel => ({
+      preferenceKey: sel.preferenceKey,
+      candidateValue: sel.candidateValue,
+      interpretationTrust: 'explicit-selection',
+    } as FeedbackSignalSelection))
     const attestation = this.authorizeOwnerPreferenceFeedback(binding, envelope, selections)
     if (attestation === undefined) {
       return { ok: false, message: '偏好修改授权未通过（owner 或策略限制）' }
@@ -2869,7 +2860,81 @@ export class AssistantDeliveryService extends Service {
         }
         let outcome: { ok: boolean; message: string; explainReceipt?: import('./types.js').DeliveryLearningControlReceipt }
         try {
-          outcome = await this.applyConversationPreferenceMutation(binding, envelope, safeValues)
+          const t1Values: Record<string, string> = {}
+          let showProcessLogsVal: string | undefined
+          let unknownKey: string | undefined
+          for (const [key, val] of Object.entries(safeValues)) {
+            if (Object.hasOwn(T1_TEXT_KEY_ALIASES, key)) {
+              t1Values[key] = val
+            } else if (key === OWNER_CONSOLE_PROCESS_LOGS_KEY) {
+              showProcessLogsVal = val
+            } else {
+              unknownKey = key
+              break
+            }
+          }
+          if (unknownKey !== undefined) {
+            outcome = { ok: false, message: `不支持的对话偏好字段：${unknownKey}` }
+          } else {
+            const ctxAny = this.context as { get?: (key: string) => unknown }
+            const settingsSvc = ctxAny.get?.('settings') as SettingsFormsLike | undefined
+            const currentShowProcessLogs = readOwnerConsoleShowProcessLogs(settingsSvc)
+            const hasT1Edits = Object.keys(t1Values).length > 0
+            const normalizedShowVal = showProcessLogsVal?.trim().toLowerCase()
+            const showUnchanged = currentShowProcessLogs !== undefined
+              && (normalizedShowVal === String(currentShowProcessLogs)
+                || (currentShowProcessLogs && (normalizedShowVal === '1' || normalizedShowVal === 'on' || normalizedShowVal === 'yes'))
+                || (!currentShowProcessLogs && (normalizedShowVal === '0' || normalizedShowVal === 'off' || normalizedShowVal === 'no')))
+            const shouldMutateShow = showProcessLogsVal !== undefined && (!hasT1Edits || !showUnchanged)
+            if (!hasT1Edits && !shouldMutateShow) {
+              outcome = { ok: false, message: '未检测到可修改的对话偏好字段' }
+            } else {
+              const convCat = currentSnapshot.categories.find(cat => cat.id === 'conversation')
+              const expectedRevisions = convCat?.namespace !== undefined && convCat?.revision !== undefined
+                ? { [convCat.namespace]: convCat.revision }
+                : undefined
+              let preValidationError: string | undefined
+              if (hasT1Edits) {
+                const t1Validation = parseT1ConversationSelections(t1Values)
+                if (!t1Validation.ok) preValidationError = t1Validation.message
+              }
+              if (preValidationError === undefined && shouldMutateShow && showProcessLogsVal !== undefined) {
+                const showValidation = validateOwnerConsoleConversationMutation({
+                  values: { [OWNER_CONSOLE_PROCESS_LOGS_KEY]: showProcessLogsVal },
+                  ...(expectedRevisions === undefined ? {} : { expectedRevisions }),
+                  ...(settingsSvc === undefined ? {} : { settings: settingsSvc }),
+                })
+                if (!showValidation.ok) preValidationError = showValidation.message
+              }
+              if (preValidationError !== undefined) {
+                outcome = { ok: false, message: preValidationError }
+              } else {
+                const messages: string[] = []
+                let allOk = true
+                let explainReceipt: import('./types.js').DeliveryLearningControlReceipt | undefined
+                if (hasT1Edits) {
+                  const t1Res = await this.applyConversationPreferenceMutation(binding, envelope, t1Values)
+                  allOk = allOk && t1Res.ok
+                  messages.push(t1Res.message)
+                  explainReceipt = t1Res.explainReceipt
+                }
+                if (allOk && shouldMutateShow && showProcessLogsVal !== undefined) {
+                  const showRes = await applyOwnerConsoleConversationMutation({
+                    values: { [OWNER_CONSOLE_PROCESS_LOGS_KEY]: showProcessLogsVal },
+                    ...(expectedRevisions === undefined ? {} : { expectedRevisions }),
+                    ...(settingsSvc === undefined ? {} : { settings: settingsSvc }),
+                  })
+                  allOk = allOk && showRes.ok
+                  messages.push(showRes.message)
+                }
+                outcome = {
+                  ok: allOk,
+                  message: messages.join('；'),
+                  ...(explainReceipt === undefined ? {} : { explainReceipt }),
+                }
+              }
+            }
+          }
           this.deliveryStore.finishInbox({
             inboxId: claimed.record.id,
             ownerId: this.ownerId,
