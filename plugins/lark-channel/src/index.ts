@@ -32,6 +32,7 @@ export * from './systemd.js'
 export * from './windows-task.js'
 export * from './slash-commands.js'
 export {
+  DEFAULT_LARK_APP_AVATAR_URL,
   createKeychainWriteRequest,
   createLarkRegistrationOptions,
   createSecretServiceWriteRequest,

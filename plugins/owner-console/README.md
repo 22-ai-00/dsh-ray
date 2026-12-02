@@ -78,7 +78,7 @@ composer 由 DSH 的会话骨架自己滚动。飞书「连接」行读取
 1. **一键扫码接入（推荐，与安装脚本 `dsh-lark-setup` 同协议）**：
    - 点击「一键生成飞书扫码授权」后，Host 侧向飞书官方 OAuth 2.0 Device Authorization（RFC 8628）端点
      `https://accounts.feishu.cn/oauth/v1/app/registration`（国际版 `accounts.larksuite.com`）发起 `action=begin`，
-     校验返回的官方 `*.feishu.cn` / `*.larksuite.com` 授权链接并附带与 `dsh-lark-setup` 相同的增量权限/事件/回调参数
+     校验返回的官方 `*.feishu.cn` / `*.larksuite.com` 授权链接并附带与 `dsh-lark-setup` 相同的预设应用名称、描述、默认文鳐真人头像及增量权限/事件/回调参数
      （`im:message.*`、`im:resource`、`im.message.receive_v1`、`card.action.trigger`，可选预设权限与日历只读及已有 `clientID`），
      在 Host 侧使用 `qrcode` 生成内联 SVG 二维码返回浏览器展示（同时提供直接打开与复制链接按钮）。
    - Host 侧后台按 RFC 8628 间隔轮询 `action=poll`（支持 `slow_down` 退避与国际版 `tenant_brand: 'lark'` 自动切域，插件卸载或用户取消时立即通过 Cordis effect 中止）；
@@ -225,25 +225,27 @@ intake 吻合度卡片只读：两个输入框只决定查询哪个 Evaluation �
 `tests/coding-tools-service.spec.ts`、`tests/autonomy-service.spec.ts` 与 `tests/model-catalog.spec.ts` 覆盖 `agy` 配置、`/model` 目录聚合（超时隔离/休眠回退/写后缓存失效）、文鳐会话严格作用域系统提示隔离、级联下拉筛选、默认路由切换、无交互 CLI 探测以及 Dreaming / Proactive / WP22 / WorkItems / MemoryLearning / GrowthDriver 读写入契约与 fail-closed 降级；`tests/growth-report.spec.ts` 覆盖只读成长计分卡；`tests/settings-slots.spec.ts` 与 `tests/doctor-ui.spec.ts` 在 jsdom 中渲染设置分组、通用设置行、模型设置卡片与 6 个插件详情槽。
 `tests/chat-dom.spec.ts` 在 jsdom 中真实挂载 React DOM，覆盖：专属助手对话窗口（GFM 表格/代码块 Markdown 渲染、macOS 顶栏避让、能力元信息与隐式固定工作区隔离、单一连续会话入口、默认隐藏与折叠展开过程日志卡、飞书同步消息与向上逐步分页加载、紧凑内嵌 `/model` 模型切换与缓冲自定义模型、`SessionFace.prompt` 发送、附件上传、语音识别/权限切换）、`OwnerConsoleConversation` 子槽相位计算以及齿轮打开设置页/返回对话；`tests/feishu-qr-onboarding.spec.ts` 与 `tests/feishu-qr-ui.spec.ts` 覆盖飞书官方扫码授权协议（`begin`/`poll`/切域/竞态/凭据脱敏与回滚/主主人移交与重启引导）及设置卡片交互。`tests/chat.spec.ts` 覆盖事件折叠、工具状态、会话创建/复用/过期、上传失败、权限标签等纯函数。`jsdom` / `react-dom` / `@types/react-dom` 只作为测试 devDependencies，不进入客户端产物。
 `tests/client-render.spec.ts` 不依赖 DOM，桩掉 React hooks 后展开设置页元素树，断言页头品牌、
-02 水墨化鹏主视觉/面板背景/印章/侧栏图标均为纯装饰（`alt=""` + `aria-hidden`）、状态胶囊带文字
+主视觉/面板背景/真人风格头像/侧栏图标均为纯装饰（`alt=""` + `aria-hidden`）、状态胶囊带文字
 标签与空状态文案。
 
 ## 界面布局
 
-- **文鳐专属对话窗口**：遵循 Codex / DeepSeek 官方紧凑布局与 Apple 设计理念——顶部为单行 `48px` 毛玻璃标题栏（支持 `data-window-drag` 与 macOS `--dsh-frame-leading-clearance` 避让，含化鹏标、「文鳐 Ray」、状态点与精简元信息、右上角 ⚙）；中部为无框通透阅读画布（居中欢迎卡片 + 2×2 推荐开场白、顶部「载入更早的消息」分页控件、无框对齐用户气泡、默认折叠的思考与工具过程卡、全宽 Markdown/GFM 表格助手回复、回底悬浮按钮）；底部为单一悬浮 Composer 底座（柔和顶缘渐隐，内嵌边框归零输入框与单行紧凑工具栏：`+` 附件、权限芯片、`/model` 级联路由/模型/Effort、语音、朗读及圆形主发送/停止钮），字号联动 `--dsh-content-font-size`。
+- **文鳐专属对话窗口**：遵循 Codex / DeepSeek 官方紧凑布局与 Apple 设计理念——顶部为单行 `48px` 毛玻璃标题栏（支持 `data-window-drag` 与 macOS `--dsh-frame-leading-clearance` 避让，含文鳐头像、「文鳐 Ray」、状态点与精简元信息、右上角 ⚙）；中部为无框通透阅读画布（居中欢迎卡片 + 2×2 推荐开场白、顶部「载入更早的消息」分页控件、无框对齐用户气泡、默认折叠的思考与工具过程卡、全宽 Markdown/GFM 表格助手回复、回底悬浮按钮）；底部为单一悬浮 Composer 底座（柔和顶缘渐隐，内嵌边框归零输入框与单行紧凑工具栏：`+` 附件、权限芯片、`/model` 级联路由/模型/Effort、语音、朗读及圆形主发送/停止钮），字号联动 `--dsh-content-font-size`。
 - **设置页与 DSH 设置弹窗共用分类卡片组（`SettingsCardsDeck`）**：支持「全部 / 体检自愈 / 模型与工具 / 自主与成长 / 飞书与插件 / 只读诊断」分组切换；共用 `--dsw-*` 样式与 `ModelRouteSelects`、CLI 路径下拉选择器。
 - 两个视图共用同一套背景：02 水墨化鹏宽幅图以低透明度铺在面板表面、内容之下，明暗主题对比度不变；颜色只取宿主 `--dsw-*` 变量并带回退值。
 
 ### 主视觉与图标资产
 
-源图 `02_水墨化鹏_副本/background.png`（1672×941）与 `icon.png`（1254×1254）不入库；只提交 `assets/` 下压缩后的派生文件（hero 1254×706、backdrop 960×540、icon 128/256，合计约 53 KB）与内联结果
-`src/artwork.ts`，因此 `lib/client.js` 仍然自包含。构建本身不重写 `src/`；`tests/artwork.spec.ts`
+多 MB 源图（如 `02_水墨化鹏_副本/background.png` 与精修真人头像原图）不入库；只提交 `assets/` 下压缩后的派生文件（hero 1254×706、backdrop 960×540、真人科技风格头像 icon-128 / icon-256，以及仅供飞书应用创建预设链接引用的 `feishu-avatar.jpg` 512×512）。其中四个 WebP 资产经 `src/artwork.ts` 内联进 `lib/client.js`（因此客户端仍然自包含且无外部图片请求）；`feishu-avatar.jpg` 不内联进客户端包。构建本身不重写 `src/`；`tests/artwork.spec.ts`
 校验已提交的 `src/artwork.ts` 与 `assets/` 逐字节一致，资产重新压缩后忘记刷新会直接测试失败。
-`assets/` 不随 npm 包发布，也不需要发布：数据已内联在 `lib/` 中。
+`assets/` 不随 npm 包发布，也不需要发布：WebP 数据已内联在 `lib/` 中，飞书创建预设头像通过仓库 `@main` CDN 链接提供。
 
-重新生成派生资产（仅当源图变化时；需要 Python + Pillow）：
+重新生成派生资产（仅当源图或头像变化时；需要 Python + Pillow）：
 
 ```sh
+# 仅更新文鳐头像（icon-128.webp / icon-256.webp / feishu-avatar.jpg）
+python3 plugins/owner-console/scripts/prepare-assets.py --avatar /path/to/ray-portrait.jpg
+# 全量从源目录重新生成（含 hero / backdrop）
 python3 plugins/owner-console/scripts/prepare-assets.py /path/to/02_水墨化鹏_副本
 ```
 

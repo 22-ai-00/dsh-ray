@@ -3290,6 +3290,7 @@ setInterval(() => {}, 1000)`,
       larkDomain: 'accounts.larksuite.com',
       source: 'dsh-ray/lark-channel',
       appPreset: {
+        avatar: lark.DEFAULT_LARK_APP_AVATAR_URL,
         name: 'DSH Personal Assistant',
       },
       addons: {

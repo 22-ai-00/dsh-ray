@@ -23,6 +23,8 @@ const SETUP_KEY_TOKEN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/u
 const LARK_OPEN_ID_TOKEN = /^[A-Za-z0-9][A-Za-z0-9._@/-]{0,255}$/u
 const DEFAULT_APP_NAME = '文鳐助手'
 const DEFAULT_APP_DESC = '由 DeepSeek Harness 驱动的个人助理'
+export const DEFAULT_FEISHU_APP_AVATAR_URL =
+  'https://cdn.jsdelivr.net/gh/22-ai-00/dsh-ray@main/plugins/owner-console/assets/feishu-avatar.jpg'
 const REQUEST_TIMEOUT_MS = 15_000
 const PREFLIGHT_TIMEOUT_MS = 10_000
 const MIN_EXPIRE_SEC = 30
@@ -103,7 +105,8 @@ export function isTrustedFeishuRegistrationUrl(raw: string): boolean {
 export function buildFeishuRegistrationUrl(input: Readonly<{
   verificationUriComplete: string
   appName: string
-  existingAppId?: string
+  avatarUrl?: string | undefined
+  existingAppId?: string | undefined
   calendarReadonly: boolean
   businessTools: boolean
 }>): string {
@@ -114,6 +117,10 @@ export function buildFeishuRegistrationUrl(input: Readonly<{
   url.searchParams.set('from', 'sdk')
   url.searchParams.set('source', 'node-sdk/dsh-ray/lark-channel')
   url.searchParams.set('tp', 'sdk')
+  const avatarUrl = (input.avatarUrl ?? DEFAULT_FEISHU_APP_AVATAR_URL).trim()
+  if (avatarUrl !== '') {
+    url.searchParams.append('avatar', avatarUrl)
+  }
   url.searchParams.set('name', input.appName)
   url.searchParams.set('desc', DEFAULT_APP_DESC)
   url.searchParams.set('addons', encodeFeishuAddons(buildFeishuAddons({

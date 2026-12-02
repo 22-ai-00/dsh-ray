@@ -175,6 +175,9 @@ export interface LarkRegistrationOptionsInput {
   onStatusChange: NonNullable<RegisterAppOptions['onStatusChange']>
 }
 
+export const DEFAULT_LARK_APP_AVATAR_URL =
+  'https://cdn.jsdelivr.net/gh/22-ai-00/dsh-ray@main/plugins/owner-console/assets/feishu-avatar.jpg'
+
 export function createLarkRegistrationOptions(input: LarkRegistrationOptionsInput): RegisterAppOptions {
   return {
     domain: input.domain === 'lark' ? 'accounts.larksuite.com' : 'accounts.feishu.cn',
@@ -183,6 +186,7 @@ export function createLarkRegistrationOptions(input: LarkRegistrationOptionsInpu
     ...(input.appId === undefined ? {} : { appId: input.appId }),
     signal: input.signal,
     appPreset: {
+      avatar: DEFAULT_LARK_APP_AVATAR_URL,
       name: input.appName,
       desc: '由 DeepSeek Harness 驱动的个人助理',
     },

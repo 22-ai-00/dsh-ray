@@ -103,7 +103,7 @@ pnpm --filter @dsh-ray/lark-channel run onboard --profile web --create-app
 
 ### 官方一键授权的范围
 
-一键模式使用 OAuth 2.0 Device Authorization Grant。只传 `--create-app` 时，确认页同时提供“选择已有应用”和“创建新应用”；同时传 `--app-id` 时，只更新该已有应用。两种方式都会先显示权限、事件与回调增量，确认后才生效。
+一键模式使用 OAuth 2.0 Device Authorization Grant，并会为新建应用预填文鳐默认头像与名称/描述（确认页仍可手动调整）。只传 `--create-app` 时，确认页同时提供“选择已有应用”和“创建新应用”；同时传 `--app-id` 时，只更新该已有应用。两种方式都会先显示权限、事件与回调增量，确认后才生效。
 
 向导不传 `createOnly`，默认使用官方智能体应用权限模板（`addons.preset: true`），并增量补齐下列消息通道权限。传 `--no-business-tools` 则保留仅消息通道的 `preset: false`：
 

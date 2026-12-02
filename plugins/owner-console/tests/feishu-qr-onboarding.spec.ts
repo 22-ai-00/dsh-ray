@@ -8,7 +8,7 @@ import { Context } from '@deepseek-ai/cordis'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { parseDocument } from 'yaml'
 import {
-  buildFeishuRegistrationUrl, encodeFeishuAddons, FeishuQrOnboardingManager,
+  buildFeishuRegistrationUrl, DEFAULT_FEISHU_APP_AVATAR_URL, encodeFeishuAddons, FeishuQrOnboardingManager,
   isTrustedFeishuRegistrationUrl, renderFeishuQrDataUrl, type FeishuQrFetchFn,
 } from '../src/feishu-qr-onboarding.ts'
 import { OwnerConsoleService } from '../src/service.ts'
@@ -106,8 +106,27 @@ describe('Feishu official QR onboarding (RFC 8628)', () => {
     expect(parsed.searchParams.get('from')).toBe('sdk')
     expect(parsed.searchParams.get('source')).toBe('node-sdk/dsh-ray/lark-channel')
     expect(parsed.searchParams.get('tp')).toBe('sdk')
+    expect(parsed.searchParams.get('avatar')).toBe(DEFAULT_FEISHU_APP_AVATAR_URL)
     expect(parsed.searchParams.get('name')).toBe('文鳐助手')
     expect(parsed.searchParams.get('clientID')).toBe(fixtureAppId('aabbccddeeff0011'))
+
+    const omittedAvatarUrl = new URL(buildFeishuRegistrationUrl({
+      verificationUriComplete: 'https://open.feishu.cn/page/launcher?user_code=ABCD-1234',
+      appName: '文鳐助手',
+      avatarUrl: '',
+      calendarReadonly: false,
+      businessTools: true,
+    }))
+    expect(omittedAvatarUrl.searchParams.has('avatar')).toBe(false)
+
+    const customAvatarUrl = new URL(buildFeishuRegistrationUrl({
+      verificationUriComplete: 'https://open.feishu.cn/page/launcher?user_code=ABCD-1234',
+      appName: '文鳐助手',
+      avatarUrl: 'https://example.com/custom.png',
+      calendarReadonly: false,
+      businessTools: true,
+    }))
+    expect(customAvatarUrl.searchParams.get('avatar')).toBe('https://example.com/custom.png')
 
     const encodedAddons = parsed.searchParams.get('addons')!
     expect(encodedAddons).toMatch(/^[A-Za-z0-9_-]+$/u)
