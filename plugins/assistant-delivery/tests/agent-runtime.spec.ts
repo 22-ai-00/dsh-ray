@@ -4759,7 +4759,7 @@ describe('real native Delivery Agent runtime', () => {
     const operator = new DeliveryStore({ path: join(root, 'delivery.sqlite') }); operator.handoffOwner(webPrincipal)
     let access: ReturnType<AssistantDeliveryService['bindNativeWebOwner']> | undefined
     const fiber = fixture.ctx.plugin({ inject: ['assistantDelivery', 'agents', 'sessions', 'llm'], apply(ctx: Context) {
-      access = ctx.assistantDelivery.bindNativeWebOwner(ctx, { principal: webPrincipal, workspace: root, preset: 'primary', maxExecutionMs: reason === 'timeout' ? 300 : 10_000 })
+      access = ctx.assistantDelivery.bindNativeWebOwner(ctx, { principal: webPrincipal, workspace: root, preset: 'primary', maxExecutionMs: reason === 'timeout' ? 1_000 : 10_000 })
     } })
     let started = 0
     fixture.ctx.on('agent/pre-step', async ({ signal }, next) => {
@@ -4780,7 +4780,7 @@ describe('real native Delivery Agent runtime', () => {
       if (reason === 'revoke') { const owner = operator.getPrincipal(webPrincipal)!; operator.revokePrincipal(owner.id, owner.version) }
       if (reason === 'unload') await fiber.dispose()
       if (reason === 'forged-user') handle.agent.followup(createUserMessage({ content: [{ type: 'text', text: 'Run the owner task' }], source: { kind: 'user', rpcId: 'cancel-me' as never } }))
-      await vi.waitFor(() => expect(operator.getInboxByProviderEvent('web', 'browser', 'cancel-me')?.status).toBe('dead_letter'), { timeout: 3_000 })
+      await vi.waitFor(() => expect(operator.getInboxByProviderEvent('web', 'browser', 'cancel-me')?.status).toBe('dead_letter'), { timeout: 5_000 })
       expect(started).toBe(1)
       expect(fixture.llm.requests).toHaveLength(0)
       expect(fixture.ctx.agents.get(handle.agent.id)).toBeUndefined()

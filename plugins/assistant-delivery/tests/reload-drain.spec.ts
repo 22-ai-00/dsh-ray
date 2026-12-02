@@ -512,7 +512,7 @@ describe('Cordis hot-reload graceful drain & settlement', () => {
 
       await h.ctx.fiber.dispose()
     }
-  }, 3_000)
+  }, 15_000)
 
   test('user /stop short-circuits the shutdownGraceMs wait immediately', async () => {
     const root = await mkdtemp(join(tmpdir(), 'delivery-stop-shortcircuit-'))

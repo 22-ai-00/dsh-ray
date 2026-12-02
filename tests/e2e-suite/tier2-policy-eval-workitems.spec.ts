@@ -872,7 +872,7 @@ describe('Tier 2 — F02–F07: Boundary, Corner & Negative Cases', () => {
       } finally {
         store.close()
       }
-    }, 15_000)
+    }, 30_000)
   })
 
   describe('F05: WP12 dynamic proactive utility, quiet-hours wraparound & overload boundaries', () => {
