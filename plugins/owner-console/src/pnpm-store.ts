@@ -1,7 +1,10 @@
 import { spawn, type ChildProcess } from 'node:child_process'
+import { randomBytes } from 'node:crypto'
 import { accessSync, constants, statSync } from 'node:fs'
+import { chmod, lstat, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path'
+import { isMap, isScalar, isSeq, parseDocument } from 'yaml'
 import { persistConfirmModulesPurgeDisabled } from './build-approvals.js'
 import { defaultIsExecutable } from './probes.js'
 import { hasControlChars, isSingleLineCommand } from './settings.js'
@@ -180,6 +183,101 @@ function resolvePnpmInvocation(
   }
 }
 
+const ENHANCED_EXCLUDE_PACKAGE_RE = /^@dsh-ray\/[a-z0-9][a-z0-9._-]*$/u
+const EXACT_EXCLUDE_SEMVER_RE = /^(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/u
+
+function parseEnhancedExcludeRule(
+  entry: unknown,
+): Readonly<{ name: string; versions: readonly string[] }> | undefined {
+  if (typeof entry !== 'string') return undefined
+  const split = entry.indexOf('@', '@dsh-ray/'.length)
+  if (split === -1) return undefined
+  const name = entry.slice(0, split)
+  if (!ENHANCED_EXCLUDE_PACKAGE_RE.test(name)) return undefined
+  const parts = entry.slice(split + 1).split('||').map(part => part.trim())
+  if (parts.length === 0 || parts.some(part => !EXACT_EXCLUDE_SEMVER_RE.test(part))) return undefined
+  return { name, versions: parts }
+}
+
+/**
+ * Merge duplicate exact-semver `@dsh-ray/*` `minimumReleaseAgeExclude` rules into each
+ * package's first entry (`||`) and remove trailing duplicates before running pnpm install.
+ * Preserves `minimumReleaseAgeStrict: true`, unmanaged packages, and comments.
+ */
+export async function normalizeProfileWorkspaceAgeExcludes(dir: string): Promise<boolean> {
+  if (typeof dir !== 'string' || dir.trim() === '' || hasControlChars(dir)) return false
+  const workspacePath = join(dir, 'pnpm-workspace.yaml')
+  let wsStat
+  try {
+    wsStat = await lstat(workspacePath)
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false
+    throw error
+  }
+  if (!wsStat.isFile() || wsStat.isSymbolicLink()) return false
+  const original = await readFile(workspacePath, 'utf8')
+  const document = parseDocument(original, { uniqueKeys: true })
+  if (document.errors.length > 0 || !isMap(document.contents)) return false
+  const strictNode = document.get('minimumReleaseAgeStrict', true)
+  let isStrict = strictNode === true || (isScalar(strictNode) && strictNode.value === true)
+  if (!isStrict) {
+    try {
+      const parsed = document.toJS({ maxAliasCount: 25 }) as { minimumReleaseAgeStrict?: unknown } | null
+      isStrict = parsed?.minimumReleaseAgeStrict === true
+    } catch {
+      isStrict = false
+    }
+  }
+  if (isStrict) return false
+  const excludeNode = document.get('minimumReleaseAgeExclude', true)
+  if (!isSeq(excludeNode)) return false
+
+  const grouped = new Map<string, { firstIndex: number; versions: string[]; duplicates: number[] }>()
+  for (const [index, item] of excludeNode.items.entries()) {
+    const val = isScalar(item) ? item.value : item
+    const parsed = parseEnhancedExcludeRule(val)
+    if (parsed === undefined) continue
+    const group = grouped.get(parsed.name)
+    if (group === undefined) {
+      grouped.set(parsed.name, { firstIndex: index, versions: [...new Set(parsed.versions)], duplicates: [] })
+    } else {
+      for (const version of parsed.versions) {
+        if (!group.versions.includes(version)) group.versions.push(version)
+      }
+      group.duplicates.push(index)
+    }
+  }
+
+  const duplicateIndices: number[] = []
+  let changed = false
+  for (const [name, group] of grouped) {
+    if (group.duplicates.length === 0) continue
+    const expected = `${name}@${group.versions.join(' || ')}`
+    const firstNode = excludeNode.items[group.firstIndex]
+    const currentValue = isScalar(firstNode) ? firstNode.value : firstNode
+    if (currentValue !== expected) {
+      if (isScalar(firstNode)) firstNode.value = expected
+      else excludeNode.set(group.firstIndex, expected)
+    }
+    duplicateIndices.push(...group.duplicates)
+    changed = true
+  }
+  if (!changed) return false
+  duplicateIndices.sort((left, right) => left - right)
+  for (let idx = duplicateIndices.length - 1; idx >= 0; idx -= 1) {
+    excludeNode.items.splice(duplicateIndices[idx]!, 1)
+  }
+  const temporary = join(dirname(workspacePath), `.pnpm-workspace.yaml.owner-console-${randomBytes(8).toString('hex')}`)
+  try {
+    await writeFile(temporary, String(document), { flag: 'wx', mode: 0o600 })
+    await chmod(temporary, wsStat.mode & 0o777)
+    await rename(temporary, workspacePath)
+    return true
+  } finally {
+    await rm(temporary, { force: true }).catch(() => undefined)
+  }
+}
+
 /**
  * Reconcile a profile's pnpm virtual store (`node_modules/.modules.yaml` / store v10 vs v11)
  * by running `pnpm install --no-frozen-lockfile --ignore-scripts --config.confirmModulesPurge=false`
@@ -192,6 +290,7 @@ export async function reconcileProfilePnpmStore(
 ): Promise<boolean> {
   if (typeof dir !== 'string' || dir.trim() === '' || hasControlChars(dir)) return false
   await persistConfirmModulesPurgeDisabled(dir).catch(() => false)
+  await normalizeProfileWorkspaceAgeExcludes(dir).catch(() => false)
 
   const envSource = options.env ?? process.env
   const platform = options.platform ?? process.platform

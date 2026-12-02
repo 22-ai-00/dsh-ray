@@ -5,7 +5,8 @@ import { lstat, mkdir, readFile, readdir, realpath, rm, writeFile } from 'node:f
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 import { fileURLToPath } from 'node:url'
-import { assertLifecycleNpmMetadataSafe } from './lifecycle-config.mjs'
+import { assertHostWorkspaceAgeExclusions, assertLifecycleNpmMetadataSafe, managedAgePackage,
+  mergeAuthorizedWorkspaceExclusions, preNormalizeInstalledWorkspaceExclusions } from './lifecycle-config.mjs'
 import { loadLocalSourceInstaller } from './local-source-maintenance.mjs'
 import { prepareHostLocalSharedFallback, retireHostLocalSharedFallback,
   verifyRetiredHostLocalSharedFallback } from './host-local-fallback.mjs'
@@ -248,29 +249,20 @@ async function verifyOriginalNative(preparation) {
   if (current.root !== preparation.oldHostRoot || !same(current.packages, preparation.originalNative)) fail('original Host authority drift')
   return current.packages
 }
-function assertWorkspaceAgeExclusions(expected, prepared, peerScope, candidateArtifacts) {
-  const original = expected.minimumReleaseAgeExclude, resolved = prepared.minimumReleaseAgeExclude
-  if (original !== undefined && (!Array.isArray(original) || original.some(value => typeof value !== 'string'))
-    || resolved !== undefined && (!Array.isArray(resolved) || resolved.some(value => typeof value !== 'string'))) {
-    fail('workspace minimumReleaseAgeExclude must be a string list')
+function authorizedLocalProfileAgeVersions(peerScope, candidateArtifacts, native) {
+  const authorized = new Map()
+  for (const name of peerScope.names) {
+    const version = candidateArtifacts[name]?.version ?? fail(`verified candidate artifact missing for age exclusion: ${name}`)
+    authorized.set(name, new Set([version]))
   }
-  const before = original ?? [], after = resolved ?? []
-  if (after.length < before.length || before.some((value, index) => after[index] !== value)) {
-    fail('prepared workspace must retain original minimumReleaseAgeExclude entries as an ordered prefix')
+  for (const [name, info] of Object.entries(native || {})) {
+    if (typeof info?.version === 'string') authorized.set(name, new Set([info.version]))
   }
-  const additions = after.slice(before.length)
-  if (!additions.length && !same(original, resolved)) fail('unexpected prepared minimumReleaseAgeExclude')
-  if (additions.length && expected.minimumReleaseAgeStrict === true) fail('strict minimum release age forbids new exclusions')
-  const authorized = new Set(peerScope.names.map(name => `${name}@${candidateArtifacts[name]?.version
-    ?? fail(`verified candidate artifact missing for age exclusion: ${name}`)}`))
-  const seen = new Set(before)
-  for (const value of additions) {
-    if (seen.has(value)) fail(`duplicate prepared minimumReleaseAgeExclude: ${value}`)
-    if (!authorized.has(value)) fail(`unauthorized prepared minimumReleaseAgeExclude: ${value}`)
-    seen.add(value)
-  }
+  return authorized
 }
-function assertDelta(original, prepared, originalNative, native, candidateArtifacts, home, yaml, peerScope) {
+
+function assertDelta(original, prepared, originalNative, native, candidateArtifacts, home, yaml, peerScope,
+  allowMergedAgeExclusions = true) {
   const eligible = new Set(peerScope.names)
   const assertArtifactReference = (name, reference, label) => {
     if (!eligible.has(name)) fail(`enhanced package outside selected closure: ${label}`)
@@ -285,7 +277,11 @@ function assertDelta(original, prepared, originalNative, native, candidateArtifa
     }
   }
   if (original['cordis.patch.yml'] !== prepared['cordis.patch.yml']) fail('raw Cordis patch changed')
-  const expected = derive(original, home, originalNative, native, candidateArtifacts, yaml, peerScope.overrides)
+  const derived = derive(original, home, originalNative, native, candidateArtifacts, yaml, peerScope.overrides)
+  const preNormalized = original['pnpm-lock.yaml'] === undefined
+    ? { workspace: derived['pnpm-workspace.yaml'], changed: false }
+    : preNormalizeInstalledWorkspaceExclusions(yaml, derived['pnpm-workspace.yaml'], original['pnpm-lock.yaml'], managedAgePackage)
+  const expected = preNormalized.changed ? { ...derived, 'pnpm-workspace.yaml': preNormalized.workspace } : derived
   for (const name of ['package.json', 'pnpm-workspace.yaml']) {
     const before = name === 'package.json' ? JSON.parse(expected[name]) : parse(yaml, expected[name], name)
     const after = name === 'package.json' ? JSON.parse(prepared[name]) : parse(yaml, prepared[name], name)
@@ -293,7 +289,13 @@ function assertDelta(original, prepared, originalNative, native, candidateArtifa
       const { minimumReleaseAgeExclude: _beforeExcludes, ...beforeRest } = before
       const { minimumReleaseAgeExclude: _afterExcludes, ...afterRest } = after
       if (!same(beforeRest, afterRest)) fail(`unexpected prepared ${name}`)
-      assertWorkspaceAgeExclusions(before, after, peerScope, candidateArtifacts)
+      assertHostWorkspaceAgeExclusions({
+        original: before,
+        prepared: after,
+        authorizedVersions: authorizedLocalProfileAgeVersions(peerScope, candidateArtifacts, native),
+        allowMergedAdditions: allowMergedAgeExclusions,
+        fail,
+      })
     } else if (!same(before, after)) fail(`unexpected prepared ${name}`)
   }
   const oldLock = parse(yaml, original['pnpm-lock.yaml'], 'original lockfile')
@@ -590,7 +592,12 @@ export async function prepareHostLocalProfileUpdate({ originalHome, originalDshP
     const path = join(preparationRoot, profile.name)
     await mkdir(path, { mode: 0o700 })
     const peerScope = await selectedPeers(profile.metadata, verifiedArtifacts, readRsiLocalArtifactManifest)
-    const initial = derive(profile.metadata, originalHome, oldHost.packages, candidate.packages, verifiedArtifacts, yaml, peerScope.overrides)
+    const derived = derive(profile.metadata, originalHome, oldHost.packages, candidate.packages, verifiedArtifacts, yaml, peerScope.overrides)
+    const initial = needsInstall
+      ? { ...derived, 'pnpm-workspace.yaml': preNormalizeInstalledWorkspaceExclusions(
+        yaml, derived['pnpm-workspace.yaml'], profile.metadata['pnpm-lock.yaml'], managedAgePackage,
+      ).workspace }
+      : derived
     await writeMetadata(path, initial)
     const env = { ...pnpmEnvironment(preparationRoot), PNPM_CONFIG_USERCONFIG: join(preparationRoot, 'home', '.npmrc'),
       PNPM_CONFIG_STORE_DIR: join(preparationRoot, 'store'), PNPM_CONFIG_CACHE_DIR: join(preparationRoot, 'cache'),
@@ -600,13 +607,21 @@ export async function prepareHostLocalProfileUpdate({ originalHome, originalDshP
       await runPnpm(['install', '--lockfile-only', '--ignore-scripts'], { cwd: path, env, signal, phase: 'resolve', pnpmPath,
         logicalHome: originalHome, candidateHome })
       const resolved = await readMetadata(path)
-      const prepared = { ...resolved, 'pnpm-lock.yaml': normalizeLock(yaml,
-        resolved['pnpm-lock.yaml'], path, profile.path, originalHome) }
-      assertDelta(profile.metadata, prepared, oldHost.packages, candidate.packages, verifiedArtifacts, originalHome, yaml, peerScope)
+      const preparedLock = normalizeLock(yaml, resolved['pnpm-lock.yaml'], path, profile.path, originalHome)
+      assertDelta(profile.metadata, { ...resolved, 'pnpm-lock.yaml': preparedLock }, oldHost.packages, candidate.packages,
+        verifiedArtifacts, originalHome, yaml, peerScope, false)
+      const mergedWorkspace = mergeAuthorizedWorkspaceExclusions(yaml, resolved['pnpm-workspace.yaml'],
+        authorizedLocalProfileAgeVersions(peerScope, verifiedArtifacts, candidate.packages), fail)
+      const preparedMetadata = { ...resolved, 'pnpm-workspace.yaml': mergedWorkspace.workspace, 'pnpm-lock.yaml': preparedLock }
+      const preFetch = mergedWorkspace.changed ? { ...resolved, 'pnpm-workspace.yaml': mergedWorkspace.workspace } : resolved
+      if (mergedWorkspace.changed) {
+        assertDelta(profile.metadata, preparedMetadata, oldHost.packages, candidate.packages, verifiedArtifacts, originalHome, yaml, peerScope, true)
+        await writeFile(join(path, 'pnpm-workspace.yaml'), mergedWorkspace.workspace, { mode: 0o600 })
+      }
       await runPnpm(['fetch', '--frozen-lockfile', '--ignore-scripts'], { cwd: path, env, signal, phase: 'fetch', pnpmPath,
         logicalHome: originalHome, candidateHome })
-      if (!same(await readMetadata(path), resolved)) fail(`fetch changed metadata: ${profile.name}`)
-      await writeFile(join(path, 'pnpm-lock.yaml'), prepared['pnpm-lock.yaml'], { mode: 0o600 })
+      if (!same(await readMetadata(path), preFetch)) fail(`fetch changed metadata: ${profile.name}`)
+      await writeFile(join(path, 'pnpm-lock.yaml'), preparedMetadata['pnpm-lock.yaml'], { mode: 0o600 })
     }
     const prepared = await readMetadata(path)
     if (needsInstall) assertDelta(profile.metadata, prepared, oldHost.packages, candidate.packages, verifiedArtifacts, originalHome, yaml, peerScope)

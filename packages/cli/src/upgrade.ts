@@ -906,9 +906,9 @@ function parseEnhancedExcludeRule(
   if (!entry.startsWith('@dsh-ray/') || entry === '@dsh-ray/*') return undefined
   const atIndex = entry.indexOf('@', '@dsh-ray/'.length)
   const name = atIndex > 0 ? entry.slice(0, atIndex) : entry
-  if (!/^@dsh-ray\/[a-z0-9][a-z0-9-]*$/u.test(name)) return undefined
+  if (!/^@dsh-ray\/[a-z0-9][a-z0-9._-]*$/u.test(name)) return undefined
   if (atIndex === -1) return { name, versions: [], unversioned: true }
-  const versions = entry.slice(atIndex + 1).split('||').map(part => part.trim()).filter(Boolean)
+  const versions = [...new Set(entry.slice(atIndex + 1).split('||').map(part => part.trim()).filter(Boolean))]
   return { name, versions, unversioned: false }
 }
 
@@ -1011,7 +1011,15 @@ async function updatePnpmWorkspaceOverrides(
   }
 
   const strictNode = doc.get('minimumReleaseAgeStrict', true)
-  const isStrict = strictNode === true || (isScalar(strictNode) && strictNode.value === true)
+  let isStrict = strictNode === true || (isScalar(strictNode) && strictNode.value === true)
+  if (!isStrict) {
+    try {
+      const resolved = doc.toJS({ maxAliasCount: 25 }) as { minimumReleaseAgeStrict?: unknown } | null
+      isStrict = resolved?.minimumReleaseAgeStrict === true
+    } catch {
+      isStrict = false
+    }
+  }
   if (!isStrict) {
     const excludeNode = doc.get('minimumReleaseAgeExclude', true)
     const packageNames = new Set<string>([...KNOWN_ENHANCED_PACKAGES, ...npmPlugins])
@@ -1019,7 +1027,7 @@ async function updatePnpmWorkspaceOverrides(
       packageNames.add(depName)
     }
 
-    if (excludeNode === undefined || excludeNode === null) {
+    if (excludeNode === undefined || excludeNode === null || (isScalar(excludeNode) && excludeNode.value === null)) {
       const entries = [...packageNames].sort().map(pkg => `${pkg}@${targetVersion}`)
       doc.set('minimumReleaseAgeExclude', entries)
       changed = true
@@ -1059,7 +1067,16 @@ async function updatePnpmWorkspaceOverrides(
           changed = true
           continue
         }
-        if (group.unversioned) continue
+        if (group.unversioned) {
+          const currentNode = excludeNode.items[group.firstIndex]
+          const currentVal = isScalar(currentNode) ? currentNode.value : currentNode
+          if (currentVal !== pkg) {
+            if (isScalar(currentNode)) currentNode.value = pkg
+            else excludeNode.set(group.firstIndex, pkg)
+            changed = true
+          }
+          continue
+        }
         if (!group.versions.includes(targetVersion)) {
           group.versions.push(targetVersion)
           changed = true

@@ -7,7 +7,7 @@ import { join } from 'node:path'
 import { parse } from 'yaml'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Config } from '../src/index.ts'
-import { reconcileProfilePnpmStore, type PnpmStoreSpawnFn, type PnpmStoreSpawnProcessLike } from '../src/pnpm-store.ts'
+import { normalizeProfileWorkspaceAgeExcludes, reconcileProfilePnpmStore, type PnpmStoreSpawnFn, type PnpmStoreSpawnProcessLike } from '../src/pnpm-store.ts'
 import { applyInstall, isUnexpectedStoreError, OwnerConsoleService } from '../src/service.ts'
 
 const ESC = '\u001b'
@@ -396,5 +396,40 @@ describe('OwnerConsoleService store mismatch reconciliation', () => {
     } finally {
       await ctx.fiber.dispose()
     }
+  })
+
+  it('normalizes duplicate @dsh-ray minimumReleaseAgeExclude rules while preserving comments and strict mode', async () => {
+    const dir = await makeTempDir('owner-console-age-exclude-')
+    expect(await normalizeProfileWorkspaceAgeExcludes(dir)).toBe(false)
+
+    const wsPath = join(dir, 'pnpm-workspace.yaml')
+    await writeFile(wsPath, `# owner comment
+nodeLinker: isolated
+minimumReleaseAgeExclude:
+  - '@dsh-ray/assistant-actions@0.2.0 || 0.2.4'
+  - 'left-pad@1.0.0'
+  - '@dsh-ray/assistant-actions@0.3.0'
+  - '@dsh-ray/assistant-actions@0.3.2'
+`)
+    expect(await normalizeProfileWorkspaceAgeExcludes(dir)).toBe(true)
+    const raw = await readFile(wsPath, 'utf8')
+    expect(raw).toContain('# owner comment')
+    expect((parse(raw) as { minimumReleaseAgeExclude: string[] }).minimumReleaseAgeExclude).toEqual([
+      '@dsh-ray/assistant-actions@0.2.0 || 0.2.4 || 0.3.0 || 0.3.2',
+      'left-pad@1.0.0',
+    ])
+    expect(await normalizeProfileWorkspaceAgeExcludes(dir)).toBe(false)
+
+    const strictWs = `minimumReleaseAgeStrict: true
+minimumReleaseAgeExclude:
+  - '@dsh-ray/assistant-actions@0.2.0'
+  - '@dsh-ray/assistant-actions@0.3.0'
+`
+    await writeFile(wsPath, strictWs)
+    expect(await normalizeProfileWorkspaceAgeExcludes(dir)).toBe(false)
+    expect(await readFile(wsPath, 'utf8')).toBe(strictWs)
+
+    await writeFile(wsPath, 'minimumReleaseAgeExclude: null\n')
+    expect(await normalizeProfileWorkspaceAgeExcludes(dir)).toBe(false)
   })
 })

@@ -1752,6 +1752,67 @@ require('node:module').syncBuiltinESMExports()
     expect(await readFile(f.dshLog, 'utf8')).not.toContain('plugin\t--profile\tweb\tadd')
   })
 
+  test('normalizes duplicate @dsh-ray age exclusions before and after npm add while preserving comments and strict mode', async () => {
+    const f = await lifecycleFixture({
+      effectiveScenario: 'supervised',
+      managedDependencies: ['personal-assistant', 'assistant-recovery'],
+      systemd: {},
+    })
+    const wsPath = join(f.profileDirectory, 'pnpm-workspace.yaml')
+    await writeFile(wsPath, `# keep owner comment
+nodeLinker: isolated
+allowBuilds:
+  koffi: true
+  protobufjs: false
+minimumReleaseAgeExclude:
+  - '@dsh-ray/assistant-actions@0.2.0 || 0.2.4'
+  - 'left-pad@1.0.0'
+  - '@dsh-ray/assistant-actions@0.3.0'
+  - '@dsh-ray/assistant-actions@0.3.2'
+`)
+    const dshExecutable = join(f.fakeBin, 'dsh')
+    const beforeCheck = join(f.root, 'workspace-before-add.yaml')
+    await writeFile(dshExecutable, `#!/bin/bash
+set -euo pipefail
+printf '%s\\n' "$*" >> ${JSON.stringify(f.dshLog)}
+if [[ "\${1:-}" == 'plugin' && " $* " == *' add '* ]]; then
+  cp ${JSON.stringify(join(f.profileDirectory, 'pnpm-workspace.yaml'))} ${JSON.stringify(beforeCheck)}
+  printf "  - '@dsh-ray/assistant-actions@0.3.3'\\n" >> ${JSON.stringify(join(f.profileDirectory, 'pnpm-workspace.yaml'))}
+fi
+exit 0
+`, { mode: 0o755 })
+    await chmod(dshExecutable, 0o755)
+    const normalized = spawnSync('/bin/bash', [
+      '-c', 'set -euo pipefail; source "$1"; dsh_ray_prepare_profile_build_policy "$2" "$3" 0; dsh plugin --profile "$2" add @dsh-ray/assistant-actions@0.3.3; dsh_ray_normalize_profile_age_excludes "$2" "$3"',
+      'installer-test', installerLibrary, 'web', f.dshHome,
+    ], { encoding: 'utf8', env: lifecycleEnvironment(f.dshHome, f.fakeBin) })
+    expect(normalized.status, normalized.stderr).toBe(0)
+    const preAdd = parse(await readFile(beforeCheck, 'utf8')) as { minimumReleaseAgeExclude: string[] }
+    expect(preAdd.minimumReleaseAgeExclude).toEqual([
+      '@dsh-ray/assistant-actions@0.2.0 || 0.2.4 || 0.3.0 || 0.3.2',
+      'left-pad@1.0.0',
+    ])
+    const postRaw = await readFile(wsPath, 'utf8')
+    expect(postRaw).toContain('# keep owner comment')
+    expect((parse(postRaw) as { minimumReleaseAgeExclude: string[] }).minimumReleaseAgeExclude).toEqual([
+      '@dsh-ray/assistant-actions@0.2.0 || 0.2.4 || 0.3.0 || 0.3.2 || 0.3.3',
+      'left-pad@1.0.0',
+    ])
+
+    const strictWs = `minimumReleaseAgeStrict: true
+minimumReleaseAgeExclude:
+  - '@dsh-ray/assistant-actions@0.2.0'
+  - '@dsh-ray/assistant-actions@0.3.0'
+`
+    await writeFile(wsPath, strictWs)
+    const strictRun = spawnSync('/bin/bash', [
+      '-c', 'set -euo pipefail; source "$1"; dsh_ray_normalize_profile_age_excludes "$2" "$3"',
+      'installer-test', installerLibrary, 'web', f.dshHome,
+    ], { encoding: 'utf8', env: lifecycleEnvironment(f.dshHome, f.fakeBin) })
+    expect(strictRun.status, strictRun.stderr).toBe(0)
+    expect(await readFile(wsPath, 'utf8')).toBe(strictWs)
+  })
+
   test('macOS auto selects Ray Home open evolution by default and keeps legacy opt-in', async () => {
     const dshHome = await temporaryDshHome()
     const rayHome = join(dirname(dshHome), 'ray-home')

@@ -400,6 +400,58 @@ test('preserves original age rules as an ordered prefix and rejects strict or un
   }
 })
 
+test('pre-normalizes duplicate age exclusions before resolve, merges additions before fetch, and passes validation', async () => {
+  const input = await fixture(['assistant'])
+  for (const home of [input.originalHome, input.stagedHome]) {
+    const origWsPath = join(home, 'profiles', 'assistant', 'pnpm-workspace.yaml')
+    const origWs = parse(await readFile(origWsPath, 'utf8')) as Record<string, unknown>
+    origWs.minimumReleaseAgeExclude = [
+      '@dsh-ray/demo@0.1.0',
+      'left-pad@1.0.0',
+      '@dsh-ray/demo@0.1.1',
+    ]
+    await writeFile(origWsPath, stringify(origWs))
+  }
+  const seenBeforeResolve: string[][] = []
+  const seenBeforeFetch: string[][] = []
+  const runPnpm: typeof input.runPnpm = async (...args) => {
+    const options = args[1]
+    if (options.phase === 'resolve') {
+      seenBeforeResolve.push(parse(await readFile(join(options.cwd, 'pnpm-workspace.yaml'), 'utf8')).minimumReleaseAgeExclude)
+      await input.runPnpm(...args)
+      const resolvedWsPath = join(options.cwd, 'pnpm-workspace.yaml')
+      const resolvedWs = parse(await readFile(resolvedWsPath, 'utf8'))
+      resolvedWs.minimumReleaseAgeExclude.push('@dsh-ray/demo@0.1.48')
+      await writeFile(resolvedWsPath, stringify(resolvedWs))
+    } else {
+      if (options.phase === 'fetch') {
+        seenBeforeFetch.push(parse(await readFile(join(options.cwd, 'pnpm-workspace.yaml'), 'utf8')).minimumReleaseAgeExclude)
+      }
+      await input.runPnpm(...args)
+    }
+  }
+  const preparation = await prepareHostLocalProfileUpdate({ ...input, runPnpm })
+  expect(seenBeforeResolve[0]).toEqual([
+    '@dsh-ray/demo@0.1.0 || 0.1.1',
+    'left-pad@1.0.0',
+  ])
+  expect(seenBeforeFetch[0]).toEqual([
+    '@dsh-ray/demo@0.1.0 || 0.1.1 || 0.1.48',
+    'left-pad@1.0.0',
+  ])
+  await materializeHostLocalProfileUpdate({
+    preparation,
+    stagedHome: input.stagedHome,
+    logicalHome: input.originalHome,
+    runPnpm,
+    runCandidateDsh: async () => {},
+  })
+  const proof = await validateHostLocalProfileUpdate({ preparation, stagedHome: input.stagedHome })
+  expect(proof.profileNames).toContain('assistant')
+  const stagedWs = parse(await readFile(join(input.stagedHome, 'profiles', 'assistant', 'pnpm-workspace.yaml'), 'utf8'))
+  expect(stagedWs.minimumReleaseAgeExclude).toEqual(seenBeforeFetch[0])
+})
+
 test('requires one installed physical provider and resolves a selected peer to it', async () => {
   const input = await fixture(['assistant'])
   reviewed.peers['@dsh-ray/demo'] = { '@dsh-ray/acp': '^0.1.0' }

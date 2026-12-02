@@ -7,7 +7,7 @@ import { chmod, lstat, mkdir, mkdtemp, open, opendir, readFile, readdir, readlin
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { isDeepStrictEqual } from 'node:util'
-import { assertLifecycleLocalSourceReplayMetadata, assertLifecycleNpmMetadataSafe, classifyLifecycleScenario, lifecycleWorkspacePaths, prepareLifecycleNpmMetadata, readRsiCoordinatorReceipt, validateRsiCoordinatorPair } from './lifecycle-config.mjs'
+import { assertLifecycleLocalSourceReplayMetadata, assertLifecycleNpmMetadataSafe, classifyLifecycleScenario, lifecycleWorkspacePaths, preNormalizeLifecycleNpmWorkspace, prepareLifecycleNpmMetadata, readRsiCoordinatorReceipt, validateRsiCoordinatorPair } from './lifecycle-config.mjs'
 import { candidateHostUnitSource, classifyHostUnitBytes, finiteHostUnitStartLimit, hostLocalSourcePlanMode, hostOwnerSourceRepairSelection, parseHostUpdatePlan } from './host-lifecycle.mjs'
 
 const SCRIPT_PATH = fileURLToPath(import.meta.url)
@@ -6333,12 +6333,20 @@ async function prepareNpmUpgrade({ current, profile, pnpmPath, dshExecutable, ta
     }
     const environment = isolatedNpmEnvironment(cachePath, pnpmStore)
     assertSameNpmConfig(await npmEffectiveConfig(pnpmPath, profilePath, environment), sourceConfig)
+    const preNormalized = await preNormalizeLifecycleNpmWorkspace({ original: npmMetadataSources(original), dshExecutable })
+    if (preNormalized.changed) {
+      await writeNpmMetadata(profilePath, { workspace: preNormalized.workspace })
+    }
     process.stdout.write(`npm cohort：正在独立目录准备并校验最终锁文件；DSH_HOME 尚未修改。\n`)
     await run(pnpmPath, ['add', '--lockfile-only', '--save-exact', ...targets], {
       cwd: profilePath, env: { ...environment, pnpm_config_cache_dir: resolvingCache }, timeoutMs: 300_000,
     })
     const metadata = await prepareLifecycleNpmMetadata({
-      original: npmMetadataSources(original), prepared: npmMetadataSources(await readNpmMetadata(profilePath)), targets, dshExecutable,
+      original: npmMetadataSources(original),
+      ...(preNormalized.changed ? { preNormalizedWorkspace: preNormalized.workspace } : {}),
+      prepared: npmMetadataSources(await readNpmMetadata(profilePath)),
+      targets,
+      dshExecutable,
     })
     await writeNpmMetadata(profilePath, metadata)
     const prepared = await readNpmMetadata(profilePath)

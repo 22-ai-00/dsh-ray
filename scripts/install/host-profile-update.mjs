@@ -4,7 +4,8 @@ import { createRequire } from 'node:module'
 import { lstat, mkdir, readFile, readdir, readlink, realpath, rename, rm, stat, writeFile } from 'node:fs/promises'
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
-import { assertLifecycleNpmMetadataSafe } from './lifecycle-config.mjs'
+import { assertHostWorkspaceAgeExclusions, assertLifecycleNpmMetadataSafe, managedAgePackage,
+  mergeAuthorizedWorkspaceExclusions, preNormalizeInstalledWorkspaceExclusions } from './lifecycle-config.mjs'
 
 let yaml
 let semver
@@ -156,7 +157,11 @@ function oldManagedNativeEdges(metadata, oldAuthority) {
   return edges
 }
 
-function assertMetadataDelta(original, prepared, authority, oldAuthority) {
+function nativeAuthorizedAgeVersions(authority) {
+  return new Map(Object.entries(authority).map(([name, info]) => [name, new Set([info.version])]))
+}
+
+function assertMetadataDelta(original, prepared, authority, oldAuthority, allowMergedAgeExclusions = true) {
   if (original['cordis.patch.yml'] !== prepared['cordis.patch.yml']) fail('Cordis patch changed')
   const before = JSON.parse(original['package.json']), after = JSON.parse(prepared['package.json'])
   for (const field of new Set([...Object.keys(before), ...Object.keys(after)])) {
@@ -169,11 +174,25 @@ function assertMetadataDelta(original, prepared, authority, oldAuthority) {
       }
     } else if (JSON.stringify(before[field]) !== JSON.stringify(after[field])) fail(`manifest field changed: ${field}`)
   }
-  const oldWorkspace = parseYaml(original['pnpm-workspace.yaml'], 'original workspace')
+  const parsedOriginalWorkspace = parseYaml(original['pnpm-workspace.yaml'], 'original workspace')
+  const preNormalized = original['pnpm-lock.yaml'] === undefined
+    ? { workspace: original['pnpm-workspace.yaml'], changed: false }
+    : preNormalizeInstalledWorkspaceExclusions(yaml, original['pnpm-workspace.yaml'], original['pnpm-lock.yaml'], managedAgePackage)
+  const oldWorkspace = preNormalized.changed
+    ? parseYaml(preNormalized.workspace, 'pre-normalized workspace')
+    : parsedOriginalWorkspace
   const newWorkspace = parseYaml(prepared['pnpm-workspace.yaml'], 'prepared workspace')
   for (const field of new Set([...Object.keys(oldWorkspace), ...Object.keys(newWorkspace)])) {
-    if (field !== 'overrides' && JSON.stringify(oldWorkspace[field]) !== JSON.stringify(newWorkspace[field])) fail(`workspace field changed: ${field}`)
+    if (field !== 'overrides' && field !== 'minimumReleaseAgeExclude'
+      && JSON.stringify(oldWorkspace[field]) !== JSON.stringify(newWorkspace[field])) fail(`workspace field changed: ${field}`)
   }
+  assertHostWorkspaceAgeExclusions({
+    original: oldWorkspace,
+    prepared: newWorkspace,
+    authorizedVersions: nativeAuthorizedAgeVersions(authority),
+    allowMergedAdditions: allowMergedAgeExclusions,
+    fail,
+  })
   const oldOverrides = oldWorkspace.overrides || {}, newOverrides = newWorkspace.overrides || {}
   const packageMetadataEqual = (key, before, after) => {
     if (JSON.stringify(before) === JSON.stringify(after)) return true
@@ -535,8 +554,15 @@ export async function prepareHostProfileUpdate({ originalHome, originalDshPath, 
     await assertLifecycleNpmMetadataSafe({ metadata: { packageJson: profile.metadata['package.json'], workspace: profile.metadata['pnpm-workspace.yaml'], lockfile: profile.metadata['pnpm-lock.yaml'] }, dshExecutable: originalDshPath })
     const path = join(root, profile.name)
     await mkdir(path, { mode: 0o700 })
-    const initial = { ...profile.metadata, 'pnpm-workspace.yaml': profile.metadata['pnpm-lock.yaml'] === undefined
-      ? profile.metadata['pnpm-workspace.yaml'] : nativeOverrides(profile.metadata, candidate.packages, oldHost.packages) }
+    const baseWorkspace = profile.metadata['pnpm-lock.yaml'] === undefined
+      ? profile.metadata['pnpm-workspace.yaml']
+      : preNormalizeInstalledWorkspaceExclusions(
+        yaml,
+        nativeOverrides(profile.metadata, candidate.packages, oldHost.packages),
+        profile.metadata['pnpm-lock.yaml'],
+        managedAgePackage,
+      ).workspace
+    const initial = { ...profile.metadata, 'pnpm-workspace.yaml': baseWorkspace }
     const manifest = JSON.parse(initial['package.json'])
     if (profile.metadata['pnpm-lock.yaml'] === undefined
       && ['dependencies', 'devDependencies', 'optionalDependencies'].some(field => Object.keys(manifest[field] || {}).length > 0)) fail(`unlocked profile has dependencies: ${profile.name}`)
@@ -548,12 +574,21 @@ export async function prepareHostProfileUpdate({ originalHome, originalDshPath, 
     const env = pnpmEnvironment(root)
     if (profile.metadata['pnpm-lock.yaml'] !== undefined) await runPnpm(['install', '--lockfile-only', '--ignore-scripts'], { cwd: path, env, signal, phase: 'resolve', pnpmPath })
     const resolved = await readMetadata(path)
-    const prepared = profile.metadata['pnpm-lock.yaml'] === undefined ? resolved
-      : { ...resolved, 'pnpm-lock.yaml': normalizePreparedCohortLock(resolved['pnpm-lock.yaml'], path, profile.path, home) }
-    assertMetadataDelta(profile.metadata, prepared, candidate.packages, oldHost.packages)
+    const preparedLock = profile.metadata['pnpm-lock.yaml'] === undefined ? resolved['pnpm-lock.yaml']
+      : normalizePreparedCohortLock(resolved['pnpm-lock.yaml'], path, profile.path, home)
+    assertMetadataDelta(profile.metadata, { ...resolved, 'pnpm-lock.yaml': preparedLock }, candidate.packages, oldHost.packages, false)
+    const mergedWorkspace = profile.metadata['pnpm-lock.yaml'] === undefined
+      ? { workspace: resolved['pnpm-workspace.yaml'], changed: false }
+      : mergeAuthorizedWorkspaceExclusions(yaml, resolved['pnpm-workspace.yaml'], nativeAuthorizedAgeVersions(candidate.packages), fail)
+    const prepared = { ...resolved, 'pnpm-workspace.yaml': mergedWorkspace.workspace, 'pnpm-lock.yaml': preparedLock }
+    const preFetch = mergedWorkspace.changed ? { ...resolved, 'pnpm-workspace.yaml': mergedWorkspace.workspace } : resolved
+    if (mergedWorkspace.changed) {
+      assertMetadataDelta(profile.metadata, prepared, candidate.packages, oldHost.packages, true)
+      await writeFile(join(path, 'pnpm-workspace.yaml'), mergedWorkspace.workspace, { mode: 0o600 })
+    }
     if (profile.metadata['pnpm-lock.yaml'] !== undefined) {
       await runPnpm(['fetch', '--frozen-lockfile', '--ignore-scripts'], { cwd: path, env, signal, phase: 'fetch', pnpmPath })
-      if (JSON.stringify(await readMetadata(path)) !== JSON.stringify(resolved)) fail(`fetch changed profile metadata: ${profile.name}`)
+      if (JSON.stringify(await readMetadata(path)) !== JSON.stringify(preFetch)) fail(`fetch changed profile metadata: ${profile.name}`)
       await writeFile(join(path, 'pnpm-lock.yaml'), prepared['pnpm-lock.yaml'], { mode: 0o600 })
     }
     outputs.push({ name: profile.name, backupOf: profile.backupOf, fallbackOnly: profile.metadata['pnpm-lock.yaml'] === undefined,

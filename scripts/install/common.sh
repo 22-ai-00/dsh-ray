@@ -1489,7 +1489,10 @@ dsh_ray_ensure_agent_bundle() {
   if [[ "$dry_run" == '1' ]]; then
     dsh_ray_print_command dsh plugin --profile "$profile" add "$target"
   else
-    CI=true dsh plugin --profile "$profile" add "$target"
+    CI=true dsh plugin --profile "$profile" add "$target" || return $?
+    if [[ "$source_mode" == 'npm' ]]; then
+      dsh_ray_normalize_profile_age_excludes "$profile" "$dsh_home" || return $?
+    fi
   fi
 }
 
@@ -1523,7 +1526,7 @@ dsh_ray_prepare_profile_build_policy() {
   fi
   local dsh_executable
   dsh_executable="$(command -v dsh)" || return $?
-  node - "$workspace" "$dsh_executable" <<'NODE'
+  node - "$workspace" "$dsh_executable" <<'NODE' || return $?
 const { createRequire } = require('node:module')
 const { randomBytes } = require('node:crypto')
 const { openSync, closeSync, readFileSync, renameSync, rmSync, realpathSync, lstatSync, chmodSync, writeSync } = require('node:fs')
@@ -1583,6 +1586,102 @@ if (unknownPending.length > 0) {
   fail(`unreviewed pending build decisions require an explicit boolean in pnpm-workspace.yaml before retrying: ${unknownPending.join(', ')}`)
 }
 if (!changed) process.exit(0)
+const temporary = join(dirname(workspace), `.pnpm-workspace.yaml.dsh-ray-${randomBytes(12).toString('hex')}`)
+let descriptor
+try {
+  descriptor = openSync(temporary, 'wx', 0o600)
+  const output = Buffer.from(String(document))
+  let position = 0
+  while (position < output.length) position += writeSync(descriptor, output, position, output.length - position)
+  closeSync(descriptor)
+  descriptor = undefined
+  chmodSync(temporary, metadata.mode & 0o777)
+  renameSync(temporary, workspace)
+} finally {
+  if (descriptor !== undefined) closeSync(descriptor)
+  rmSync(temporary, { force: true })
+}
+NODE
+  dsh_ray_normalize_profile_age_excludes "$profile" "$dsh_home" || return $?
+}
+
+dsh_ray_normalize_profile_age_excludes() {
+  local profile="$1" dsh_home="$2"
+  local workspace="$dsh_home/profiles/$profile/pnpm-workspace.yaml"
+  [[ -e "$workspace" ]] || return 0
+  local dsh_executable
+  dsh_executable="$(command -v dsh)" || return $?
+  node - "$workspace" "$dsh_executable" <<'NODE' || return $?
+const { createRequire } = require('node:module')
+const { randomBytes } = require('node:crypto')
+const { openSync, closeSync, readFileSync, renameSync, rmSync, realpathSync, lstatSync, chmodSync, writeSync } = require('node:fs')
+const { dirname, join } = require('node:path')
+const workspace = process.argv[2]
+const hostRequire = createRequire(realpathSync(process.argv[3]))
+const managerRequire = createRequire(hostRequire.resolve('@deepseek-ai/dsh-plugin-manager/package.json'))
+const { parseDocument, isMap, isScalar, isSeq } = managerRequire('yaml')
+const fail = message => { throw new Error(`profile age exclusion normalization: ${message}`) }
+const exactSemver = /^(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/u
+const enhancedPackage = /^@dsh-ray\/[a-z0-9][a-z0-9._-]*$/u
+function parseRule(value) {
+  if (typeof value !== 'string') return undefined
+  const split = value.indexOf('@', 1)
+  if (split === -1) return undefined
+  const name = value.slice(0, split)
+  if (!enhancedPackage.test(name)) return undefined
+  const parts = value.slice(split + 1).split('||').map(part => part.trim())
+  if (parts.length === 0 || parts.some(part => !exactSemver.test(part))) return undefined
+  return { name, versions: parts }
+}
+const metadata = lstatSync(workspace)
+if (!metadata.isFile() || metadata.isSymbolicLink()) fail('workspace is not a regular profile file')
+const original = readFileSync(workspace, 'utf8')
+const document = parseDocument(original, { uniqueKeys: true, strict: true })
+if (document.errors.length > 0 || !isMap(document.contents)) fail('workspace is not an unambiguous YAML mapping')
+const strictNode = document.get('minimumReleaseAgeStrict', true)
+let isStrict = strictNode === true || (isScalar(strictNode) && strictNode.value === true)
+if (!isStrict) {
+  try { isStrict = document.toJS({ maxAliasCount: 25 })?.minimumReleaseAgeStrict === true } catch { isStrict = false }
+}
+if (isStrict) process.exit(0)
+const excludeNode = document.get('minimumReleaseAgeExclude', true)
+if (excludeNode === undefined || excludeNode === null || (isScalar(excludeNode) && excludeNode.value === null)) process.exit(0)
+if (!isSeq(excludeNode)) fail('minimumReleaseAgeExclude must be a YAML sequence')
+const grouped = new Map()
+for (const [index, item] of excludeNode.items.entries()) {
+  const val = isScalar(item) ? item.value : item
+  const parsed = parseRule(val)
+  if (parsed === undefined) continue
+  let group = grouped.get(parsed.name)
+  if (group === undefined) {
+    group = { firstIndex: index, versions: [...new Set(parsed.versions)], duplicates: [] }
+    grouped.set(parsed.name, group)
+  } else {
+    for (const version of parsed.versions) {
+      if (!group.versions.includes(version)) group.versions.push(version)
+    }
+    group.duplicates.push(index)
+  }
+}
+const duplicateIndices = []
+let changed = false
+for (const [name, group] of grouped) {
+  if (group.duplicates.length === 0) continue
+  const expected = `${name}@${group.versions.join(' || ')}`
+  const firstNode = excludeNode.items[group.firstIndex]
+  const currentValue = isScalar(firstNode) ? firstNode.value : firstNode
+  if (currentValue !== expected) {
+    if (isScalar(firstNode)) firstNode.value = expected
+    else excludeNode.set(group.firstIndex, expected)
+  }
+  for (const idx of group.duplicates) duplicateIndices.push(idx)
+  changed = true
+}
+if (!changed) process.exit(0)
+duplicateIndices.sort((a, b) => a - b)
+for (let idx = duplicateIndices.length - 1; idx >= 0; idx -= 1) {
+  excludeNode.items.splice(duplicateIndices[idx], 1)
+}
 const temporary = join(dirname(workspace), `.pnpm-workspace.yaml.dsh-ray-${randomBytes(12).toString('hex')}`)
 let descriptor
 try {
@@ -4379,6 +4478,9 @@ dsh_ray_macos_stopped_upgrade() {
   if [[ -z "$failure" ]]; then
     CI=true npm_config_loglevel=error dsh plugin --profile "$profile" add "$@" || failure='package update failed'
   fi
+  if [[ -z "$failure" && "$source_mode" == 'npm' ]]; then
+    dsh_ray_normalize_profile_age_excludes "$profile" "$dsh_home" || failure='age exclusion normalization failed'
+  fi
   if [[ -z "$failure" ]] && ! dsh --profile "$profile" --dump-config >/dev/null; then
     failure='profile composition failed'
   fi
@@ -5730,6 +5832,9 @@ NODE
       dsh_ray_prune_half_installed_bundles "$profile" "$dsh_home" "$dry_run" "${targets[@]}" || return $?
     fi
     CI=true npm_config_loglevel=error dsh plugin --profile "$profile" add "${targets[@]}" || return $?
+    if [[ "$source_mode" == 'npm' ]]; then
+      dsh_ray_normalize_profile_age_excludes "$profile" "$dsh_home" || return $?
+    fi
   fi
   if [[ "$scenario" != 'core' ]]; then
     if [[ "$dry_run" == '1' ]]; then

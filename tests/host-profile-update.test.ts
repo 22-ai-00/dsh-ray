@@ -429,3 +429,76 @@ test('loads verified Host YAML from an isolated downloaded helper directory', as
   const preparation = await downloaded.prepareHostProfileUpdate(f)
   expect(preparation.profiles.map((profile: { name: string }) => profile.name)).toEqual(['alpha'])
 })
+
+test('pre-normalizes duplicate age exclusions before resolve, merges native additions before fetch, and rejects strict/unauthorized mutations', async () => {
+  const f = await fixture(['alpha'])
+  for (const home of [f.originalHome, f.stagedHome]) {
+    const wsPath = join(home, 'profiles', 'alpha', 'pnpm-workspace.yaml')
+    const ws = parse(await readFile(wsPath, 'utf8')) as Record<string, unknown>
+    ws.minimumReleaseAgeExclude = [
+      '@dsh-ray/demo@0.9.0',
+      '@deepseek-ai/cordis@4.0.0',
+      'left-pad@1.0.0',
+      '@dsh-ray/demo@1.0.0',
+      '@deepseek-ai/cordis@4.0.1',
+    ]
+    await writeFile(wsPath, stringify(ws))
+  }
+  const seenBeforeResolve: string[][] = []
+  const seenBeforeFetch: string[][] = []
+  const preparation = await prepareHostProfileUpdate({
+    ...f,
+    runPnpm: async (args, options) => {
+      if (options.phase === 'resolve') {
+        seenBeforeResolve.push(parse(await readFile(join(options.cwd, 'pnpm-workspace.yaml'), 'utf8')).minimumReleaseAgeExclude)
+        await f.runPnpm(args, options)
+        const resolvedWsPath = join(options.cwd, 'pnpm-workspace.yaml')
+        const resolvedWs = parse(await readFile(resolvedWsPath, 'utf8'))
+        resolvedWs.minimumReleaseAgeExclude.push('@deepseek-ai/cordis@4.0.2')
+        await writeFile(resolvedWsPath, stringify(resolvedWs))
+      } else {
+        if (options.phase === 'fetch') {
+          seenBeforeFetch.push(parse(await readFile(join(options.cwd, 'pnpm-workspace.yaml'), 'utf8')).minimumReleaseAgeExclude)
+        }
+        await f.runPnpm(args, options)
+      }
+    },
+  })
+  expect(seenBeforeResolve[0]).toEqual([
+    '@dsh-ray/demo@0.9.0 || 1.0.0',
+    '@deepseek-ai/cordis@4.0.0 || 4.0.1',
+    'left-pad@1.0.0',
+  ])
+  expect(seenBeforeFetch[0]).toEqual([
+    '@dsh-ray/demo@0.9.0 || 1.0.0',
+    '@deepseek-ai/cordis@4.0.0 || 4.0.1 || 4.0.2',
+    'left-pad@1.0.0',
+  ])
+  await materializeHostProfileUpdate({
+    preparation,
+    stagedHome: f.stagedHome,
+    logicalHome: f.originalHome,
+    runPnpm: f.runPnpm,
+    runCandidateDsh: async () => {},
+  })
+  const proof = await validateHostProfileUpdate({ preparation, stagedHome: f.stagedHome })
+  expect(proof.profileNames).toEqual(['alpha'])
+  const stagedWs = parse(await readFile(join(f.stagedHome, 'profiles', 'alpha', 'pnpm-workspace.yaml'), 'utf8'))
+  expect(stagedWs.minimumReleaseAgeExclude).toEqual(seenBeforeFetch[0])
+
+  const badRoot = join(f.root, 'bad-age-prep')
+  await mkdir(badRoot, { mode: 0o700 })
+  await expect(prepareHostProfileUpdate({
+    ...f,
+    preparationRoot: badRoot,
+    runPnpm: async (args, options) => {
+      await f.runPnpm(args, options)
+      if (options.phase === 'resolve') {
+        const resolvedWsPath = join(options.cwd, 'pnpm-workspace.yaml')
+        const resolvedWs = parse(await readFile(resolvedWsPath, 'utf8'))
+        resolvedWs.minimumReleaseAgeExclude.push('evil-pkg@1.0.0')
+        await writeFile(resolvedWsPath, stringify(resolvedWs))
+      }
+    },
+  })).rejects.toThrow('unauthorized prepared minimumReleaseAgeExclude')
+})

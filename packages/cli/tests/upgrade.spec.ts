@@ -1108,6 +1108,60 @@ minimumReleaseAgeExclude:
       osHome: f.osHome,
     })
     expect(await readFile(wsPath, 'utf8')).toBe(strictWs)
+
+    // 3. YAML alias strict flag forbids adding exclusions
+    const aliasStrictWs = 'strictFlag: &strict true\nnodeLinker: isolated\nminimumReleaseAgeStrict: *strict\nminimumReleaseAgeExclude: null\n'
+    await writeFile(wsPath, aliasStrictWs, { mode: 0o600 })
+    await defaultUpgradeProfilePackages({
+      dshHome: f.dshHome,
+      profile: 'assistant',
+      targetVersion: '0.1.85',
+      registryUrl: 'https://registry.npmjs.org',
+      npmPlugins: ['@dsh-ray/assistant-web-owner'],
+      runner: () => ({ status: 0, stdout: '', stderr: '' }),
+      env: { PATH: fakeBinDir },
+      osHome: f.osHome,
+    })
+    expect(await readFile(wsPath, 'utf8')).toBe(aliasStrictWs)
+
+    // 4. Null list, dotted/underscored names, intra-rule dedup, and [versioned, unversioned] duplicates
+    await writeFile(wsPath, 'nodeLinker: isolated\nminimumReleaseAgeExclude: null\n', { mode: 0o600 })
+    await defaultUpgradeProfilePackages({
+      dshHome: f.dshHome,
+      profile: 'assistant',
+      targetVersion: '0.1.85',
+      registryUrl: 'https://registry.npmjs.org',
+      npmPlugins: ['@dsh-ray/assistant-web-owner'],
+      runner: () => ({ status: 0, stdout: '', stderr: '' }),
+      env: { PATH: fakeBinDir },
+      osHome: f.osHome,
+    })
+    const fromNull = parseDocument(await readFile(wsPath, 'utf8')).toJS() as { minimumReleaseAgeExclude: string[] }
+    expect(fromNull.minimumReleaseAgeExclude).toContain('@dsh-ray/assistant-delivery@0.1.85')
+
+    await writeFile(wsPath, `nodeLinker: isolated
+minimumReleaseAgeExclude:
+  - '@dsh-ray/foo_bar.baz@0.1.82 || 0.1.82'
+  - '@dsh-ray/foo_bar.baz@0.1.82'
+  - '@dsh-ray/assistant-delivery@0.1.82'
+  - '@dsh-ray/assistant-delivery'
+`, { mode: 0o600 })
+    await defaultUpgradeProfilePackages({
+      dshHome: f.dshHome,
+      profile: 'assistant',
+      targetVersion: '0.1.85',
+      registryUrl: 'https://registry.npmjs.org',
+      npmPlugins: ['@dsh-ray/assistant-web-owner'],
+      runner: () => ({ status: 0, stdout: '', stderr: '' }),
+      env: { PATH: fakeBinDir },
+      osHome: f.osHome,
+    })
+    const normalized = parseDocument(await readFile(wsPath, 'utf8')).toJS() as { minimumReleaseAgeExclude: string[] }
+    expect(normalized.minimumReleaseAgeExclude.slice(0, 2)).toEqual([
+      '@dsh-ray/foo_bar.baz@0.1.82 || 0.1.85',
+      '@dsh-ray/assistant-delivery',
+    ])
+    expect(normalized.minimumReleaseAgeExclude.filter(x => x.startsWith('@dsh-ray/foo_bar.baz@'))).toHaveLength(1)
   })
 
   test('F28: Linux restart-supervisor stop, backup, .pnpm digest/ExecStart refresh, daemon-reload, timer restart, rollback, and dshHome guard', async () => {

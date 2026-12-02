@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'vitest'
 import { parse, stringify } from 'yaml'
-import { assertLifecycleNpmMetadataSafe, lifecycleWorkspacePaths, prepareLifecycleNpmMetadata } from '../scripts/install/lifecycle-config.mjs'
+import { assertLifecycleNpmMetadataSafe, lifecycleWorkspacePaths, preNormalizeLifecycleNpmWorkspace, prepareLifecycleNpmMetadata } from '../scripts/install/lifecycle-config.mjs'
 
 const target = '@dsh-ray/assistant-actions@0.1.31'
 
@@ -63,8 +63,6 @@ describe('prepareLifecycleNpmMetadata', () => {
       '@dsh-ray/assistant-actions@0.1.30 || 0.1.31',
       '@dsh-ray/assistant-automations@0.1.30 || 0.1.31',
       'left-pad@1.0.0',
-      '@dsh-ray/assistant-actions@0.1.31',
-      '@dsh-ray/assistant-automations@0.1.31',
     ])
     expect(preparedWorkspace.opaque).toEqual({ keep: ['this'] })
   })
@@ -88,9 +86,77 @@ describe('prepareLifecycleNpmMetadata', () => {
       '@dsh-ray/assistant-actions@0.1.29 || 0.1.31',
       '@dsh-ray/assistant-actions@0.1.30',
       '@dsh-ray/assistant-automations@0.1.30 || 0.1.29 || 0.1.31',
-      '@dsh-ray/assistant-actions@0.1.31',
-      '@dsh-ray/assistant-automations@0.1.31',
     ])
+  })
+
+  test('pre-normalizes duplicate installed @dsh-ray exclusions before pnpm add and rejects forged pre-normalizations', async () => {
+    const base = metadata({
+      originalExcludes: [
+        '@dsh-ray/assistant-actions@0.1.29',
+        'left-pad@1.0.0',
+        '@dsh-ray/assistant-actions@0.1.30',
+        '@dsh-ray/assistant-automations@0.1.29',
+        '@dsh-ray/assistant-automations@0.1.30',
+      ],
+      excludes: [
+        '@dsh-ray/assistant-actions@0.1.29 || 0.1.30',
+        'left-pad@1.0.0',
+        '@dsh-ray/assistant-automations@0.1.29 || 0.1.30',
+        '@dsh-ray/assistant-actions@0.1.31',
+        '@dsh-ray/assistant-automations@0.1.31',
+      ],
+    })
+    const pre = await preNormalizeLifecycleNpmWorkspace({ original: base.original })
+    expect(pre.changed).toBe(true)
+    expect((parse(pre.workspace!) as { minimumReleaseAgeExclude: string[] }).minimumReleaseAgeExclude).toEqual([
+      '@dsh-ray/assistant-actions@0.1.29 || 0.1.30',
+      'left-pad@1.0.0',
+      '@dsh-ray/assistant-automations@0.1.29 || 0.1.30',
+    ])
+
+    const result = await prepareLifecycleNpmMetadata({
+      original: base.original,
+      preNormalizedWorkspace: pre.workspace,
+      prepared: base.prepared,
+      targets: [target],
+    })
+    expect((parse(result.workspace) as { minimumReleaseAgeExclude: string[] }).minimumReleaseAgeExclude).toEqual([
+      '@dsh-ray/assistant-actions@0.1.29 || 0.1.30 || 0.1.31',
+      'left-pad@1.0.0',
+      '@dsh-ray/assistant-automations@0.1.29 || 0.1.30 || 0.1.31',
+    ])
+
+    await expect(prepareLifecycleNpmMetadata({
+      original: base.original,
+      preNormalizedWorkspace: workspace(['@dsh-ray/assistant-actions@0.1.99']),
+      prepared: base.prepared,
+      targets: [target],
+    })).rejects.toThrow('pre-normalization does not match original metadata')
+
+    const withUninstalledShadow = {
+      ...base.original,
+      workspace: workspace([
+        '@dsh-ray/assistant-actions@0.1.30',
+        '@dsh-ray/assistant-actions@0.1.99',
+      ]),
+    }
+    expect((await preNormalizeLifecycleNpmWorkspace({ original: withUninstalledShadow })).changed).toBe(false)
+
+    const strictOriginal = {
+      ...base.original,
+      workspace: workspace([
+        '@dsh-ray/assistant-actions@0.1.29',
+        '@dsh-ray/assistant-actions@0.1.30',
+      ], true),
+    }
+    expect((await preNormalizeLifecycleNpmWorkspace({ original: strictOriginal })).changed).toBe(false)
+
+    const versionless = metadata({
+      originalExcludes: ['@dsh-ray/assistant-actions'],
+      excludes: ['@dsh-ray/assistant-actions', '@dsh-ray/assistant-actions@0.1.31', '@dsh-ray/assistant-automations@0.1.31'],
+    })
+    await expect(prepareLifecycleNpmMetadata({ ...versionless, targets: [target] }))
+      .rejects.toThrow('unsupported age exclusion for @dsh-ray/assistant-actions')
   })
 
   test('rejects strict policy instead of adding a new age exception', async () => {

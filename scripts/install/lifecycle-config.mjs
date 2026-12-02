@@ -1027,38 +1027,204 @@ function assertWorkspaceExclusionDelta(originalWorkspace, preparedWorkspace, aut
   }
 }
 
-function normalizeAgeExcludes(document, workspace, authorizedClosure, cohortVersions) {
+export const managedAgePackage = /^(?:@dsh-ray|@deepseek-ai)\/[a-z0-9][a-z0-9._-]*$/u
+
+function isSameVersionPrefix(prefix, target) {
+  return target.length >= prefix.length && prefix.every((value, index) => target[index] === value)
+}
+
+export function assertHostWorkspaceAgeExclusions({
+  original,
+  prepared,
+  authorizedVersions,
+  allowMergedAdditions = false,
+  fail = metadataError,
+}) {
+  const originalExcludes = original.minimumReleaseAgeExclude
+  const preparedExcludes = prepared.minimumReleaseAgeExclude
+  if (originalExcludes !== undefined && (!Array.isArray(originalExcludes) || originalExcludes.some(value => typeof value !== 'string'))
+    || preparedExcludes !== undefined && (!Array.isArray(preparedExcludes) || preparedExcludes.some(value => typeof value !== 'string'))) {
+    fail('workspace minimumReleaseAgeExclude must be a string list')
+  }
+  const before = originalExcludes ?? []
+  const after = preparedExcludes ?? []
+  if (after.length < before.length) {
+    fail('prepared workspace must retain original minimumReleaseAgeExclude entries as an ordered prefix')
+  }
+  const firstRuleIndexByPackage = new Map()
+  for (const [index, entry] of before.entries()) {
+    const rule = exactPolicyRule(entry)
+    if (rule !== undefined && !firstRuleIndexByPackage.has(rule.name)) firstRuleIndexByPackage.set(rule.name, index)
+  }
+  const seenAdditions = new Set()
+  let addedCount = 0
+  for (let index = 0; index < before.length; index++) {
+    if (after[index] === before[index]) continue
+    if (!allowMergedAdditions) {
+      fail('prepared workspace must retain original minimumReleaseAgeExclude entries as an ordered prefix')
+    }
+    const beforeRule = exactPolicyRule(before[index])
+    const afterRule = exactPolicyRule(after[index])
+    if (beforeRule === undefined || afterRule === undefined || beforeRule.name !== afterRule.name
+      || firstRuleIndexByPackage.get(beforeRule.name) !== index
+      || afterRule.versions.length <= beforeRule.versions.length
+      || !isSameVersionPrefix(beforeRule.versions, afterRule.versions)) {
+      fail('prepared workspace must retain original minimumReleaseAgeExclude entries as an ordered prefix')
+    }
+    const beforeVersionSet = new Set(beforeRule.versions)
+    for (const version of afterRule.versions.slice(beforeRule.versions.length)) {
+      const target = `${afterRule.name}@${version}`
+      if (beforeVersionSet.has(version) || seenAdditions.has(target)) {
+        fail(`duplicate prepared minimumReleaseAgeExclude: ${target}`)
+      }
+      if (!authorizedVersions.get(afterRule.name)?.has(version)) {
+        fail(`unauthorized prepared minimumReleaseAgeExclude: ${target}`)
+      }
+      seenAdditions.add(target)
+      addedCount += 1
+    }
+  }
+  const seen = new Set(before)
+  for (const value of after.slice(before.length)) {
+    const rule = exactPolicyRule(value)
+    const allowed = rule !== undefined && rule.versions.length === 1 && authorizedVersions.get(rule.name)?.has(rule.versions[0])
+    const additionKey = rule === undefined ? value : `${rule.name}@${rule.versions[0]}`
+    if (seen.has(value) || seenAdditions.has(additionKey)) fail(`duplicate prepared minimumReleaseAgeExclude: ${value}`)
+    if (!allowed) fail(`unauthorized prepared minimumReleaseAgeExclude: ${value}`)
+    seen.add(value)
+    seenAdditions.add(additionKey)
+    addedCount += 1
+  }
+  if (addedCount === 0 && !isDeepStrictEqual(originalExcludes, preparedExcludes)) {
+    fail('unexpected prepared minimumReleaseAgeExclude')
+  }
+  if (addedCount > 0 && original.minimumReleaseAgeStrict === true) {
+    fail('strict minimum release age forbids new exclusions')
+  }
+}
+
+export function preNormalizeInstalledWorkspaceExclusions(yaml, workspaceSource, lockSource, allowedPackage = enhancedPackage) {
+  if (typeof workspaceSource !== 'string' || typeof lockSource !== 'string') {
+    return { workspace: workspaceSource, changed: false }
+  }
+  const workspaceDoc = parseYamlDocument(yaml, workspaceSource, 'original workspace')
+  const originalWorkspace = yamlObject(workspaceDoc, 'original workspace')
+  const originalLock = yamlObject(parseYamlDocument(yaml, lockSource, 'original lockfile'), 'original lockfile')
+  if (originalWorkspace.minimumReleaseAgeStrict === true) {
+    return { workspace: workspaceSource, changed: false }
+  }
+  const excludes = originalWorkspace.minimumReleaseAgeExclude
+  if (!Array.isArray(excludes) || excludes.some(value => typeof value !== 'string')) {
+    return { workspace: workspaceSource, changed: false }
+  }
+  const installedManaged = new Map()
+  for (const { name, version } of lockClosure(originalLock).values()) {
+    if (!allowedPackage.test(name)) continue
+    let set = installedManaged.get(name)
+    if (set === undefined) {
+      set = new Set()
+      installedManaged.set(name, set)
+    }
+    set.add(version)
+  }
+  const grouped = new Map()
+  for (const [index, value] of excludes.entries()) {
+    const parsed = exactPolicyRule(value)
+    if (parsed === undefined || !allowedPackage.test(parsed.name)) continue
+    const group = grouped.get(parsed.name) ?? []
+    group.push({ index, ...parsed })
+    grouped.set(parsed.name, group)
+  }
+  const normalized = [...excludes]
+  const indicesToRemove = new Set()
+  let changed = false
+  for (const [name, rules] of grouped) {
+    if (rules.length < 2) continue
+    const installedVersions = installedManaged.get(name)
+    if (installedVersions === undefined || installedVersions.size === 0) continue
+    const first = rules[0]
+    const activeShadowed = [...installedVersions].filter(version => rules.slice(1).some(rule => rule.versions.includes(version)))
+    const merged = [...new Set([...first.versions, ...activeShadowed])]
+    const mergedSet = new Set(merged)
+    const expectedFirst = `${name}@${merged.join(' || ')}`
+    if (merged.length !== first.versions.length || normalized[first.index] !== expectedFirst) {
+      normalized[first.index] = expectedFirst
+      changed = true
+    }
+    for (const rule of rules.slice(1)) {
+      if (rule.versions.every(version => mergedSet.has(version))) {
+        indicesToRemove.add(rule.index)
+        changed = true
+      }
+    }
+  }
+  if (!changed) return { workspace: workspaceSource, changed: false }
+  workspaceDoc.set('minimumReleaseAgeExclude', normalized.filter((_, index) => !indicesToRemove.has(index)))
+  return { workspace: workspaceDoc.toString(), changed: true }
+}
+
+export async function preNormalizeLifecycleNpmWorkspace({ original, dshExecutable }) {
+  if (original === null || typeof original !== 'object'
+    || typeof original.workspace !== 'string' || typeof original.lockfile !== 'string') {
+    return { workspace: typeof original?.workspace === 'string' ? original.workspace : undefined, changed: false }
+  }
+  const yaml = await yamlModule(dshExecutable)
+  return preNormalizeInstalledWorkspaceExclusions(yaml, original.workspace, original.lockfile)
+}
+
+function normalizeAgeExcludes(document, workspace, authorizedVersions, fail = metadataError) {
   const excludes = workspace.minimumReleaseAgeExclude
   if (excludes === undefined) return undefined
   const grouped = new Map()
   for (const [index, value] of excludes.entries()) {
     const parsed = exactPolicyRule(value)
-    const name = typeof value === 'string' ? value.slice(0, value.indexOf('@', 1)) : ''
-    if (authorizedClosure.has(name) && parsed === undefined) metadataError(`prepared workspace has unsupported age exclusion for ${name}`)
-    if (parsed !== undefined && authorizedClosure.has(parsed.name)) {
+    const split = typeof value === 'string' ? value.indexOf('@', 1) : -1
+    const name = typeof value === 'string' ? (split === -1 ? value.trim() : value.slice(0, split)) : ''
+    if (authorizedVersions.has(name) && parsed === undefined) fail(`prepared workspace has unsupported age exclusion for ${name}`)
+    if (parsed !== undefined && authorizedVersions.has(parsed.name)) {
       const group = grouped.get(parsed.name) ?? []
       group.push({ index, ...parsed })
       grouped.set(parsed.name, group)
     }
   }
   const normalized = [...excludes]
+  const indicesToRemove = new Set()
   let changed = false
   for (const [name, rules] of grouped) {
-    const currentVersions = new Set([...cohortVersions].filter(version => rules.some(rule => rule.versions.includes(version))))
+    const allowed = authorizedVersions.get(name) ?? new Set()
+    const currentVersions = new Set([...allowed].filter(version => rules.some(rule => rule.versions.includes(version))))
     if (currentVersions.size === 0) continue
     const first = rules[0]
     const versions = [...new Set([...first.versions, ...currentVersions])]
-    if (versions.length === first.versions.length) continue
-    if (workspace.minimumReleaseAgeStrict === true) metadataError(`strict minimum release age forbids normalizing ${name}`)
-    normalized[first.index] = `${name}@${versions.join(' || ')}`
-    changed = true
+    const versionSet = new Set(versions)
+    const expectedFirst = `${name}@${versions.join(' || ')}`
+    if (versions.length !== first.versions.length || normalized[first.index] !== expectedFirst) {
+      if (workspace.minimumReleaseAgeStrict === true) fail(`strict minimum release age forbids normalizing ${name}`)
+      normalized[first.index] = expectedFirst
+      changed = true
+    }
+    for (const rule of rules.slice(1)) {
+      if (rule.versions.every(version => versionSet.has(version))) {
+        if (workspace.minimumReleaseAgeStrict === true) fail(`strict minimum release age forbids normalizing ${name}`)
+        indicesToRemove.add(rule.index)
+        changed = true
+      }
+    }
   }
   if (!changed) return undefined
-  document.set('minimumReleaseAgeExclude', normalized)
+  document.set('minimumReleaseAgeExclude', normalized.filter((_, index) => !indicesToRemove.has(index)))
   return document.toString()
 }
 
-export async function prepareLifecycleNpmMetadata({ original, prepared, targets, dshExecutable }) {
+export function mergeAuthorizedWorkspaceExclusions(yaml, workspaceSource, authorizedVersions, fail = metadataError) {
+  if (typeof workspaceSource !== 'string') return { workspace: workspaceSource, changed: false }
+  const document = parseYamlDocument(yaml, workspaceSource, 'prepared workspace')
+  const workspace = yamlObject(document, 'prepared workspace')
+  const merged = normalizeAgeExcludes(document, workspace, authorizedVersions, fail)
+  return merged === undefined ? { workspace: workspaceSource, changed: false } : { workspace: merged, changed: true }
+}
+
+export async function prepareLifecycleNpmMetadata({ original, preNormalizedWorkspace, prepared, targets, dshExecutable }) {
   if (original === null || typeof original !== 'object' || prepared === null || typeof prepared !== 'object') {
     metadataError('original and prepared metadata must be objects')
   }
@@ -1079,8 +1245,17 @@ export async function prepareLifecycleNpmMetadata({ original, prepared, targets,
   const closure = lockClosure(preparedLock)
   const cohortVersions = new Set(targetVersions.values())
   const authorizedClosure = new Set()
+  const authorizedVersions = new Map()
   for (const { name, version } of closure.values()) {
-    if (enhancedPackage.test(name) && cohortVersions.has(version)) authorizedClosure.add(name)
+    if (enhancedPackage.test(name) && cohortVersions.has(version)) {
+      authorizedClosure.add(name)
+      let versions = authorizedVersions.get(name)
+      if (versions === undefined) {
+        versions = new Set()
+        authorizedVersions.set(name, versions)
+      }
+      versions.add(version)
+    }
   }
   for (const [name, version] of targetVersions) {
     if (!closure.has(`${name}@${version}`)) metadataError(`prepared lockfile does not close authorized target ${name}@${version}`)
@@ -1094,8 +1269,17 @@ export async function prepareLifecycleNpmMetadata({ original, prepared, targets,
     const { minimumReleaseAgeExclude: _preparedExcludes, ...preparedRest } = preparedWorkspace
     if (!sameJson(originalRest, preparedRest)) metadataError('prepared workspace changes fields outside minimumReleaseAgeExclude')
   }
-  assertWorkspaceExclusionDelta(originalWorkspace, preparedWorkspace, authorizedClosure, cohortVersions)
-  const workspace = normalizeAgeExcludes(preparedWorkspaceDocument, preparedWorkspace, authorizedClosure, cohortVersions)
+  let baselineWorkspace = originalWorkspace
+  if (preNormalizedWorkspace !== undefined) {
+    if (originalWorkspace === undefined) metadataError('preNormalizedWorkspace requires original workspace')
+    const expectedPre = await preNormalizeLifecycleNpmWorkspace({ original, dshExecutable })
+    if (!expectedPre.changed || preNormalizedWorkspace !== expectedPre.workspace) {
+      metadataError('prepared workspace pre-normalization does not match original metadata')
+    }
+    baselineWorkspace = yamlObject(parseYamlDocument(yaml, preNormalizedWorkspace, 'pre-normalized workspace'), 'pre-normalized workspace')
+  }
+  assertWorkspaceExclusionDelta(baselineWorkspace, preparedWorkspace, authorizedClosure, cohortVersions)
+  const workspace = normalizeAgeExcludes(preparedWorkspaceDocument, preparedWorkspace, authorizedVersions)
   return { packageJson: prepared.packageJson, lockfile: prepared.lockfile, workspace: workspace ?? prepared.workspace }
 }
 
