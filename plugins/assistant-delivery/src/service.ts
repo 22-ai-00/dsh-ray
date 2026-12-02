@@ -152,10 +152,26 @@ import {
 } from './feedback-command.js'
 import type { WorkflowCommand } from './workflow-command.js'
 import {
+  applyNonPreferenceConfigMutation,
+  buildConfigPickerSnapshot,
+  redactConfigSecret,
+  T1_TEXT_KEY_ALIASES,
+  type AgentDefaultModelLike,
+  type CredentialsLike,
+  type PreferenceLearningLike,
+  type SettingsFormsLike,
+} from './config-control.js'
+import type { LlmRuntime } from '@deepseek-ai/dsh-llm'
+import type { ConfigCommandCategory } from './session-commands.js'
+import {
   DELIVERY_PREFERENCE_PROJECTION_PROTOCOL,
   TRUSTED_DELIVERY_PRESENTATION_PRODUCER_PROTOCOL,
 } from './types.js'
 import type {
+  ConfigCategoryId,
+  ConfigPickerActionInput,
+  ConfigPickerActionResult,
+  ConfigPickerIntent,
   ConversationBinding,
   ConversationRef,
   DeliveryAdapter,
@@ -548,6 +564,7 @@ export interface Config {
   agentGoalContinuationTimeoutMs?: number
   modelPickerTtlMs?: number
   permissionPickerTtlMs?: number
+  configPickerTtlMs?: number
   toolApprovalTtlMs?: number
   /** Bound durability preparation separately from the time given to the human. */
   toolApprovalPreparationTimeoutMs?: number
@@ -938,6 +955,7 @@ const configSchema = Schema.object({
   agentGoalContinuationTimeoutMs: Schema.number().step(1).min(0).max(300_000).default(0),
   modelPickerTtlMs: Schema.number().step(1).min(60_000).max(86_400_000).default(900_000),
   permissionPickerTtlMs: Schema.number().step(1).min(60_000).max(86_400_000).default(900_000),
+  configPickerTtlMs: Schema.number().step(1).min(60_000).max(86_400_000).default(900_000),
   toolApprovalTtlMs: Schema.number().step(1).min(1_000).max(300_000).default(300_000),
   toolApprovalPreparationTimeoutMs: Schema.number().step(1).min(100).max(30_000).default(10_000),
   attentionAttachOverCap: Schema.boolean().default(true),
@@ -1971,6 +1989,11 @@ export class AssistantDeliveryService extends Service {
           this.deliveryStore.recordInterruptedTurnSummary({ inboxId, failureCode, summary }),
         modelPickerTtlMs: config.modelPickerTtlMs,
         permissionPickerTtlMs: config.permissionPickerTtlMs,
+        configPickerTtlMs: config.configPickerTtlMs,
+        buildConfigPicker: (binding, envelope, activeCategory) =>
+          this.buildConfigPickerForCommand(binding, envelope, activeCategory),
+        applyConversationPreferenceMutation: (binding, envelope, pairs) =>
+          this.applyConversationPreferenceMutation(binding, envelope, pairs),
         getModelSelection: conversation => this.deliveryStore.getModelSelection(conversation),
         clearStaleModelReasoningEffort: (conversation, expected) =>
           this.deliveryStore.clearStaleModelReasoningEffort({ conversation, expected }),
@@ -1983,7 +2006,12 @@ export class AssistantDeliveryService extends Service {
           this.authorizeOwnerPreferenceFeedback(binding, envelope, selections),
         dispatchPreferenceFeedback: events => this.dispatchPreferenceFeedback(events),
         replyCompletedPreferenceTurn: (agent, binding, envelope, reply) =>
-          this.replyCompletedPreferenceTurn(agent, binding, envelope, reply),
+          this.replyCompletedPreferenceTurn(agent, binding, envelope, {
+            text: reply.text,
+            ...(reply.format === undefined ? {} : { format: reply.format === 'config-picker' ? 'plain' : reply.format }),
+            ...(reply.modelPicker === undefined ? {} : { modelPicker: reply.modelPicker }),
+            ...(reply.permissionPicker === undefined ? {} : { permissionPicker: reply.permissionPicker }),
+          }),
         dispatchObjectiveFeedback: (binding, envelope, objectiveStatus) =>
           this.dispatchObjectiveFeedback(binding, envelope, objectiveStatus),
         dispatchNaturalObjectiveFeedback: (binding, envelope) =>
@@ -2019,6 +2047,7 @@ export class AssistantDeliveryService extends Service {
           text: reply.text,
           replyToEventId: eventId,
           ...(reply.format === undefined ? {} : { format: reply.format }),
+          ...(reply.configPicker === undefined ? {} : { configPicker: reply.configPicker }),
           ...(reply.modelPicker === undefined ? {} : { modelPicker: reply.modelPicker }),
           ...(reply.permissionPicker === undefined ? {} : { permissionPicker: reply.permissionPicker }),
         }) },
@@ -2493,6 +2522,423 @@ export class AssistantDeliveryService extends Service {
       || record.providerMessageId !== input.cardMessageId) return undefined
     const picker = record.intent.modelPicker
     return picker === undefined || Date.now() >= picker.expiresAt ? undefined : picker
+  }
+
+  private configOperationId(conversation: Readonly<ConversationRef>, eventId: string): string {
+    return `cfg:${createHash('sha256').update(JSON.stringify([conversation, eventId])).digest('hex').slice(0, 24)}`
+  }
+
+  private async readExplainReceiptForCallback(
+    binding: Readonly<ConversationBinding>,
+    operationId: string,
+  ): Promise<import('./types.js').DeliveryLearningControlReceipt | undefined> {
+    const sink = this.preferenceFeedbackSink
+    if (sink === undefined
+      || sink.registration.generation !== this.preferenceProducerGeneration
+      || !registrationOwnedByPreference(sink.registration)
+      || typeof sink.registration.control !== 'function') {
+      return undefined
+    }
+    const principalLineage = this.ownerLineageForBinding(binding)
+    const admissionCursor = this.deliveryStore.latestAdmissionCursor()
+    if (principalLineage === undefined || admissionCursor === undefined) return undefined
+    const request: Readonly<import('./types.js').DeliveryLearningControlRequest> = Object.freeze({
+      scope: Object.freeze({ workspace: binding.workspace, preset: binding.agentPreset }),
+      principalId: externalPrincipalId(binding.principal),
+      principalLineage,
+      admissionCursor,
+      action: 'explain',
+      occurredAt: Date.now(),
+      idempotencyKey: `config-explain:${createHash('sha256').update(JSON.stringify([
+        binding.id, binding.version, operationId, admissionCursor.epoch, admissionCursor.sequence,
+      ])).digest('hex')}`,
+    })
+    try {
+      await this.drainPreferenceProjections()
+      if (this.deliveryStore.hasBlockingPreferenceProjectionBefore(request)) return undefined
+      const receipt = await sink.registration.control(request)
+      validateLearningControlReceipt(receipt, request)
+      return receipt
+    } catch {
+      return undefined
+    }
+  }
+
+  private async buildConfigPickerSnapshotForBinding(input: {
+    readonly binding: Readonly<ConversationBinding>
+    readonly operationId: string
+    readonly issuedAt: number
+    readonly expiresAt: number
+    readonly activeCategory: ConfigCategoryId
+    readonly activeProviderId?: string
+    readonly learningExplainReceipt?: import('./types.js').DeliveryLearningControlReceipt
+    readonly categoryNotices?: Partial<Record<ConfigCategoryId, string>>
+  }): Promise<ConfigPickerIntent> {
+    const ctxAny = this.context as { get?: (key: string) => unknown }
+    const principalLineage = this.ownerLineageForBinding(input.binding)
+    const settingsSvc = ctxAny.get?.('settings') as SettingsFormsLike | undefined
+    const credentialsSvc = ctxAny.get?.('credentials') as CredentialsLike | undefined
+    const defaultModelSvc = ctxAny.get?.('agentDefaultModel') as AgentDefaultModelLike | undefined
+    const llmSvc = ctxAny.get?.('llm') as LlmRuntime | undefined
+    const prefSvc = ctxAny.get?.('assistantPreferenceLearning') as PreferenceLearningLike | undefined
+    return await buildConfigPickerSnapshot({
+      operationId: input.operationId,
+      issuedAt: input.issuedAt,
+      expiresAt: input.expiresAt,
+      bindingVersion: input.binding.version,
+      sessionId: input.binding.sessionId,
+      conversationKind: input.binding.conversation.kind,
+      activeCategory: input.activeCategory,
+      ...(input.activeProviderId === undefined ? {} : { activeProviderId: input.activeProviderId }),
+      workspace: input.binding.workspace,
+      preset: input.binding.agentPreset,
+      principalId: externalPrincipalId(input.binding.principal),
+      ...(principalLineage === undefined ? {} : { principalLineage }),
+      ...(settingsSvc === undefined ? {} : { settings: settingsSvc }),
+      ...(credentialsSvc === undefined ? {} : { credentials: credentialsSvc }),
+      ...(defaultModelSvc === undefined ? {} : { agentDefaultModel: defaultModelSvc }),
+      ...(llmSvc === undefined ? {} : { llm: llmSvc }),
+      ...(prefSvc === undefined ? {} : { preferenceLearning: prefSvc }),
+      ...(input.learningExplainReceipt === undefined ? {} : { learningExplainReceipt: input.learningExplainReceipt }),
+      ...(input.categoryNotices === undefined ? {} : { categoryNotices: input.categoryNotices }),
+    })
+  }
+
+  private async buildConfigPickerForCommand(
+    binding: Readonly<ConversationBinding>,
+    envelope: Readonly<InboundEnvelope>,
+    activeCategory: ConfigCommandCategory,
+  ): Promise<ConfigPickerIntent> {
+    const issuedAt = Date.now()
+    const explainResult = await this.dispatchLearningCommand(binding, envelope, 'explain')
+    const learningExplainReceipt = typeof explainResult === 'object' ? explainResult : undefined
+    return await this.buildConfigPickerSnapshotForBinding({
+      binding,
+      operationId: this.configOperationId(binding.conversation, envelope.eventId),
+      issuedAt,
+      expiresAt: issuedAt + this.config.configPickerTtlMs,
+      activeCategory,
+      ...(learningExplainReceipt === undefined ? {} : { learningExplainReceipt }),
+    })
+  }
+
+  private async applyConversationPreferenceMutation(
+    binding: Readonly<ConversationBinding>,
+    envelope: Readonly<InboundEnvelope>,
+    pairs: Readonly<Record<string, string>>,
+  ): Promise<{ ok: boolean; message: string; explainReceipt?: import('./types.js').DeliveryLearningControlReceipt }> {
+    const selections: FeedbackSignalSelection[] = []
+    for (const [rawKey, rawValue] of Object.entries(pairs)) {
+      const canonicalKey = T1_TEXT_KEY_ALIASES[rawKey]
+      if (canonicalKey === undefined) {
+        return { ok: false, message: `不支持的对话偏好字段：${rawKey}` }
+      }
+      const allowedValues = (deliveryT1PreferenceValues as Readonly<Record<string, readonly string[]>>)[canonicalKey]
+      const cleanVal = rawValue.trim()
+      if (allowedValues === undefined || !allowedValues.includes(cleanVal)) {
+        return {
+          ok: false,
+          message: `字段 ${canonicalKey} 不支持取值 “${cleanVal}”（可选：${allowedValues?.join(' / ') ?? ''}）`,
+        }
+      }
+      selections.push({
+        preferenceKey: canonicalKey,
+        candidateValue: cleanVal,
+        interpretationTrust: 'explicit-selection',
+      } as FeedbackSignalSelection)
+    }
+    if (selections.length === 0) {
+      return { ok: false, message: '未检测到可修改的对话偏好字段' }
+    }
+    const attestation = this.authorizeOwnerPreferenceFeedback(binding, envelope, selections)
+    if (attestation === undefined) {
+      return { ok: false, message: '偏好修改授权未通过（owner 或策略限制）' }
+    }
+    const events = selections.map(selection => feedbackSignalInput(binding, envelope, selection, attestation))
+    const dispatchResult = await this.dispatchPreferenceFeedback(Object.freeze(events))
+    if (dispatchResult === 'unavailable') {
+      return { ok: false, message: '偏好学习服务（preference-learning）尚未挂载，本次偏好未写入' }
+    }
+    if (dispatchResult === 'unknown') {
+      return { ok: false, message: '偏好写入状态未确认，请稍后重试' }
+    }
+    const explainResult = await this.dispatchLearningCommand(binding, envelope, 'explain')
+    if (typeof explainResult === 'object') {
+      if (explainResult.outcome === 'stale') {
+        return {
+          ok: false,
+          explainReceipt: explainResult,
+          message: '检测到更新的偏好控制操作，本次偏好状态未覆盖',
+        }
+      }
+      if (!explainResult.state.administrativelyEnabled) {
+        return {
+          ok: false,
+          explainReceipt: explainResult,
+          message: '偏好学习服务当前已禁用（enabled=false），已记录但暂不会激活生效',
+        }
+      }
+      if (explainResult.state.collectionMode === 'paused') {
+        return {
+          ok: true,
+          explainReceipt: explainResult,
+          message: '偏好学习当前处于暂停状态（/learning resume 可恢复）；选择已记录，恢复后激活',
+        }
+      }
+      const activePairs = new Set(
+        (explainResult.explanation ?? [])
+          .filter(item => item.state === 'active')
+          .map(item => `${item.key}\0${item.value}`),
+      )
+      const allActive = selections.every(sel => activePairs.has(`${sel.preferenceKey}\0${sel.candidateValue}`))
+      if (allActive) {
+        return {
+          ok: true,
+          explainReceipt: explainResult,
+          message: `对话偏好已更新并立即激活（${selections.map(s => `${s.preferenceKey}=${s.candidateValue}`).join('，')}）`,
+        }
+      }
+      return {
+        ok: true,
+        explainReceipt: explainResult,
+        message: '已记录偏好选择；当前未立即激活（可能受 autonomousT1Enabled=false 或激活上限限制）',
+      }
+    }
+    return { ok: true, message: '已提交对话偏好选择' }
+  }
+
+  async settleConfigAction(input: ConfigPickerActionInput): Promise<ConfigPickerActionResult> {
+    this.assertActive()
+    if (!/^[A-Za-z0-9][A-Za-z0-9._@:-]{0,255}$/u.test(input.operationId)
+      || !/^[A-Za-z0-9][A-Za-z0-9._@:-]{0,255}$/u.test(input.callbackEventId)
+      || !/^[A-Za-z0-9][A-Za-z0-9._@/-]{0,511}$/u.test(input.cardMessageId)
+      || !/^[A-Za-z0-9][A-Za-z0-9._@:-]{0,255}$/u.test(input.bindingId)
+      || !/^[a-f0-9]{64}$/u.test(input.expectedStateHash)
+      || !Number.isSafeInteger(input.bindingVersion) || input.bindingVersion < 1
+      || !Number.isSafeInteger(input.issuedAt) || input.issuedAt < 1
+      || !Number.isSafeInteger(input.expiresAt) || input.expiresAt <= input.issuedAt) {
+      throw new AssistantDeliveryError('missing-binding', 'config picker callback shape is invalid')
+    }
+
+    const binding = this.deliveryStore.getBinding(input.bindingId)
+    const active = binding === undefined ? undefined : this.deliveryStore.getActiveBinding(binding.conversation)
+    const principal = this.deliveryStore.getPrincipal(input.principal)
+    if (binding?.status !== 'active' || active?.id !== binding.id
+      || principal?.status !== 'active' || principal.role !== 'owner'
+      || !this.ownsSession(binding.sessionId)
+      || binding.version !== input.bindingVersion
+      || binding.sessionId !== input.sessionId
+      || binding.conversation.kind !== input.conversationKind
+      || binding.conversation.chat !== input.callbackChatId
+      || externalPrincipalId(binding.principal) !== externalPrincipalId(input.principal)) {
+      throw new AssistantDeliveryError('missing-binding', 'config picker callback principal or chat does not own the active binding')
+    }
+
+    const record = this.deliveryStore.getConfigPickerRecord(input.operationId, input.bindingId)
+    const picker = record?.intent.configPicker
+    if (record === undefined || picker === undefined
+      || !['accepted', 'delivered', 'read'].includes(record.status)
+      || record.providerMessageId !== input.cardMessageId
+      || picker.operationId !== input.operationId
+      || picker.issuedAt !== input.issuedAt
+      || picker.expiresAt !== input.expiresAt
+      || Date.now() >= picker.expiresAt) {
+      throw new AssistantDeliveryError('missing-binding', 'config picker card is expired or unavailable')
+    }
+
+    const accessDecision = this.policy.evaluate({
+      subject: { kind: 'external', id: externalPrincipalId(principal.principal) },
+      action: 'ingest',
+      resource: { kind: 'message', id: `config:${binding.id}` },
+      context: { initiator: 'external' },
+    })
+    if (accessDecision.effect !== 'allow') {
+      throw policyDenied(accessDecision)
+    }
+
+    if ((input.category === 'providers' || input.action === 'switch_provider' || input.ephemeralSecret !== undefined)
+      && binding.conversation.kind !== 'dm') {
+      return {
+        ok: false,
+        toastType: 'warning',
+        toastMessage: '安全限制：模型 Provider 与 API Key 配置仅限在机器人私聊（DM）中操作',
+      }
+    }
+
+    if (input.action === 'close') {
+      return {
+        ok: true,
+        toastType: 'info',
+        toastMessage: '配置面板已关闭',
+        closed: true,
+      }
+    }
+
+    if (input.action === 'switch_category' || input.action === 'switch_provider') {
+      const explainReceipt = await this.readExplainReceiptForCallback(binding, input.operationId)
+      const nextSnapshot = await this.buildConfigPickerSnapshotForBinding({
+        binding,
+        operationId: picker.operationId,
+        issuedAt: picker.issuedAt,
+        expiresAt: picker.expiresAt,
+        activeCategory: input.category,
+        ...(input.providerId === undefined ? {} : { activeProviderId: input.providerId }),
+        ...(explainReceipt === undefined ? {} : { learningExplainReceipt: explainReceipt }),
+      })
+      return {
+        ok: true,
+        toastType: 'info',
+        toastMessage: `已切换至「${nextSnapshot.categories.find(c => c.id === input.category)?.label ?? input.category}」`,
+        configPicker: nextSnapshot,
+      }
+    }
+
+    const currentExplain = input.category === 'conversation'
+      ? await this.readExplainReceiptForCallback(binding, input.operationId)
+      : undefined
+    const currentSnapshot = await this.buildConfigPickerSnapshotForBinding({
+      binding,
+      operationId: picker.operationId,
+      issuedAt: picker.issuedAt,
+      expiresAt: picker.expiresAt,
+      activeCategory: input.category,
+      ...(input.providerId === undefined ? {} : { activeProviderId: input.providerId }),
+      ...(currentExplain === undefined ? {} : { learningExplainReceipt: currentExplain }),
+    })
+
+    if (currentSnapshot.stateHash !== input.expectedStateHash) {
+      return {
+        ok: false,
+        toastType: 'warning',
+        toastMessage: '配置状态已变化，已为您刷新最新视图，请核对后再提交',
+        configPicker: currentSnapshot,
+        notice: '检测到配置在卡片打开期间已更新，已刷新最新值；本次未写入。',
+      }
+    }
+
+    const mutateDecision = this.policy.authorize({
+      subject: { kind: 'external', id: externalPrincipalId(principal.principal) },
+      action: 'ingest',
+      resource: { kind: 'message', id: `config-mutate:${binding.id}:${input.category}` },
+      context: { initiator: 'external' },
+    }, { idempotencyKey: `config-mutate:${input.operationId}:${input.callbackEventId}` })
+    if (mutateDecision.effect !== 'allow') {
+      throw policyDenied(mutateDecision)
+    }
+
+    if (input.category === 'conversation') {
+      const safeValues = input.formValues ?? {}
+      const textParts = Object.entries(safeValues).map(([k, v]) => `${k}=${v}`)
+      const syntheticCommandText = `/config conversation set ${textParts.join(' ')}`.trim()
+      return await this.runConversationTransition(binding.conversation, async () => {
+        const envelope: InboundEnvelope = {
+          channel: binding.conversation.channel,
+          account: binding.conversation.account,
+          eventId: input.callbackEventId,
+          occurredAt: Date.now(),
+          principal: { ...principal.principal },
+          conversation: { ...binding.conversation },
+          kind: 'command',
+          text: syntheticCommandText,
+          metadata: {
+            'config-picker-operation': picker.operationId,
+          },
+        }
+        const claimed = this.deliveryStore.claimConfigCallbackInbox({
+          envelope,
+          bindingId: binding.id,
+          ownerId: this.ownerId,
+          leaseMs: this.config.leaseMs,
+        })
+        if (claimed.duplicate) {
+          const explainReceipt = await this.readExplainReceiptForCallback(binding, input.operationId)
+          const refreshed = await this.buildConfigPickerSnapshotForBinding({
+            binding,
+            operationId: picker.operationId,
+            issuedAt: picker.issuedAt,
+            expiresAt: picker.expiresAt,
+            activeCategory: 'conversation',
+            ...(explainReceipt === undefined ? {} : { learningExplainReceipt: explainReceipt }),
+          })
+          return {
+            ok: true,
+            toastType: 'info',
+            toastMessage: '该偏好提交已处理',
+            configPicker: refreshed,
+          }
+        }
+        let outcome: { ok: boolean; message: string; explainReceipt?: import('./types.js').DeliveryLearningControlReceipt }
+        try {
+          outcome = await this.applyConversationPreferenceMutation(binding, envelope, safeValues)
+          this.deliveryStore.finishInbox({
+            inboxId: claimed.record.id,
+            ownerId: this.ownerId,
+            fencingToken: claimed.fencingToken,
+            outcome: 'processed',
+          })
+        } catch (error) {
+          try {
+            this.deliveryStore.finishInbox({
+              inboxId: claimed.record.id,
+              ownerId: this.ownerId,
+              fencingToken: claimed.fencingToken,
+              outcome: 'dead_letter',
+              failureCode: 'config-callback-failed',
+            })
+          } catch {}
+          throw error
+        }
+        const refreshed = await this.buildConfigPickerSnapshotForBinding({
+          binding,
+          operationId: picker.operationId,
+          issuedAt: picker.issuedAt,
+          expiresAt: picker.expiresAt,
+          activeCategory: 'conversation',
+          ...(outcome.explainReceipt === undefined ? {} : { learningExplainReceipt: outcome.explainReceipt }),
+          categoryNotices: { conversation: outcome.message },
+        })
+        return {
+          ok: outcome.ok,
+          toastType: outcome.ok ? 'success' : 'warning',
+          toastMessage: outcome.message,
+          configPicker: refreshed,
+          notice: outcome.message,
+        }
+      })
+    }
+
+    const ctxAny = this.context as { get?: (key: string) => unknown }
+    const settingsSvc = ctxAny.get?.('settings') as SettingsFormsLike | undefined
+    const credentialsSvc = ctxAny.get?.('credentials') as CredentialsLike | undefined
+    const defaultModelSvc = ctxAny.get?.('agentDefaultModel') as AgentDefaultModelLike | undefined
+    const outcome = await applyNonPreferenceConfigMutation({
+      category: input.category,
+      conversationKind: binding.conversation.kind,
+      values: input.formValues ?? {},
+      ...(input.ephemeralSecret === undefined ? {} : { ephemeralSecret: input.ephemeralSecret }),
+      ...(input.providerId === undefined ? {} : { targetProviderId: input.providerId }),
+      ...(settingsSvc === undefined ? {} : { settings: settingsSvc }),
+      ...(credentialsSvc === undefined ? {} : { credentials: credentialsSvc }),
+      ...(defaultModelSvc === undefined ? {} : { agentDefaultModel: defaultModelSvc }),
+    })
+    const safeMessage = redactConfigSecret(outcome.message, input.ephemeralSecret)
+    const nextProviderId = outcome.activeProviderId ?? input.providerId
+    const refreshed = await this.buildConfigPickerSnapshotForBinding({
+      binding,
+      operationId: picker.operationId,
+      issuedAt: picker.issuedAt,
+      expiresAt: picker.expiresAt,
+      activeCategory: input.category,
+      ...(nextProviderId === undefined ? {} : { activeProviderId: nextProviderId }),
+      categoryNotices: { [input.category]: safeMessage },
+    })
+    return {
+      ok: outcome.ok,
+      toastType: outcome.ok ? 'success' : 'warning',
+      toastMessage: safeMessage,
+      configPicker: refreshed,
+      notice: safeMessage,
+    }
   }
 
   async settlePermissionSelection(input: {
@@ -8634,7 +9080,8 @@ export class AssistantDeliveryService extends Service {
   private replyCommand(bindingInput: Readonly<ConversationBinding>, input: {
     idempotencyKey: string
     text: string
-    format?: 'markdown' | 'model-picker' | 'permission-picker' | 'plain'
+    format?: 'config-picker' | 'markdown' | 'model-picker' | 'permission-picker' | 'plain'
+    configPicker?: ConfigPickerIntent
     modelPicker?: ModelPickerIntent
     permissionPicker?: PermissionPickerIntent
     replyToEventId: string
@@ -8672,6 +9119,9 @@ export class AssistantDeliveryService extends Service {
       target: { conversation: binding.conversation, principal: binding.principal },
       text: input.text,
       format,
+      ...(format !== 'config-picker' || input.configPicker === undefined
+        ? {}
+        : { configPicker: input.configPicker }),
       ...(input.modelPicker === undefined ? {} : { modelPicker: input.modelPicker }),
       ...(format !== 'permission-picker' || input.permissionPicker === undefined
         ? {}
@@ -8691,11 +9141,11 @@ export class AssistantDeliveryService extends Service {
    */
   private replyFormat(
     conversation: Readonly<ConversationRef>,
-    requested: 'markdown' | 'model-picker' | 'permission-picker' | 'plain' | undefined,
-  ): 'markdown' | 'model-picker' | 'permission-picker' | 'plain' | undefined {
-    if (requested === 'permission-picker') {
+    requested: 'config-picker' | 'markdown' | 'model-picker' | 'permission-picker' | 'plain' | undefined,
+  ): 'config-picker' | 'markdown' | 'model-picker' | 'permission-picker' | 'plain' | undefined {
+    if (requested === 'permission-picker' || requested === 'config-picker') {
       const adapter = this.registry.get(conversation.channel, conversation.account)
-      return adapter?.capabilities.formats.includes('permission-picker') === true ? requested : 'plain'
+      return adapter?.capabilities.formats.includes(requested) === true ? requested : 'plain'
     }
     if (requested !== 'markdown') return requested
     const adapter = this.registry.get(conversation.channel, conversation.account)

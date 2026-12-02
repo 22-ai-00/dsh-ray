@@ -210,12 +210,28 @@ export interface LarkCommandCard {
   readonly footer?: string
 }
 
+export interface LarkConfigPickerCard {
+  readonly picker: import('@dsh-ray/assistant-delivery').ConfigPickerIntent
+  readonly notice?: string
+  readonly switchCategorySelectValue: { readonly configPicker: string }
+  readonly categoryButtonValues: Readonly<Record<import('@dsh-ray/assistant-delivery').ConfigCategoryId, { readonly configPicker: string }>>
+  readonly switchProviderValue?: { readonly configPicker: string }
+  readonly submitValue: { readonly configPicker: string }
+  readonly closeValue: { readonly configPicker: string }
+}
+
+export interface LarkConfigPickerClosedCard {
+  readonly summary: string
+}
+
 export type LarkSendInput =
   | { approval: LarkApprovalCard }
   | { approvalApplication: LarkApprovalApplicationCard }
   | { approvalResult: LarkApprovalResultCard }
   | { automationIncident: LarkAutomationIncidentCard }
   | { commandCard: LarkCommandCard }
+  | { configPicker: LarkConfigPickerCard }
+  | { configPickerClosed: LarkConfigPickerClosedCard }
   | { fileKey: string }
   | { markdown: string }
   | { modelPicker: LarkModelPickerCard }
@@ -318,6 +334,8 @@ export interface LarkCardAction {
   tag?: string
   name?: string
   option?: string
+  formValue?: Readonly<Record<string, unknown>>
+  inputValue?: string
 }
 
 export interface LarkSlashCommandItem {

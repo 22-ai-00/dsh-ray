@@ -2,6 +2,9 @@ import { createHash } from 'node:crypto'
 import type {
   AdapterSendResult,
   AdapterInboundImageReadResult,
+  ConfigCategoryId,
+  ConfigPickerActionInput,
+  ConfigPickerActionResult,
   DeliveryAdapter,
   DeliveryAdapterContext,
   DeliveryProgressIntent,
@@ -20,6 +23,14 @@ import type {
   OutboundIntent,
   InboundImageReadInput,
 } from '@dsh-ray/assistant-delivery'
+import { redactConfigSecret } from '@dsh-ray/assistant-delivery'
+import {
+  buildLarkConfigPickerCardData,
+  LarkConfigPickerError,
+  parseLarkConfigPickerCallback,
+  verifyLarkConfigPickerAction,
+} from './config-picker.js'
+import type { LarkUxConfig } from './config.js'
 import {
   LarkApprovalError,
   signLarkApprovalAction,
@@ -119,6 +130,7 @@ export interface LarkAdapterOptions {
     emergencyStopVersion: number
     targetLevel: 'ask' | 'auto' | 'full'
   }): unknown | Promise<unknown>
+  settleConfigAction?(input: ConfigPickerActionInput): ConfigPickerActionResult | Promise<ConfigPickerActionResult>
   loadModelPicker?(input: {
     operationId: string
     callbackChatId: string
@@ -593,12 +605,14 @@ export class LarkDeliveryAdapter implements DeliveryAdapter {
   private readonly settleModelSelection: LarkAdapterOptions['settleModelSelection']
   private readonly awaitModelSelection: LarkAdapterOptions['awaitModelSelection']
   private readonly settlePermissionSelection: LarkAdapterOptions['settlePermissionSelection']
+  private readonly settleConfigAction: LarkAdapterOptions['settleConfigAction']
   private readonly loadModelPicker: LarkAdapterOptions['loadModelPicker']
   private readonly advanceModelPicker: LarkAdapterOptions['advanceModelPicker']
-  private readonly statusReactions: boolean
+  private statusReactions: boolean
   private readonly userQuestionTtlMs: number
   private readonly progressPresenter: LarkProgressPresenter
   private readonly progressCredentialFingerprint: string | undefined
+  private configCallbackSequence = 0
   private readonly pendingToolApprovals = new Map<string, PendingToolApproval>()
   private readonly pendingUserQuestions = new Map<string, PendingUserQuestion>()
   private readonly userQuestionAnswerEvents = new Map<string, ReturnType<typeof setTimeout>>()
@@ -614,22 +628,30 @@ export class LarkDeliveryAdapter implements DeliveryAdapter {
   private lastErrorCode: LarkChannelHealth['lastErrorCode']
 
   constructor(
-    private readonly config: LarkInboundConfig,
+    private config: LarkInboundConfig,
     private readonly transport: LarkTransport,
     options: LarkAdapterOptions = {},
   ) {
     this.account = config.account
     const permissionPickerAvailable = hasUsableApprovalSecret(options.approvalSecret)
       && options.settlePermissionSelection !== undefined
+    const configPickerAvailable = hasUsableApprovalSecret(options.approvalSecret)
+      && options.settleConfigAction !== undefined
+    const supportedFormats: import('@dsh-ray/assistant-delivery').OutboundFormat[] = [
+      'plain',
+      'markdown',
+      'approval',
+      'model-picker',
+      ...(permissionPickerAvailable ? ['permission-picker' as const] : []),
+      ...(configPickerAvailable ? ['config-picker' as const] : []),
+    ]
     this.capabilities = Object.freeze({
       reconcileUnknownSend: false,
       receipts: ['read'] as const,
       // Feishu only reports DM reads; reconnect gaps are not replayable, so
       // absence of a read event must never be treated as authoritative.
       readReceipts: 'best-effort' as const,
-      formats: permissionPickerAvailable
-        ? ['plain', 'markdown', 'approval', 'model-picker', 'permission-picker'] as const
-        : ['plain', 'markdown', 'approval', 'model-picker'] as const,
+      formats: Object.freeze(supportedFormats),
       inboundImages: typeof transport.downloadMessageImage === 'function',
       toolApprovals: hasUsableApprovalSecret(options.approvalSecret),
       userQuestions: hasUsableApprovalSecret(options.approvalSecret),
@@ -644,6 +666,7 @@ export class LarkDeliveryAdapter implements DeliveryAdapter {
     this.settleModelSelection = options.settleModelSelection
     this.awaitModelSelection = options.awaitModelSelection
     this.settlePermissionSelection = options.settlePermissionSelection
+    this.settleConfigAction = options.settleConfigAction
     this.loadModelPicker = options.loadModelPicker
     this.advanceModelPicker = options.advanceModelPicker
     this.statusReactions = options.statusReactions ?? true
@@ -656,6 +679,23 @@ export class LarkDeliveryAdapter implements DeliveryAdapter {
       error => this.recordPresentationFailure(error),
       options.showBackgroundProgress ?? false,
     )
+  }
+
+  /** Apply live UX flag updates in-place without tearing down the WebSocket transport. */
+  updateUxConfig(next: LarkUxConfig): void {
+    this.config = {
+      ...this.config,
+      requireMentionInGroups: next.requireMentionInGroups,
+      groupTopicThreads: next.groupTopicThreads,
+      maxTextBytes: next.maxTextBytes,
+      staleAfterMs: next.staleAfterMs,
+    }
+    this.statusReactions = next.statusReactions
+    this.progressPresenter.updateOptions({
+      enabled: next.showProgress,
+      details: next.progressDetails,
+      showBackground: next.showBackgroundProgress,
+    })
   }
 
   async start(context: DeliveryAdapterContext): Promise<() => Promise<void>> {
@@ -1230,6 +1270,31 @@ export class LarkDeliveryAdapter implements DeliveryAdapter {
           ownerUser: intent.target.principal.user,
         },
       ) }
+    } else if (intent.format === 'config-picker') {
+      if (intent.configPicker === undefined || this.approvalSecret === undefined
+        || this.settleConfigAction === undefined) {
+        return { outcome: 'not-sent', failureCode: 'lark-config-picker-unavailable', retryable: false }
+      }
+      if (this.now() >= intent.configPicker.expiresAt) {
+        return { outcome: 'not-sent', failureCode: 'lark-config-picker-expired', retryable: false }
+      }
+      input = {
+        configPicker: buildLarkConfigPickerCardData(
+          intent.configPicker,
+          this.approvalSecret,
+          {
+            channel: conversation.channel,
+            account: conversation.account,
+            tenant: conversation.tenant,
+            bindingId: intent.bindingId,
+            chatId: conversation.chat,
+            ownerUser: intent.target.principal.user,
+          },
+        ),
+      }
+      if (Buffer.byteLength(renderLarkMessage(input).content, 'utf8') > LARK_APPROVAL_CARD_MAX_BYTES) {
+        input = { text: intent.text }
+      }
     } else if (intent.format === 'model-picker') {
       if (intent.modelPicker === undefined || this.approvalSecret === undefined
         || this.settleModelSelection === undefined || this.loadModelPicker === undefined
@@ -1268,6 +1333,8 @@ export class LarkDeliveryAdapter implements DeliveryAdapter {
       ? { text: intent.text, suffix: 'markdown-fallback' }
       : 'commandCard' in input
         ? { text: intent.text, suffix: 'command-card-fallback' }
+        : intent.format === 'config-picker' && intent.configPicker !== undefined
+          ? { text: intent.text, suffix: 'config-picker-fallback' }
         : intent.format === 'permission-picker' && intent.permissionPicker !== undefined
           ? { text: intent.text, suffix: 'permission-picker-fallback' }
           : intent.format === 'model-picker' && intent.modelPicker !== undefined
@@ -2024,6 +2091,9 @@ export class LarkDeliveryAdapter implements DeliveryAdapter {
       if (Object.prototype.hasOwnProperty.call(value, 'permissionPicker')) {
         return await this.handlePermissionPickerAction(action, parseLarkPermissionPickerCallback(value))
       }
+      if (Object.prototype.hasOwnProperty.call(value, 'configPicker')) {
+        return await this.handleConfigPickerAction(action, parseLarkConfigPickerCallback(value))
+      }
       if (typeof (value as { modelPicker?: unknown }).modelPicker === 'string') {
         return await this.handleModelPickerAction(action, parseLarkModelPickerCallback(value))
       }
@@ -2081,6 +2151,12 @@ export class LarkDeliveryAdapter implements DeliveryAdapter {
         } }),
       }
     } catch (error) {
+      if (error instanceof LarkConfigPickerError) {
+        this.lastErrorCode = 'format_error'
+        return { toast: { type: 'warning', content: error.code === 'expired'
+          ? '配置卡片已过期，请重新发送 /config'
+          : '配置卡片无效或已失效，请重新发送 /config' } }
+      }
       if (error instanceof LarkPermissionPickerError) {
         this.lastErrorCode = 'format_error'
         return { toast: { type: 'warning', content: error.code === 'expired'
@@ -2144,6 +2220,178 @@ export class LarkDeliveryAdapter implements DeliveryAdapter {
     } catch (error) {
       this.recordPresentationFailure(error)
       return { toast: { type: 'warning', content: '权限卡片状态已更新，请重新发送 /permission' } }
+    }
+  }
+
+  private async handleConfigPickerAction(
+    action: import('./types.js').LarkCardAction,
+    callback: import('./config-picker.js').LarkConfigPickerCallbackValue,
+  ): Promise<unknown> {
+    if (!hasUsableApprovalSecret(this.approvalSecret) || this.settleConfigAction === undefined
+      || !larkProviderMessageIdentifier.test(action.messageId)) {
+      throw new LarkConfigPickerError('invalid', 'Lark config picker callback is unavailable')
+    }
+    const token = callback.configPicker
+    const payload = verifyLarkConfigPickerAction(this.approvalSecret, token, this.now())
+    if (payload.channel !== this.channel || payload.account !== this.account
+      || payload.tenant !== this.config.tenant || payload.chatId !== action.chatId) {
+      throw new LarkConfigPickerError('invalid', 'Lark config picker route does not match')
+    }
+    if (payload.ownerUser !== action.operatorId) {
+      return { toast: { type: 'warning', content: '仅限配置发起者（owner）操作此卡片' } }
+    }
+
+    const validCategories: readonly ConfigCategoryId[] = ['conversation', 'lark', 'routing', 'providers']
+    let nextCategory: ConfigCategoryId = payload.category
+    let nextProviderId: string | undefined = payload.providerId ?? undefined
+    const formValues: Record<string, string> = {}
+    let ephemeralSecret: string | undefined
+    let rawApiKeyForRedaction: string | undefined
+    const redactSecret = (text: string): string => {
+      const first = redactConfigSecret(text, ephemeralSecret)
+      return rawApiKeyForRedaction !== undefined && rawApiKeyForRedaction !== ephemeralSecret
+        ? redactConfigSecret(first, rawApiKeyForRedaction)
+        : first
+    }
+
+    if (payload.action === 'close') {
+      if (action.tag !== 'button') {
+        throw new LarkConfigPickerError('invalid', 'Lark config picker close action is invalid')
+      }
+    } else if (payload.action === 'switch_category') {
+      if (action.tag === 'select_static') {
+        if (typeof action.option !== 'string' || !validCategories.includes(action.option as ConfigCategoryId)) {
+          throw new LarkConfigPickerError('invalid', 'Lark config picker category option is invalid')
+        }
+        nextCategory = action.option as ConfigCategoryId
+      } else if (action.tag === 'button') {
+        nextCategory = payload.category
+      } else {
+        throw new LarkConfigPickerError('invalid', 'Lark config picker switch action is invalid')
+      }
+      if (nextCategory === 'providers' && payload.conversationKind !== 'dm') {
+        return { toast: { type: 'warning', content: '安全限制：模型 Provider 与 API Key 配置仅限在机器人私聊（DM）中查看或修改' } }
+      }
+    } else if (payload.action === 'switch_provider') {
+      if (payload.conversationKind !== 'dm') {
+        return { toast: { type: 'warning', content: '安全限制：模型 Provider 与 API Key 配置仅限在机器人私聊（DM）中查看或修改' } }
+      }
+      if (action.tag !== 'select_static' || typeof action.option !== 'string' || action.option.trim() === '') {
+        throw new LarkConfigPickerError('invalid', 'Lark config picker provider option is invalid')
+      }
+      nextCategory = 'providers'
+      nextProviderId = action.option.trim()
+    } else {
+      // submit_form
+      if (action.tag !== 'button') {
+        throw new LarkConfigPickerError('invalid', 'Lark config picker submit action is invalid')
+      }
+      if (payload.category === 'providers' && payload.conversationKind !== 'dm') {
+        return { toast: { type: 'warning', content: '安全限制：模型 Provider 与 API Key 配置仅限在机器人私聊（DM）中查看或修改' } }
+      }
+      const rawForm = action.formValue
+      if (rawForm !== undefined) {
+        if (rawForm === null || typeof rawForm !== 'object' || Array.isArray(rawForm)) {
+          throw new LarkConfigPickerError('invalid', 'Lark config picker form payload is invalid')
+        }
+        const entries = Object.entries(rawForm)
+        if (entries.length > 24) {
+          throw new LarkConfigPickerError('invalid', 'Lark config picker form payload exceeds field limit')
+        }
+        for (const [key, val] of entries) {
+          if (typeof key !== 'string' || key.length === 0 || key.length > 120) continue
+          if (typeof val !== 'string' && typeof val !== 'number' && typeof val !== 'boolean') continue
+          const strVal = String(val)
+          if (strVal.length > 2_048) {
+            throw new LarkConfigPickerError('invalid', 'Lark config picker form field exceeds length budget')
+          }
+          if (key === 'apiKey') {
+            if (payload.conversationKind !== 'dm') {
+              return { toast: { type: 'warning', content: '安全限制：API Key 仅限在机器人私聊（DM）中写入' } }
+            }
+            const trimmedSecret = strVal.trim()
+            if (trimmedSecret !== '') {
+              ephemeralSecret = trimmedSecret
+              rawApiKeyForRedaction = strVal
+            }
+          } else {
+            formValues[key] = strVal
+          }
+        }
+      }
+    }
+
+    this.configCallbackSequence += 1
+    const callbackEventId = `cfg:${createHash('sha256')
+      .update(`${action.messageId}\0${action.operatorId}\0${payload.operationId}\0${this.now()}\0${this.configCallbackSequence}`)
+      .digest('hex').slice(0, 48)}`
+
+    try {
+      const result = await this.settleConfigAction({
+        operationId: payload.operationId,
+        callbackEventId,
+        callbackChatId: action.chatId,
+        cardMessageId: action.messageId,
+        bindingId: payload.bindingId,
+        bindingVersion: payload.bindingVersion,
+        sessionId: payload.sessionId,
+        conversationKind: payload.conversationKind,
+        principal: {
+          channel: payload.channel,
+          account: payload.account,
+          tenant: payload.tenant,
+          user: payload.ownerUser,
+        },
+        issuedAt: payload.issuedAt,
+        expiresAt: payload.expiresAt,
+        expectedStateHash: payload.stateHash,
+        category: nextCategory,
+        action: payload.action,
+        ...(nextProviderId === undefined ? {} : { providerId: nextProviderId }),
+        ...(payload.action === 'submit_form' ? { formValues } : {}),
+        ...(ephemeralSecret === undefined ? {} : { ephemeralSecret }),
+      })
+      if (result.closed) {
+        return {
+          toast: { type: result.toastType, content: redactSecret(result.toastMessage) },
+          ...callbackCard({
+            configPickerClosed: { summary: '配置面板已关闭，可随时发送 /config 重新打开。' },
+          }),
+        }
+      }
+      if (result.configPicker !== undefined) {
+        const safeNotice = result.notice === undefined ? undefined : redactSecret(result.notice)
+        const cardInput: import('./types.js').LarkSendInput = {
+          configPicker: buildLarkConfigPickerCardData(
+            result.configPicker,
+            this.approvalSecret,
+            {
+              channel: payload.channel,
+              account: payload.account,
+              tenant: payload.tenant,
+              bindingId: payload.bindingId,
+              chatId: action.chatId,
+              ownerUser: payload.ownerUser,
+            },
+            safeNotice,
+          ),
+        }
+        if (Buffer.byteLength(renderLarkMessage(cardInput).content, 'utf8') <= LARK_APPROVAL_CARD_MAX_BYTES) {
+          return {
+            toast: { type: result.toastType, content: redactSecret(result.toastMessage) },
+            ...callbackCard(cardInput),
+          }
+        }
+      }
+      return {
+        toast: { type: result.toastType, content: redactSecret(result.toastMessage) },
+      }
+    } catch (error) {
+      const safeError = error instanceof Error
+        ? new Error(redactSecret(error.message))
+        : new Error(redactSecret(String(error)))
+      this.recordPresentationFailure(safeError)
+      return { toast: { type: 'warning', content: '配置卡片状态已更新或不可用，请重新发送 /config' } }
     }
   }
 

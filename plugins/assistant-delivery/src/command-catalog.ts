@@ -96,6 +96,18 @@ export const DELIVERY_COMMAND_CATALOG: readonly DeliveryCommandDescriptor[] = Ob
     allowAttachments: true,
   }),
   Object.freeze({
+    name: 'config',
+    aliases: Object.freeze([]),
+    category: 'session',
+    argsHint: '[分类] [set 键=值]',
+    helpDescription: '查看或交互式修改助手、飞书、模型路由与 Provider 密钥配置（仅限 owner）；不进入模型',
+    shortcutDescription: '打开交互式参数配置卡片',
+    ownerOnly: true,
+    dmOnly: false,
+    zeroArgs: false,
+    allowAttachments: false,
+  }),
+  Object.freeze({
     name: 'tickets',
     aliases: Object.freeze([]),
     category: 'session',

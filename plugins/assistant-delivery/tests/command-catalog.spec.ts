@@ -14,7 +14,7 @@ import {
 } from '../src/command-catalog.js'
 
 describe('Delivery canonical command catalog', () => {
-  test('defines all 14 active M1 Delivery commands without dead shortcuts or premature /config', () => {
+  test('defines all 15 active M2 Delivery commands including /config without dead shortcuts', () => {
     const names = DELIVERY_COMMAND_CATALOG.map(entry => entry.name)
     expect(names).toEqual([
       'new',
@@ -22,6 +22,7 @@ describe('Delivery canonical command catalog', () => {
       'status',
       'model',
       'permission',
+      'config',
       'tickets',
       'help',
       'feedback',
@@ -46,10 +47,11 @@ describe('Delivery canonical command catalog', () => {
       }
     }
 
-    for (const dead of ['sessions', 'cd', 'ws', 'get', 'goal', 'plan', 'config']) {
+    for (const dead of ['sessions', 'cd', 'ws', 'get', 'goal', 'plan']) {
       expect(seenTokens.has(dead)).toBe(false)
       expect(findDeliveryCommandDescriptor(dead)).toBeUndefined()
     }
+    expect(findDeliveryCommandDescriptor('config')?.ownerOnly).toBe(true)
   })
 
   test('resolves primary names and aliases case-insensitively with optional leading slash', () => {
@@ -85,12 +87,13 @@ describe('Delivery canonical command catalog', () => {
 
   test('produces deduplicated Lark slash command specs and includes compact only when active', () => {
     const baseSpecs = listLarkSlashCommandSpecs()
-    expect(baseSpecs).toHaveLength(14)
+    expect(baseSpecs).toHaveLength(15)
     expect(baseSpecs.find(spec => spec.name === 'new')?.description).toBe('开始空白新会话，旧会话保留')
+    expect(baseSpecs.some(spec => spec.name === 'config')).toBe(true)
     expect(baseSpecs.some(spec => spec.name === 'workflow')).toBe(true)
     expect(baseSpecs.some(spec => spec.name === 'veto')).toBe(true)
     expect(baseSpecs.some(spec => spec.name === 'tickets')).toBe(true)
-    expect(baseSpecs.some(spec => ['clear', 'session', 'permissions', 'upgrade', 'compact', 'config', 'sessions', 'plan'].includes(spec.name))).toBe(false)
+    expect(baseSpecs.some(spec => ['clear', 'session', 'permissions', 'upgrade', 'compact', 'sessions', 'plan'].includes(spec.name))).toBe(false)
 
     const withCompact = listLarkSlashCommandSpecs({
       activeNativeCommandNames: ['compact', 'plan'],

@@ -266,3 +266,65 @@ export function parseOwnerVersionQuery(text: string): ParsedOwnerVersionQuery | 
   if (!ownerVersionQueryExactPhrases.has(normalized)) return undefined
   return Object.freeze({ action: 'versionInfo', kind: 'natural-language', sourceText: text })
 }
+
+export type ConfigCommandCategory = 'conversation' | 'lark' | 'routing' | 'providers'
+
+export type ParsedConfigDeliveryCommand =
+  | { readonly kind: 'show'; readonly category: ConfigCommandCategory }
+  | { readonly kind: 'set'; readonly category?: ConfigCommandCategory; readonly pairs: Readonly<Record<string, string>> }
+  | { readonly kind: 'invalid' }
+
+const CONFIG_CATEGORY_ALIASES: Readonly<Record<string, ConfigCommandCategory>> = Object.freeze({
+  conversation: 'conversation',
+  pref: 'conversation',
+  prefs: 'conversation',
+  preference: 'conversation',
+  preferences: 'conversation',
+  assistant: 'conversation',
+  lark: 'lark',
+  feishu: 'lark',
+  channel: 'lark',
+  channels: 'lark',
+  routing: 'routing',
+  model: 'routing',
+  models: 'routing',
+  acp: 'routing',
+  provider: 'providers',
+  providers: 'providers',
+})
+
+export function parseConfigDeliveryCommand(rawInput: string): ParsedConfigDeliveryCommand {
+  const trimmed = rawInput.trim()
+  if (trimmed === '') return { kind: 'show', category: 'conversation' }
+  const tokens = trimmed.split(/\s+/u)
+  let index = 0
+  let category: ConfigCommandCategory | undefined
+  const firstLower = tokens[0]!.toLowerCase()
+  if (Object.hasOwn(CONFIG_CATEGORY_ALIASES, firstLower)) {
+    category = CONFIG_CATEGORY_ALIASES[firstLower]
+    index = 1
+  }
+  if (index >= tokens.length) {
+    return category === undefined ? { kind: 'invalid' } : { kind: 'show', category }
+  }
+  const actionToken = tokens[index]!.toLowerCase()
+  if (actionToken !== 'set') return { kind: 'invalid' }
+  index += 1
+  if (index >= tokens.length) return { kind: 'invalid' }
+
+  const pairs: Record<string, string> = {}
+  const rest = tokens.slice(index)
+  if (rest.length === 2 && !rest[0]!.includes('=') && !rest[1]!.includes('=')) {
+    pairs[rest[0]!] = rest[1]!
+    return { kind: 'set', ...(category === undefined ? {} : { category }), pairs }
+  }
+  for (const token of rest) {
+    const eq = token.indexOf('=')
+    if (eq <= 0) return { kind: 'invalid' }
+    const key = token.slice(0, eq).trim()
+    const value = token.slice(eq + 1)
+    if (key === '') return { kind: 'invalid' }
+    pairs[key] = value
+  }
+  return { kind: 'set', ...(category === undefined ? {} : { category }), pairs }
+}

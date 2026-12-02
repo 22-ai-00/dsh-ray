@@ -82,16 +82,29 @@ import {
   isOwnerUpdateSlashAttempt,
   learningDispatchRecoveryCode,
   OWNER_UPDATE_USAGE,
+  parseConfigDeliveryCommand,
   parseDeliveryCommand,
   parseOwnerSelfIterationCommand,
   parseOwnerVersionQuery,
   parseOwnerVetoArgs,
   permissionDispatchRecoveryCode,
+  type ConfigCommandCategory,
   type ParsedDeliveryCommand,
   type ParsedOwnerSelfIterationCommand,
   type ParsedOwnerVersionQuery,
   type PermissionDispatchRecovery,
 } from './session-commands.js'
+import {
+  applyNonPreferenceConfigMutation,
+  formatConfigPickerPlainSummary,
+  isAllowedConfigField,
+  isExcludedConfigTarget,
+  redactConfigSecret,
+  T1_TEXT_KEY_ALIASES,
+  type AgentDefaultModelLike,
+  type CredentialsLike,
+  type SettingsFormsLike,
+} from './config-control.js'
 import {
   classifyMidTurnFailure,
   summarizeTurnToolMutations,
@@ -115,6 +128,7 @@ import {
   type WorkflowCommand,
 } from './workflow-command.js'
 import type {
+  ConfigPickerIntent,
   ConversationBinding,
   ConversationModelSelection,
   ConversationRef,
@@ -265,6 +279,17 @@ interface DshDeliveryRuntimeOptions {
     route?: ModelRouteRef
   }): { applied: false } | { applied: true; selection?: ConversationModelSelection }
   modelPickerTtlMs: number
+  configPickerTtlMs?: number
+  buildConfigPicker?(
+    binding: Readonly<ConversationBinding>,
+    envelope: Readonly<InboundEnvelope>,
+    activeCategory: ConfigCommandCategory,
+  ): Promise<ConfigPickerIntent>
+  applyConversationPreferenceMutation?(
+    binding: Readonly<ConversationBinding>,
+    envelope: Readonly<InboundEnvelope>,
+    pairs: Readonly<Record<string, string>>,
+  ): Promise<{ ok: boolean; message: string }>
   progress(
     binding: Readonly<ConversationBinding>,
     eventId: string,
@@ -282,7 +307,8 @@ interface DshDeliveryRuntimeOptions {
 
 interface ModelCommandReply {
   text: string
-  format?: 'markdown' | 'model-picker' | 'permission-picker' | 'plain'
+  format?: 'config-picker' | 'markdown' | 'model-picker' | 'permission-picker' | 'plain'
+  configPicker?: ConfigPickerIntent
   modelPicker?: ModelPickerIntent
   permissionPicker?: PermissionPickerIntent
   fallbackText?: string
@@ -4083,6 +4109,207 @@ export class DshDeliveryRuntime implements DeliveryInboundRuntime {
     return { outcome: 'processed' }
   }
 
+  private async runConfigCommand(
+    command: ParsedDeliveryCommand,
+    binding: Readonly<ConversationBinding>,
+    envelope: Readonly<InboundEnvelope>,
+    signal: AbortSignal,
+    markDispatching: MarkInboundDispatching | undefined,
+  ): Promise<InboundProcessResult> {
+    if ((envelope.attachments?.length ?? 0) > 0) {
+      return this.replySessionCommand(binding, envelope, {
+        text: '/config 命令不接受文件、图片或其他附件；本次未执行。',
+        format: 'plain',
+      }, signal, markDispatching)
+    }
+    let authorized: boolean
+    try {
+      authorized = this.options.isOwnerFeedbackController(binding, envelope)
+        && this.options.ownsSession?.(binding.sessionId) !== false
+    } catch {
+      return { outcome: 'not-processed', failureCode: 'config-authorization-check-failed', retryable: true }
+    }
+    if (!authorized) {
+      return this.replySessionCommand(binding, envelope, {
+        text: '当前身份不是此会话的 owner；仅 owner 可查看或修改 /config 配置。',
+        format: 'plain',
+      }, signal, markDispatching)
+    }
+    const parsed = parseConfigDeliveryCommand(command.rawInput)
+    if (parsed.kind === 'invalid') {
+      return this.replySessionCommand(binding, envelope, {
+        text: [
+          '用法：',
+          '- /config [conversation | lark | routing' + (envelope.conversation.kind === 'dm' ? ' | providers' : '') + ']',
+          '- /config <分类> set <键>=<值>',
+        ].join('\n'),
+        format: 'plain',
+      }, signal, markDispatching)
+    }
+    if (markDispatching === undefined) {
+      return { outcome: 'not-processed', failureCode: 'dispatch-gate-unavailable', retryable: true }
+    }
+    signal.throwIfAborted()
+    markDispatching()
+    signal.throwIfAborted()
+
+    if (parsed.kind === 'show') {
+      if (parsed.category === 'providers' && envelope.conversation.kind !== 'dm') {
+        this.options.replyCommand(binding, envelope.eventId, {
+          text: '安全限制：模型 Provider 与 API Key 配置仅限在机器人私聊（DM）中查看或修改，群聊已自动屏蔽。',
+          format: 'plain',
+        })
+        return { outcome: 'processed' }
+      }
+      if (this.options.buildConfigPicker === undefined) {
+        this.options.replyCommand(binding, envelope.eventId, {
+          text: '交互式配置面板暂不可用。',
+          format: 'plain',
+        })
+        return { outcome: 'processed' }
+      }
+      const picker = await this.options.buildConfigPicker(binding, envelope, parsed.category)
+      signal.throwIfAborted()
+      const fallbackText = formatConfigPickerPlainSummary(picker)
+      try {
+        this.options.replyCommand(binding, envelope.eventId, {
+          text: fallbackText,
+          format: 'config-picker',
+          configPicker: picker,
+          fallbackText,
+        })
+      } catch (error) {
+        if (error instanceof DeliveryStoreError
+          && (error.code === 'invalid-intent' || error.code === 'invalid-binding')) {
+          this.options.replyCommand(binding, envelope.eventId, { text: fallbackText, format: 'plain' })
+        } else {
+          throw error
+        }
+      }
+      return { outcome: 'processed' }
+    }
+
+    // parsed.kind === 'set'
+    const LARK_SET_KEYS = new Set([
+      'showProgress', 'progressDetails', 'showBackgroundProgress', 'statusReactions',
+      'requireMentionInGroups', 'groupTopicThreads', 'maxTextBytes', 'staleAfterMs',
+    ])
+    const ROUTING_SET_KEYS = new Set([
+      'defaultRoute', 'provider', 'model', 'defaultReasoningEffort', 'reasoningEffort',
+      'acpEnabled', 'enabled', 'acpAgyEnabled', 'agyEnabled', 'acpCwdMode', 'cwdMode',
+      'acpAgyMode', 'agyMode', 'acpAgyDisableTelemetry', 'agyDisableTelemetry',
+      'acpLogDiagnostics', 'logDiagnostics', 'deepseekThinking', 'deepseekReasoningEffort',
+    ])
+    const PROVIDER_SET_KEYS = new Set([
+      'providerId', 'displayName', 'api', 'baseURL', 'models', 'apiKeyEnv', 'apiKey',
+    ])
+
+    let category = parsed.category
+    const normalizedPairs: Record<string, string> = {}
+    let ephemeralSecret: string | undefined
+
+    for (const [rawKey, rawVal] of Object.entries(parsed.pairs)) {
+      if (isExcludedConfigTarget(rawKey)) {
+        this.options.replyCommand(binding, envelope.eventId, {
+          text: `拒绝访问受保护配置项：${rawKey}`,
+          format: 'plain',
+        })
+        return { outcome: 'processed' }
+      }
+      if (rawKey.includes('.')) {
+        const dot = rawKey.indexOf('.')
+        const ns = rawKey.slice(0, dot)
+        const field = rawKey.slice(dot + 1)
+        if (!Object.hasOwn(T1_TEXT_KEY_ALIASES, rawKey) && !isAllowedConfigField(ns, field)) {
+          this.options.replyCommand(binding, envelope.eventId, {
+            text: `拒绝修改受保护或不支持的配置项：${rawKey}`,
+            format: 'plain',
+          })
+          return { outcome: 'processed' }
+        }
+      }
+      let keyCategory: ConfigCommandCategory | undefined
+      if (Object.hasOwn(T1_TEXT_KEY_ALIASES, rawKey)) keyCategory = 'conversation'
+      else if (LARK_SET_KEYS.has(rawKey)) keyCategory = 'lark'
+      else if (ROUTING_SET_KEYS.has(rawKey)) keyCategory = 'routing'
+      else if (PROVIDER_SET_KEYS.has(rawKey)) keyCategory = 'providers'
+      if (keyCategory === undefined) {
+        this.options.replyCommand(binding, envelope.eventId, {
+          text: `不支持或受保护的配置键：${rawKey}`,
+          format: 'plain',
+        })
+        return { outcome: 'processed' }
+      }
+      if (category === undefined) category = keyCategory
+      else if (category !== keyCategory) {
+        this.options.replyCommand(binding, envelope.eventId, {
+          text: `参数 ${rawKey} 不属于分类 ${category}；请分开提交不同分类的配置。`,
+          format: 'plain',
+        })
+        return { outcome: 'processed' }
+      }
+      if (rawKey === 'apiKey') {
+        ephemeralSecret = rawVal
+      } else {
+        normalizedPairs[rawKey] = rawVal
+      }
+    }
+
+    if (category === undefined) {
+      this.options.replyCommand(binding, envelope.eventId, {
+        text: '未识别到有效配置参数。',
+        format: 'plain',
+      })
+      return { outcome: 'processed' }
+    }
+
+    if (category === 'providers' && envelope.conversation.kind !== 'dm') {
+      this.options.replyCommand(binding, envelope.eventId, {
+        text: '安全限制：模型 Provider 与 API Key 配置仅限在机器人私聊（DM）中查看或修改，群聊已自动屏蔽。',
+        format: 'plain',
+      })
+      return { outcome: 'processed' }
+    }
+
+    if (category === 'conversation') {
+      if (this.options.applyConversationPreferenceMutation === undefined) {
+        this.options.replyCommand(binding, envelope.eventId, {
+          text: '偏好学习控制当前不可用。',
+          format: 'plain',
+        })
+        return { outcome: 'processed' }
+      }
+      const outcome = await this.options.applyConversationPreferenceMutation(binding, envelope, normalizedPairs)
+      signal.throwIfAborted()
+      this.options.replyCommand(binding, envelope.eventId, {
+        text: outcome.message,
+        format: 'plain',
+      })
+      return { outcome: 'processed' }
+    }
+
+    const ctxAny = this.ctx as { get?: (key: string) => unknown }
+    const settingsSvc = ctxAny.get?.('settings') as SettingsFormsLike | undefined
+    const credentialsSvc = ctxAny.get?.('credentials') as CredentialsLike | undefined
+    const defaultModelSvc = ctxAny.get?.('agentDefaultModel') as AgentDefaultModelLike | undefined
+    const outcome = await applyNonPreferenceConfigMutation({
+      category,
+      conversationKind: envelope.conversation.kind,
+      values: normalizedPairs,
+      ...(ephemeralSecret === undefined ? {} : { ephemeralSecret }),
+      ...(normalizedPairs['providerId'] === undefined ? {} : { targetProviderId: normalizedPairs['providerId'] }),
+      ...(settingsSvc === undefined ? {} : { settings: settingsSvc }),
+      ...(credentialsSvc === undefined ? {} : { credentials: credentialsSvc }),
+      ...(defaultModelSvc === undefined ? {} : { agentDefaultModel: defaultModelSvc }),
+    })
+    signal.throwIfAborted()
+    this.options.replyCommand(binding, envelope.eventId, {
+      text: redactConfigSecret(outcome.message, ephemeralSecret),
+      format: 'plain',
+    })
+    return { outcome: 'processed' }
+  }
+
   private async runOwnerVetoCommand(
     command: ParsedDeliveryCommand,
     binding: Readonly<ConversationBinding>,
@@ -4617,6 +4844,9 @@ export class DshDeliveryRuntime implements DeliveryInboundRuntime {
     }
     if (sessionCommand?.name === 'veto') {
       return await this.runOwnerVetoCommand(sessionCommand, binding, envelope, signal, markDispatching)
+    }
+    if (sessionCommand?.name === 'config') {
+      return await this.runConfigCommand(sessionCommand, binding, envelope, signal, markDispatching)
     }
     if (sessionCommand !== undefined) {
       return await this.runSessionCommand(sessionCommand, binding, envelope, signal, markDispatching)

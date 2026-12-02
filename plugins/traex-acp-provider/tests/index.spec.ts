@@ -138,4 +138,66 @@ describe('dsh-ray-traex-acp-provider', () => {
 
     await ctx.fiber.dispose()
   })
+
+  it('reconciles volatile route and UX updates in-place via loader/volatile-update and internal/update', async () => {
+    const ctx = new Context()
+    await ctx.plugin(LlmRuntime)
+    await ctx.plugin(SessionStore)
+    ctx.provide('sessionProjections', {
+      register: async () => ({ stateOf: () => ({}), readerFor: () => () => ({}), dispose: async () => {} }),
+    } as never)
+    await ctx.plugin(AgentRegistry)
+
+    const fiber = await ctx.plugin(Plugin, {
+      ...Plugin.Config(),
+      enabled: false,
+      agyEnabled: false,
+      agyMode: 'default',
+      logDiagnostics: false,
+    })
+
+    expect(ctx.llm.listProviders()).toEqual([])
+    expect(resolveLlmRouteCapability(ctx.llm, 'agy-agent', 'default')).toBeUndefined()
+
+    const writeVolatile = (ref: unknown, nextValue: unknown) => {
+      const symbol = Object.getOwnPropertySymbols(ref).find(sym => sym.description === 'cosmokit.volatile.write')
+      expect(symbol).toBeDefined()
+      const writer = (ref as Record<symbol, (value: unknown) => void>)[symbol!]!
+      writer(nextValue)
+    }
+
+    const effective = fiber.effectiveConfig as unknown as Record<string, unknown>
+    writeVolatile(effective['agyEnabled'], true)
+    writeVolatile(effective['agyMode'], 'plan')
+    writeVolatile(effective['logDiagnostics'], true)
+
+    const self = Object.create(fiber.ctx) as Record<symbol, unknown>
+    self[Context.filter] = (owner: Context) => owner.fiber === fiber
+    fiber.ctx.emit(self as unknown as Context, 'loader/volatile-update' as never, [['agyEnabled'], ['agyMode'], ['logDiagnostics']])
+
+    expect(ctx.llm.listProviders()).toEqual([{ id: 'agy-agent', name: 'Antigravity Agent (local ACP)' }])
+    expect(resolveLlmRouteCapability(ctx.llm, 'agy-agent', 'default')).toEqual({
+      provider: 'agy-agent',
+      toolCalls: 'bridge',
+    })
+
+    const initialUid = fiber.uid
+    await fiber.update({
+      ...Plugin.Config(),
+      enabled: true,
+      agyEnabled: false,
+      agyMode: 'default',
+      logDiagnostics: false,
+    })
+    expect(fiber.uid).toBe(initialUid)
+    expect(ctx.llm.listProviders()).toEqual([{ id: 'traex-agent', name: 'TraeX Agent (local ACP)' }])
+    expect(resolveLlmRouteCapability(ctx.llm, 'traex-agent', 'default')).toEqual({
+      provider: 'traex-agent',
+      toolCalls: 'bridge',
+    })
+    expect(resolveLlmRouteCapability(ctx.llm, 'agy-agent', 'default')).toBeUndefined()
+
+    await fiber.dispose()
+    await ctx.fiber.dispose()
+  })
 })

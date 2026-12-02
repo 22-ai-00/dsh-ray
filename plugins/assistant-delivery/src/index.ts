@@ -84,13 +84,21 @@ export type { EngineeringReportRef, EngineeringNode, EngineeringRootInput, Engin
 export {
   isOwnerUpdateSlashAttempt,
   OWNER_UPDATE_USAGE,
+  parseConfigDeliveryCommand,
   parseOwnerSelfIterationCommand,
   parseOwnerVersionQuery,
+  type ConfigCommandCategory,
   type OwnerSelfIterationAction,
   type OwnerVersionQueryKind,
+  type ParsedConfigDeliveryCommand,
   type ParsedOwnerSelfIterationCommand,
   type ParsedOwnerVersionQuery,
 } from './session-commands.js'
+export {
+  isAllowedConfigField,
+  isExcludedConfigTarget,
+  redactConfigSecret,
+} from './config-control.js'
 export {
   collectDeliveryVersionReport,
   formatAssistantVersionSummary,

@@ -79,6 +79,7 @@ const restartOutboxFenceSchema = `
         AND COALESCE(json_extract(NEW.intent_json, '$.format') = 'plain', 0)
         AND json_type(NEW.intent_json, '$.metadata') IS NULL
         AND json_type(NEW.intent_json, '$.approval') IS NULL
+        AND json_type(NEW.intent_json, '$.configPicker') IS NULL
         AND json_type(NEW.intent_json, '$.modelPicker') IS NULL
         AND json_type(NEW.intent_json, '$.permissionPicker') IS NULL)
       AND EXISTS(SELECT 1 FROM delivery_restart_fence WHERE singleton = 1)

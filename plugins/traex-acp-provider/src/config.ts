@@ -112,8 +112,8 @@ const schema = Schema.object({
   agyCommand: command.default('agy').volatile(),
   agyModels: Schema.array(modelId).min(1).default(['default']),
   agyIncludeDefaultCustomizations: Schema.boolean().default(false),
-  agyDisableTelemetry: Schema.boolean().default(true),
-  agyMode: Schema.union(['default', 'plan'] as const).default('default'),
+  agyDisableTelemetry: Schema.boolean().default(true).volatile(),
+  agyMode: Schema.union(['default', 'plan'] as const).default('default').volatile(),
   timeoutMs: Schema.natural().min(1_000).max(60 * 60_000).default(10 * 60_000),
   contextWindow: Schema.natural().min(4_096).max(10_000_000).default(200_000),
   agyContextWindow: Schema.natural().min(4_096).max(10_000_000).default(DEFAULT_AGY_CONTEXT_WINDOW),
@@ -129,8 +129,32 @@ const schema = Schema.object({
   agyMaxPromptBytes: Schema.natural().min(1_024).max(AGY_MAX_PROMPT_BYTES_CEILING).default(DEFAULT_AGY_MAX_PROMPT_BYTES),
   maxRequestImageBytes: Schema.natural().min(1_024).max(64 * 1024 * 1024).default(DEFAULT_MAX_REQUEST_IMAGE_BYTES),
   extraEnvNames: Schema.array(Schema.string().pattern(/^[A-Za-z_][A-Za-z0-9_]*$/)).default([]),
-  logDiagnostics: Schema.boolean().default(false),
+  logDiagnostics: Schema.boolean().default(false).volatile(),
 })
+
+export const TRAEX_ACP_VOLATILE_FIELDS: ReadonlySet<keyof TraexAcpProviderConfig> = new Set([
+  'enabled',
+  'command',
+  'cwdMode',
+  'agyEnabled',
+  'agyCommand',
+  'agyDisableTelemetry',
+  'agyMode',
+  'logDiagnostics',
+])
+
+export function hasOnlyVolatileConfigChanges(
+  previous: Readonly<TraexAcpProviderConfig>,
+  next: Readonly<TraexAcpProviderConfig>,
+): boolean {
+  const prevRecord = previous as unknown as Record<string, unknown>
+  const nextRecord = next as unknown as Record<string, unknown>
+  for (const key of Object.keys(prevRecord)) {
+    if (TRAEX_ACP_VOLATILE_FIELDS.has(key as keyof TraexAcpProviderConfig)) continue
+    if (JSON.stringify(prevRecord[key]) !== JSON.stringify(nextRecord[key])) return false
+  }
+  return true
+}
 
 /** A live settings update hands back stable references for volatile fields; accept both. */
 function unwrap(value: unknown): unknown {

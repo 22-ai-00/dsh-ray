@@ -148,7 +148,7 @@ Calendar v4 读取默认关闭；每页响应上限为 1 MiB，超限请求失�
 /learning forget confirm # 物理删除当前 scope 的学习记录
 ```
 
-未知 slash 命令不会进入模型。模型卡片、权限卡片和会话 lane 语义见[操作文档](docs/operations.md)。
+未知 slash 命令不会进入模型。模型卡片、权限卡片、交互式 `/config` 配置卡片（Card JSON 2.0 表单与 HMAC-SHA256 签名回调；支持 8 项飞书 UX 参数通过 `.volatile()` 原位热更新不断连 WebSocket）和会话 lane 语义见[操作文档](docs/operations.md)。
 
 运维常用：
 

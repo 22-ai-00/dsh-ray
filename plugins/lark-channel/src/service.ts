@@ -13,7 +13,7 @@ import { isMap, isScalar, isSeq, parseDocument, type YAMLMap } from 'yaml'
 import { LarkDeliveryAdapter } from './adapter.js'
 import { loadCliAutoUpdateModule, type CliAutoUpdateModule } from './auto-update-bridge.js'
 import { tryBuildLarkCommandCard } from './command-card.js'
-import { Config } from './config.js'
+import { Config, extractLarkUxConfig, type LarkUxConfig } from './config.js'
 import {
   createOfficialLarkTransport,
   LARK_APPROVAL_CARD_MAX_BYTES,
@@ -216,6 +216,7 @@ export class LarkChannelService extends Service {
   private autoUpdatePollTimer: ReturnType<typeof setTimeout> | undefined
   private autoUpdatePollCount = 0
   private readonly allowedCalendarIds: ReadonlySet<string>
+  private uxConfig: LarkUxConfig
   private disabled = false
   private active = true
   private startupFailed = false
@@ -229,6 +230,7 @@ export class LarkChannelService extends Service {
     const config = Config(input) as Required<Omit<import('./config.js').Config, 'appSecretEnv' | 'credentialHandle'>>
       & Pick<import('./config.js').Config, 'appSecretEnv' | 'credentialHandle'>
     this.allowedCalendarIds = new Set(config.allowedCalendarIds)
+    this.uxConfig = extractLarkUxConfig(config)
     if (!config.enabled) {
       this.disabled = true
       this.lifecycle = Promise.resolve()
@@ -288,6 +290,15 @@ export class LarkChannelService extends Service {
     }
   }
 
+  canApplyLiveUxUpdate(): boolean {
+    return this.active && !this.disabled && !this.startupFailed
+  }
+
+  applyUxConfig(next: LarkUxConfig): void {
+    this.uxConfig = { ...next }
+    this.adapter?.updateUxConfig(this.uxConfig)
+  }
+
   /** Read one exact Calendar v4 page without disclosing the app credential. */
   async readCalendarEventPage(input: Readonly<{
     calendarId: string
@@ -339,13 +350,14 @@ export class LarkChannelService extends Service {
     this.transportSignal = AbortSignal.any([generation.signal, this.stopController.signal, ...(credentialSignal ? [credentialSignal] : [])])
     this.transport = transport
     this.activeAccount = config.account
+    const ux = this.uxConfig
     const adapter = new LarkDeliveryAdapter({
       account: config.account,
       tenant: config.tenant,
-      requireMentionInGroups: config.requireMentionInGroups,
-      groupTopicThreads: config.groupTopicThreads,
-      maxTextBytes: config.maxTextBytes,
-      staleAfterMs: config.staleAfterMs,
+      requireMentionInGroups: ux.requireMentionInGroups,
+      groupTopicThreads: ux.groupTopicThreads,
+      maxTextBytes: ux.maxTextBytes,
+      staleAfterMs: ux.staleAfterMs,
     }, transport, {
       // These exact stdout markers are consumed from one fresh systemd
       // Invocation journal. Cordis' built-in logger only buffers unless a
@@ -359,10 +371,10 @@ export class LarkChannelService extends Service {
       approvalSecret: appSecret,
       progressCredentialFingerprint: createHash('sha256')
         .update(JSON.stringify([config.appId, config.domain, appSecret])).digest('hex'),
-      showProgress: config.showProgress,
-      progressDetails: config.progressDetails,
-      showBackgroundProgress: config.showBackgroundProgress,
-      statusReactions: config.statusReactions,
+      showProgress: ux.showProgress,
+      progressDetails: ux.progressDetails,
+      showBackgroundProgress: ux.showBackgroundProgress,
+      statusReactions: ux.statusReactions,
       userQuestionTtlMs: config.userQuestionTtlMs,
       settleApproval: value => delivery.settleApproval(value),
       recoverApprovalSettlement: value => delivery.recoverApprovalSettlement(value),
@@ -371,6 +383,7 @@ export class LarkChannelService extends Service {
       settlePermissionSelection: value => delivery.settlePermissionSelection(value),
       loadModelPicker: value => delivery.getModelPickerForCallback(value),
       advanceModelPicker: value => delivery.advanceModelPickerForCallback(value),
+      settleConfigAction: value => delivery.settleConfigAction(value),
     })
     this.adapter = adapter
     let unregister: (() => Promise<void>) | undefined

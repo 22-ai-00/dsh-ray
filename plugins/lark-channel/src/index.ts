@@ -1,14 +1,29 @@
 import type { Context } from '@deepseek-ai/cordis'
-import { Config } from './config.js'
+import {
+  Config,
+  extractLarkUxConfig,
+  hasOnlyLarkUxChanges,
+  LARK_UX_VOLATILE_FIELDS,
+  type LarkUxConfig,
+} from './config.js'
 import { LarkChannelService } from './service.js'
 import { version } from './version.js'
 
 export const name = 'dsh-ray-lark-channel'
 export const inject = ['assistantDelivery']
-export { Config, LarkChannelService, version }
+export {
+  Config,
+  extractLarkUxConfig,
+  hasOnlyLarkUxChanges,
+  LARK_UX_VOLATILE_FIELDS,
+  LarkChannelService,
+  version,
+}
+export type { LarkUxConfig }
 export * from './types.js'
 export { LarkDeliveryAdapter } from './adapter.js'
 export * from './approval.js'
+export * from './config-picker.js'
 export * from './setup-profile.js'
 export * from './supervised-growth-profile.js'
 export * from './launchd.js'
@@ -74,22 +89,62 @@ export async function verifyScannerRetirementPersistence(input: Parameters<typeo
 export type { ScannerRetirementPlan, ScannerRetirementCompletion, ScannerRetirementCapture } from './rsi-scanner-retirement-stage.js'
 
 export function apply(ctx: Context, config: import('./config.js').Config): void {
-  let normalized: import('./config.js').Config
+  let liveInput: import('./config.js').Config = config
+  let currentNormalized: import('./config.js').Config
   try {
-    normalized = Config(config)
+    currentNormalized = Config(config)
   } catch (error) {
     // A rejected configuration must stay recoverable: never brick the loader tree,
     // just leave the connector disabled until the owner fixes the entry.
     ctx.logger.error(`dsh-ray-lark-channel: configuration rejected; connector stays disabled: ${error instanceof Error ? error.message : String(error)}`)
     return
   }
-  if (normalized.enabled && normalized.credentialHandle !== undefined) {
+
+  let activeService: LarkChannelService | undefined
+  if (typeof ctx.on === 'function') {
+    ctx.on('loader/volatile-update' as never, () => {
+      try {
+        const nextNormalized = Config(liveInput)
+        if (!hasOnlyLarkUxChanges(currentNormalized, nextNormalized)) {
+          return
+        }
+        currentNormalized = nextNormalized
+        if (activeService?.canApplyLiveUxUpdate()) {
+          activeService.applyUxConfig(extractLarkUxConfig(nextNormalized))
+        }
+      } catch (error) {
+        ctx.logger.warn(`${name}: volatile UX update skipped (${error instanceof Error ? error.message : String(error)})`)
+      }
+    })
+    ctx.on('internal/update', (nextConfig, next) => {
+      let nextNormalized: import('./config.js').Config
+      try {
+        nextNormalized = Config(nextConfig)
+      } catch {
+        return next()
+      }
+      if (!hasOnlyLarkUxChanges(currentNormalized, nextNormalized)) {
+        return next()
+      }
+      if (activeService !== undefined && !activeService.canApplyLiveUxUpdate()) {
+        return next()
+      }
+      liveInput = nextConfig
+      currentNormalized = nextNormalized
+      if (activeService?.canApplyLiveUxUpdate()) {
+        activeService.applyUxConfig(extractLarkUxConfig(nextNormalized))
+      }
+      return undefined
+    })
+  }
+
+  if (currentNormalized.enabled && currentNormalized.credentialHandle !== undefined) {
     ctx.inject(['credentialsKeychain'], (credentialsCtx) => {
-      new LarkChannelService(credentialsCtx, normalized)
+      activeService = new LarkChannelService(credentialsCtx, currentNormalized)
     })
     return
   }
-  new LarkChannelService(ctx, normalized)
+  activeService = new LarkChannelService(ctx, currentNormalized)
 }
 
 const plugin = { name, inject, Config, apply }

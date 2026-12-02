@@ -37,12 +37,27 @@ describe('dsh-ray-lark-channel entrypoint', () => {
     expect(manifest.devDependencies).not.toHaveProperty('@dsh-ray/traex-acp-provider')
   })
 
-  test('marks only the owner-editable fields as live settings and still returns plain values', () => {
+  test('marks only the owner-editable and live UX fields as volatile settings and returns plain config values', () => {
     const schema = Config as unknown as { dict: Record<string, { meta?: { volatile?: boolean } }> }
-    for (const field of ['enabled', 'account', 'tenant', 'appId', 'appSecretEnv', 'credentialHandle']) {
+    for (const field of [
+      'enabled',
+      'account',
+      'tenant',
+      'appId',
+      'appSecretEnv',
+      'credentialHandle',
+      'showProgress',
+      'progressDetails',
+      'showBackgroundProgress',
+      'statusReactions',
+      'requireMentionInGroups',
+      'groupTopicThreads',
+      'maxTextBytes',
+      'staleAfterMs',
+    ]) {
       expect(schema.dict[field]?.meta?.volatile, field).toBe(true)
     }
-    for (const field of ['domain', 'requestTimeoutMs', 'maxTextBytes']) {
+    for (const field of ['domain', 'requestTimeoutMs', 'handshakeTimeoutMs', 'imageDownloadTimeoutMs']) {
       expect(schema.dict[field]?.meta?.volatile, field).toBeFalsy()
     }
     const parsed = Config({ account: 'owner', tenant: 'tenant', appId: 'cli_0123456789abcdef', appSecretEnv: 'LARK_APP_SECRET' })

@@ -41,14 +41,14 @@ const schema = Schema.object({
   credentialPurpose: Schema.string().pattern(/^[A-Za-z0-9][A-Za-z0-9._@/-]{0,127}$/).default('connect'),
   credentialLeaseMs: Schema.number().step(1).min(1_000).max(86_400_000).default(86_400_000),
   domain: Schema.union(['feishu', 'lark'] as const).default('feishu'),
-  requireMentionInGroups: Schema.boolean().default(true),
-  groupTopicThreads: Schema.boolean().default(false),
-  showProgress: Schema.boolean().default(true),
-  progressDetails: Schema.union(['off', 'direct'] as const).default('direct'),
-  showBackgroundProgress: Schema.boolean().default(false),
-  statusReactions: Schema.boolean().default(true),
-  maxTextBytes: Schema.number().step(1).min(1).max(1024 * 1024).default(65_536),
-  staleAfterMs: Schema.number().step(1).min(1_000).max(86_400_000).default(300_000),
+  requireMentionInGroups: Schema.boolean().default(true).volatile(),
+  groupTopicThreads: Schema.boolean().default(false).volatile(),
+  showProgress: Schema.boolean().default(true).volatile(),
+  progressDetails: Schema.union(['off', 'direct'] as const).default('direct').volatile(),
+  showBackgroundProgress: Schema.boolean().default(false).volatile(),
+  statusReactions: Schema.boolean().default(true).volatile(),
+  maxTextBytes: Schema.number().step(1).min(1).max(1024 * 1024).default(65_536).volatile(),
+  staleAfterMs: Schema.number().step(1).min(1_000).max(86_400_000).default(300_000).volatile(),
   handshakeTimeoutMs: Schema.number().step(1).min(1_000).max(120_000).default(15_000),
   requestTimeoutMs: Schema.number().step(1).min(1_000).max(120_000).default(30_000),
   imageDownloadTimeoutMs: Schema.number().step(1).min(1_000).max(120_000).default(30_000),
@@ -83,6 +83,28 @@ const fields = new Set([
   'userQuestionTtlMs',
 ])
 
+export interface LarkUxConfig {
+  requireMentionInGroups: boolean
+  groupTopicThreads: boolean
+  showProgress: boolean
+  progressDetails: 'off' | 'direct'
+  showBackgroundProgress: boolean
+  statusReactions: boolean
+  maxTextBytes: number
+  staleAfterMs: number
+}
+
+export const LARK_UX_VOLATILE_FIELDS: ReadonlySet<keyof LarkUxConfig> = new Set([
+  'requireMentionInGroups',
+  'groupTopicThreads',
+  'showProgress',
+  'progressDetails',
+  'showBackgroundProgress',
+  'statusReactions',
+  'maxTextBytes',
+  'staleAfterMs',
+])
+
 function maskReferences(config: Config): Config {
   if (config.secretSource === 'env') delete config.credentialHandle
   else if (config.secretSource === 'handle') delete config.appSecretEnv
@@ -100,6 +122,19 @@ function plain(parsed: Config): Config {
   return Object.fromEntries(Object.entries(record).map(([key, value]) => [key, unwrap(value)])) as unknown as Config
 }
 
+/**
+ * Keep `Volatile<T>` references ONLY for the 8 live UX fields so Loader's `_commitVolatile()`
+ * detects UX-only updates and fires `loader/volatile-update` without restarting the WebSocket,
+ * while unwrapping identity/credential fields so changes there still trigger a clean restart.
+ */
+function unwrapNonUx(parsed: Config): Config {
+  const record = parsed as unknown as Record<string, unknown>
+  return Object.fromEntries(Object.entries(record).map(([key, value]) => [
+    key,
+    LARK_UX_VOLATILE_FIELDS.has(key as keyof LarkUxConfig) ? value : unwrap(value),
+  ])) as unknown as Config
+}
+
 const standard = (schema as unknown as { '~standard': Record<string, unknown> })['~standard']
 const maskedStandard = {
   ...standard,
@@ -107,7 +142,7 @@ const maskedStandard = {
     const result = (standard['validate'] as (input: unknown) => unknown)(value) as
       { issues?: unknown, value?: unknown }
     if (result.issues !== undefined || result.value === undefined) return result
-    return { ...result, value: maskReferences(plain(result.value as Config)) }
+    return { ...result, value: maskReferences(unwrapNonUx(result.value as Config)) }
   },
 }
 
@@ -145,3 +180,28 @@ export const Config = new Proxy(schema, {
     return parsed
   },
 }) as unknown as Schema<Config>
+
+export function extractLarkUxConfig(input: unknown): LarkUxConfig {
+  const parsed = Config(input as Config) as Required<LarkUxConfig>
+  return {
+    requireMentionInGroups: parsed.requireMentionInGroups,
+    groupTopicThreads: parsed.groupTopicThreads,
+    showProgress: parsed.showProgress,
+    progressDetails: parsed.progressDetails,
+    showBackgroundProgress: parsed.showBackgroundProgress,
+    statusReactions: parsed.statusReactions,
+    maxTextBytes: parsed.maxTextBytes,
+    staleAfterMs: parsed.staleAfterMs,
+  }
+}
+
+export function hasOnlyLarkUxChanges(previous: Readonly<Config>, next: Readonly<Config>): boolean {
+  const prevRecord = previous as unknown as Record<string, unknown>
+  const nextRecord = next as unknown as Record<string, unknown>
+  const keys = new Set([...Object.keys(prevRecord), ...Object.keys(nextRecord)])
+  for (const key of keys) {
+    if (LARK_UX_VOLATILE_FIELDS.has(key as keyof LarkUxConfig)) continue
+    if (JSON.stringify(prevRecord[key]) !== JSON.stringify(nextRecord[key])) return false
+  }
+  return true
+}

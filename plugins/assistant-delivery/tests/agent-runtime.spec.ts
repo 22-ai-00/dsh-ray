@@ -13726,12 +13726,11 @@ test('/help, dead preset shortcuts, /permission error copy, and listSlashCommand
     await drive(fixture.service)
     const helpText = fixture.sends.at(-1)?.text ?? ''
     for (const cmd of [
-      '/new', '/stop', '/status', '/model', '/permission', '/tickets', '/help',
+      '/new', '/stop', '/status', '/model', '/permission', '/config', '/tickets', '/help',
       '/feedback', '/workflow', '/learning', '/autonomy', '/update', '/veto', '/version',
     ]) {
       expect(helpText).toContain(cmd)
     }
-    expect(helpText).not.toContain('/config')
 
     for (const dead of ['sessions', 'cd', 'ws', 'get', 'goal', 'plan']) {
       await fixture.service.acceptInbound(message(`evt-dead-${dead}`, `/${dead}`, 'command'))
@@ -13762,7 +13761,7 @@ test('/help, dead preset shortcuts, /permission error copy, and listSlashCommand
 
     const specs = fixture.service.listSlashCommands()
     expect(specs.map(s => s.name)).toEqual([
-      'new', 'stop', 'status', 'model', 'permission', 'tickets', 'help',
+      'new', 'stop', 'status', 'model', 'permission', 'config', 'tickets', 'help',
       'feedback', 'workflow', 'learning', 'autonomy', 'update', 'veto', 'version',
     ])
     expect(specs.find(s => s.name === 'new')?.description).toBe('开始空白新会话，旧会话保留')

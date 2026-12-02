@@ -1398,6 +1398,276 @@ export function renderLarkMessage(input: LarkSendInput): { msgType: 'file' | 'in
       }),
     }
   }
+  if ('configPickerClosed' in input) {
+    return {
+      msgType: 'interactive',
+      content: JSON.stringify({
+        schema: '2.0',
+        config: {
+          compact_width: false,
+          width_mode: 'fill',
+          update_multi: true,
+          enable_forward_interaction: false,
+          summary: { content: '配置面板已关闭' },
+        },
+        header: {
+          template: 'grey',
+          title: { tag: 'plain_text', content: '文鳐参数配置已关闭' },
+          subtitle: { tag: 'plain_text', content: '如需再次查看或修改配置，请重新发送 /config' },
+          icon: { tag: 'standard_icon', token: 'setting_outlined' },
+        },
+        body: {
+          padding: '12px 12px 16px 12px',
+          direction: 'vertical',
+          vertical_spacing: '8px',
+          elements: [
+            surfaceContainer('grey', [
+              { tag: 'div', text: { tag: 'plain_text', content: input.configPickerClosed.summary } },
+            ]),
+          ],
+        },
+      }),
+    }
+  }
+  if ('configPicker' in input) {
+    const card = input.configPicker
+    const picker = card.picker
+    const activeCategory = picker.categories.find(cat => cat.id === picker.activeCategory) ?? picker.categories[0]!
+    const buildSelectControl = (
+      name: string,
+      placeholder: string,
+      options: readonly { readonly value: string; readonly label: string }[],
+      initial: string | undefined,
+      behaviors: readonly Record<string, unknown>[],
+      callbackValue?: Record<string, unknown>,
+    ) => {
+      const selected = initial === undefined ? -1 : options.findIndex(opt => opt.value === initial)
+      const label = selected < 0 ? undefined : options[selected]!.label
+      const unambiguous = label !== undefined && options.filter(opt => opt.label === label).length === 1
+      return {
+        tag: 'select_static',
+        name,
+        width: 'fill',
+        placeholder: { tag: 'plain_text', content: placeholder },
+        options: options.map(opt => ({
+          text: { tag: 'plain_text', content: opt.label },
+          value: opt.value,
+        })),
+        behaviors,
+        ...(callbackValue === undefined ? {} : { value: callbackValue }),
+        ...(selected < 0 ? {} : { initial_index: selected + 1 }),
+        ...(unambiguous ? { initial_option: label } : {}),
+      }
+    }
+
+    const categorySwitcherSelect = buildSelectControl(
+      'config_category',
+      '选择配置分类',
+      picker.categories.map(cat => ({ value: cat.id, label: cat.label })),
+      activeCategory.id,
+      [{ type: 'callback', value: card.switchCategorySelectValue }],
+      card.switchCategorySelectValue,
+    )
+
+    const categoryButton = (catId: import('@dsh-ray/assistant-delivery').ConfigCategoryId) => {
+      const cat = picker.categories.find(c => c.id === catId)
+      const isCurrent = activeCategory.id === catId
+      const value = card.categoryButtonValues[catId]
+      return {
+        tag: 'button',
+        name: `config_tab_${catId}`,
+        type: isCurrent ? 'primary' : 'default',
+        width: 'fill',
+        size: 'small',
+        text: { tag: 'plain_text', content: cat?.label ?? catId },
+        value,
+        behaviors: [{ type: 'callback', value }],
+      }
+    }
+
+    const buttonGridRow = (
+      left: import('@dsh-ray/assistant-delivery').ConfigCategoryId,
+      right: import('@dsh-ray/assistant-delivery').ConfigCategoryId,
+    ) => ({
+      tag: 'column_set',
+      flex_mode: 'bisect',
+      horizontal_spacing: '8px',
+      columns: [
+        {
+          tag: 'column',
+          width: 'weighted',
+          weight: 1,
+          elements: [categoryButton(left)],
+        },
+        {
+          tag: 'column',
+          width: 'weighted',
+          weight: 1,
+          elements: [categoryButton(right)],
+        },
+      ],
+    })
+
+    const bodyElements: Record<string, unknown>[] = [
+      surfaceContainer('grey', [
+        { tag: 'markdown', content: '**配置分类导航**', text_align: 'left' },
+        categorySwitcherSelect,
+        buttonGridRow('conversation', 'lark'),
+        buttonGridRow('routing', 'providers'),
+      ]),
+    ]
+
+    const effectiveNotice = card.notice ?? activeCategory.notice
+    if (effectiveNotice !== undefined && effectiveNotice.trim() !== '') {
+      bodyElements.push(surfaceContainer('green', [
+        { tag: 'markdown', content: effectiveNotice, text_align: 'left' },
+      ]))
+    }
+
+    if (activeCategory.id === 'providers' && picker.conversationKind !== 'dm') {
+      bodyElements.push(surfaceContainer('orange', [
+        {
+          tag: 'markdown',
+          content: '**仅限机器人私聊（DM）**\n出于安全限制，模型 Provider 与 API Key 配置仅可在机器人私聊中查看和修改，群聊已自动屏蔽。',
+          text_align: 'left',
+        },
+      ]))
+    } else if (!activeCategory.available) {
+      bodyElements.push(surfaceContainer('orange', [
+        {
+          tag: 'markdown',
+          content: `**当前分类暂不可用**\n${activeCategory.unavailableReason ?? '相关服务未挂载'}`,
+          text_align: 'left',
+        },
+      ]))
+    } else {
+      let activeFields = activeCategory.fields
+      if (activeCategory.id === 'providers' && picker.conversationKind === 'dm'
+        && activeCategory.providers !== undefined && activeCategory.providers.length > 0) {
+        const selectedProvider = activeCategory.providers.find(p => p.id === (picker.activeProviderId ?? activeCategory.activeProviderId))
+          ?? activeCategory.providers[0]!
+        activeFields = selectedProvider.fields
+        if (card.switchProviderValue !== undefined) {
+          bodyElements.push(surfaceContainer('blue', [
+            { tag: 'markdown', content: '**选择或新增 Provider**', text_align: 'left' },
+            buildSelectControl(
+              'config_provider_select',
+              '选择 Provider',
+              activeCategory.providers.map(p => ({ value: p.id, label: p.label })),
+              selectedProvider.id,
+              [{ type: 'callback', value: card.switchProviderValue }],
+              card.switchProviderValue,
+            ),
+            ...(selectedProvider.isNew ? [] : [{
+              tag: 'markdown',
+              content: `<font color='grey'>当前 Provider ID：${selectedProvider.id}（只读；如需新 ID 请切换至新增自定义 Provider）</font>`,
+              text_size: 'notation',
+              text_align: 'left',
+            }]),
+          ]))
+        }
+      }
+
+      const formElements: Record<string, unknown>[] = []
+      for (const field of activeFields) {
+        if (field.kind === 'select') {
+          formElements.push(surfaceContainer('blue', [
+            { tag: 'markdown', content: `**<font color='blue'>${field.label}</font>**`, text_align: 'left' },
+            ...(field.description === undefined ? [] : [
+              { tag: 'markdown', content: `<font color='grey'>${field.description}</font>`, text_size: 'notation', text_align: 'left' },
+            ]),
+            buildSelectControl(field.key, `请选择 ${field.label}`, field.options, field.currentValue, []),
+          ]))
+        } else {
+          const inputControl: Record<string, unknown> = {
+            tag: 'input',
+            name: field.key,
+            width: 'fill',
+            input_type: field.inputType === 'password' ? 'password' : 'text',
+            label: { tag: 'plain_text', content: field.label },
+            label_position: 'top',
+            ...(field.placeholder === undefined ? {} : { placeholder: { tag: 'plain_text', content: field.placeholder } }),
+            ...(field.inputType !== 'password' && field.currentValue !== undefined ? { default_value: field.currentValue } : {}),
+            ...(field.maxLength === undefined ? {} : { max_length: field.maxLength }),
+            ...(field.required === undefined ? {} : { required: field.required }),
+          }
+          const notes: Record<string, unknown>[] = []
+          if (field.statusBadge !== undefined) {
+            notes.push({ tag: 'markdown', content: `当前密钥状态：**${field.statusBadge}**`, text_size: 'notation', text_align: 'left' })
+          }
+          if (field.description !== undefined) {
+            notes.push({ tag: 'markdown', content: `<font color='grey'>${field.description}</font>`, text_size: 'notation', text_align: 'left' })
+          }
+          if (field.unavailableReason !== undefined) {
+            notes.push({ tag: 'markdown', content: `<font color='orange'>${field.unavailableReason}</font>`, text_size: 'notation', text_align: 'left' })
+          }
+          formElements.push(surfaceContainer('blue', [...notes, inputControl]))
+        }
+      }
+
+      formElements.push({
+        tag: 'button',
+        name: 'config_submit',
+        type: 'primary',
+        width: 'fill',
+        action_type: 'form_submit',
+        form_action_type: 'submit',
+        form_name: 'config_form',
+        icon: { tag: 'standard_icon', token: 'done_outlined' },
+        text: { tag: 'plain_text', content: '保存当前分类配置' },
+        value: card.submitValue,
+        behaviors: [{ type: 'callback', value: card.submitValue }],
+      })
+
+      bodyElements.push({
+        tag: 'form',
+        name: 'config_form',
+        direction: 'vertical',
+        vertical_spacing: '8px',
+        elements: formElements,
+      })
+    }
+
+    bodyElements.push({
+      tag: 'button',
+      name: 'config_close',
+      type: 'default',
+      width: 'fill',
+      icon: { tag: 'standard_icon', token: 'close_outlined' },
+      text: { tag: 'plain_text', content: '关闭配置面板' },
+      value: card.closeValue,
+      behaviors: [{ type: 'callback', value: card.closeValue }],
+    })
+
+    return {
+      msgType: 'interactive',
+      content: JSON.stringify({
+        schema: '2.0',
+        config: {
+          compact_width: false,
+          width_mode: 'fill',
+          update_multi: true,
+          enable_forward_interaction: false,
+          summary: { content: `文鳐参数配置：${activeCategory.label}` },
+        },
+        header: {
+          template: 'blue',
+          title: { tag: 'plain_text', content: '文鳐参数配置' },
+          subtitle: {
+            tag: 'plain_text',
+            content: `${activeCategory.label} · ${picker.conversationKind === 'dm' ? '私聊模式' : '群聊模式（仅非敏感配置）'}`,
+          },
+          icon: { tag: 'standard_icon', token: 'setting_outlined' },
+        },
+        body: {
+          padding: '12px 12px 16px 12px',
+          direction: 'vertical',
+          vertical_spacing: '8px',
+          elements: bodyElements,
+        },
+      }),
+    }
+  }
   if ('approval' in input) {
     return renderLarkApprovalCard(input.approval, { surfaceContainer, equalButtonColumnSet })
   }
@@ -1921,8 +2191,16 @@ export class OfficialLarkTransport implements LarkTransport {
       },
       'card.action.trigger': async (raw: unknown) => {
         if (this.handlers === undefined) return
-        const action = normalizeCardAction(raw as unknown as RawCardActionEvent)
+        const action = normalizeCardAction(raw as unknown as RawCardActionEvent, { includeRaw: true })
         if (action === null) return
+        const rawAction = (action.raw as { action?: { form_value?: unknown; input_value?: unknown } } | undefined)?.action
+        const rawFormValue = rawAction?.form_value
+        const formValue = rawFormValue !== null
+          && typeof rawFormValue === 'object'
+          && !Array.isArray(rawFormValue)
+          ? Object.fromEntries(Object.entries(rawFormValue as Record<string, unknown>))
+          : undefined
+        const inputValue = typeof rawAction?.input_value === 'string' ? rawAction.input_value : undefined
         return await this.handlers.cardAction({
           messageId: action.messageId,
           chatId: action.chatId,
@@ -1931,6 +2209,8 @@ export class OfficialLarkTransport implements LarkTransport {
           tag: action.action.tag,
           ...(action.action.name === undefined ? {} : { name: action.action.name }),
           ...(action.action.option === undefined ? {} : { option: action.action.option }),
+          ...(formValue === undefined ? {} : { formValue }),
+          ...(inputValue === undefined ? {} : { inputValue }),
         })
       },
     })

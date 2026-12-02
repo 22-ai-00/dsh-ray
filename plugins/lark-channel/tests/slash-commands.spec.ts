@@ -188,18 +188,18 @@ describe('OfficialLarkTransport app_slash_commands CRUD', () => {
 })
 
 describe('reconcileLarkSlashCommands', () => {
-  test('is strictly idempotent across repeated runs and excludes /config in M1', async () => {
+  test('is strictly idempotent across repeated runs and includes /config in M2', async () => {
     const { transport, items, calls } = createStatefulSlashCommandTransport()
     const desired = getCanonicalLarkSlashCommandSpecs()
-    expect(desired).toHaveLength(14)
-    expect(desired.some(item => item.command === 'config')).toBe(false)
+    expect(desired).toHaveLength(15)
+    expect(desired.some(item => item.command === 'config')).toBe(true)
 
     const first = await reconcileLarkSlashCommands(transport, { desired })
     expect(first.status).toBe('reconciled')
-    expect(first.created).toHaveLength(14)
+    expect(first.created).toHaveLength(15)
     expect(first.updated).toEqual([])
     expect(first.deleted).toEqual([])
-    expect(items.size).toBe(14)
+    expect(items.size).toBe(15)
 
     calls.create.length = 0
     calls.update.length = 0
@@ -210,7 +210,7 @@ describe('reconcileLarkSlashCommands', () => {
     expect(second.created).toEqual([])
     expect(second.updated).toEqual([])
     expect(second.deleted).toEqual([])
-    expect(second.unchanged).toHaveLength(14)
+    expect(second.unchanged).toHaveLength(15)
     expect(calls.create).toEqual([])
     expect(calls.update).toEqual([])
     expect(calls.delete).toEqual([])
@@ -251,13 +251,14 @@ describe('reconcileLarkSlashCommands', () => {
     expect(result.updated).toEqual(['new'])
     expect(result.unchanged).toEqual(['help'])
     expect(result.preserved).toEqual(['compact'])
-    expect(result.created).toHaveLength(12)
+    expect(result.created).toHaveLength(13)
 
     const liveCommands = new Set([...items.values()].map(item => item.command))
     for (const dead of DEAD_PRESET_SLASH_COMMANDS) {
       expect(liveCommands.has(dead)).toBe(false)
     }
     expect(liveCommands.has('compact')).toBe(true)
+    expect(liveCommands.has('config')).toBe(true)
     expect(liveCommands.has('workflow')).toBe(true)
     expect(liveCommands.has('veto')).toBe(true)
     expect(liveCommands.has('tickets')).toBe(true)

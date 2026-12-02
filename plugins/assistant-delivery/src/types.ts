@@ -602,6 +602,7 @@ export interface OutboundIntent {
   text: string
   format?: OutboundFormat
   approval?: ApprovalIntent
+  configPicker?: ConfigPickerIntent
   modelPicker?: ModelPickerIntent
   permissionPicker?: PermissionPickerIntent
   replyToEventId?: string
@@ -623,7 +624,109 @@ export interface OutboundTextAttachment {
   sha256: string
 }
 
-export type OutboundFormat = 'approval' | 'markdown' | 'model-picker' | 'permission-picker' | 'plain'
+export type OutboundFormat = 'approval' | 'config-picker' | 'markdown' | 'model-picker' | 'permission-picker' | 'plain'
+
+export type ConfigCategoryId = 'conversation' | 'lark' | 'routing' | 'providers'
+
+export interface ConfigPickerSelectOption {
+  readonly value: string
+  readonly label: string
+}
+
+export interface ConfigPickerSelectField {
+  readonly kind: 'select'
+  readonly key: string
+  readonly label: string
+  readonly description?: string
+  readonly options: readonly ConfigPickerSelectOption[]
+  readonly currentValue: string
+  readonly unavailableReason?: string
+}
+
+export interface ConfigPickerInputField {
+  readonly kind: 'input'
+  readonly key: string
+  readonly label: string
+  readonly description?: string
+  readonly inputType: 'text' | 'number' | 'password'
+  /** Never set for `password` fields; strictly omitted across Outbox/SQLite/cards. */
+  readonly currentValue?: string
+  readonly placeholder?: string
+  readonly required?: boolean
+  readonly maxLength?: number
+  readonly statusBadge?: string
+  readonly unavailableReason?: string
+}
+
+export type ConfigPickerField = ConfigPickerSelectField | ConfigPickerInputField
+
+export interface ConfigPickerProviderItem {
+  readonly id: string
+  readonly label: string
+  readonly isNew?: boolean
+  readonly credentialRef?: string
+  readonly credentialConfigured?: boolean
+  readonly credentialMasked?: string
+  readonly credentialWritable?: boolean
+  readonly fields: readonly ConfigPickerField[]
+}
+
+export interface ConfigPickerCategorySnapshot {
+  readonly id: ConfigCategoryId
+  readonly label: string
+  readonly subtitle: string
+  readonly available: boolean
+  readonly unavailableReason?: string
+  readonly dmOnly?: boolean
+  readonly namespace?: string
+  readonly revision?: number
+  readonly notice?: string
+  readonly fields: readonly ConfigPickerField[]
+  readonly providers?: readonly ConfigPickerProviderItem[]
+  readonly activeProviderId?: string
+}
+
+export interface ConfigPickerIntent {
+  readonly operationId: string
+  readonly issuedAt: number
+  readonly expiresAt: number
+  readonly bindingVersion: number
+  readonly sessionId: string
+  readonly conversationKind: ConversationKind
+  readonly activeCategory: ConfigCategoryId
+  readonly activeProviderId?: string
+  readonly stateHash: string
+  readonly categories: readonly ConfigPickerCategorySnapshot[]
+}
+
+export interface ConfigPickerActionInput {
+  readonly operationId: string
+  readonly callbackEventId: string
+  readonly callbackChatId: string
+  readonly cardMessageId: string
+  readonly bindingId: string
+  readonly bindingVersion: number
+  readonly sessionId: string
+  readonly conversationKind: ConversationKind
+  readonly principal: ExternalPrincipalKey
+  readonly issuedAt: number
+  readonly expiresAt: number
+  readonly expectedStateHash: string
+  readonly category: ConfigCategoryId
+  readonly action: 'switch_category' | 'switch_provider' | 'submit_form' | 'close'
+  readonly providerId?: string
+  readonly formValues?: Readonly<Record<string, string>>
+  readonly ephemeralSecret?: string
+}
+
+export interface ConfigPickerActionResult {
+  readonly ok: boolean
+  readonly toastType: 'success' | 'info' | 'warning'
+  readonly toastMessage: string
+  readonly closed?: boolean
+  readonly configPicker?: ConfigPickerIntent
+  readonly notice?: string
+}
 
 export interface ApprovalIntent {
   operationId: string

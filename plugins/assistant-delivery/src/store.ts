@@ -82,6 +82,11 @@ import {
   getDeterministicallyDeidentifiedWorkflowTemplate,
 } from './workflow-auto-producer.js'
 import type {
+  ConfigCategoryId,
+  ConfigPickerCategorySnapshot,
+  ConfigPickerField,
+  ConfigPickerIntent,
+  ConfigPickerProviderItem,
   ConversationBinding,
   ConversationModelSelection,
   ConversationRef,
@@ -1798,8 +1803,8 @@ Record<string, string> | undefined {
 
 function canonicalIntent(input: OutboundIntent, binding: ConversationBinding, maxTextBytes: number): OutboundIntent {
   const allowed = [
-    'idempotencyKey', 'bindingId', 'target', 'text', 'format', 'approval', 'modelPicker', 'permissionPicker',
-    'replyToEventId', 'metadata', 'attachment',
+    'idempotencyKey', 'bindingId', 'target', 'text', 'format', 'approval', 'configPicker',
+    'modelPicker', 'permissionPicker', 'replyToEventId', 'metadata', 'attachment',
   ]
   if (input === null || typeof input !== 'object' || Array.isArray(input) || Object.keys(input).some(key => !allowed.includes(key))) {
     throw new DeliveryStoreError('invalid-intent', 'outbound intent shape is invalid')
@@ -1822,8 +1827,8 @@ function canonicalIntent(input: OutboundIntent, binding: ConversationBinding, ma
     throw new DeliveryStoreError('invalid-intent', 'outbound text exceeds its byte budget')
   }
   const format = input.format ?? 'plain'
-  if (format !== 'plain' && format !== 'markdown' && format !== 'approval' && format !== 'model-picker'
-    && format !== 'permission-picker') {
+  if (format !== 'plain' && format !== 'markdown' && format !== 'approval' && format !== 'config-picker'
+    && format !== 'model-picker' && format !== 'permission-picker') {
     throw new DeliveryStoreError('invalid-intent', 'outbound format is invalid')
   }
   let approval: OutboundIntent['approval']
@@ -1855,6 +1860,12 @@ function canonicalIntent(input: OutboundIntent, binding: ConversationBinding, ma
   } else if (input.approval !== undefined) {
     throw new DeliveryStoreError('invalid-intent', 'approval payload requires approval format')
   }
+  let configPicker: ConfigPickerIntent | undefined
+  if (format === 'config-picker') {
+    configPicker = canonicalConfigPicker(input.configPicker, binding)
+  } else if (input.configPicker !== undefined) {
+    throw new DeliveryStoreError('invalid-intent', 'config picker payload requires config-picker format')
+  }
   let modelPicker: ModelPickerIntent | undefined
   if (format === 'model-picker') {
     modelPicker = canonicalModelPicker(input.modelPicker)
@@ -1879,6 +1890,7 @@ function canonicalIntent(input: OutboundIntent, binding: ConversationBinding, ma
   const attachment = canonicalTextAttachment(input.attachment, format, maxTextBytes)
   return { idempotencyKey, bindingId, target, text: input.text, format,
     ...(approval === undefined ? {} : { approval }),
+    ...(configPicker === undefined ? {} : { configPicker }),
     ...(modelPicker === undefined ? {} : { modelPicker }),
     ...(permissionPicker === undefined ? {} : { permissionPicker }),
     ...(replyToEventId === undefined ? {} : { replyToEventId }),
@@ -1962,6 +1974,7 @@ function parseOwnerRouteReceipt(record: Readonly<OutboxRecord>): ParsedOwnerRout
     || metadata['dsh.route.receiptVersion'] !== '2'
     || !['plain', 'markdown'].includes(record.intent.format ?? 'plain')
     || record.intent.approval !== undefined
+    || record.intent.configPicker !== undefined
     || record.intent.modelPicker !== undefined
     || record.intent.permissionPicker !== undefined
     || record.intent.replyToEventId !== undefined) return { kind: 'invalid' }
@@ -2026,6 +2039,251 @@ function ownerRouteReceiptMetadata(input: {
     'dsh.route.receiptVersion': String(snapshot.receiptVersion),
     'dsh.route.sourceHash': digest(input.sourceId),
     'dsh.route.sourceId': input.sourceId,
+  }
+}
+
+const CONFIG_PICKER_CATEGORY_IDS: ReadonlySet<ConfigCategoryId> = new Set([
+  'conversation',
+  'lark',
+  'routing',
+  'providers',
+])
+
+function canonicalConfigPickerField(input: ConfigPickerField): ConfigPickerField {
+  if (input === null || typeof input !== 'object' || Array.isArray(input)) {
+    throw new DeliveryStoreError('invalid-intent', 'config picker field is invalid')
+  }
+  const key = validateBindingText(input.key, 'configPicker.field.key', 120)
+  const label = validateBindingText(input.label, 'configPicker.field.label', 120)
+  const description = input.description === undefined
+    ? undefined
+    : validateBindingText(input.description, 'configPicker.field.description', 400)
+  const unavailableReason = input.unavailableReason === undefined
+    ? undefined
+    : validateBindingText(input.unavailableReason, 'configPicker.field.unavailableReason', 240)
+  if (input.kind === 'select') {
+    const allowed = ['kind', 'key', 'label', 'description', 'options', 'currentValue', 'unavailableReason']
+    if (Object.keys(input).some(field => !allowed.includes(field))
+      || !Array.isArray(input.options) || input.options.length > 80) {
+      throw new DeliveryStoreError('invalid-intent', 'config picker select field is invalid')
+    }
+    const options = input.options.map(option => {
+      if (option === null || typeof option !== 'object' || Array.isArray(option)
+        || Object.keys(option).length !== 2 || Object.keys(option).some(f => f !== 'value' && f !== 'label')) {
+        throw new DeliveryStoreError('invalid-intent', 'config picker select option is invalid')
+      }
+      return {
+        value: typeof option.value === 'string' && option.value.length <= 256 ? option.value : (() => {
+          throw new DeliveryStoreError('invalid-intent', 'config picker select option value is invalid')
+        })(),
+        label: validateBindingText(option.label, 'configPicker.option.label', 160),
+      }
+    })
+    if (typeof input.currentValue !== 'string' || input.currentValue.length > 256) {
+      throw new DeliveryStoreError('invalid-intent', 'config picker select currentValue is invalid')
+    }
+    return {
+      kind: 'select',
+      key,
+      label,
+      ...(description === undefined ? {} : { description }),
+      options,
+      currentValue: input.currentValue,
+      ...(unavailableReason === undefined ? {} : { unavailableReason }),
+    }
+  }
+  if (input.kind === 'input') {
+    const allowed = [
+      'kind', 'key', 'label', 'description', 'inputType', 'currentValue',
+      'placeholder', 'required', 'maxLength', 'statusBadge', 'unavailableReason',
+    ]
+    if (Object.keys(input).some(field => !allowed.includes(field))
+      || (input.inputType !== 'text' && input.inputType !== 'number' && input.inputType !== 'password')) {
+      throw new DeliveryStoreError('invalid-intent', 'config picker input field is invalid')
+    }
+    if (input.inputType === 'password' && input.currentValue !== undefined) {
+      throw new DeliveryStoreError('invalid-intent', 'config picker password field must never carry currentValue')
+    }
+    const currentValue = input.currentValue === undefined
+      ? undefined
+      : typeof input.currentValue === 'string' && input.currentValue.length <= 1_024
+        ? input.currentValue
+        : (() => { throw new DeliveryStoreError('invalid-intent', 'config picker input currentValue is invalid') })()
+    const placeholder = input.placeholder === undefined
+      ? undefined
+      : validateBindingText(input.placeholder, 'configPicker.field.placeholder', 200)
+    const statusBadge = input.statusBadge === undefined
+      ? undefined
+      : validateBindingText(input.statusBadge, 'configPicker.field.statusBadge', 160)
+    if (input.required !== undefined && typeof input.required !== 'boolean') {
+      throw new DeliveryStoreError('invalid-intent', 'config picker input required flag is invalid')
+    }
+    if (input.maxLength !== undefined && (!Number.isSafeInteger(input.maxLength) || input.maxLength < 1 || input.maxLength > 2_048)) {
+      throw new DeliveryStoreError('invalid-intent', 'config picker input maxLength is invalid')
+    }
+    return {
+      kind: 'input',
+      key,
+      label,
+      ...(description === undefined ? {} : { description }),
+      inputType: input.inputType,
+      ...(currentValue === undefined ? {} : { currentValue }),
+      ...(placeholder === undefined ? {} : { placeholder }),
+      ...(input.required === undefined ? {} : { required: input.required }),
+      ...(input.maxLength === undefined ? {} : { maxLength: input.maxLength }),
+      ...(statusBadge === undefined ? {} : { statusBadge }),
+      ...(unavailableReason === undefined ? {} : { unavailableReason }),
+    }
+  }
+  throw new DeliveryStoreError('invalid-intent', 'config picker field kind is invalid')
+}
+
+function canonicalConfigPickerProviderItem(input: ConfigPickerProviderItem): ConfigPickerProviderItem {
+  const allowed = [
+    'id', 'label', 'isNew', 'credentialRef', 'credentialConfigured',
+    'credentialMasked', 'credentialWritable', 'fields',
+  ]
+  if (input === null || typeof input !== 'object' || Array.isArray(input)
+    || Object.keys(input).some(field => !allowed.includes(field))
+    || !Array.isArray(input.fields) || input.fields.length > 20) {
+    throw new DeliveryStoreError('invalid-intent', 'config picker provider item is invalid')
+  }
+  const id = validateBindingText(input.id, 'configPicker.provider.id', 120)
+  const label = validateBindingText(input.label, 'configPicker.provider.label', 160)
+  const credentialRef = input.credentialRef === undefined
+    ? undefined
+    : validateBindingText(input.credentialRef, 'configPicker.provider.credentialRef', 128)
+  const credentialMasked = input.credentialMasked === undefined
+    ? undefined
+    : validateBindingText(input.credentialMasked, 'configPicker.provider.credentialMasked', 128)
+  if ((input.isNew !== undefined && typeof input.isNew !== 'boolean')
+    || (input.credentialConfigured !== undefined && typeof input.credentialConfigured !== 'boolean')
+    || (input.credentialWritable !== undefined && typeof input.credentialWritable !== 'boolean')) {
+    throw new DeliveryStoreError('invalid-intent', 'config picker provider metadata is invalid')
+  }
+  return {
+    id,
+    label,
+    ...(input.isNew === undefined ? {} : { isNew: input.isNew }),
+    ...(credentialRef === undefined ? {} : { credentialRef }),
+    ...(input.credentialConfigured === undefined ? {} : { credentialConfigured: input.credentialConfigured }),
+    ...(credentialMasked === undefined ? {} : { credentialMasked }),
+    ...(input.credentialWritable === undefined ? {} : { credentialWritable: input.credentialWritable }),
+    fields: input.fields.map(canonicalConfigPickerField),
+  }
+}
+
+function canonicalConfigPickerCategory(
+  input: ConfigPickerCategorySnapshot,
+  conversationKind: ConversationBinding['conversation']['kind'],
+): ConfigPickerCategorySnapshot {
+  const allowed = [
+    'id', 'label', 'subtitle', 'available', 'unavailableReason', 'dmOnly',
+    'namespace', 'revision', 'notice', 'fields', 'providers', 'activeProviderId',
+  ]
+  if (input === null || typeof input !== 'object' || Array.isArray(input)
+    || Object.keys(input).some(field => !allowed.includes(field))
+    || !CONFIG_PICKER_CATEGORY_IDS.has(input.id)
+    || typeof input.available !== 'boolean'
+    || !Array.isArray(input.fields) || input.fields.length > 24) {
+    throw new DeliveryStoreError('invalid-intent', 'config picker category is invalid')
+  }
+  const label = validateBindingText(input.label, 'configPicker.category.label', 120)
+  const subtitle = validateBindingText(input.subtitle, 'configPicker.category.subtitle', 240)
+  const unavailableReason = input.unavailableReason === undefined
+    ? undefined
+    : validateBindingText(input.unavailableReason, 'configPicker.category.unavailableReason', 240)
+  const namespace = input.namespace === undefined
+    ? undefined
+    : validateBindingText(input.namespace, 'configPicker.category.namespace', 128)
+  const notice = input.notice === undefined
+    ? undefined
+    : validateBindingText(input.notice, 'configPicker.category.notice', 400)
+  const activeProviderId = input.activeProviderId === undefined
+    ? undefined
+    : validateBindingText(input.activeProviderId, 'configPicker.category.activeProviderId', 120)
+  if ((input.dmOnly !== undefined && typeof input.dmOnly !== 'boolean')
+    || (input.revision !== undefined && (!Number.isSafeInteger(input.revision) || input.revision < 0))) {
+    throw new DeliveryStoreError('invalid-intent', 'config picker category revision is invalid')
+  }
+  if (input.id === 'providers' && conversationKind !== 'dm') {
+    if (input.dmOnly !== true || input.fields.length !== 0 || input.providers !== undefined
+      || activeProviderId !== undefined) {
+      throw new DeliveryStoreError('invalid-intent', 'config picker providers require dm conversation')
+    }
+  }
+  if (input.providers !== undefined && (!Array.isArray(input.providers) || input.providers.length > 30)) {
+    throw new DeliveryStoreError('invalid-intent', 'config picker providers list is invalid')
+  }
+  return {
+    id: input.id,
+    label,
+    subtitle,
+    available: input.available,
+    ...(unavailableReason === undefined ? {} : { unavailableReason }),
+    ...(input.dmOnly === undefined ? {} : { dmOnly: input.dmOnly }),
+    ...(namespace === undefined ? {} : { namespace }),
+    ...(input.revision === undefined ? {} : { revision: input.revision }),
+    ...(notice === undefined ? {} : { notice }),
+    fields: input.fields.map(canonicalConfigPickerField),
+    ...(input.providers === undefined ? {} : { providers: input.providers.map(canonicalConfigPickerProviderItem) }),
+    ...(activeProviderId === undefined ? {} : { activeProviderId }),
+  }
+}
+
+function canonicalConfigPicker(
+  input: ConfigPickerIntent | undefined,
+  binding: ConversationBinding,
+): ConfigPickerIntent {
+  const allowed = [
+    'operationId', 'issuedAt', 'expiresAt', 'bindingVersion', 'sessionId',
+    'conversationKind', 'activeCategory', 'activeProviderId', 'stateHash', 'categories',
+  ]
+  if (input === undefined || input === null || typeof input !== 'object' || Array.isArray(input)
+    || Object.keys(input).some(field => !allowed.includes(field))) {
+    throw new DeliveryStoreError('invalid-intent', 'config picker intent shape is invalid')
+  }
+  const operationId = validateBindingText(input.operationId, 'operationId', 256)
+  const sessionId = validateBindingText(input.sessionId, 'sessionId', 512)
+  if (!Number.isSafeInteger(input.issuedAt) || input.issuedAt < 1
+    || !Number.isSafeInteger(input.expiresAt) || input.expiresAt <= input.issuedAt) {
+    throw new DeliveryStoreError('invalid-intent', 'config picker lifetime is invalid')
+  }
+  if (!Number.isSafeInteger(input.bindingVersion) || input.bindingVersion < 1
+    || input.bindingVersion !== binding.version || sessionId !== binding.sessionId
+    || input.conversationKind !== binding.conversation.kind) {
+    throw new DeliveryStoreError('invalid-intent', 'config picker binding snapshot is invalid')
+  }
+  if (!CONFIG_PICKER_CATEGORY_IDS.has(input.activeCategory)) {
+    throw new DeliveryStoreError('invalid-intent', 'config picker active category is invalid')
+  }
+  if (typeof input.stateHash !== 'string' || !/^[a-f0-9]{64}$/u.test(input.stateHash)) {
+    throw new DeliveryStoreError('invalid-intent', 'config picker state hash is invalid')
+  }
+  const activeProviderId = input.activeProviderId === undefined
+    ? undefined
+    : validateBindingText(input.activeProviderId, 'configPicker.activeProviderId', 120)
+  if (input.conversationKind !== 'dm' && activeProviderId !== undefined) {
+    throw new DeliveryStoreError('invalid-intent', 'config picker provider requires dm conversation')
+  }
+  if (!Array.isArray(input.categories) || input.categories.length < 1 || input.categories.length > 4) {
+    throw new DeliveryStoreError('invalid-intent', 'config picker categories list is invalid')
+  }
+  const categories = input.categories.map(entry => canonicalConfigPickerCategory(entry, binding.conversation.kind))
+  if (new Set(categories.map(entry => entry.id)).size !== categories.length) {
+    throw new DeliveryStoreError('invalid-intent', 'config picker categories contain duplicates')
+  }
+  return {
+    operationId,
+    issuedAt: input.issuedAt,
+    expiresAt: input.expiresAt,
+    bindingVersion: input.bindingVersion,
+    sessionId,
+    conversationKind: input.conversationKind,
+    activeCategory: input.activeCategory,
+    ...(activeProviderId === undefined ? {} : { activeProviderId }),
+    stateHash: input.stateHash,
+    categories,
   }
 }
 
@@ -6705,6 +6963,101 @@ export class DeliveryStore {
       throw new DeliveryStoreError('invalid-intent', 'persisted model picker intent is invalid')
     }
     return { ...record, intent }
+  }
+
+  getConfigPicker(operationId: string, bindingId: string): ConfigPickerIntent | undefined {
+    return this.getConfigPickerRecord(operationId, bindingId)?.intent.configPicker
+  }
+
+  getConfigPickerRecord(operationId: string, bindingId: string): OutboxRecord | undefined {
+    this.assertOpen()
+    const operation = validateBindingText(operationId, 'operationId', 256)
+    const bindingKey = validateBindingText(bindingId, 'bindingId', 256)
+    const row = this.database.prepare(`${outboxSelect}
+      WHERE binding_id = ? AND json_valid(intent_json)
+        AND json_extract(intent_json, '$.configPicker.operationId') = ?
+      ORDER BY created_at DESC, id DESC LIMIT 1`).get(bindingKey, operation) as OutboxRow | undefined
+    if (row === undefined) return undefined
+    const binding = this.getBinding(bindingKey)
+    if (binding === undefined) throw new DeliveryStoreError('invalid-intent', 'config picker binding does not exist')
+    const record = outboxFromRow(row)
+    const intent = canonicalIntent(record.intent, binding, this.maxTextBytes)
+    if (intent.format !== 'config-picker' || intent.configPicker?.operationId !== operation
+      || digest(JSON.stringify(intent)) !== record.intentHash) {
+      throw new DeliveryStoreError('invalid-intent', 'persisted config picker intent is invalid')
+    }
+    return { ...record, intent }
+  }
+
+  latestAdmissionCursor(): Readonly<{ epoch: string; sequence: number }> | undefined {
+    this.assertOpen()
+    const row = this.database.prepare(`
+      SELECT epoch, admission_sequence
+      FROM delivery_inbox_admissions
+      ORDER BY admission_sequence DESC LIMIT 1
+    `).get() as { epoch: string; admission_sequence: number } | undefined
+    return row === undefined ? undefined : Object.freeze({ epoch: row.epoch, sequence: row.admission_sequence })
+  }
+
+  claimConfigCallbackInbox(input: {
+    envelope: InboundEnvelope
+    bindingId: string
+    ownerId: string
+    leaseMs: number
+  }): { duplicate: boolean; record: InboxRecord; fencingToken: number } {
+    this.assertOpen()
+    const bindingId = validateBindingText(input.bindingId, 'bindingId', 256)
+    const ownerId = validateBindingText(input.ownerId, 'ownerId', 256)
+    if (!Number.isSafeInteger(input.leaseMs) || input.leaseMs < 1) {
+      throw new DeliveryStoreError('conflict', 'invalid inbox lease')
+    }
+    const accepted = this.acceptInbound(input.envelope)
+    const existing = accepted.record
+    if (accepted.duplicate) {
+      if (existing.status === 'processed' && existing.bindingId === bindingId) {
+        return { duplicate: true, record: existing, fencingToken: 0 }
+      }
+      if (existing.status === 'dead_letter') {
+        throw new DeliveryStoreError('conflict', 'config callback selection previously failed')
+      }
+      if (existing.status === 'claimed') {
+        throw new DeliveryStoreError('conflict', 'config callback selection is already in progress')
+      }
+    }
+    const binding = this.getBinding(bindingId)
+    if (binding?.status !== 'active'
+      || conversationHash(existing.envelope.conversation) !== conversationHash(binding.conversation)
+      || principalHash(existing.envelope.principal) !== principalHash(binding.principal)) {
+      throw new DeliveryStoreError('invalid-binding', 'config callback binding is not active')
+    }
+    const now = this.now()
+    return this.transaction(() => {
+      const current = this.getInbox(existing.id)!
+      if (current.status === 'processed' && current.bindingId === bindingId) {
+        return { duplicate: true, record: current, fencingToken: 0 }
+      }
+      if (!['received', 'authorized'].includes(current.status)) {
+        throw new DeliveryStoreError('conflict', `cannot claim config callback inbox in ${current.status}`)
+      }
+      const previousFence = this.database.prepare(
+        'SELECT COALESCE(MAX(fencing_token), 0) AS maximum FROM inbox_attempts WHERE inbox_id = ?',
+      ).get(current.id) as { maximum: number }
+      const fencingToken = previousFence.maximum + 1
+      const changed = this.database.prepare(`
+        UPDATE inbox_messages SET status = 'claimed', binding_id = ?, claimed_by = ?,
+          fencing_token = ?, lease_until = ?, attempt_count = attempt_count + 1,
+          failure_code = NULL, updated_at = ?
+        WHERE id = ? AND status IN ('received', 'authorized')
+      `).run(bindingId, ownerId, fencingToken, now + input.leaseMs, now, current.id)
+      if (changed.changes !== 1) {
+        throw new DeliveryStoreError('conflict', 'config callback inbox claim lost a race')
+      }
+      this.database.prepare(`
+        INSERT INTO inbox_attempts (id, inbox_id, attempt_number, owner_id, fencing_token, status, created_at)
+        VALUES (?, ?, ?, ?, ?, 'claimed', ?)
+      `).run(`inbox_attempt_${randomUUID()}`, current.id, fencingToken, ownerId, fencingToken, now)
+      return { duplicate: false, record: this.getInbox(current.id)!, fencingToken }
+    })
   }
 
   getPermissionPicker(operationId: string, bindingId: string): PermissionPickerIntent | undefined {

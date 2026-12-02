@@ -431,7 +431,7 @@ describe('LarkDeliveryAdapter command card routing & fallback', () => {
     expect(rendered).toContain('`/veto`')
     expect(rendered).toContain('`/tickets`')
     expect(rendered).toContain('`/permission`')
-    expect(rendered).not.toContain('/config')
+    expect(rendered).toContain('`/config`')
 
     const hostileUnknown = '**evil** [click](https://evil.invalid)'
     const cardWithUnknown = tryBuildLarkCommandCard([

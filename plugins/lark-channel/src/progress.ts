@@ -323,15 +323,21 @@ export class LarkProgressPresenter {
 
   constructor(
     private readonly transport: LarkTransport,
-    private readonly enabled: boolean,
-    private readonly details: 'off' | 'direct',
+    private enabled: boolean,
+    private details: 'off' | 'direct',
     private readonly onFailure: (error: unknown) => void,
     /**
      * WP19 stage 2c opt-in. When false (default) non-terminal `background`
      * updates, such as native Goal continuation rounds, are not rendered.
      */
-    private readonly showBackground = false,
+    private showBackground = false,
   ) {}
+
+  updateOptions(options: { enabled: boolean; details: 'off' | 'direct'; showBackground: boolean }): void {
+    this.enabled = options.enabled
+    this.details = options.details
+    this.showBackground = options.showBackground
+  }
 
   bindJournal(journal: DeliveryProgressJournal | undefined, credentialFingerprint: string | undefined): void {
     this.closed = false

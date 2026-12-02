@@ -80,8 +80,10 @@ describe('live-editable provider fields', () => {
     expect(schema.dict['agyEnabled']?.meta?.volatile).toBe(true)
     expect(schema.dict['agyCommand']?.meta?.volatile).toBe(true)
     expect(schema.dict['cwdMode']?.meta?.volatile).toBe(true)
+    expect(schema.dict['agyMode']?.meta?.volatile).toBe(true)
+    expect(schema.dict['agyDisableTelemetry']?.meta?.volatile).toBe(true)
+    expect(schema.dict['logDiagnostics']?.meta?.volatile).toBe(true)
     expect(schema.dict['cwd']?.meta?.volatile).toBeFalsy()
-    expect(schema.dict['agyMode']?.meta?.volatile).toBeFalsy()
     expect(schema.dict['agyIncludeDefaultCustomizations']?.meta?.volatile).toBeFalsy()
     expect(normalizeConfig({
       enabled: true,

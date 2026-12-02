@@ -386,7 +386,7 @@ function reasoningInfo(model: CatalogModel | undefined): Pick<LlmResolvedModelIn
 
 /** DSH text/tool compatibility facade over a fresh, local ACP coding-agent session. */
 export class TraexAcpAdapter extends LlmAdapter {
-  private readonly cwd: string
+  private cwd: string
   private readonly runText: TraexAcpTextRunner
   private readonly discoverModels: TraexAcpCatalogDiscoverer
   private readonly verifyAuthOverride: TraexAuthVerifier | undefined
@@ -402,7 +402,7 @@ export class TraexAcpAdapter extends LlmAdapter {
   private readonly catalogRefreshInFlight = new Map<AcpProviderRoute, Promise<CatalogObservation | undefined>>()
 
   constructor(
-    private readonly config: TraexAcpProviderConfig,
+    private config: TraexAcpProviderConfig,
     dependencies: AdapterDependencies = {},
   ) {
     super()
@@ -421,6 +421,12 @@ export class TraexAcpAdapter extends LlmAdapter {
     this.liveSessions = dependencies.liveSessions
     this.requestAttestor = dependencies.requestAttestor
     this.getAttachments = dependencies.getAttachments ?? (() => dependencies.attachments)
+  }
+
+  /** Apply a live volatile configuration update in-place without tearing down the adapter. */
+  updateConfig(next: TraexAcpProviderConfig): void {
+    this.config = next
+    this.cwd = resolve(next.cwd)
   }
 
   private inputModalitiesFor(catalog: CatalogObservation | undefined): readonly ('text' | 'image')[] {
