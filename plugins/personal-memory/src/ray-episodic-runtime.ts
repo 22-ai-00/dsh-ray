@@ -25,6 +25,11 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { CONTEXT_WINDOW_EXCEEDED_CODE, createUserMessage, type UserMessage } from '@deepseek-ai/dsh-llm'
 import { SessionSeq, type Session, type SessionEvent } from '@deepseek-ai/dsh-session'
+import {
+  extractPlainTextFromContent,
+  isHumanUserMessage,
+  isHumanUserSessionEvent,
+} from '@dsh-ray/assistant-growth-contract'
 import type { AssistantPolicyService } from '@dsh-ray/assistant-policy'
 
 export interface RayEpisodeSummary {
@@ -120,24 +125,6 @@ const MAX_PROMPT_CHARS = 5_000
 const COMPACTION_DEFAULT_THRESHOLD_RATIO = 0.8
 const COMPACTION_DEFAULT_HEADROOM_TOKENS = 65_536
 const CORDIS_ORIGINAL_SYMBOL = Symbol.for('cordis.original')
-
-const SYNTHETIC_USER_SOURCE_KINDS = new Set([
-  'runtime-context',
-  'system-prompt',
-  'personal-memory',
-  'skill-catalog',
-  'ray-episodic',
-  'assistant-proactive',
-  'assistant-dreaming',
-  'ray-worker',
-  'ray-worker-handback',
-  'compaction',
-  'compact-checkpoint',
-  'tool-result',
-  'goal',
-  'model-selection',
-  'context-snapshot',
-])
 
 const STOPWORDS = new Set([
   'the', 'and', 'for', 'that', 'with', 'this', 'from', 'have', 'what', 'when', 'where', 'will',
@@ -235,34 +222,16 @@ function unwrapCordisService<T>(svc: T): T {
   return (orig ?? svc) as T
 }
 
-function extractTextFromBlocks(blocks: readonly { type?: unknown; text?: unknown }[]): string {
-  const parts: string[] = []
-  for (const block of blocks) {
-    if (block?.type === 'text' && typeof block.text === 'string' && block.text.trim() !== '') {
-      parts.push(block.text)
-    }
-  }
-  return parts.join('\n')
-}
-
-function extractHumanMessageText(msg: { role?: unknown; source?: { kind?: unknown }; content?: unknown } | undefined): string {
-  if (msg === undefined || msg.role !== 'user') return ''
-  const sourceKind = typeof msg.source?.kind === 'string' ? msg.source.kind : ''
-  if (SYNTHETIC_USER_SOURCE_KINDS.has(sourceKind)) return ''
-  if (!Array.isArray(msg.content)) return ''
-  return extractTextFromBlocks(msg.content as readonly { type?: unknown; text?: unknown }[]).trim()
+function extractHumanMessageText(msg: { role?: unknown; source?: { kind?: unknown; form?: unknown }; content?: unknown } | undefined): string {
+  return isHumanUserMessage(msg) ? extractPlainTextFromContent(msg?.content).trim() : ''
 }
 
 function extractMessageText(event: SessionEvent): string {
   if (event.type === 'user/message') {
-    const sourceKind = (event.data as { source?: { kind?: unknown } }).source?.kind
-    if (sourceKind === 'runtime-context' || sourceKind === 'compact-checkpoint' || sourceKind === 'ray-episodic') {
-      return ''
-    }
-    return extractTextFromBlocks((event.data as UserMessage).content)
+    return isHumanUserSessionEvent(event) ? extractPlainTextFromContent((event.data as UserMessage).content) : ''
   }
   if (event.type === 'assistant/message') {
-    return extractTextFromBlocks(event.data.message.content)
+    return extractPlainTextFromContent(event.data.message.content)
   }
   return ''
 }

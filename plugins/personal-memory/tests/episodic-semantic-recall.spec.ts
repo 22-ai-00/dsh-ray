@@ -15,12 +15,6 @@ import { join } from 'node:path'
 import { afterEach, describe, expect, test } from 'vitest'
 import { PersonalMemoryService } from '../src/service.ts'
 
-declare module '@deepseek-ai/dsh-llm' {
-  interface MessageSourceMap {
-    'pm-rec-test': { kind: 'pm-rec-test' }
-  }
-}
-
 const roots: string[] = []
 const contexts: Context[] = []
 
@@ -68,7 +62,7 @@ function appendTurn(session: Session, turn: number, userText: string, assistantT
   s.append('turn/start', { turn }, { time })
   s.append('user/message', createUserMessage({
     content: [{ type: 'text', text: userText }],
-    source: { kind: 'pm-rec-test' },
+    source: { kind: 'user' },
   }), { surfaceOp: 'append', time })
   s.append('assistant/message', {
     turn,
@@ -155,7 +149,7 @@ describe('RayEpisodicRuntime Feature 18 semantic auto-recall & taught artifact s
       agent: active.agent,
       message: createUserMessage({
         content: [{ type: 'text', text: '帮我确认一下之前的 AZURE_KEY_741 和 {{not_a_variable}}' }],
-        source: { kind: 'pm-rec-test' },
+        source: { kind: 'user' },
       }),
       turn: 1,
     })

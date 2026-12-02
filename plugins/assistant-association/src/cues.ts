@@ -5,6 +5,7 @@ import type { Message, UserMessage } from '@deepseek-ai/dsh-llm'
 import type { Session, SessionEvent } from '@deepseek-ai/dsh-session'
 import type { AssistantDeliveryService } from '@dsh-ray/assistant-delivery'
 import type { AssistantGoalsService, GoalTaskContext } from '@dsh-ray/assistant-goals'
+import { isHumanUserMessage, isHumanUserSessionEvent } from '@dsh-ray/assistant-growth-contract'
 import { isBoundaryMatch, stepAcState, type EntityAutomaton } from './aho-corasick.js'
 import { extractEntities } from './entities.js'
 import { MAX_WEAK_USE_TEXT_CHARS } from './hebbian.js'
@@ -315,9 +316,7 @@ export function recordTurnTaskId(state: AgentAssocState, turn: number, taskId: s
 }
 
 function isHumanOrTaskMessage(message: Message): message is UserMessage {
-  if (message.role !== 'user') return false
-  const sourceKind = message.source?.kind
-  if (typeof sourceKind !== 'string' || !HUMAN_TASK_SOURCE_KINDS.has(sourceKind)) {
+  if (!isHumanUserMessage(message, { allowedSourceKinds: HUMAN_TASK_SOURCE_KINDS })) {
     return false
   }
   return message.content.some((block) => block.type === 'text' && block.text.trim().length > 0)
@@ -507,7 +506,7 @@ export function handleSessionEvent(
   toolNamesBySessionTurn: Map<string, string[]>,
 ): SessionEventOutcome {
   if (event.type === 'user/message') {
-    if ((event.data.source?.kind as string | undefined) === 'runtime-context') {
+    if (!isHumanUserSessionEvent(event, { allowedSourceKinds: HUMAN_TASK_SOURCE_KINDS })) {
       return {}
     }
     state.inputNonce += 1

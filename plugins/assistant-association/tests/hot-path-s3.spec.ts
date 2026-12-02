@@ -3,6 +3,7 @@ import { buildEntityAutomaton } from '../src/aho-corasick.js'
 import {
   createAgentAssocState,
   extractAcEntitiesFromText,
+  handleSessionEvent,
   recordTaskExposures,
 } from '../src/cues.js'
 import { detectWeakUseNodes } from '../src/hebbian.js'
@@ -815,5 +816,78 @@ describe('Slice S3 AC Synonym Owner/Trust Isolation & Low Radar #1, #3, #4', () 
         allowLowTrust: false,
       }),
     ).toEqual(['a:m-owner-a'])
+  })
+
+  test('handleSessionEvent ignores time-context, compact-checkpoint, skill-catalog, and model-selection user/message events', () => {
+    const nowMs = 1_700_000_000_000
+    const owner = makeOwner('owner-cues')
+    const index = buildMemoryIndex({
+      nodes: [
+        makeIndexNode('m-real', owner, ['redis_sentinel'], nowMs),
+        makeIndexNode('m-time', owner, ['preparing', 'unavailable'], nowMs),
+      ],
+      edges: [],
+    })
+    const state = createAgentAssocState()
+    const toolNames = new Map<string, string[]>()
+    const session = { id: 'sess-cues' } as never
+
+    handleSessionEvent(
+      state,
+      session,
+      { type: 'turn/start', seq: 1, time: nowMs, data: { turn: 18 } } as never,
+      index,
+      toolNames,
+    )
+
+    for (const synthetic of [
+      {
+        surfaceOp: 'append',
+        source: { kind: 'time-context', form: 'snapshot' },
+        content: [{ type: 'text', text: 'Time sampled while preparing turn 18, step 1: 2026-12-02T01:21:27+00:00[UTC] unavailable' }],
+      },
+      {
+        surfaceOp: { op: 'replace', startSeq: 1, endSeq: 2 },
+        source: { kind: 'compact-checkpoint' },
+        content: [{ type: 'text', text: 'This is an automatically generated checkpoint condensing an earlier span unavailable' }],
+      },
+      {
+        surfaceOp: 'append',
+        source: { kind: 'skill-catalog', form: 'catalog' },
+        content: [{ type: 'text', text: '<system-reminder>preparing unavailable</system-reminder>' }],
+      },
+      {
+        surfaceOp: 'append',
+        source: { kind: 'model-selection', form: 'notice' },
+        content: [{ type: 'text', text: '[model changed: preparing -> unavailable]' }],
+      },
+    ]) {
+      handleSessionEvent(
+        state,
+        session,
+        { type: 'user/message', seq: 2, time: nowMs, surfaceOp: synthetic.surfaceOp, data: { role: 'user', source: synthetic.source, content: synthetic.content } } as never,
+        index,
+        toolNames,
+      )
+    }
+
+    expect(state.turnPromptEntities.size).toBe(0)
+    expect(state.inputNonce).toBe(1)
+
+    handleSessionEvent(
+      state,
+      session,
+      {
+        type: 'user/message',
+        seq: 3,
+        time: nowMs,
+        surfaceOp: 'append',
+        data: { role: 'user', source: { kind: 'delivery' }, content: [{ type: 'text', text: '请检查 redis_sentinel 配置' }] },
+      } as never,
+      index,
+      toolNames,
+    )
+    expect(state.turnPromptEntities.has('redis_sentinel')).toBe(true)
+    expect(state.inputNonce).toBe(2)
   })
 })

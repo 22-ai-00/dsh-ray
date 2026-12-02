@@ -53,12 +53,6 @@ import {
   type RayTempWorkspace,
 } from './helpers/workspace.ts'
 
-declare module '@deepseek-ai/dsh-llm' {
-  interface MessageSourceMap {
-    'ray-e2e-t3': { kind: 'ray-e2e-t3' }
-  }
-}
-
 const TEST_TIMEOUT_MS = 30_000
 const execFileAsync = promisify(execFile)
 
@@ -1257,13 +1251,13 @@ describe('Tier 3 Cross-Feature Pairwise E2E Suite (F1–F18)', () => {
 
     handle.agent.followup(createUserMessage({
       content: [{ type: 'text', text: '请帮我排查 unprivileged_userns_clone 的 bwrap 映射报错' }],
-      source: { kind: 'ray-e2e-t3' },
+      source: { kind: 'user' },
     }))
     await handle.agent.whenIdle()
 
     handle.agent.followup(createUserMessage({
       content: [{ type: 'text', text: '分析一下 PostgreSQL WAL 归档参数 archive_timeout 配置风险' }],
-      source: { kind: 'ray-e2e-t3' },
+      source: { kind: 'user' },
     }))
     await handle.agent.whenIdle()
 
@@ -1462,7 +1456,7 @@ describe('Tier 3 Cross-Feature Pairwise E2E Suite (F1–F18)', () => {
       // Also run a turn on memory-extract-t3-1 and verify episodic files remain uncontaminated
       memExtractAgent.followup(createUserMessage({
         content: [{ type: 'text', text: 'INTERNAL_EXTRACT_PROMPT_DO_NOT_ARCHIVE' }],
-        source: { kind: 'ray-e2e-t3' },
+        source: { kind: 'user' },
       }))
       await memExtractAgent.whenIdle()
 
@@ -1721,7 +1715,7 @@ describe('Tier 3 Cross-Feature Pairwise E2E Suite (F1–F18)', () => {
     h.policy!.raySelf!.setSessionRole('owner-f11-f14', 'front-consciousness')
     handle.agent.followup(createUserMessage({
       content: [{ type: 'text', text: '请用 self_echo_tool 处理日志分诊任务' }],
-      source: { kind: 'ray-e2e-t3' },
+      source: { kind: 'user' },
     }))
     await handle.agent.whenIdle()
 
@@ -2443,7 +2437,7 @@ describe('Tier 3 Cross-Feature Pairwise E2E Suite (F1–F18)', () => {
       async () => {
         webResumed.agent.followup(createUserMessage({
           content: [{ type: 'text', text: '先确认A' }],
-          source: { kind: 'ray-e2e-t3' },
+          source: { kind: 'user', rpcId: 'web-steer-1' as never },
         }))
         await webResumed.agent.whenIdle()
         return 'ok'
@@ -2500,7 +2494,7 @@ describe('Tier 3 Cross-Feature Pairwise E2E Suite (F1–F18)', () => {
             })
             subHandle.agent.followup(createUserMessage({
               content: [{ type: 'text', text: 'SUBAGENT_TOKEN_PROBE' }],
-              source: { kind: 'ray-e2e-t3' },
+              source: { kind: 'user' },
             }))
             await subHandle.agent.whenIdle()
             await subHandle.dispose()
@@ -2663,7 +2657,7 @@ describe('Tier 3 Cross-Feature Pairwise E2E Suite (F1–F18)', () => {
       const surfaceTag = i % 3 === 1 ? 'lark' : i % 3 === 2 ? 'web' : 'desktop'
       handle.agent.followup(createUserMessage({
         content: [{ type: 'text', text: `[${surfaceTag}] Turn-${i} payload ${'数据块'.repeat(40)}` }],
-        source: { kind: 'ray-e2e-t3' },
+        source: { kind: 'user' },
       }))
       await handle.agent.whenIdle()
     }
@@ -2763,7 +2757,7 @@ describe('Tier 3 Cross-Feature Pairwise E2E Suite (F1–F18)', () => {
     // Episode #1: unique verbatim fact pushed well past recent-8 and pruned from active surface
     handle.agent.followup(createUserMessage({
       content: [{ type: 'text', text: '归档核心坐标：暗礁坐标-X47，Redis Sentinel 端口 26379。' }],
-      source: { kind: 'ray-e2e-t3' },
+      source: { kind: 'user' },
     }))
     await handle.agent.whenIdle()
 
@@ -2771,7 +2765,7 @@ describe('Tier 3 Cross-Feature Pairwise E2E Suite (F1–F18)', () => {
       await new Promise(resolve => setTimeout(resolve, 10))
       handle.agent.followup(createUserMessage({
         content: [{ type: 'text', text: `无关主题第 ${ep} 段：${'常规日志说明'.repeat(25)}` }],
-        source: { kind: 'ray-e2e-t3' },
+        source: { kind: 'user' },
       }))
       await handle.agent.whenIdle()
     }
@@ -2787,7 +2781,7 @@ describe('Tier 3 Cross-Feature Pairwise E2E Suite (F1–F18)', () => {
     await new Promise(resolve => setTimeout(resolve, 10))
     handle.agent.followup(createUserMessage({
       content: [{ type: 'text', text: '之前提过的暗礁坐标和 Sentinel 端口是多少？' }],
-      source: { kind: 'ray-e2e-t3' },
+      source: { kind: 'user' },
     }))
     await handle.agent.whenIdle()
 

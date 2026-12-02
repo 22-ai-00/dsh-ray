@@ -26,12 +26,6 @@ import type { OwnerConsoleService } from '../plugins/owner-console/lib/service.j
 import TypertRegistry from '../plugins/owner-console/node_modules/@deepseek-ai/dsh-typert-registry/lib/index.js'
 import { afterEach, describe, expect, test } from 'vitest'
 
-declare module '@deepseek-ai/dsh-llm' {
-  interface MessageSourceMap {
-    'ray-p4-test': { kind: 'ray-p4-test' }
-  }
-}
-
 interface SavedSession {
   readonly header: SessionHeader
   readonly events: SessionEvent[]
@@ -218,7 +212,7 @@ describe('Ray P4 end-to-end: Kernel energy ledger, 4-cadence reflection, aspirat
     })
     ;(fakeSession as unknown as { append(t: string, d: unknown, o?: unknown): void }).append('user/message', createUserMessage({
       content: [{ type: 'text', text: '我们看看 Rust 异步运行时性能还有哪些瓶颈？' }],
-      source: { kind: 'ray-p4-test' },
+      source: { kind: 'user' },
     }), { surfaceOp: 'append' })
     const fakeAgent = { id: 'lead', session: fakeSession }
     const assembled = await ctx.systemPrompt.assemble({ scope: fakeAgent as never, agent: fakeAgent as never } as never)

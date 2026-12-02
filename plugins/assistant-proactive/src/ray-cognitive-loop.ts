@@ -133,25 +133,90 @@ const MAX_CANDIDATE_OUTCOMES = 200
 const SEVEN_DAYS_MS = 7 * 86_400_000
 const ONE_DAY_MS = 86_400_000
 const THIRTY_DAYS_MS = 30 * 86_400_000
-const SYNTHETIC_USER_SOURCE_KINDS = new Set([
-  'runtime-context',
-  'system-prompt',
-  'personal-memory',
-  'skill-catalog',
-  'ray-episodic',
-  'assistant-proactive',
-  'assistant-dreaming',
-  'ray-worker',
-  'ray-worker-handback',
-  'compaction',
-  'tool-result',
-  'goal',
+// Kept aligned with packages/assistant-growth-contract/src/human-message.ts
+// because assistant-proactive stays decoupled from growth-contract dependencies.
+const HUMAN_USER_SOURCE_KINDS = new Set([
+  'user',
+  'delivery',
 ])
 
-export function isHumanUserMessage(message: { role?: unknown; source?: { kind?: unknown } }): boolean {
-  if (message.role !== 'user') return false
-  const kind = typeof message.source?.kind === 'string' ? message.source.kind : ''
-  return !SYNTHETIC_USER_SOURCE_KINDS.has(kind)
+const SYNTHETIC_PROMPT_PREFIX_PATTERNS: readonly RegExp[] = [
+  /^Time sampled while preparing turn \d+(?:,\s*step \d+:?)?/u,
+  /^This is an automatically generated checkpoint\b/u,
+  /^<compacted-summary>/u,
+  /^<system-reminder>/u,
+  /^Current runtime context\./u,
+  /^tmux location \(turn \d+\):/u,
+  /^\[model changed:\s/u,
+  /^\[SCHEDULE REMINDER(?:\s+BATCH)?\]/u,
+  /^<(?:goal_round|goal_complete|goal_blocked)>/u,
+  /^<skill_content\b/u,
+  /^## Referenced sessions\b/u,
+  /^(?:You are repeating the exact same tool call\b|Repeated tool call detected:\n- tool:)/u,
+  /^Latest status of action cards from user actions\b/u,
+  /^\{"kind":"answer_to_pending_question","tool":"/u,
+  /^\[Ray 无LLM表面裁剪索引｜/u,
+  /^\[DSH automatic answer completion notice\]/u,
+]
+
+function isSyntheticPromptText(text: string): boolean {
+  const trimmed = text.trim()
+  if (trimmed === '') return false
+  return SYNTHETIC_PROMPT_PREFIX_PATTERNS.some(pattern => pattern.test(trimmed))
+}
+
+function extractPlainTextFromContent(content: unknown): string {
+  if (!Array.isArray(content)) return ''
+  const parts: string[] = []
+  for (const block of content) {
+    if (
+      typeof block === 'object'
+      && block !== null
+      && (block as { type?: unknown }).type === 'text'
+      && typeof (block as { text?: unknown }).text === 'string'
+      && (block as { text: string }).text.trim() !== ''
+    ) {
+      parts.push((block as { text: string }).text)
+    }
+  }
+  return parts.join('\n')
+}
+
+export function isHumanUserMessage(message: {
+  role?: unknown
+  source?: { kind?: unknown; form?: unknown } | null | undefined
+  content?: unknown
+  surfaceOp?: unknown
+} | undefined): boolean {
+  if (message === undefined || message === null || message.role !== 'user') return false
+  if (message.surfaceOp !== undefined && message.surfaceOp !== 'append') return false
+  const kind = message.source?.kind
+  if (typeof kind !== 'string' || !HUMAN_USER_SOURCE_KINDS.has(kind)) return false
+  if (message.source?.form !== undefined) return false
+  if (Array.isArray(message.content)) {
+    const text = extractPlainTextFromContent(message.content)
+    if (text !== '' && isSyntheticPromptText(text)) return false
+  }
+  return true
+}
+
+function isHumanUserSessionEvent(event: {
+  type?: unknown
+  surfaceOp?: unknown
+  data?: {
+    role?: unknown
+    source?: { kind?: unknown; form?: unknown } | null | undefined
+    content?: unknown
+  } | null | undefined
+} | undefined): boolean {
+  if (event === undefined || event === null || event.type !== 'user/message') return false
+  const data = event.data ?? undefined
+  return isHumanUserMessage({
+    role: data?.role === undefined ? 'user' : data.role,
+    source: data?.source,
+    content: data?.content,
+    surfaceOp: event.surfaceOp,
+  })
 }
 
 function clamp(value: number, min: number, max: number): number {
@@ -701,10 +766,7 @@ export class RayCognitiveLoopRuntime {
           if (!this.isEligibleSession(targetAgent)) return ''
           const msgs = session.deriveMessages()
           const latestUser = [...msgs].reverse().find(isHumanUserMessage)
-          const query = latestUser?.content
-            .flatMap(b => (b.type === 'text' ? [b.text] : []))
-            .join(' ')
-            .trim() ?? ''
+          const query = extractPlainTextFromContent(latestUser?.content).trim()
           if (query === '') return ''
           const matches = this.findRelevantNaturalMentions(query, 2)
           if (matches.length === 0) return ''
@@ -765,8 +827,18 @@ export class RayCognitiveLoopRuntime {
           const session = rawSession as {
             id?: unknown
             header?: { origin?: unknown; delegationDepth?: unknown }
-            deriveMessages?: () => readonly { role?: unknown; source?: { kind?: unknown }; content: readonly { type: string; text?: string }[] }[]
-            snapshotEvents?: () => readonly { seq?: number; type?: unknown; data?: { turn?: unknown; source?: { kind?: unknown }; content?: readonly { type: string; text?: string }[] } }[]
+            deriveMessages?: () => readonly { role?: unknown; source?: { kind?: unknown; form?: unknown }; content: readonly { type: string; text?: string }[] }[]
+            snapshotEvents?: () => readonly {
+              seq?: number
+              type?: unknown
+              surfaceOp?: unknown
+              data?: {
+                turn?: unknown
+                role?: unknown
+                source?: { kind?: unknown; form?: unknown }
+                content?: readonly { type: string; text?: string }[]
+              }
+            }[]
           } | undefined
           const ev = rawEvent as { type?: unknown; data?: { turn?: unknown; reason?: { kind?: unknown } } } | undefined
           if (ev?.type !== 'turn/end') return
@@ -793,7 +865,9 @@ export class RayCognitiveLoopRuntime {
             } | undefined
             if (delivery?.workerTicketsRuntime?.()?.ownsWorkerSession?.(sessionId) === true) return
           } catch { /* ignore */ }
-          let checkedTurnUserMsgs = false
+          let query = ''
+          let resolvedFromTurnEvents = false
+          let hasTurnContent = false
           if (typeof session?.snapshotEvents === 'function' && typeof ev.data?.turn === 'number') {
             const events = session.snapshotEvents()
             let startSeq = -1
@@ -808,38 +882,33 @@ export class RayCognitiveLoopRuntime {
               const turnUserMsgs = events.filter(
                 (e, idx) => (e.seq ?? idx) > startSeq && e.type === 'user/message',
               )
-              if (turnUserMsgs.length > 0) {
-                checkedTurnUserMsgs = true
-                if (
-                  turnUserMsgs.some(e => e.data?.source?.kind === 'goal')
-                  || !turnUserMsgs.some(e =>
-                    isHumanUserMessage({
-                      role: 'user',
-                      ...(e.data?.source === undefined ? {} : { source: e.data.source }),
-                    }),
-                  )
-                ) {
-                  return
-                }
+              if (turnUserMsgs.some(e => e.data?.source?.kind === 'goal')) {
+                return
+              }
+              const latestTurnHuman = [...turnUserMsgs].reverse().find(e => isHumanUserSessionEvent(e))
+              if (latestTurnHuman === undefined) return
+              resolvedFromTurnEvents = true
+              if (Array.isArray(latestTurnHuman.data?.content)) {
+                hasTurnContent = true
+                query = extractPlainTextFromContent(latestTurnHuman.data.content).trim()
               }
             }
           }
-          const msgs = typeof session?.deriveMessages === 'function' ? session.deriveMessages() : []
-          if (!checkedTurnUserMsgs) {
-            const latestNonContextUser = [...msgs].reverse().find(
-              m => m.role === 'user' && (
-                m.source?.kind === 'goal'
-                || isHumanUserMessage(m)
-              ),
-            )
-            if (latestNonContextUser?.source?.kind === 'goal') return
+          if (!resolvedFromTurnEvents || !hasTurnContent) {
+            const msgs = typeof session?.deriveMessages === 'function' ? session.deriveMessages() : []
+            if (!resolvedFromTurnEvents) {
+              const latestNonContextUser = [...msgs].reverse().find(
+                m => m.role === 'user' && (
+                  m.source?.kind === 'goal'
+                  || isHumanUserMessage(m)
+                ),
+              )
+              if (latestNonContextUser?.source?.kind === 'goal') return
+            }
+            const latestUser = [...msgs].reverse().find(isHumanUserMessage)
+            query = extractPlainTextFromContent(latestUser?.content).trim()
           }
-          const latestUser = [...msgs].reverse().find(isHumanUserMessage)
-          const query = (latestUser?.content ?? [])
-            .flatMap(b => (b.type === 'text' && typeof b.text === 'string' ? [b.text] : []))
-            .join(' ')
-            .trim()
-          if (query === '' || query.startsWith('/')) return
+          if (query === '' || query.startsWith('/') || isSyntheticPromptText(query)) return
           const ideaId = `conv-${createHash('sha256').update(`${turnKey}:${query}`).digest('hex').slice(0, 16)}`
           try {
             this.ingestSignal({
@@ -1797,11 +1866,20 @@ export class RayCognitiveLoopRuntime {
     const growth = this.raySelf.growthReport()
     let summary = ''
 
+    const safeNoteRaw = options.conversationNote?.trim()
+    const effectiveNote = safeNoteRaw !== undefined && safeNoteRaw !== '' && !isSyntheticPromptText(safeNoteRaw)
+      ? safeNoteRaw
+      : undefined
+
     let outcomesSummary: string | undefined
     if (cadence === 'aftertaste') {
       const decayed: RayInterest[] = []
       let mutated = false
       for (const item of snap.selfModel.interests) {
+        if (isSyntheticPromptText(item.topic)) {
+          mutated = true
+          continue
+        }
         if (now - item.lastActiveAt > SEVEN_DAYS_MS) {
           const nextWeight = Number((item.weight * 0.95).toFixed(4))
           mutated = true
@@ -1810,13 +1888,15 @@ export class RayCognitiveLoopRuntime {
           decayed.push(item)
         }
       }
+      let addedTopicsCount = 0
       for (const topic of options.seedTopics ?? []) {
         const clean = topic.trim()
-        if (clean === '') continue
+        if (clean === '' || isSyntheticPromptText(clean)) continue
+        addedTopicsCount += 1
         this.ingestSignal({
           source: 'reflection',
           title: clean,
-          summary: options.conversationNote?.trim() || `事后回味联想主题：${clean}`,
+          summary: effectiveNote || `事后回味联想主题：${clean}`,
           topic: clean,
           autoExplore: false,
         })
@@ -1837,7 +1917,7 @@ export class RayCognitiveLoopRuntime {
           reason: 'aftertaste 事后回味反思：衰减陈旧兴趣并沉淀近期对话联想主题',
         })
       }
-      summary = `事后回味（aftertaste）：巩固近期对话线索${options.seedTopics?.length ? `（新增点子 ${options.seedTopics.length} 项）` : ''}，保留 ${decayed.length} 个活跃兴趣。`
+      summary = `事后回味（aftertaste）：巩固近期对话线索${addedTopicsCount > 0 ? `（新增点子 ${addedTopicsCount} 项）` : ''}，保留 ${decayed.length} 个活跃兴趣。`
     } else if (cadence === 'daily-diary') {
       const sum = this.summary()
       summary = `每日日记（daily-diary）：今日 owner=${spent.snapshot.ownerTokensUsed} tokens，自由精力=${spent.snapshot.freeTokensUsed}/${spent.snapshot.freeAllowanceTokens} tokens；点子池待处理 ${sum.pooledCount} 项、静默探索 ${sum.exploredCount} 项。`
@@ -1931,7 +2011,7 @@ export class RayCognitiveLoopRuntime {
     const recentIdeas = this.listIdeas({ limit: 8 })
     this.trackTask(this.runDetached(() => this.synthesizeReflectionWithLlm(record, {
       baselineSummary: summary,
-      ...(options.conversationNote === undefined ? {} : { conversationNote: options.conversationNote }),
+      ...(effectiveNote === undefined ? {} : { conversationNote: effectiveNote }),
       ...(outcomesSummary === undefined ? {} : { outcomesSummary }),
       recentIdeas,
       growth,

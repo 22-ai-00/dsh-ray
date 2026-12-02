@@ -80,6 +80,7 @@ describe('RayCognitiveLoopRuntime owner isolation', () => {
         header: { cwd: workspace, agentPreset: 'standard', ...meta },
         deriveMessages: () => [{
           role: 'user',
+          source: { kind: 'user' },
           content: [{ type: 'text', text: '我们来聊聊性能优化和缓存' }],
         }],
       } as unknown as Agent['session']

@@ -17,12 +17,6 @@ import { RayStatefulHotplugService, type RayStatefulHotplugRuntime } from '../pl
 import { main as cliMain } from '../packages/cli/src/index.ts'
 import { afterEach, describe, expect, test } from 'vitest'
 
-declare module '@deepseek-ai/dsh-llm' {
-  interface MessageSourceMap {
-    'ray-p6-test': { kind: 'ray-p6-test' }
-  }
-}
-
 const tempDirs: string[] = []
 
 afterEach(async () => {
@@ -187,7 +181,7 @@ describe('Ray P6 end-to-end: full-content ray-teaching-pack/v1 export, recipient
     sessAAny.append('turn/start', { turn: 1 })
     sessAAny.append('user/message', createUserMessage({
       content: [{ type: 'text', text: '如何排查异步环形缓冲区内存屏障问题？' }],
-      source: { kind: 'ray-p6-test' },
+      source: { kind: 'user' },
     }), { surfaceOp: 'append' })
     sessAAny.append('assistant/message', {
       turn: 1,

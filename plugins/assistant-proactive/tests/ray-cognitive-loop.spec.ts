@@ -33,12 +33,27 @@ describe('RayCognitiveLoopRuntime M3.2 scheduler, human-message filter, LLM expl
   test('isHumanUserMessage filters out synthetic runtime-context user messages on Turn 2+', async () => {
     expect(isHumanUserMessage({ role: 'user', source: { kind: 'user' } })).toBe(true)
     expect(isHumanUserMessage({ role: 'user', source: { kind: 'delivery' } })).toBe(true)
-    expect(isHumanUserMessage({ role: 'user' })).toBe(true)
+    expect(isHumanUserMessage({ role: 'user' })).toBe(false)
     expect(isHumanUserMessage({ role: 'user', source: { kind: 'runtime-context' } })).toBe(false)
+    expect(isHumanUserMessage({ role: 'user', source: { kind: 'time-context', form: 'snapshot' } })).toBe(false)
+    expect(isHumanUserMessage({
+      role: 'user',
+      source: { kind: 'compact-checkpoint' },
+      surfaceOp: { op: 'replace', startSeq: 1, endSeq: 10 },
+    })).toBe(false)
+    expect(isHumanUserMessage({ role: 'user', source: { kind: 'skill-catalog' } })).toBe(false)
+    expect(isHumanUserMessage({ role: 'user', source: { kind: 'model-selection' } })).toBe(false)
+    expect(isHumanUserMessage({ role: 'user', source: { kind: 'assistant-delivery' } })).toBe(false)
+    expect(isHumanUserMessage({ role: 'user', source: { kind: 'assistant-evolution' } })).toBe(false)
     expect(isHumanUserMessage({ role: 'user', source: { kind: 'system-prompt' } })).toBe(false)
     expect(isHumanUserMessage({ role: 'user', source: { kind: 'ray-episodic' } })).toBe(false)
     expect(isHumanUserMessage({ role: 'user', source: { kind: 'goal' } })).toBe(false)
     expect(isHumanUserMessage({ role: 'assistant', source: { kind: 'user' } })).toBe(false)
+    expect(isHumanUserMessage({
+      role: 'user',
+      source: { kind: 'delivery' },
+      content: [{ type: 'text', text: '核查发现系统注入了 Time sampled while preparing turn 18, step 1: 20 的提示' }],
+    })).toBe(true)
 
     const root = await mkdtemp(join(tmpdir(), 'proactive-human-filter-'))
     roots.push(root)
@@ -472,5 +487,146 @@ describe('RayCognitiveLoopRuntime M3.2 scheduler, human-message filter, LLM expl
     expect(loop.mentionsTodayCount()).toBe(1)
     loop.recordReaction('idea-today-mention', 'accepted')
     expect(loop.mentionsTodayCount()).toBe(1)
+  })
+
+  test('turn/end capture ignores time-context and compact-checkpoint, preserves real delivery query, and prunes legacy synthetic interests', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'proactive-synthetic-guard-'))
+    roots.push(root)
+    const rayHome = join(root, 'ray-home')
+    const workspace = join(root, 'ws')
+    const ctx = new Context()
+    contexts.push(ctx)
+
+    ctx.provide('systemPrompt' as never, { context: () => () => {} } as never)
+    ctx.provide('tools' as never, { register: () => () => {} } as never)
+    ctx.provide('assistantDelivery' as never, {
+      ownsSession: (id: string) => id.startsWith('owner-'),
+      isOwnerSessionAgent: (a: { session?: { id?: unknown } }) => String(a?.session?.id ?? '').startsWith('owner-'),
+    } as never)
+
+    await ctx.plugin(AssistantPolicyService, {
+      databasePath: join(root, 'policy.sqlite'),
+      rayHome,
+      proposalMaintenanceIntervalMs: 0,
+    })
+    const raySelf = ctx.assistantPolicy.raySelf!
+    await raySelf.whenReady()
+    // Seed a polluted synthetic interest simulating an existing Ray Home before upgrade
+    raySelf.evolveSelfModel({
+      interests: [
+        {
+          id: 'interest-polluted',
+          topic: 'Time sampled while preparing turn 18, step 1: 20',
+          weight: 0.55,
+          lastActiveAt: Date.now(),
+          source: 'conversation',
+        },
+        {
+          id: 'interest-real',
+          topic: '理解并贴合 Owner 的日常协作节奏',
+          weight: 0.75,
+          lastActiveAt: Date.now(),
+          source: 'conversation',
+        },
+      ],
+      reason: 'seed pre-fix synthetic interest',
+    })
+
+    await ctx.plugin(AssistantProactiveService, {
+      databasePath: join(root, 'proactive.sqlite'),
+      profiles: [],
+    })
+    const loop = ctx.assistantProactive.rayCognitiveRuntime()!
+
+    const realText = '帮我看看这个异步任务编排方案的可靠性'
+    const timeText = 'Time sampled while preparing turn 18, step 1: 2026-12-02T01:21:27+00:00[UTC]\nBrowser time zone for this request: unavailable.'
+    const checkpointText = 'This is an automatically generated checkpoint condensing an earlier span of the conversation to free up context.\n\n<compacted-summary>summary</compacted-summary>'
+
+    // 1. Real delivery message followed by time-context AND compacted off deriveMessages() surface by compact-checkpoint
+    const compactedSession = {
+      id: 'owner-compacted',
+      header: { cwd: workspace, agentPreset: 'standard' },
+      snapshotEvents: () => [
+        { seq: 1, type: 'turn/start', data: { turn: 18 } },
+        {
+          seq: 2,
+          type: 'user/message',
+          surfaceOp: 'append',
+          data: { role: 'user', source: { kind: 'delivery' }, content: [{ type: 'text', text: realText }] },
+        },
+        {
+          seq: 3,
+          type: 'user/message',
+          surfaceOp: 'append',
+          data: { role: 'user', source: { kind: 'time-context', form: 'snapshot' }, content: [{ type: 'text', text: timeText }] },
+        },
+        {
+          seq: 4,
+          type: 'user/message',
+          surfaceOp: { op: 'replace', startSeq: 2, endSeq: 3 },
+          data: { role: 'user', source: { kind: 'compact-checkpoint' }, content: [{ type: 'text', text: checkpointText }] },
+        },
+      ],
+      deriveMessages: () => [
+        { role: 'user', source: { kind: 'compact-checkpoint' }, content: [{ type: 'text', text: checkpointText }] },
+      ],
+    }
+    ;(ctx.emit as (ev: string, ...args: unknown[]) => void)('session/event', compactedSession, {
+      type: 'turn/end',
+      data: { turn: 18, reason: { kind: 'completed' } },
+    })
+    await new Promise(resolve => setTimeout(resolve, 40))
+
+    // 2. Turn with ONLY time-context + compact-checkpoint must produce zero ideas or interests
+    const syntheticOnlySession = {
+      id: 'owner-synthetic-only',
+      header: { cwd: workspace, agentPreset: 'standard' },
+      snapshotEvents: () => [
+        { seq: 1, type: 'turn/start', data: { turn: 19 } },
+        {
+          seq: 2,
+          type: 'user/message',
+          surfaceOp: 'append',
+          data: { role: 'user', source: { kind: 'time-context', form: 'snapshot' }, content: [{ type: 'text', text: timeText }] },
+        },
+        {
+          seq: 3,
+          type: 'user/message',
+          surfaceOp: { op: 'replace', startSeq: 1, endSeq: 2 },
+          data: { role: 'user', source: { kind: 'compact-checkpoint' }, content: [{ type: 'text', text: checkpointText }] },
+        },
+      ],
+      deriveMessages: () => [
+        { role: 'user', source: { kind: 'delivery' }, content: [{ type: 'text', text: '不应该回退到上一轮消息' }] },
+      ],
+    }
+    ;(ctx.emit as (ev: string, ...args: unknown[]) => void)('session/event', syntheticOnlySession, {
+      type: 'turn/end',
+      data: { turn: 19, reason: { kind: 'completed' } },
+    })
+    await new Promise(resolve => setTimeout(resolve, 40))
+
+    // 3. Direct runReflection('aftertaste') with synthetic seedTopics/conversationNote ignores them and cleans polluted interests
+    const directRes = loop.runReflection('aftertaste', {
+      conversationNote: timeText,
+      seedTopics: ['Time sampled while preparing turn 20, step 1: 20', checkpointText.slice(0, 48)],
+    })
+    expect(directRes.ok).toBe(true)
+
+    const ideas = loop.listIdeas({ limit: 20 })
+    expect(ideas.length).toBeGreaterThanOrEqual(1)
+    expect(ideas.some(i => i.title.includes('异步任务编排方案'))).toBe(true)
+    for (const idea of ideas) {
+      expect(idea.title).not.toContain('Time sampled while preparing turn')
+      expect(idea.title).not.toContain('automatically generated checkpoint')
+      expect(idea.topic).not.toContain('Time sampled while preparing turn')
+      expect(idea.title).not.toContain('不应该回退到上一轮消息')
+    }
+
+    const topics = raySelf.snapshot(0).selfModel.interests.map(i => i.topic)
+    expect(topics).toContain('理解并贴合 Owner 的日常协作节奏')
+    expect(topics).toContain(realText)
+    expect(topics.some(t => t.includes('Time sampled while preparing turn'))).toBe(false)
+    expect(topics.some(t => t.includes('automatically generated checkpoint'))).toBe(false)
   })
 })

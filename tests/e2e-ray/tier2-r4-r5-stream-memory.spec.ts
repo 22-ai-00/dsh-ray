@@ -45,12 +45,6 @@ import {
 import { loadDshSystemPrompt, loadDshTools } from './helpers/packages.ts'
 import { createRayWorkspaceTracker, sha256File, type RayTempWorkspace } from './helpers/workspace.ts'
 
-declare module '@deepseek-ai/dsh-llm' {
-  interface MessageSourceMap {
-    'ray-e2e-r4r5-t2': { kind: 'ray-e2e-r4r5-t2' }
-  }
-}
-
 interface OwnerConsoleServiceLike {
   assistantChatContext(): Promise<{
     protocol: string
@@ -251,7 +245,7 @@ function appendDirectTurn(
     'user/message',
     createUserMessage({
       content: [{ type: 'text', text: userText }],
-      source: { kind: 'ray-e2e-r4r5-t2' },
+      source: { kind: 'user' },
     }),
     { surfaceOp: 'append' },
   )
@@ -721,7 +715,7 @@ describe('Tier 2 — F16: Controlled Workers BVA, Energy Exhaustion & Isolation'
       subHandle.agent.followup(
         createUserMessage({
           content: [{ type: 'text', text: '消耗精力直到上限' }],
-          source: { kind: 'ray-e2e-r4r5-t2' },
+          source: { kind: 'user' },
         }),
       )
       await subHandle.agent.whenIdle()
@@ -1211,7 +1205,7 @@ describe('Tier 2 — F17: Compaction Suppression Boundaries & Guards', () => {
         handle.agent.followup(
           createUserMessage({
             content: [{ type: 'text', text: `FewNode_${i}_${'M'.repeat(700)}` }],
-            source: { kind: 'ray-e2e-r4r5-t2' },
+            source: { kind: 'user' },
           }),
         )
         await handle.agent.whenIdle()
@@ -1313,7 +1307,7 @@ describe('Tier 2 — F17: Compaction Suppression Boundaries & Guards', () => {
         handle.agent.followup(
           createUserMessage({
             content: [{ type: 'text', text: `Warmup_${i}_${'W'.repeat(700)}` }],
-            source: { kind: 'ray-e2e-r4r5-t2' },
+            source: { kind: 'user' },
           }),
         )
         await handle.agent.whenIdle()
@@ -1324,7 +1318,7 @@ describe('Tier 2 — F17: Compaction Suppression Boundaries & Guards', () => {
       handle.agent.followup(
         createUserMessage({
           content: [{ type: 'text', text: '模型切换后的回合' }],
-          source: { kind: 'ray-e2e-r4r5-t2' },
+          source: { kind: 'user' },
         }),
       )
       await handle.agent.whenIdle()
@@ -1333,7 +1327,7 @@ describe('Tier 2 — F17: Compaction Suppression Boundaries & Guards', () => {
       handle.agent.followup(
         createUserMessage({
           content: [{ type: 'text', text: 'TRIGGER_OVERFLOW_ONCE' }],
-          source: { kind: 'ray-e2e-r4r5-t2' },
+          source: { kind: 'user' },
         }),
       )
       await handle.agent.whenIdle()
@@ -1434,7 +1428,7 @@ describe('Tier 2 — F17: Compaction Suppression Boundaries & Guards', () => {
         subHandle.agent.followup(
           createUserMessage({
             content: [{ type: 'text', text: `Subagent tamper probe ${i} ${'Q'.repeat(600)}` }],
-            source: { kind: 'ray-e2e-r4r5-t2' },
+            source: { kind: 'user' },
           }),
         )
         await subHandle.agent.whenIdle()
@@ -1477,7 +1471,7 @@ describe('Tier 2 — F17: Compaction Suppression Boundaries & Guards', () => {
       subHandle.agent.followup(
         createUserMessage({
           content: [{ type: 'text', text: 'SUBAGENT_POLLUTION_CANARY_ALPHA' }],
-          source: { kind: 'ray-e2e-r4r5-t2' },
+          source: { kind: 'user' },
         }),
       )
       await subHandle.agent.whenIdle()
@@ -1485,7 +1479,7 @@ describe('Tier 2 — F17: Compaction Suppression Boundaries & Guards', () => {
       delegatedHandle.agent.followup(
         createUserMessage({
           content: [{ type: 'text', text: 'SUBAGENT_POLLUTION_CANARY_BETA' }],
-          source: { kind: 'ray-e2e-r4r5-t2' },
+          source: { kind: 'user' },
         }),
       )
       await delegatedHandle.agent.whenIdle()
@@ -1533,7 +1527,7 @@ describe('Tier 2 — F17: Compaction Suppression Boundaries & Guards', () => {
           'user/message',
           createUserMessage({
             content: [{ type: 'text', text: `open turn user ${i}` }],
-            source: { kind: 'ray-e2e-r4r5-t2' },
+            source: { kind: 'user' },
           }),
           { surfaceOp: 'append' },
         )

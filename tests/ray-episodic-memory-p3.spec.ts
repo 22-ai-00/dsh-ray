@@ -35,12 +35,6 @@ import { AssistantPolicyService, type PolicyRule } from '@dsh-ray/assistant-poli
 import { PersonalMemoryService } from '@dsh-ray/personal-memory'
 import { afterEach, describe, expect, test } from 'vitest'
 
-declare module '@deepseek-ai/dsh-llm' {
-  interface MessageSourceMap {
-    'ray-p3-test': { kind: 'ray-p3-test' }
-  }
-}
-
 interface SavedSession {
   readonly header: SessionHeader
   readonly events: SessionEvent[]
@@ -60,7 +54,7 @@ function appendTurn(session: Session, turnNumber: number, timeMs: number, userTe
   s.append('turn/start', { turn: turnNumber })
   const userMsg = createUserMessage({
     content: [{ type: 'text', text: userText }],
-    source: { kind: 'ray-p3-test' },
+    source: { kind: 'user' },
   })
   const rawAttachTime = s.append('user/message', userMsg, { surfaceOp: 'append' }) as { seq: number; time: number }
   void rawAttachTime
@@ -286,7 +280,7 @@ describe('Ray P3 end-to-end: verbatim life-stream episodic memory & zero-LLM sur
     for (let t = 1; t <= 18; t += 1) {
       desktopHandle.agent.followup(createUserMessage({
         content: [{ type: 'text', text: `桌面第 ${t} 轮测试：检查连续对话流状态 ${t}` }],
-        source: { kind: 'ray-p3-test' },
+        source: { kind: 'user' },
       }))
       await desktopHandle.agent.whenIdle()
     }
@@ -299,7 +293,7 @@ describe('Ray P3 end-to-end: verbatim life-stream episodic memory & zero-LLM sur
     // 3. Cross-channel recall via episode_recall inside live AgentLoop turn + zero unattested LLM calls
     desktopHandle.agent.followup(createUserMessage({
       content: [{ type: 'text', text: '请查一下早期飞书说的暗语和集群地址' }],
-      source: { kind: 'ray-p3-test' },
+      source: { kind: 'user' },
     }))
     await desktopHandle.agent.whenIdle()
 

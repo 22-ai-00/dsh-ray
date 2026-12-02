@@ -52,12 +52,6 @@ import {
 import { loadDshSystemPrompt, loadDshTools, loadWorkspacePackage } from './helpers/packages.ts'
 import { createRayWorkspaceTracker, type RayTempWorkspace } from './helpers/workspace.ts'
 
-declare module '@deepseek-ai/dsh-llm' {
-  interface MessageSourceMap {
-    'ray-e2e-r4r5': { kind: 'ray-e2e-r4r5' }
-  }
-}
-
 interface OwnerConsoleServiceLike {
   assistantChatContext(): Promise<{
     protocol: string
@@ -268,7 +262,7 @@ function appendDirectTurn(
     'user/message',
     createUserMessage({
       content: [{ type: 'text', text: userText }],
-      source: { kind: 'ray-e2e-r4r5' },
+      source: { kind: 'user' },
     }),
     { surfaceOp: 'append' },
   )
@@ -429,7 +423,7 @@ describe('Tier 1 — F15: Unified Single-Live Session Across Lark, Web, and Desk
             webHandle.agent.followup(
               createUserMessage({
                 content: [{ type: 'text', text: 'Web第二句 CANARY_WEB_TURN_2 触发后台调研' }],
-                source: { kind: 'ray-e2e-r4r5' },
+                source: { kind: 'user', rpcId: 'web-sync-turn-2' as never },
               }),
             )
             await webHandle.agent.whenIdle()
@@ -673,7 +667,7 @@ describe('Tier 1 — F15: Unified Single-Live Session Across Lark, Web, and Desk
             type: 'user/message',
             data: createUserMessage({
               content: [{ type: 'text', text: canary }],
-              source: { kind: 'ray-e2e-r4r5' },
+              source: { kind: 'user' },
             }),
             surfaceOp: 'append',
           } as SessionEvent,
@@ -860,7 +854,7 @@ describe('Tier 1 — F16: Non-Blocking Front Consciousness & Controlled Workers'
               webHandle.agent.followup(
                 createUserMessage({
                   content: [{ type: 'text', text: 'Web并发直连消息' }],
-                  source: { kind: 'ray-e2e-r4r5' },
+                  source: { kind: 'user', rpcId: 'web-concurrent-turn' as never },
                 }),
               )
               larkGate.resolve()
@@ -1277,7 +1271,7 @@ describe('Tier 1 — F16: Non-Blocking Front Consciousness & Controlled Workers'
         subHandle.agent.followup(
           createUserMessage({
             content: [{ type: 'text', text: '执行子代理记账测试' }],
-            source: { kind: 'ray-e2e-r4r5' },
+            source: { kind: 'user' },
           }),
         )
         await subHandle.agent.whenIdle()
@@ -1537,7 +1531,7 @@ describe('Tier 1 — F17: Compaction Suppression & Lossless Stream', () => {
         handle.agent.followup(
           createUserMessage({
             content: [{ type: 'text', text: `第${i}轮长输入_${'X'.repeat(500)}` }],
-            source: { kind: 'ray-e2e-r4r5' },
+            source: { kind: 'user' },
           }),
         )
         await handle.agent.whenIdle()
@@ -1680,7 +1674,7 @@ describe('Tier 1 — F17: Compaction Suppression & Lossless Stream', () => {
         handle.agent.followup(
           createUserMessage({
             content: [{ type: 'text', text: `第${i}轮 调用echo` }],
-            source: { kind: 'ray-e2e-r4r5' },
+            source: { kind: 'user' },
           }),
         )
         await handle.agent.whenIdle()
@@ -1690,7 +1684,7 @@ describe('Tier 1 — F17: Compaction Suppression & Lossless Stream', () => {
       handle.agent.followup(
         createUserMessage({
           content: [{ type: 'text', text: '裁剪后最终确认回合' }],
-          source: { kind: 'ray-e2e-r4r5' },
+          source: { kind: 'user' },
         }),
       )
       await handle.agent.whenIdle()
@@ -1856,7 +1850,7 @@ describe('Tier 1 — F17: Compaction Suppression & Lossless Stream', () => {
         subHandle.agent.followup(
           createUserMessage({
             content: [{ type: 'text', text: `Subagent turn ${i} ${'Y'.repeat(550)}` }],
-            source: { kind: 'ray-e2e-r4r5' },
+            source: { kind: 'user' },
           }),
         )
         await subHandle.agent.whenIdle()
@@ -1957,7 +1951,7 @@ describe('Tier 1 — F18: Semantic Auto-Recall & Taught Consumption', () => {
       activeHandle.agent.followup(
         createUserMessage({
           content: [{ type: 'text', text: '帮我确认一下之前的 AZURE_KEY_741 对应哪个订阅？' }],
-          source: { kind: 'ray-e2e-r4r5' },
+          source: { kind: 'user' },
         }),
       )
       await activeHandle.agent.whenIdle()
@@ -2187,7 +2181,7 @@ describe('Tier 1 — F18: Semantic Auto-Recall & Taught Consumption', () => {
       handle.agent.followup(
         createUserMessage({
           content: [{ type: 'text', text: '请参考 TEACHER_REFL_CANARY 的经验来规划' }],
-          source: { kind: 'ray-e2e-r4r5' },
+          source: { kind: 'user' },
         }),
       )
       await handle.agent.whenIdle()

@@ -53,12 +53,6 @@ import {
   type RayTempWorkspace,
 } from './helpers/workspace.ts'
 
-declare module '@deepseek-ai/dsh-llm' {
-  interface MessageSourceMap {
-    'ray-e2e-t4': { kind: 'ray-e2e-t4' }
-  }
-}
-
 const TEST_TIMEOUT_MS = 30_000
 const execFileAsync = promisify(execFile)
 
@@ -559,7 +553,7 @@ describe('Tier 4 Real-World Multi-Feature Workload Scenarios (Scenarios #1–#9)
     h.policy!.raySelf!.setSessionRole('owner-t4-s1', 'front-consciousness')
     handle.agent.followup(createUserMessage({
       content: [{ type: 'text', text: '更新一下你迁移后的自我介绍，并记录每日笔记习惯' }],
-      source: { kind: 'ray-e2e-t4' },
+      source: { kind: 'user' },
     }))
     await handle.agent.whenIdle()
 
@@ -788,7 +782,7 @@ describe('Tier 4 Real-World Multi-Feature Workload Scenarios (Scenarios #1–#9)
       async () => {
         webResumed.agent.followup(createUserMessage({
           content: [{ type: 'text', text: '先问一句：现在几点了？' }],
-          source: { kind: 'ray-e2e-t4' },
+          source: { kind: 'user', rpcId: 'web-s2-chat' as never },
         }))
         await webResumed.agent.whenIdle()
         return 'ok'
@@ -805,7 +799,7 @@ describe('Tier 4 Real-World Multi-Feature Workload Scenarios (Scenarios #1–#9)
       async () => {
         webResumed.agent.followup(createUserMessage({
           content: [{ type: 'text', text: '给 Worker 1 补充：加上 io_uring 对比' }],
-          source: { kind: 'ray-e2e-t4' },
+          source: { kind: 'user', rpcId: 'web-s2-steer' as never },
         }))
         await webResumed.agent.whenIdle()
         return 'ok'
@@ -1928,7 +1922,7 @@ describe('Tier 4 Real-World Multi-Feature Workload Scenarios (Scenarios #1–#9)
         const promptText = flattenMessagesText(options.messages)
         capturedPrompts.push(promptText)
         const userMsgs = options.messages.filter(
-          m => m.role === 'user' && String(m.source?.kind ?? '') === 'ray-e2e-t4',
+          m => m.role === 'user' && String(m.source?.kind ?? '') === 'user',
         )
         const lastUser = flattenMessagesText(userMsgs.slice(-1))
         const text = lastUser.includes('极光集群的 Token')
@@ -1989,7 +1983,7 @@ describe('Tier 4 Real-World Multi-Feature Workload Scenarios (Scenarios #1–#9)
       const msg = t === 2
         ? '极光集群Token-Z99，主节点 10.200.12.5:9090，请原话保留在生活流里。'
         : `Kubernetes 巡检轮次 ${t}：${'节点状态正常'.repeat(25)}`
-      handle1.agent.followup(createUserMessage({ content: [{ type: 'text', text: msg }], source: { kind: 'ray-e2e-t4' } }))
+      handle1.agent.followup(createUserMessage({ content: [{ type: 'text', text: msg }], source: { kind: 'user' } }))
       await handle1.agent.whenIdle()
     }
 
@@ -2003,7 +1997,7 @@ describe('Tier 4 Real-World Multi-Feature Workload Scenarios (Scenarios #1–#9)
       const topic = t <= 16 ? 'Rust/Tokio' : 'DuckDB'
       handle1.agent.followup(createUserMessage({
         content: [{ type: 'text', text: `${topic} 第 ${t} 轮：${'性能调优记录'.repeat(25)}` }],
-        source: { kind: 'ray-e2e-t4' },
+        source: { kind: 'user' },
       }))
       await handle1.agent.whenIdle()
     }
@@ -2025,14 +2019,14 @@ describe('Tier 4 Real-World Multi-Feature Workload Scenarios (Scenarios #1–#9)
     await new Promise(resolve => setTimeout(resolve, 6))
     handle2.agent.followup(createUserMessage({
       content: [{ type: 'text', text: '极光集群的 Token 和主节点地址是什么？' }],
-      source: { kind: 'ray-e2e-t4' },
+      source: { kind: 'user' },
     }))
     await handle2.agent.whenIdle()
 
     await new Promise(resolve => setTimeout(resolve, 6))
     handle2.agent.followup(createUserMessage({
       content: [{ type: 'text', text: '之前传授过的 Kafka 分区重平衡防抖参数是多少？' }],
-      source: { kind: 'ray-e2e-t4' },
+      source: { kind: 'user' },
     }))
     await handle2.agent.whenIdle()
 
@@ -2377,7 +2371,7 @@ describe('Tier 4 Real-World Multi-Feature Workload Scenarios (Scenarios #1–#9)
     })
     subHandle.agent.followup(createUserMessage({
       content: [{ type: 'text', text: 'S9 subagent energy test' }],
-      source: { kind: 'ray-e2e-t4' },
+      source: { kind: 'user' },
     }))
     await subHandle.agent.whenIdle()
     await subHandle.dispose()

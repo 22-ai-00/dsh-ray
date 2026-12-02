@@ -21,12 +21,6 @@ import { join } from 'node:path'
 import { afterEach, describe, expect, test } from 'vitest'
 import { PersonalMemoryService } from '../src/service.ts'
 
-declare module '@deepseek-ai/dsh-llm' {
-  interface MessageSourceMap {
-    'pm-comp-test': { kind: 'pm-comp-test' }
-  }
-}
-
 const roots: string[] = []
 const contexts: Context[] = []
 
@@ -75,7 +69,7 @@ function appendTurn(session: Session, turn: number, userText: string, assistantT
   s.append('turn/start', { turn })
   s.append('user/message', createUserMessage({
     content: [{ type: 'text', text: userText }],
-    source: { kind: 'pm-comp-test' },
+    source: { kind: 'user' },
   }), { surfaceOp: 'append' })
   s.append('assistant/message', {
     turn,
@@ -286,7 +280,7 @@ describe('RayEpisodicRuntime Feature 17 compaction suppression & coordination', 
       'agent/pre-step',
       {
         agent,
-        messages: [createUserMessage({ content: [{ type: 'text', text: 'switch' }], source: { kind: 'pm-comp-test' } })],
+        messages: [createUserMessage({ content: [{ type: 'text', text: 'switch' }], source: { kind: 'user' } })],
         turn: 6,
         step: 1,
         signal: new AbortController().signal,
@@ -331,7 +325,7 @@ describe('RayEpisodicRuntime Feature 17 compaction suppression & coordination', 
     tinyS.append('turn/start', { turn: 1 })
     tinyS.append('user/message', createUserMessage({
       content: [{ type: 'text', text: 'HUGE_OPEN_TURN_'.repeat(300) }],
-      source: { kind: 'pm-comp-test' },
+      source: { kind: 'user' },
     }), { surfaceOp: 'append' })
 
     const unprunableAction = await (ctx.waterfall as (ev: string, p: unknown, fn: () => unknown) => Promise<unknown>)(
@@ -468,7 +462,7 @@ describe('RayEpisodicRuntime Feature 17 compaction suppression & coordination', 
           },
         },
       ],
-      source: { kind: 'pm-comp-test' },
+      source: { kind: 'user' },
     }), { surfaceOp: 'append' })
     s.append('step/start', { turn: 1, step: 1 })
     s.append('assistant/message', {
@@ -485,7 +479,7 @@ describe('RayEpisodicRuntime Feature 17 compaction suppression & coordination', 
     s.append('turn/start', { turn: 2 })
     s.append('user/message', createUserMessage({
       content: [{ type: 'text', text: 'follow up' }],
-      source: { kind: 'pm-comp-test' },
+      source: { kind: 'user' },
     }), { surfaceOp: 'append' })
     s.append('step/start', { turn: 2, step: 1 })
     s.append('assistant/message', {
