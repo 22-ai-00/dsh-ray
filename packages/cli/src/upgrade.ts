@@ -14,7 +14,7 @@ import { listProfilePlugins, listProfiles, profilesDirectory } from './paths.ts'
 import { buildPackageManagerEnv, checkRegularFileAccess, resolveFallbackBinary, resolveNodeRuntime } from './pm-env.ts'
 import { scanRunningProfiles } from './process-guard.ts'
 import { detectFrozenOwner, runFrozenOwnerUpdate, type FrozenOwner, type ProgramUpdatePorts } from './program-update.ts'
-import { defaultDetailedRunner, defaultRunner, type CommandRunner, type DetailedCommandRunner } from './run.ts'
+import { defaultDetailedRunner, defaultRunner, withRestrictedUmask, type CommandRunner, type DetailedCommandRunner } from './run.ts'
 import {
   controlManagedService,
   inspectManagedServiceForDshHome,
@@ -1216,18 +1216,11 @@ export async function defaultUpgradeProfilePackages(input: {
   ) => {
     const basePmEnv = await buildPackageManagerEnv(env, osHome, platform, extraBinDirs)
     const pmEnv: NodeJS.ProcessEnv = { ...basePmEnv, ...envOverrides }
-    const restoreUmask = process.platform !== 'win32' && typeof process.umask === 'function'
-      ? process.umask(0o077)
-      : undefined
-    try {
+    return withRestrictedUmask(() => {
       if (input.detailedRunner) return input.detailedRunner(command, args, { env: pmEnv })
       if (input.runner === defaultRunner) return defaultDetailedRunner(command, args, { env: pmEnv })
       return input.runner(command, args)
-    } finally {
-      if (restoreUmask !== undefined) {
-        process.umask(restoreUmask)
-      }
-    }
+    })
   }
 
   if (isPnpmProfile) {

@@ -3,7 +3,7 @@ import { dirname, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { buildPackageManagerEnv, resolveFallbackBinary } from './pm-env.ts'
 import { PurgeError } from './purge.ts'
-import { defaultDetailedRunner, defaultRunner, type CommandRunner } from './run.ts'
+import { defaultDetailedRunner, defaultRunner, withRestrictedUmask, type CommandRunner } from './run.ts'
 import { version as VERSION } from './version.ts'
 import { compareExactVersions } from './program-update.ts'
 
@@ -153,7 +153,9 @@ export async function runSelfUpdate(options: {
   )
   if (options.dryRun === true) return report
 
-  const install = runner('npm', ['install', '--global', ...prefixArgs, target, '--location=global'])
+  const install = withRestrictedUmask(() =>
+    runner('npm', ['install', '--global', ...prefixArgs, target, '--location=global']),
+  )
   if (install.status !== 0) {
     const detail = install.stderr.trim() || install.stdout.trim() || `npm 退出码 ${install.status}`
     throw new PurgeError(

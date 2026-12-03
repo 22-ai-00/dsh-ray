@@ -1,6 +1,8 @@
+import { spawnSync } from 'node:child_process'
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { afterEach, describe, expect, test, vi } from 'vitest'
 import {
   autoUpdateLogPath,
@@ -691,5 +693,120 @@ describe('packages/cli auto-update shared runtime', () => {
     } finally {
       fs.rmSync(root, { recursive: true, force: true })
     }
+  })
+
+  test('auto-update-runner subprocess survives real delay timer without exit 13 (unsettled top-level await)', () => {
+    if (process.platform === 'win32') return
+    const { root, dshHome, osHome, binDir } = makeHome('web')
+    const fakePrefix = join(root, 'fake-prefix')
+    const callLog = join(root, 'dsh-ray-calls.log')
+    mkdirSync(fakePrefix, { recursive: true })
+    writeFileSync(join(binDir, 'npm'), `#!/bin/sh\nif [ "$1" = "prefix" ]; then printf '%s\\n' ${JSON.stringify(fakePrefix)}; fi\nexit 0\n`, { mode: 0o755 })
+    writeFileSync(join(binDir, 'pnpm'), '#!/bin/sh\nexit 0\n', { mode: 0o755 })
+    writeFileSync(join(binDir, 'dsh'), '#!/bin/sh\nexit 0\n', { mode: 0o755 })
+    writeFileSync(join(binDir, 'dsh-ray'), [
+      '#!/bin/sh',
+      `printf '%s\\n' "$*" >> ${JSON.stringify(callLog)}`,
+      'case "$1" in',
+      '  --version) printf "99.0.0\\n" ;;',
+      '  doctor) printf \'{"ok":true,"checks":[]}\\n\' ;;',
+      'esac',
+      'exit 0',
+    ].join('\n') + '\n', { mode: 0o755 })
+
+    const runnerTs = resolve(dirname(fileURLToPath(import.meta.url)), '../src/auto-update-runner.ts')
+    const runId = 'auto-update-real-timer-1'
+    const startedAt = Date.now()
+    const res = spawnSync(process.execPath, [
+      runnerTs,
+      '--dsh-home', dshHome,
+      '--run-id', runId,
+      '--profile', 'web',
+      '--delay-ms', '150',
+    ], {
+      encoding: 'utf8',
+      timeout: 20_000,
+      env: {
+        HOME: osHome,
+        PATH: `${binDir}:${dirname(process.execPath)}:/usr/bin:/bin`,
+      },
+    })
+    const elapsedMs = Date.now() - startedAt
+
+    expect(res.error).toBeUndefined()
+    expect(res.status, `stderr=${res.stderr} stdout=${res.stdout}`).toBe(0)
+    expect(res.stderr).not.toContain('unsettled top-level await')
+    expect(elapsedMs).toBeGreaterThanOrEqual(100)
+
+    const status = JSON.parse(readFileSync(autoUpdateStatusPath(dshHome), 'utf8')) as {
+      runId?: string
+      status?: string
+    }
+    expect(status).toMatchObject({ runId, status: 'succeeded' })
+
+    const calls = readFileSync(callLog, 'utf8')
+    expect(calls).toContain('update --all --yes')
+    expect(calls).toContain('doctor --dsh-home')
+  })
+
+  test('runAutoUpdateWorker tightens umask to 0o077 for npm install -g under caller umask 0002 and restores it', async () => {
+    if (process.platform === 'win32' || typeof process.umask !== 'function') return
+    const { root, dshHome, osHome, binDir } = makeHome('web')
+    const fakeDshRay = join(binDir, 'dsh-ray')
+    writeFileSync(fakeDshRay, '#!/bin/sh\nexit 0\n', { mode: 0o755 })
+
+    const targetDir = join(root, 'fake-prefix', 'lib', 'node_modules', '@dsh-ray', 'cli')
+    const targetFile = join(targetDir, 'package.json')
+    let observedChildUmask = -1
+    let installedCli = false
+
+    const previousUmask = process.umask(0o002)
+    try {
+      const code = await runAutoUpdateWorker({
+        dshHome,
+        runId: 'auto-update-umask-1',
+        profile: 'web',
+        targetVersion: '99.0.0',
+        delayMs: 0,
+        platform: 'linux',
+        osHome,
+        env: { HOME: osHome, PATH: binDir },
+      }, {
+        sleep: async () => {},
+        detailedRunner: (cmd, args) => {
+          if (cmd.endsWith('npm') && args[0] === 'install') {
+            const child = spawnSync(
+              process.execPath,
+              [
+                '-e',
+                `const fs = require('node:fs'); fs.mkdirSync(${JSON.stringify(targetDir)}, { recursive: true }); fs.writeFileSync(${JSON.stringify(targetFile)}, '{"name":"@dsh-ray/cli"}'); process.stdout.write(String(process.umask()));`,
+              ],
+              { encoding: 'utf8' },
+            )
+            expect(child.status, child.stderr).toBe(0)
+            observedChildUmask = Number(child.stdout.trim())
+            installedCli = true
+            return { status: 0, stdout: '+ @dsh-ray/cli@99.0.0', stderr: '' }
+          }
+          if (cmd === fakeDshRay && args[0] === '--version') {
+            return { status: 0, stdout: installedCli ? '99.0.0' : '0.1.0', stderr: '' }
+          }
+          if (cmd === fakeDshRay && args[0] === 'doctor') {
+            return { status: 0, stdout: JSON.stringify({ ok: true, checks: [] }), stderr: '' }
+          }
+          return { status: 0, stdout: '', stderr: '' }
+        },
+        inspectService: async () => ({ managed: false, definitionPath: '/tmp/none.service', foreign: false }),
+        resolveTargets: async () => ['web'],
+      })
+      expect(code).toBe(0)
+      expect(process.umask(previousUmask)).toBe(0o002)
+    } finally {
+      process.umask(previousUmask)
+    }
+
+    expect(observedChildUmask).toBe(0o077)
+    expect(statSync(targetDir).mode & 0o022).toBe(0)
+    expect(statSync(targetFile).mode & 0o022).toBe(0)
   })
 })

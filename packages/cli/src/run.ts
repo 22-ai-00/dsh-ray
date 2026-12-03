@@ -37,6 +37,20 @@ export const defaultDetailedRunner: DetailedCommandRunner = (command, args, opti
 
 export const defaultRunner: CommandRunner = (command, args) => defaultDetailedRunner(command, args)
 
+/** 在 POSIX 上临时收紧 umask（默认 0077）并在 finally 恢复，避免包管理器在 umask 0002 下产出 g+w/o+w 文件或目录。 */
+export function withRestrictedUmask<T>(fn: () => T, mask = 0o077): T {
+  const previous = process.platform !== 'win32' && typeof process.umask === 'function'
+    ? process.umask(mask)
+    : undefined
+  try {
+    return fn()
+  } finally {
+    if (previous !== undefined) {
+      process.umask(previous)
+    }
+  }
+}
+
 export interface RunningProcess {
   pid: number
   commandLine: string

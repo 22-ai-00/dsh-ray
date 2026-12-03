@@ -21,7 +21,7 @@ import { inspectLaunchdDefinition, inspectLoadedLaunchd } from './launchd-servic
 import { profilesDirectory, systemdUnitName } from './paths.ts'
 import { buildPackageManagerEnv, resolveFallbackBinary, resolveNodeRuntime } from './pm-env.ts'
 import { detectFrozenOwner } from './program-update.ts'
-import { defaultDetailedRunner, type CommandResult, type CommandRunner, type DetailedCommandRunner } from './run.ts'
+import { defaultDetailedRunner, withRestrictedUmask, type CommandResult, type CommandRunner, type DetailedCommandRunner } from './run.ts'
 import {
   controlManagedService,
   inspectManagedServiceForDshHome,
@@ -1029,8 +1029,7 @@ export async function runAutoUpdateWorker(
 ): Promise<number> {
   const nowFn = deps.now ?? Date.now
   const sleepFn = deps.sleep ?? (ms => new Promise<void>(resolveSleep => {
-    const timer = setTimeout(resolveSleep, ms)
-    timer.unref?.()
+    setTimeout(resolveSleep, ms)
   }))
   const platform = options.platform ?? process.platform
   const osHome = options.osHome ?? homedir()
@@ -1159,7 +1158,9 @@ export async function runAutoUpdateWorker(
       const npmBin = await resolveFallbackBinary('npm', workerEnv, osHome, platform)
       const installArgs = ['install', '-g', `${RSI_CLI_PACKAGE}@${desiredCliSelector}`]
       await appendPrivateLog(logFile, `running ${npmBin.command} ${installArgs.join(' ')}`)
-      const installRes: CommandResult = detailedRunner(npmBin.command, installArgs, { env: workerEnv, timeoutMs: 300_000 })
+      const installRes: CommandResult = withRestrictedUmask(() =>
+        detailedRunner(npmBin.command, installArgs, { env: workerEnv, timeoutMs: 300_000 }),
+      )
       if (installRes.stdout.trim()) await appendPrivateLog(logFile, installRes.stdout)
       if (installRes.stderr.trim()) await appendPrivateLog(logFile, installRes.stderr)
       if (installRes.status !== 0) {

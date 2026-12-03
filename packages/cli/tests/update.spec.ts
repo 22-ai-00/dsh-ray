@@ -1,8 +1,8 @@
 import { describe, expect, test, vi } from 'vitest'
-import { mkdtemp, mkdir, rm, symlink, writeFile } from 'node:fs/promises'
+import { mkdtemp, mkdir, rm, stat, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
-import { spawn } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 import { PurgeError } from '../src/purge.ts'
 import type { CommandResult, CommandRunner } from '../src/run.ts'
 import {
@@ -149,6 +149,60 @@ describe('runSelfUpdate / 全局自升级', () => {
     const { runner } = npmRunner({ viewVersion: '9.9.9', installStatus: 1, installStderr: 'EACCES' })
     await expect(runSelfUpdate({ runner, packageRoot: NEW_GLOBAL })).rejects.toThrow(/EACCES/)
     await expect(runSelfUpdate({ runner, packageRoot: NEW_GLOBAL })).rejects.toThrow(/npm install --global/)
+  })
+
+  test('runSelfUpdate tightens umask to 0o077 for npm install --global under caller umask 0002 and restores it on success and failure', async () => {
+    if (process.platform === 'win32' || typeof process.umask !== 'function') return
+    const root = await mkdtemp(join(tmpdir(), 'dsh-ray-self-update-umask-'))
+    const pkgDir = join(root, 'prefix', 'lib', 'node_modules', '@dsh-ray', 'cli')
+    const pkgManifest = join(pkgDir, 'package.json')
+    let observedSuccessUmask = -1
+    let observedFailureUmask = -1
+
+    const previousUmask = process.umask(0o002)
+    try {
+      const successRunner: CommandRunner = (_cmd, args) => {
+        if (args[0] === 'view') return { status: 0, stdout: '99.0.0\n', stderr: '' }
+        if (args[0] === 'install') {
+          const child = spawnSync(
+            process.execPath,
+            [
+              '-e',
+              `const fs = require('node:fs'); fs.mkdirSync(${JSON.stringify(pkgDir)}, { recursive: true }); fs.writeFileSync(${JSON.stringify(pkgManifest)}, '{"name":"@dsh-ray/cli","version":"99.0.0"}'); process.stdout.write(String(process.umask()));`,
+            ],
+            { encoding: 'utf8' },
+          )
+          expect(child.status, child.stderr).toBe(0)
+          observedSuccessUmask = Number(child.stdout.trim())
+          return { status: 0, stdout: '', stderr: '' }
+        }
+        return { status: 0, stdout: `${join(root, 'prefix')}\n`, stderr: '' }
+      }
+      await runSelfUpdate({ runner: successRunner, packageRoot: join(root, 'prefix', 'lib', 'node_modules', '@dsh-ray', 'cli') })
+      expect(process.umask(0o002)).toBe(0o002)
+
+      const failureRunner: CommandRunner = (_cmd, args) => {
+        if (args[0] === 'view') return { status: 0, stdout: '99.0.0\n', stderr: '' }
+        if (args[0] === 'install') {
+          const child = spawnSync(process.execPath, ['-e', 'process.stdout.write(String(process.umask()))'], { encoding: 'utf8' })
+          expect(child.status, child.stderr).toBe(0)
+          observedFailureUmask = Number(child.stdout.trim())
+          return { status: 1, stdout: '', stderr: 'EACCES' }
+        }
+        return { status: 0, stdout: `${join(root, 'prefix')}\n`, stderr: '' }
+      }
+      await expect(runSelfUpdate({ runner: failureRunner, packageRoot: join(root, 'prefix', 'lib', 'node_modules', '@dsh-ray', 'cli') }))
+        .rejects.toThrow(/EACCES/)
+      expect(process.umask(previousUmask)).toBe(0o002)
+
+      expect(observedSuccessUmask).toBe(0o077)
+      expect(observedFailureUmask).toBe(0o077)
+      expect((await stat(pkgDir)).mode & 0o022).toBe(0)
+      expect((await stat(pkgManifest)).mode & 0o022).toBe(0)
+    } finally {
+      process.umask(previousUmask)
+      await rm(root, { recursive: true, force: true })
+    }
   })
 })
 
@@ -417,5 +471,66 @@ describe('main：update 命令派发', () => {
         managedServicePids: async () => ({ pids: [], errors: [] }),
       })).toBe(7)
     } finally { write.mockRestore(); await rm(root, { recursive: true, force: true }) }
+  })
+
+  test('update --all passes assertFreshCliBin under caller umask 0002 when runSelfUpdate installs fresh CLI', async () => {
+    if (process.platform === 'win32' || typeof process.umask !== 'function') return
+    const root = await mkdtemp(join(tmpdir(), 'dsh-ray-update-umask-fresh-'))
+    const dshHome = join(root, '.dsh')
+    const prefix = join(root, 'npm-prefix')
+    const pkgDir = join(prefix, 'lib', 'node_modules', '@dsh-ray', 'cli')
+    const binDir = join(pkgDir, 'bin')
+    const freshBin = join(binDir, 'dsh-ray.js')
+    const write = vi.spyOn(process.stdout, 'write').mockImplementation(() => true)
+    const freshExec = vi.fn(() => 0)
+    const install = makeInstall()
+
+    const previousUmask = process.umask(0o002)
+    try {
+      const argv = ['update', '--all', '--yes', '--dsh-home', dshHome]
+      const code = await main(argv, { HOME: root, DSH_HOME: dshHome }, {
+        platform: 'linux',
+        detectFrozenOwner: noFrozenOwner,
+        managedServicePids: async () => ({ pids: [], errors: [] }),
+        selfUpdate: opts => runSelfUpdate({
+          ...opts,
+          packageRoot: pkgDir,
+          runner: (_cmd, args) => {
+            if (args[0] === 'view') return { status: 0, stdout: '99.0.0\n', stderr: '' }
+            if (args[0] === 'install') {
+              const child = spawnSync(
+                process.execPath,
+                [
+                  '-e',
+                  [
+                    'const fs = require("node:fs");',
+                    `fs.mkdirSync(${JSON.stringify(binDir)}, { recursive: true });`,
+                    `fs.writeFileSync(${JSON.stringify(join(pkgDir, 'package.json'))}, JSON.stringify({ name: "@dsh-ray/cli", version: "99.0.0" }));`,
+                    `fs.writeFileSync(${JSON.stringify(freshBin)}, "#!/usr/bin/env node\\n", { mode: 0o755 });`,
+                  ].join(' '),
+                ],
+                { encoding: 'utf8' },
+              )
+              expect(child.status, child.stderr).toBe(0)
+              return { status: 0, stdout: '', stderr: '' }
+            }
+            return { status: 0, stdout: `${prefix}\n`, stderr: '' }
+          },
+        }),
+        freshExec,
+        install,
+      })
+
+      expect(code).toBe(0)
+      expect(freshExec).toHaveBeenCalledWith(freshBin, argv, expect.objectContaining({ DSH_RAY_UPDATE_FRESH_EXEC: '1' }))
+      expect(install).not.toHaveBeenCalled()
+      expect((await stat(pkgDir)).mode & 0o022).toBe(0)
+      expect((await stat(binDir)).mode & 0o022).toBe(0)
+      expect((await stat(freshBin)).mode & 0o022).toBe(0)
+    } finally {
+      process.umask(previousUmask)
+      write.mockRestore()
+      await rm(root, { recursive: true, force: true })
+    }
   })
 })
