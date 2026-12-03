@@ -1,6 +1,6 @@
 {
   "name": "@dsh-ray/assistant-actions",
-  "version": "0.3.4",
+  "version": "0.3.5",
   "description": "Owner-authorized GitHub action facade with embedded compatibility and an external Unix broker.",
   "license": "MIT",
   "type": "module",

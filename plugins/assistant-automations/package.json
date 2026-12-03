@@ -1,6 +1,6 @@
 {
   "name": "@dsh-ray/assistant-automations",
-  "version": "0.3.4",
+  "version": "0.3.5",
   "description": "A durable, fenced cold-start scheduler and isolated Agent runner for DeepSeek Harness.",
   "license": "MIT",
   "type": "module",

@@ -1,6 +1,6 @@
 {
   "name": "@dsh-ray/assistant-memory-learning",
-  "version": "0.3.4",
+  "version": "0.3.5",
   "description": "Durable ordinary-task memory learning through native Automations, independent review and bounded adoption.",
   "license": "MIT",
   "type": "module",
