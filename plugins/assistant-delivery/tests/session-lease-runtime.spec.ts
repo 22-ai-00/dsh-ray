@@ -261,4 +261,122 @@ describe('Delivery-owned Session execution guard', () => {
     expect(() => leases.open(nonOwner, new AbortController().signal, { allowConcurrentOwner: true })).toThrow(SessionLeaseUnavailable)
     s1.close()
   })
+
+  test('permits Desktop owner-console canonical owner Agent execution, co-holder adoption, and user input without cancelling lease', async () => {
+    const hooks = new Map<string, (...args: never[]) => unknown>()
+    let guard: ((input: { agent?: Agent }) => string | undefined) | undefined
+    let initiator: Agent | undefined
+    let desktopAgent: Agent | undefined
+    const nativeResume = vi.fn()
+    const ctx = {
+      on(event: string, callback: (...args: never[]) => unknown) { hooks.set(event, callback); return () => {} },
+      inject(_services: string[], callback: (runtime: { tools: { guard: (value: (input: { agent?: Agent }) => string | undefined) => void } }) => void) {
+        callback({ tools: { guard: value => { guard = value } } })
+      },
+      effect() { return () => {} },
+      get(name: string) {
+        if (name === 'agents') return { currentInitiator: () => initiator, get: (id: string) => (id === 'canon-desktop' ? desktopAgent : undefined) }
+        return undefined
+      },
+      agents: {
+        get: (id: string) => (id === 'canon-desktop' ? desktopAgent : undefined),
+        resume: nativeResume,
+      },
+      reflect: { trace: <T>(v: T) => v },
+    } as unknown as Context
+    let ownerActive = true
+    let desktopOwned = true
+    let activeClaims = 0
+    const finish = vi.fn(() => { activeClaims -= 1; return true })
+    const port: SessionLeasePort = {
+      leaseMs: 30_000,
+      requiresLease: () => true,
+      isActiveOwnerSession: id => ownerActive && id === 'canon-desktop',
+      isDesktopOwnerSession: id => desktopOwned && id === 'canon-desktop',
+      claim: target => {
+        if (activeClaims > 0) return { kind: 'busy' }
+        activeClaims += 1
+        return {
+          kind: 'claimed',
+          lease: {
+            sessionId: target.kind === 'bound' ? target.binding.sessionId : target.sessionId,
+            holderId: 'holder',
+            fencingToken: 1,
+            leaseUntil: Date.now() + 30_000,
+          },
+        }
+      },
+      dispatch: () => true,
+      valid: () => true,
+      renew: () => true,
+      finish,
+    }
+    const leases = new DeliverySessionLeases(ctx, port)
+    const liveDesktop = {
+      session: { id: 'canon-desktop', header: { origin: 'foreground', delegationDepth: 0 } },
+      ctx: {} as Context,
+      cancel: vi.fn(),
+    } as unknown as Agent
+    desktopAgent = liveDesktop
+    const request = hooks.get('agent/request') as (input: { agent: Agent }, next: () => Promise<string>) => Promise<string>
+    const preExecute = hooks.get('tools/pre-execute') as (input: { agent: Agent }, next: () => Promise<string>) => Promise<string>
+    const execute = hooks.get('tools/execute') as (input: { agent: Agent }, next: () => Promise<string>) => Promise<string>
+    const stream = hooks.get('llm/stream') as (options: GenerateOptions, next: () => AsyncIterable<StreamChunk>) => AsyncIterable<StreamChunk>
+    const onInserted = hooks.get('agent/inbox/inserted') as (p: { agent: Agent; message: unknown }) => void
+    const onClaimed = hooks.get('agent/inbox/claimed') as (p: { agent: Agent; message: unknown; turn: number }) => void
+
+    // 1. Desktop-promoted canonical owner Agent executes freely even with no active Delivery lease.
+    await expect(request({ agent: liveDesktop }, async () => 'ok')).resolves.toBe('ok')
+    await expect(preExecute({ agent: liveDesktop }, async () => 'ok')).resolves.toBe('ok')
+    await expect(execute({ agent: liveDesktop }, async () => 'ok')).resolves.toBe('ok')
+    initiator = liveDesktop
+    await expect(consume(stream({} as GenerateOptions, async function* () { yield {} as StreamChunk }))).resolves.toBeUndefined()
+    expect(guard?.({ agent: liveDesktop })).toBeUndefined()
+    expect(liveDesktop.cancel).not.toHaveBeenCalled()
+
+    // 2. Subagents and non-Desktop / non-owner agents are still strictly blocked.
+    const subagent = {
+      session: { id: 'canon-desktop', header: { origin: 'subagent', delegationDepth: 1 } },
+      cancel: vi.fn(),
+    } as unknown as Agent
+    await expect(request({ agent: subagent }, async () => 'blocked')).rejects.toThrow(SessionLeaseUnavailable)
+    expect(subagent.cancel).toHaveBeenCalledWith(expect.objectContaining({ kind: 'hook', reason: 'assistant-delivery-session-lease-required' }))
+
+    const nonDesktop = agent('other-delivery-session')
+    await expect(request({ agent: nonDesktop }, async () => 'blocked')).rejects.toThrow(SessionLeaseUnavailable)
+    expect(nonDesktop.cancel).toHaveBeenCalledWith(expect.objectContaining({ kind: 'hook', reason: 'assistant-delivery-session-lease-required' }))
+
+    // 3. Lark/Delivery co-holder adopts the live Desktop canonical owner Agent instead of calling agents.resume().
+    const larkLease = leases.open(
+      { kind: 'bound', binding: { sessionId: 'canon-desktop' } as never },
+      new AbortController().signal,
+      { allowConcurrentOwner: true },
+    )
+    larkLease.dispatch()
+    const setupSpy = vi.fn(async () => ({ commit: vi.fn() }))
+    const handle = await leases.resume(ctx, { resumeSessionId: 'canon-desktop' as never, setup: setupSpy })
+    expect(handle.agent).toBe(liveDesktop)
+    expect(nativeResume).not.toHaveBeenCalled()
+    expect(setupSpy).toHaveBeenCalledWith(liveDesktop.ctx, liveDesktop)
+
+    // Interleaved Desktop user message while Lark lease is attached must NOT cancel the Lark lease.
+    const desktopMsg = createUserMessage({ content: [{ type: 'text', text: 'hi from desktop' }], source: { kind: 'user', rpcId: 'desktop-rpc-1' } as never })
+    onInserted({ agent: liveDesktop, message: desktopMsg })
+    onClaimed({ agent: liveDesktop, message: desktopMsg, turn: 1 })
+    expect(larkLease.signal.aborted).toBe(false)
+    expect(liveDesktop.cancel).not.toHaveBeenCalled()
+
+    // Releasing the Lark handle detaches Delivery's lease cleanly without disposing the Desktop Agent.
+    await handle.dispose()
+    larkLease.close()
+    expect(finish).toHaveBeenCalledWith(expect.anything(), { quiescent: true })
+
+    // After Lark detaches, Desktop can continue executing freely.
+    await expect(request({ agent: liveDesktop }, async () => 'still-ok')).resolves.toBe('still-ok')
+
+    // 4. Once desktopOwned or ownerActive becomes false, the session fails closed again.
+    desktopOwned = false
+    await expect(request({ agent: liveDesktop }, async () => 'blocked')).rejects.toThrow(SessionLeaseUnavailable)
+    expect(liveDesktop.cancel).toHaveBeenCalledWith(expect.objectContaining({ kind: 'hook', reason: 'assistant-delivery-session-lease-required' }))
+  })
 })

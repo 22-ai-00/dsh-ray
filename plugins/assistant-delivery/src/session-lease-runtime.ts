@@ -17,6 +17,13 @@ export interface SessionLeasePort {
   requiresLease(sessionId: string): boolean
   /** Whether this durable Session is currently bound as an active canonical/primary owner session. */
   isActiveOwnerSession?(sessionId: string): boolean
+  /**
+   * Whether the local Desktop owner console is currently mounted and explicitly
+   * owns this active canonical owner Session on the Host's native SessionController
+   * (without `assistant-web-owner` wrapping `agents`). Never true for headless
+   * servers or non-owner/revoked/worker sessions.
+   */
+  isDesktopOwnerSession?(sessionId: string): boolean
   claim(target: SessionLeaseTarget, holderId: string, leaseMs: number): SessionLeaseClaim
   dispatch(lease: SessionLease): boolean
   valid(lease: SessionLease): boolean
@@ -316,6 +323,13 @@ export class DeliverySessionLeases {
         }
         return
       }
+      if (source?.kind === 'user' && this.#isDesktopOwnerAgent(agent)) {
+        // Desktop owner-console shares the live canonical owner Agent with
+        // Delivery co-holders without wrapping SessionController via NativeWebOwner.
+        // Do not cancel an active Delivery co-holder lease when the owner sends a
+        // message from Desktop.
+        return
+      }
       try {
         lease?.assertAgent(agent)
         if (permits !== undefined && source?.kind === 'user' && typeof source.rpcId === 'string') {
@@ -486,9 +500,29 @@ export class DeliverySessionLeases {
     return host
   }
 
-  #traceAgentsFor(agentOwner: Context): Context['agents'] {
+  #rawAgents(): Context['agents'] | undefined {
     const rawAgents = (this.ctx.agents as unknown as Record<symbol, unknown> | undefined)?.[Symbol.for('cordis.original')] as Context['agents'] | undefined
-    return agentOwner.reflect.trace(rawAgents ?? this.ctx.agents)
+    return rawAgents ?? this.ctx.agents
+  }
+
+  #traceAgentsFor(agentOwner: Context): Context['agents'] {
+    return agentOwner.reflect.trace(this.#rawAgents()!)
+  }
+
+  #isDesktopOwnerSession(sessionId: string): boolean {
+    try {
+      return this.port.isActiveOwnerSession?.(sessionId) === true
+        && this.port.isDesktopOwnerSession?.(sessionId) === true
+    } catch {
+      return false
+    }
+  }
+
+  #isDesktopOwnerAgent(agent: Agent): boolean {
+    const header = (agent.session as { header?: { origin?: unknown; delegationDepth?: unknown } } | undefined)?.header
+    if (header?.origin === 'subagent') return false
+    if (header?.delegationDepth !== undefined && header.delegationDepth !== 0) return false
+    return this.#isDesktopOwnerSession(String(agent.session.id))
   }
 
   /**
@@ -601,6 +635,65 @@ export class DeliverySessionLeases {
           }
         }
         break
+      }
+      // Desktop owner-console may already have promoted this active canonical owner
+      // Session onto the Host's native `agents` registry via SessionController.
+      // Adopt that existing live Agent for Delivery's co-holder turn instead of
+      // calling `agents.resume()` again (which fails with "agent is already registered"
+      // or SessionAlreadyOwnedError on `session.lock`). Never dispose the Host's
+      // native Agent when this co-holder finishes.
+      if (this.#isDesktopOwnerSession(sessionId)) {
+        const rawAgents = this.#rawAgents()
+        const existingAgent = rawAgents?.get?.(sessionId as never)
+        if (existingAgent !== undefined
+          && String(existingAgent.session.id) === sessionId
+          && this.#isDesktopOwnerAgent(existingAgent)) {
+          lease.assert()
+          options.signal?.throwIfAborted()
+          const finishJoin = lease.enter()
+          let resolveAdopted!: () => void
+          const constructingAdopted = new Promise<void>(r => { resolveAdopted = r })
+          const adopted: SharedAgentEntry = {
+            sessionId,
+            root: lease,
+            refs: 1,
+            disposed: false,
+            agentCtx: existingAgent.ctx,
+            constructing: constructingAdopted,
+            handle: {
+              agent: existingAgent,
+              dispose: async () => {
+                if (this.#agents.get(existingAgent) === lease) {
+                  this.#agents.delete(existingAgent)
+                }
+              },
+            },
+          }
+          this.#sharedHandles.set(sessionId, adopted)
+          lease.attach(existingAgent)
+          this.#agents.set(existingAgent, lease)
+          try {
+            const setup = await (options.setup as CompatibleAgentSetup | undefined)?.(existingAgent.ctx, existingAgent)
+            lease.assertAgent(existingAgent)
+            setup?.commit?.()
+            lease.assertAgent(existingAgent)
+            adopted.constructing = undefined
+            resolveAdopted()
+            return this.#wrapSharedHandle(owner, lease, adopted)
+          } catch (error) {
+            adopted.disposed = true
+            adopted.constructing = undefined
+            if (this.#sharedHandles.get(sessionId) === adopted) this.#sharedHandles.delete(sessionId)
+            lease.disposed(existingAgent)
+            if (this.#agents.get(existingAgent) === lease) {
+              this.#agents.delete(existingAgent)
+            }
+            resolveAdopted()
+            throw error
+          } finally {
+            finishJoin()
+          }
+        }
       }
     }
     lease.assert()
@@ -815,7 +908,9 @@ export class DeliverySessionLeases {
       return lease
     }
     try {
-      if (!this.port.requiresLease(String(agent.session.id))) return undefined
+      const sessionId = String(agent.session.id)
+      if (!this.port.requiresLease(sessionId)) return undefined
+      if (this.#isDesktopOwnerAgent(agent)) return undefined
     } catch {
       // A failed ownership lookup must not grant native/Web execution.
     }

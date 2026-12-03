@@ -806,4 +806,90 @@ describe('M4.1 regression suite', () => {
     expect(disposed).toBe(true)
     expect(openSpyB).not.toHaveBeenCalled()
   })
+
+  test('allows Desktop owner-console canonical owner session to run natively and share live Agent with Lark inbound turns', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'delivery-m41-desktop-owner-'))
+    roots.push(root)
+    const stack = await createRealAgentStack(root)
+    await stack.service.acceptInbound({
+      channel: 'lark',
+      account: 'bot-1',
+      eventId: 'evt-desktop-seed-1',
+      occurredAt: Date.now(),
+      principal: larkOwner,
+      conversation: larkConv,
+      kind: 'text',
+      text: 'seed canonical owner session from lark',
+    })
+    await stack.service.tick()
+    await stack.service.whenIdle()
+    await stack.ctx.sessionPersistence.flush()
+
+    const canonical = stack.store.getCanonicalOwnerSession({
+      rootOwnerId: stack.store.getPrincipal(larkOwner)!.id,
+      workspace: root,
+      agentPreset: 'primary',
+    })!
+    expect(canonical).toBeDefined()
+
+    // Register Desktop ownerConsole service (no assistant-web-owner wrapper).
+    stack.ctx.provide('ownerConsole' as never, {
+      ownsAssistantSession: (id: string) => id === canonical.canonicalSessionId,
+    } as never)
+
+    // Desktop SessionController promotes the canonical session via native agents.resume().
+    const desktopHandle = await stack.ctx.agents.resume({
+      resumeSessionId: SessionId(canonical.canonicalSessionId),
+      agentOptions: { provider: 'mock', model: 'delivery-model' },
+    })
+    try {
+      // 1. Desktop user sends a prompt directly on the promoted Agent — must NOT be cancelled by lease hook.
+      const beforeEvents = desktopHandle.agent.session.snapshotEvents().length
+      desktopHandle.agent.followup(createUserMessage({
+        content: [{ type: 'text', text: 'hello from desktop owner console' }],
+        source: { kind: 'user', rpcId: 'desktop-rpc-turn-1' } as never,
+      }))
+      await desktopHandle.agent.whenIdle()
+      const desktopTurnEvents = desktopHandle.agent.session.snapshotEvents().slice(beforeEvents)
+      const desktopTurnEnd = desktopTurnEvents.find(ev => ev.type === 'turn/end')
+      expect(desktopTurnEnd).toMatchObject({ type: 'turn/end', data: { reason: { kind: 'completed' } } })
+      expect(desktopTurnEvents.some(ev => ev.type === 'assistant/message')).toBe(true)
+
+      // 2. While Desktop still holds the live canonical Agent, Lark sends a message —
+      // Delivery must adopt the live Agent instead of failing with agent-resume-failed!
+      const larkBefore = desktopHandle.agent.session.snapshotEvents().length
+      await stack.service.acceptInbound({
+        channel: 'lark',
+        account: 'bot-1',
+        eventId: 'evt-desktop-shared-lark-2',
+        occurredAt: Date.now(),
+        principal: larkOwner,
+        conversation: larkConv,
+        kind: 'text',
+        text: 'hello from lark while desktop holds canonical agent',
+      })
+      await stack.service.tick()
+      await stack.service.whenIdle()
+
+      const larkInbox = stack.store.listInbox({ limit: 10 }).find(r => r.eventId === 'evt-desktop-shared-lark-2')
+      expect(larkInbox?.status).toBe('processed')
+      const larkEvents = desktopHandle.agent.session.snapshotEvents().slice(larkBefore)
+      expect(larkEvents.some(ev => ev.type === 'user/message')).toBe(true)
+      expect(larkEvents.some(ev => ev.type === 'assistant/message')).toBe(true)
+      // Desktop's live Agent must remain alive and registered after Lark finishes!
+      expect(stack.ctx.agents.get(SessionId(canonical.canonicalSessionId))).toBe(desktopHandle.agent)
+
+      // 3. Desktop can send another message right after Lark completes.
+      const desktop2Before = desktopHandle.agent.session.snapshotEvents().length
+      desktopHandle.agent.followup(createUserMessage({
+        content: [{ type: 'text', text: 'follow up from desktop after lark' }],
+        source: { kind: 'user', rpcId: 'desktop-rpc-turn-2' } as never,
+      }))
+      await desktopHandle.agent.whenIdle()
+      const desktop2End = desktopHandle.agent.session.snapshotEvents().slice(desktop2Before).find(ev => ev.type === 'turn/end')
+      expect(desktop2End).toMatchObject({ type: 'turn/end', data: { reason: { kind: 'completed' } } })
+    } finally {
+      await desktopHandle.dispose()
+    }
+  })
 })

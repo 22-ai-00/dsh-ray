@@ -1921,6 +1921,7 @@ export class AssistantDeliveryService extends Service {
       const sessionLeases = new DeliverySessionLeases(runtimeCtx, {
         requiresLease: sessionId => this.deliveryStore.requiresSessionLease(sessionId),
         isActiveOwnerSession: sessionId => this.deliveryStore.isActiveOwnerSession(sessionId),
+        isDesktopOwnerSession: sessionId => this.isDesktopOwnerConsoleSession(sessionId),
         leaseMs: Math.min(config.leaseMs, 300_000),
         claim: (target, holderId, leaseMs) => this.deliveryStore.claimSessionLease(target, holderId, leaseMs),
         dispatch: lease => this.deliveryStore.markSessionLeaseDispatched(lease),
@@ -9574,6 +9575,30 @@ export class AssistantDeliveryService extends Service {
       && principal?.status === 'active'
       && principal.role === 'owner'
       && JSON.stringify(principal.principal) === JSON.stringify(binding.principal)
+  }
+
+  /**
+   * Whether the local Desktop `ownerConsole` service is mounted (without an
+   * `assistant-web-owner` NativeWebOwner controller) and owns this exact active
+   * canonical owner session. Keeps headless / non-Desktop / non-owner lease
+   * fencing intact while allowing Desktop's native SessionController to share
+   * the canonical owner session with Delivery.
+   */
+  private isDesktopOwnerConsoleSession(sessionId: string): boolean {
+    const clean = sessionId.trim()
+    if (!this.active || this.nativeWebBound || clean === '') return false
+    if (!this.ownsSession(clean)) return false
+    const canonical = this.deliveryStore.getCanonicalOwnerSessionBySessionId(clean)
+    if (canonical === undefined) return false
+    const ownerConsole = this.context.get('ownerConsole' as never) as Readonly<{
+      ownsAssistantSession?: (id: string) => boolean
+    }> | undefined
+    if (typeof ownerConsole?.ownsAssistantSession !== 'function') return false
+    try {
+      return ownerConsole.ownsAssistantSession(clean) === true
+    } catch {
+      return false
+    }
   }
 
   hasNonOwnerOrRevokedBinding(sessionId: string): boolean {

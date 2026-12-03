@@ -951,4 +951,64 @@ describe('owner console chat sending and permissions', () => {
     expect(attachments.get('user:0')).toEqual([{ kind: 'image', name: 'nan.png', mediaType: 'image/png' }])
     expect(attachments.has('user:NaN')).toBe(false)
   })
+
+  it('surfaces assistant-delivery session-lease hook aborts as visible error rows instead of failing silently', () => {
+    const entries: ChatEntry[] = [
+      {
+        type: 'event',
+        event: {
+          type: 'turn/end',
+          seq: 28,
+          data: {
+            turn: 2,
+            reason: {
+              kind: 'aborted',
+              reason: { kind: 'hook', reason: 'assistant-delivery-session-lease-required' },
+            },
+          },
+        },
+      },
+      {
+        type: 'event',
+        event: {
+          type: 'turn/end',
+          seq: 35,
+          data: {
+            turn: 3,
+            reason: {
+              kind: 'aborted',
+              reason: { kind: 'hook', reason: 'assistant-delivery-session-lease-lost' },
+            },
+          },
+        },
+      },
+      {
+        type: 'event',
+        event: {
+          type: 'turn/end',
+          seq: 40,
+          data: {
+            turn: 4,
+            reason: {
+              kind: 'aborted',
+              reason: { kind: 'user' },
+            },
+          },
+        },
+      },
+    ]
+
+    const rows = chatMessages(entries)
+    expect(rows).toHaveLength(2)
+    expect(rows[0]).toMatchObject({
+      kind: 'error',
+      seq: 28,
+      code: 'assistant-delivery-session-lease-required',
+    })
+    expect(rows[1]).toMatchObject({
+      kind: 'error',
+      seq: 35,
+      code: 'assistant-delivery-session-lease-lost',
+    })
+  })
 })

@@ -1149,4 +1149,98 @@ describe('DSH request serialization', () => {
     expect(compactionBuilt.prompt).toContain('[DSH image attachment in history; attachmentId=\\"sha256:hist\\"')
     expect(compactionBuilt.prompt).not.toContain('Attached ACP image blocks follow this JSON request')
   })
+
+  it('progressively compacts oversized PTC SDK system declarations and skill-catalog messages to stay within Antigravity 180 KiB cap', () => {
+    const options = request()
+    options.tools = [{
+      name: 'run_code',
+      description: 'Execute TypeScript against SDK tools.',
+      parameters: { type: 'object', required: ['code', 'description'], properties: { code: { type: 'string' }, description: { type: 'string' } } },
+    }]
+    const ptcArgs = Array.from({ length: 110 }, (_, idx) => [
+      `  /** Detailed JSDoc documentation for tool_${idx}. ${'Explains parameters and constraints. '.repeat(14)} */`,
+      `  tool_${idx}: {`,
+      `    /** Parameter docs ${'verbose '.repeat(10)} */`,
+      '    input: string;',
+      '  };',
+    ].join('\n')).join('\n')
+    const ptcOutputs = Array.from({ length: 110 }, (_, idx) => [
+      `  tool_${idx}: {`,
+      `    result: string;`,
+      `    details: { fieldA: string; fieldB: number; nested: { ${'k: string; '.repeat(55)} } };`,
+      '  };',
+    ].join('\n')).join('\n')
+    const ptcSystemText = [
+      'You are an AI agent powered by DeepSeek Harness.',
+      '',
+      'Program-only SDK bindings:',
+      '',
+      '```ts',
+      'interface ToolArgsMap {',
+      ptcArgs,
+      '}',
+      '',
+      'interface ToolOutputMap {',
+      ptcOutputs,
+      '}',
+      '',
+      'type ToolName = keyof ToolOutputMap',
+      'declare const tools: { [K in ToolName]: (args: ToolArgsMap[K]) => Promise<ToolOutputMap[K]> }',
+      '```',
+    ].join('\n')
+
+    const skillEntries = Array.from({ length: 120 }, (_, idx) => ({
+      name: `skill-${String(idx).padStart(3, '0')}`,
+      description: `Comprehensive guidance for skill ${idx}. ${'Detailed usage conditions and examples. '.repeat(10)}`,
+    }))
+    const skillCatalogText = [
+      '<system-reminder>',
+      'A skill is a reusable set of task-specific instructions. The following skills are available in this session:',
+      '',
+      '<available_skills>',
+      ...skillEntries.map(entry => `- \`${entry.name}\`: ${entry.description}`),
+      '</available_skills>',
+      '</system-reminder>',
+    ].join('\n')
+
+    options.messages = [
+      createMessage({
+        role: 'system',
+        source: { kind: 'system-prompt' } as never,
+        content: [{ type: 'text', text: ptcSystemText }],
+      }),
+      createMessage({
+        role: 'user',
+        source: { kind: 'skill-catalog', form: 'catalog', entries: skillEntries } as never,
+        content: [{ type: 'text', text: skillCatalogText }],
+      }),
+      createMessage({
+        role: 'user',
+        source: { kind: 'user' },
+        content: [{ type: 'text', text: 'USER_PROMPT_MUST_SURVIVE_INTACT' }],
+      }),
+    ]
+
+    // Uncompacted payload exceeds Antigravity's 184,320-byte limit (~192+ KiB), simulating the real PTC failure.
+    const unbounded = buildPrompt(options, 10_000_000, 'Antigravity')
+    expect(Buffer.byteLength(unbounded, 'utf8')).toBeGreaterThan(184_320)
+
+    const compacted = buildPrompt(options, 184_320, 'Antigravity')
+    expect(Buffer.byteLength(compacted, 'utf8')).toBeLessThanOrEqual(184_320)
+
+    const payload = JSON.parse(compacted.slice(compacted.indexOf('{'))) as {
+      conversation: Array<{ role: string; content: Array<{ text?: string }> }>
+    }
+    const sysOut = payload.conversation[0]?.content[0]?.text ?? ''
+    const catalogOut = payload.conversation[1]?.content[0]?.text ?? ''
+    const userOut = payload.conversation[2]?.content[0]?.text ?? ''
+
+    // Tool names, ToolArgsMap signatures, all skill names, and user message remain intact.
+    expect(sysOut).toContain('tool_0:')
+    expect(sysOut).toContain('tool_109:')
+    expect(sysOut).toContain('declare const tools:')
+    expect(catalogOut).toContain('skill-000')
+    expect(catalogOut).toContain('skill-119')
+    expect(userOut).toBe('USER_PROMPT_MUST_SURVIVE_INTACT')
+  })
 })

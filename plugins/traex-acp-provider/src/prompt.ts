@@ -357,7 +357,19 @@ function isRuntimeContextSnapshot(message: RequestMessage): boolean {
   return source.kind === 'runtime-context' && source.form === 'snapshot'
 }
 
-function skillCatalogSource(message: RequestMessage): { update?: unknown } | undefined {
+interface SkillCatalogEntry {
+  readonly name: string
+  readonly description: string
+}
+
+interface SkillCatalogSource {
+  readonly update?: unknown
+  readonly entries: readonly SkillCatalogEntry[]
+}
+
+const SKILL_CATALOG_COMPACTION_CHAR_CAPS = [120, 60, 0] as const
+
+function skillCatalogSource(message: RequestMessage): SkillCatalogSource | undefined {
   if (message.role !== 'user' || !isRecord(message.source)) return undefined
   const source = message.source as { kind?: unknown; form?: unknown; update?: unknown; entries?: unknown }
   if (source.kind !== 'skill-catalog' || source.form !== 'catalog' || !Array.isArray(source.entries)) {
@@ -370,7 +382,102 @@ function skillCatalogSource(message: RequestMessage): { update?: unknown } | und
       return undefined
     }
   }
-  return source
+  return source as SkillCatalogSource
+}
+
+function compactSkillCatalogText(source: SkillCatalogSource, maxDescChars: number): string {
+  const header = source.update === true
+    ? 'The available skill catalog changed. This complete catalog replaces every earlier available-skills list in this session:'
+    : 'A skill is a reusable set of task-specific instructions. The following skills are available in this session:'
+  const rows = source.entries.map(entry => {
+    if (maxDescChars <= 0) return '- `' + entry.name + '`'
+    const summary = compactDescription(entry.description, maxDescChars)
+    return summary.length > 0 ? '- `' + entry.name + '`: ' + summary : '- `' + entry.name + '`'
+  })
+  return [
+    '<system-reminder>',
+    header,
+    '',
+    '<available_skills>',
+    ...rows,
+    '</available_skills>',
+    '',
+    'Use only listed names via the `skill` tool when a task matches a skill.',
+    '</system-reminder>',
+  ].join('\n')
+}
+
+const PTC_SDK_BLOCK_PATTERN = /(Program-only SDK bindings:\n\n```ts\n)([\s\S]*?)(\n```)/u
+
+function compactPtcSystemPromptText(text: string, aggressive: boolean): string {
+  const match = PTC_SDK_BLOCK_PATTERN.exec(text)
+  if (match === null) return text
+  const [full, prefix, tsBlock, suffix] = match
+  let compacted = tsBlock!
+    // Strip JSDoc comments inside the generated SDK declarations while preserving
+    // every tool name and parameter type signature.
+    .replace(/^[ \t]*\/\*\*[\s\S]*?\*\/[ \t]*\n?/gmu, '')
+    .replace(/\n{2,}/gu, '\n')
+  if (aggressive) {
+    // Under severe prompt byte pressure (e.g. Antigravity's 180 KiB cap with 80+ PTC tools),
+    // collapse verbose ToolOutputMap return-type expansions while keeping ToolArgsMap intact.
+    const outIdx = compacted.indexOf('interface ToolOutputMap')
+    const declIdx = outIdx >= 0 ? compacted.indexOf('type ToolName =', outIdx) : -1
+    if (outIdx >= 0 && declIdx > outIdx) {
+      compacted = compacted.slice(0, outIdx) + 'interface ToolOutputMap { [K in keyof ToolArgsMap]: unknown }\n' + compacted.slice(declIdx)
+    }
+    compacted = compacted.replace(/^[ \t]+/gmu, '').replace(/\n+/gu, '\n')
+  }
+  const replacement = `${prefix}${compacted}${suffix}`
+  if (Buffer.byteLength(replacement, 'utf8') >= Buffer.byteLength(full, 'utf8')) return text
+  return `${text.slice(0, match.index)}${replacement}${text.slice(match.index + full.length)}`
+}
+
+function compactSystemPromptInRequest(
+  request: SerializedPromptRequest,
+  aggressive: boolean,
+): SerializedPromptRequest {
+  let changed = false
+  const nextSystem = typeof request.system === 'string'
+    ? compactPtcSystemPromptText(request.system, aggressive)
+    : request.system
+  if (nextSystem !== request.system) changed = true
+  const nextConversation = request.conversation.map(message => {
+    if (message.role !== 'system') return message
+    let msgChanged = false
+    const nextContent = message.content.map(block => {
+      if (block.type !== 'text' || typeof block.text !== 'string') return block
+      const nextText = compactPtcSystemPromptText(block.text, aggressive)
+      if (nextText === block.text) return block
+      msgChanged = true
+      return { ...block, text: nextText }
+    })
+    if (!msgChanged) return message
+    changed = true
+    return { ...message, content: nextContent }
+  })
+  return changed ? { ...request, system: nextSystem, conversation: nextConversation } : request
+}
+
+function compactSkillCatalogsInRequest(
+  request: SerializedPromptRequest,
+  catalogByIndex: ReadonlyMap<number, SkillCatalogSource>,
+  maxDescChars: number,
+): SerializedPromptRequest {
+  if (catalogByIndex.size === 0) return request
+  let changed = false
+  const nextConversation = request.conversation.map((message, index) => {
+    const source = catalogByIndex.get(index)
+    if (source === undefined) return message
+    const compactText = compactSkillCatalogText(source, maxDescChars)
+    const existingText = message.content.find(b => b.type === 'text')?.text
+    if (existingText !== undefined && Buffer.byteLength(compactText, 'utf8') >= Buffer.byteLength(existingText, 'utf8')) {
+      return message
+    }
+    changed = true
+    return { ...message, content: [{ type: 'text', text: compactText }] }
+  })
+  return changed ? { ...request, conversation: nextConversation } : request
 }
 
 /**
@@ -578,8 +685,13 @@ export function buildPromptPayload(
 
   const projectedMessages = projectOffloadedImages(options.messages, () => OFFLOADED_IMAGE_PLACEHOLDER)
   const imageRefs: ImageAttachmentRef[] = []
-  const conversation = effectiveMessages(projectedMessages)
-    .map(message => serializeMessage(message, agentLabel, mode, imageRefs))
+  const effective = effectiveMessages(projectedMessages)
+  const skillCatalogByIndex = new Map<number, SkillCatalogSource>()
+  const conversation = effective.map((message, index) => {
+    const catalog = skillCatalogSource(message)
+    if (catalog !== undefined) skillCatalogByIndex.set(index, catalog)
+    return serializeMessage(message, agentLabel, mode, imageRefs)
+  })
 
   const tools = options.tools ?? []
   const planGuard = agentLabel === 'Antigravity'
@@ -628,6 +740,27 @@ export function buildPromptPayload(
   }
 
   if (size <= maxPromptBytes) return { prompt, imageRefs }
+
+  // Progressive structural compaction for oversized PTC SDK declarations & skill catalogs
+  // (common on Antigravity's 180 KiB cap when PTC embeds 80+ tool declarations + 120+ skills).
+  // Preserves all tool names/argument schemas and all skill names; never mutates user prose.
+  const applyRequest = (candidate: SerializedPromptRequest): boolean => {
+    if (candidate === request) return false
+    request = candidate
+    prompt = renderPrompt(request)
+    size = Buffer.byteLength(prompt, 'utf8')
+    return size <= maxPromptBytes
+  }
+
+  if (applyRequest(compactSystemPromptInRequest(request, false))) return { prompt, imageRefs }
+  if (skillCatalogByIndex.size > 0) {
+    for (const maxDescChars of SKILL_CATALOG_COMPACTION_CHAR_CAPS) {
+      if (applyRequest(compactSkillCatalogsInRequest(request, skillCatalogByIndex, maxDescChars))) {
+        return { prompt, imageRefs }
+      }
+    }
+  }
+  if (applyRequest(compactSystemPromptInRequest(request, true))) return { prompt, imageRefs }
 
   if (isCompaction) {
     const bounded = boundCompactionConversation(request, maxPromptBytes)

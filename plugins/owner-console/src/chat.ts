@@ -149,7 +149,11 @@ export type DurableChatEvent = Readonly<{
     header?: Readonly<{ config?: Readonly<{ provider?: string; model?: string; reasoningEffort?: string }> }>
     provider?: string
     model?: string
-    reason?: Readonly<{ kind?: string; error?: Readonly<{ code?: string; message?: string }> }>
+    reason?: Readonly<{
+      kind?: string
+      error?: Readonly<{ code?: string; message?: string }>
+      reason?: Readonly<{ kind?: string; reason?: string }>
+    }>
   }>
 }>
 
@@ -857,20 +861,38 @@ export function chatMessages(
       }
       case 'turn/end': {
         flushGroup()
-        if (event.data?.reason?.kind !== 'error') break
-        const error = event.data.reason.error
-        const text = boundedText(failureText(error))
-        const code = nonEmptyId(error?.code?.trim())
-        const route = lastRequestRoute ?? lastSelectedRoute
-        messages.push({
-          kind: 'error',
-          key: nextUniqueKey(seenMessageKeys, `error:${seq}`),
-          seq,
-          text,
-          ...(code === undefined ? {} : { code }),
-          ...(route?.provider === undefined ? {} : { provider: route.provider }),
-          ...(route?.model === undefined ? {} : { model: route.model }),
-        })
+        const turnReason = event.data?.reason
+        if (turnReason?.kind === 'error') {
+          const error = turnReason.error
+          const text = boundedText(failureText(error))
+          const code = nonEmptyId(error?.code?.trim())
+          const route = lastRequestRoute ?? lastSelectedRoute
+          messages.push({
+            kind: 'error',
+            key: nextUniqueKey(seenMessageKeys, `error:${seq}`),
+            seq,
+            text,
+            ...(code === undefined ? {} : { code }),
+            ...(route?.provider === undefined ? {} : { provider: route.provider }),
+            ...(route?.model === undefined ? {} : { model: route.model }),
+          })
+          break
+        }
+        if (turnReason?.kind === 'aborted' && turnReason.reason?.kind === 'hook') {
+          const hookReason = nonEmptyId(turnReason.reason.reason?.trim())
+          if (hookReason === 'assistant-delivery-session-lease-required' || hookReason === 'assistant-delivery-session-lease-lost') {
+            const text = hookReason === 'assistant-delivery-session-lease-required'
+              ? '本轮消息被会话执行租约拦截（assistant-delivery-session-lease-required）；请升级插件并重启 DeepSeek Harness 后重试。'
+              : '本轮消息因会话执行租约失效而中断（assistant-delivery-session-lease-lost）；请重试。'
+            messages.push({
+              kind: 'error',
+              key: nextUniqueKey(seenMessageKeys, `error:${seq}`),
+              seq,
+              text,
+              code: hookReason,
+            })
+          }
+        }
         break
       }
       default:
