@@ -2436,10 +2436,10 @@ describe('setup doctor, self-healing repair, binary discovery and easy feishu se
     }
   })
 
-  it('preserves verifier requireAcceptance: true with empty profiles without flagging or downgrading', async () => {
+  it('detects and repairs verifier requireAcceptance: true with empty profiles while preserving wholesale fields and ignoring non-empty profiles', async () => {
     const prober = new CodingToolProber(async () => ({ stdout: '', stderr: '', exitCode: 1, errorCode: 'ENOENT' }))
 
-    // Case 1: patch row with profiles: [] and requireAcceptance: true must NOT be flagged or downgraded
+    // Case 1: patch row with profiles: [] and requireAcceptance: true is flagged and repaired
     {
       const { dshHome, profileDir, patchPath } = makeTempHome()
       writeFileSync(join(profileDir, 'package.json'), JSON.stringify({
@@ -2464,13 +2464,28 @@ describe('setup doctor, self-healing repair, binary discovery and easy feishu se
           { name: '@dsh-ray/assistant-verifier', installed: true, enabled: true, removable: true, rows: [{ rowId: 'dsh-ray-assistant-verifier', moduleName: '@dsh-ray/assistant-verifier' }] },
         ],
       })
-      const report = await inspectSetupDoctor({ host, status, descriptors: [], prober, platform: 'linux', env: { RAY_HOME: 'false' }, now: 100 })
-      expect(report.issues.some(i => i.id === 'verifier-require-acceptance-without-profiles')).toBe(false)
-      const rows = parseDocument(readFileSync(patchPath, 'utf8'), JS_PARSE_TAG).toJS() as Array<{ id: string; config?: Record<string, unknown> }>
-      expect(rows.find(r => r.id === 'dsh-ray-assistant-verifier')!.config!['requireAcceptance']).toBe(true)
+      const before = await inspectSetupDoctor({ host, status, descriptors: [], prober, platform: 'linux', env: { RAY_HOME: 'false' }, now: 100 })
+      expect(before.issues.some(i => i.id === 'verifier-require-acceptance-without-profiles')).toBe(true)
+
+      const repaired = await applyDoctorRepair({
+        host, status, descriptors: [], settings: undefined, manager: undefined, prober,
+        issueIds: ['verifier-require-acceptance-without-profiles'], platform: 'linux', env: { RAY_HOME: 'false' }, now: 101,
+      })
+      expect(repaired.applied).toBe(true)
+
+      const repairedRaw = readFileSync(patchPath, 'utf8')
+      expect(repairedRaw).toContain("!!js dshHomePath('assistant-verifier/verification.sqlite')")
+      const rows = parseDocument(repairedRaw, JS_PARSE_TAG).toJS() as Array<{ id: string; config?: Record<string, unknown> }>
+      const verifierCfg = rows.find(r => r.id === 'dsh-ray-assistant-verifier')!.config!
+      expect(verifierCfg['requireAcceptance']).toBe(false)
+      expect(verifierCfg['databasePath']).toBe("dshHomePath('assistant-verifier/verification.sqlite')")
+      expect(verifierCfg['memoryReviews']).toEqual({ authorityId: 'mem-rev-desktop', maxReviews: 200 })
+
+      const after = await inspectSetupDoctor({ host, status, descriptors: [], prober, platform: 'linux', env: { RAY_HOME: 'false' }, now: 102 })
+      expect(after.issues.some(i => i.id === 'verifier-require-acceptance-without-profiles')).toBe(false)
     }
 
-    // Case 2: descriptor-only with requireAcceptance: true & profiles: [] must NOT be flagged
+    // Case 2: descriptor-only (no patch row yet), preserving databasePath !!js dshHomePath(...) and memoryReviews
     {
       const { dshHome, profileDir, patchPath } = makeTempHome()
       writeFileSync(join(profileDir, 'package.json'), JSON.stringify({
@@ -2495,7 +2510,51 @@ describe('setup doctor, self-healing repair, binary discovery and easy feishu se
         revision: 1,
         applies: 'live',
       }]
-      const report = await inspectSetupDoctor({ host, status, descriptors, prober, platform: 'linux', env: { RAY_HOME: 'false' }, now: 200 })
+      const before = await inspectSetupDoctor({ host, status, descriptors, prober, platform: 'linux', env: { RAY_HOME: 'false' }, now: 200 })
+      expect(before.issues.some(i => i.id === 'verifier-require-acceptance-without-profiles')).toBe(true)
+
+      const repaired = await applyDoctorRepair({
+        host, status, descriptors, settings: undefined, manager: undefined, prober,
+        issueIds: ['verifier-require-acceptance-without-profiles'], platform: 'linux', env: { RAY_HOME: 'false' }, now: 201,
+      })
+      expect(repaired.applied).toBe(true)
+
+      const repairedRaw = readFileSync(patchPath, 'utf8')
+      expect(repairedRaw).toContain("!!js dshHomePath('assistant-verifier/verification.sqlite')")
+      const rows = parseDocument(repairedRaw, JS_PARSE_TAG).toJS() as Array<{ id: string; config?: Record<string, unknown> }>
+      const verifierCfg = rows.find(r => r.id === 'dsh-ray-assistant-verifier')!.config!
+      expect(verifierCfg['requireAcceptance']).toBe(false)
+      expect(verifierCfg['databasePath']).toBe("dshHomePath('assistant-verifier/verification.sqlite')")
+      expect(verifierCfg['memoryReviews']).toEqual({ authorityId: 'mem-rev-desc', maxReviews: 100 })
+
+      const after = await inspectSetupDoctor({ host, status, descriptors, prober, platform: 'linux', env: { RAY_HOME: 'false' }, now: 202 })
+      expect(after.issues.some(i => i.id === 'verifier-require-acceptance-without-profiles')).toBe(false)
+    }
+
+    // Case 3: non-empty profiles with requireAcceptance: true must NOT be flagged
+    {
+      const { dshHome, profileDir, patchPath } = makeTempHome()
+      writeFileSync(join(profileDir, 'package.json'), JSON.stringify({
+        name: '@dsh-profile/desktop',
+        bundles: { '@dsh-ray/assistant-verifier': true },
+      }, null, 2))
+      writeFileSync(patchPath, [
+        '- id: dsh-ray-assistant-verifier',
+        "  name: '@dsh-ray/assistant-verifier'",
+        '  config:',
+        "    databasePath: !!js dshHomePath('assistant-verifier/verification.sqlite')",
+        '    profiles:',
+        '      - id: configured-profile',
+        '    requireAcceptance: true',
+        '',
+      ].join('\n'), 'utf8')
+      const host = makeHost(dshHome, profileDir, 'desktop')
+      const status = baseStatus({
+        bundles: [
+          { name: '@dsh-ray/assistant-verifier', installed: true, enabled: true, removable: true, rows: [{ rowId: 'dsh-ray-assistant-verifier', moduleName: '@dsh-ray/assistant-verifier' }] },
+        ],
+      })
+      const report = await inspectSetupDoctor({ host, status, descriptors: [], prober, platform: 'linux', env: { RAY_HOME: 'false' }, now: 300 })
       expect(report.issues.some(i => i.id === 'verifier-require-acceptance-without-profiles')).toBe(false)
     }
   })

@@ -102,9 +102,11 @@ export {
   formatLogs,
   formatServiceOutcomes,
   inspectManagedService,
+  isDiagnosticErrorOrWarnLine,
   managedServiceProcessIds,
   resolveTargetProfiles,
   tailLogFile,
+  type CollectLogsOptions,
 } from './services.ts'
 export { exportRayTeachingPack, importRayTeachingPack, runHomeCommand, runTeachCommand } from './ray-home.ts'
 export { extractWebUrlFromText, formatWebUrlResult, resolveManagedWebUrl, waitForManagedWebUrl } from './weburl.ts'
@@ -709,7 +711,7 @@ const HELP = `dsh-ray — DSH Ray 插件集合的安装 / 控制 / 诊断 / 彻�
   start       启动已注册的受管常驻服务（不改动服务定义，未注册时报错并给出指引）
   stop        停止受管常驻服务（保留服务定义与 profile 数据，可再次 start）
   restart     重启受管常驻服务（配置/插件变更后生效的常用方式）
-  logs        查看各 profile 的受管 stdout/stderr 日志尾部
+  logs        查看各 profile 的受管 stdout/stderr 或 Linux systemd journal 日志尾部
   web-url     解析受管服务当前有效的带 token Web 授权 URL（支持 --wait <秒>）
   open        打开 Web UI 与「文鳐」Owner Console（自动读取私有 Host、等待/启动并打开浏览器）
   update      升级全局 dsh-ray 自身；加 --all 再升级整套插件集合（原地升级，保留数据）
@@ -776,8 +778,8 @@ start / stop / restart：
   dsh-ray install 或 dsh-ray-setup。停止/注销服务并删除定义请用 purge。
 
 logs 选项：
-  --lines <n>         每个日志文件显示的尾部行数（默认 200，上限 10000）
-  --errors-only       只显示 *-host.error.log
+  --lines <n>         每个日志源显示的尾部行数（默认 200，上限 10000）
+  --errors-only       只显示 *-host.error.log（Linux systemd 服务过滤告警/错误行）
 
 purge 选项：
   --no-backup         删除前不生成 ~/dsh-purge-backup-<UTC时间戳>.tar.gz 备份
@@ -1883,9 +1885,13 @@ export async function main(
           process.stderr.write(`logs：${args.dshHome} 下没有任何 profile\n`)
           return 1
         }
-        const collected = await collectLogs(args.dshHome, profiles, args.lines, args.errorsOnly)
+        const collected = await collectLogs(args.dshHome, profiles, args.lines, args.errorsOnly, {
+          platform: deps.platform ?? process.platform,
+          home: deps.osHome ?? homedir(),
+          ...(deps.upgradeDeps?.runner ? { runner: deps.upgradeDeps.runner } : {}),
+        })
         process.stdout.write(`${formatLogs(collected, args.lines)}\n`)
-        return 0
+        return collected.some(entry => entry.tails.some(tail => tail.error !== undefined)) ? 1 : 0
       }
       case 'web-url': {
         const profiles = await resolveTargetProfiles(args.dshHome, args.profile)

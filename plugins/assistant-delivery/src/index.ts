@@ -111,6 +111,11 @@ export type {
   OwnerSelfIterationControlResult,
 } from './service.js'
 export {
+  installDiagnosticStderrExporter,
+  redactDiagnosticSecrets,
+  type DiagnosticStderrExporterOptions,
+} from './stderr-logger.js'
+export {
   CLASSIFIED_AGENT_TURN_FAILURE_CODES,
   INTERRUPTED_INBOX_NOTICE_FAILURE_CODES,
   RELOAD_INTERRUPTION_FAILURE_CODES,

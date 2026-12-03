@@ -325,7 +325,7 @@ describe('autonomy-setup wizard', () => {
     } as never)
     expect(String(verifierRow.config['databasePath'])).toMatch(/state\/assistant-verifier\/verification\.sqlite$/u)
     expect(parsedVerifier.tickIntervalMs).toBe(5000)
-    expect(parsedVerifier.requireAcceptance).toBe(true)
+    expect(parsedVerifier.requireAcceptance).toBe(false)
     const reviewCfg = verifierRow.config['memoryReviews'] as Record<string, unknown>
     const adoptCfg = (paRow.config['personalMemory'] as Record<string, unknown>)['automaticLearning'] as Record<string, unknown>
     const learnCfg = memRow.config
@@ -1028,7 +1028,7 @@ describe('autonomy-setup wizard', () => {
     expect(() => validateLearningConfig(learnerCfg)).not.toThrow()
   })
 
-  it('defaults requireAcceptance to true even with empty profiles while preserving explicit overrides and wholesale verifier fields in ensureVerifierDefaults', () => {
+  it('defaults requireAcceptance to false for empty profiles while preserving explicit overrides and wholesale verifier fields in ensureVerifierDefaults', () => {
     const doc = parseDocument('- id: dsh-ray-assistant-verifier\n  config:\n    requireAcceptance: false\n')
     const cfgNode = doc.getIn([0, 'config']) as import('yaml').YAMLMap
     ensureVerifierDefaults(doc, cfgNode, { requireAcceptance: true })
@@ -1046,14 +1046,14 @@ describe('autonomy-setup wizard', () => {
       profiles: [],
       memoryReviews: { authorityId: 'mem-rev-1' },
     })
-    expect(runtimeCfgNode.get('requireAcceptance')).toBe(true)
+    expect(runtimeCfgNode.get('requireAcceptance')).toBe(false)
     expect(runtimeCfgNode.get('memoryReviews', true)?.toJSON?.()).toEqual({ authorityId: 'mem-rev-1' })
     expect(docFromRuntime.toString()).toContain("!!js dshHomePath('assistant-verifier/verification.sqlite')")
 
     const docDefault = parseDocument('- id: dsh-ray-assistant-verifier\n  config: {}\n')
     const defaultCfgNode = docDefault.getIn([0, 'config']) as import('yaml').YAMLMap
     ensureVerifierDefaults(docDefault, defaultCfgNode, undefined)
-    expect(defaultCfgNode.get('requireAcceptance')).toBe(true)
+    expect(defaultCfgNode.get('requireAcceptance')).toBe(false)
 
     const docWithProfiles = parseDocument('- id: dsh-ray-assistant-verifier\n  config:\n    profiles:\n      - id: p1\n')
     const withProfilesCfgNode = docWithProfiles.getIn([0, 'config']) as import('yaml').YAMLMap

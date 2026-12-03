@@ -22,6 +22,7 @@ import type { AskUserQuestionAnswer, AskUserQuestionRequest } from '@deepseek-ai
 import Schema from '@deepseek-ai/schemastery'
 import { RestartStore, type RestartRecord } from './restart-store.js'
 import { restartDigest, type RestartConfig } from './restart-runtime.js'
+import { installDiagnosticStderrExporter } from './stderr-logger.js'
 import { version } from './version.js'
 import { acceptanceCanonicalJson, goalDefinitionSituation } from '@dsh-ray/task-acceptance-contract'
 import {
@@ -1693,6 +1694,7 @@ export class AssistantDeliveryService extends Service {
     }
     mkdirSync(config.spoolPath, { recursive: true, mode: 0o700 })
     chmodSync(config.spoolPath, 0o700)
+    installDiagnosticStderrExporter(ctx)
     let ownerRoutes: OwnerRouteAuthority[]
     try {
       ownerRoutes = config.ownerRoutes.map(route => canonicalOwnerRouteAuthority(route))

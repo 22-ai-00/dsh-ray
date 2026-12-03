@@ -473,6 +473,100 @@ describe('日志读取', () => {
   test('无 profile 时给出可读提示', () => {
     expect(formatLogs([], 10)).toMatch(/未找到任何 profile/)
   })
+
+  test('Linux systemd --user 受管 profile 自动读取 journalctl，并在 --errors-only 时过滤告警/错误行', async () => {
+    const unitDir = join(root, '.config', 'systemd', 'user')
+    await mkdir(unitDir, { recursive: true })
+    await writeFile(join(unitDir, 'dsh-profile-web.service'), [
+      '[Unit]',
+      'Description=DeepSeek Harness profile web',
+      '[Service]',
+      `WorkingDirectory=${join(dshHome, 'profiles', 'web')}`,
+      `Environment="DSH_HOME=${dshHome}"`,
+      'ExecStart=/usr/bin/node /usr/bin/dsh --profile web --no-open',
+    ].join('\n'))
+
+    const calls: Array<{ command: string; args: readonly string[] }> = []
+    const runner: CommandRunner = (command, args) => {
+      calls.push({ command, args })
+      if (command === 'journalctl') {
+        return {
+          status: 0,
+          stdout: [
+            '2026-12-03T02:00:00+0000 host node[100]: dsh web: http://127.0.0.1:3080/?token=abc',
+            '2026-12-03T02:00:05+0000 host node[100]: [2026-12-03T02:00:05.000Z] [WARN] [dsh-ray-assistant-delivery] assistant-delivery: acceptance-profile-missing for session abcd1234',
+            '2026-12-03T02:00:06+0000 host node[100]: [2026-12-03T02:00:06.000Z] [ERROR] [dsh-ray-lark-channel] lark-channel: connection failed',
+          ].join('\n') + '\n',
+          stderr: '',
+        }
+      }
+      return { status: 0, stdout: '', stderr: '' }
+    }
+
+    const allLogs = await collectLogs(dshHome, ['web'], 50, false, { platform: 'linux', home: root, runner })
+    expect(calls).toHaveLength(1)
+    expect(calls[0]).toEqual({
+      command: 'journalctl',
+      args: ['--user', '-u', 'dsh-profile-web.service', '--no-pager', '-q', '--output=short-iso', '-n', '50'],
+    })
+    expect(allLogs[0]!.tails).toHaveLength(1)
+    expect(allLogs[0]!.tails[0]!.path).toBe('journalctl --user -u dsh-profile-web.service')
+    expect(allLogs[0]!.tails[0]!.lines).toHaveLength(3)
+    expect(formatLogs(allLogs, 50)).toContain('acceptance-profile-missing')
+
+    const errorsOnly = await collectLogs(dshHome, ['web'], 50, true, { platform: 'linux', home: root, runner })
+    expect(errorsOnly[0]!.tails).toHaveLength(1)
+    expect(errorsOnly[0]!.tails[0]!.path).toBe('journalctl --user -u dsh-profile-web.service (warn/error)')
+    expect(errorsOnly[0]!.tails[0]!.lines).toHaveLength(2)
+    const renderedErrors = formatLogs(errorsOnly, 50)
+    expect(renderedErrors).toContain('acceptance-profile-missing')
+    expect(renderedErrors).toContain('connection failed')
+    expect(renderedErrors).not.toContain('dsh web: http://127.0.0.1:3080')
+  })
+
+  test('Linux systemd unit 属于其它 DSH_HOME 时不读取其 journal，journalctl 失败时展示明确错误', async () => {
+    const unitDir = join(root, '.config', 'systemd', 'user')
+    await mkdir(unitDir, { recursive: true })
+    await writeFile(join(dshHome, 'logs', 'web-host.log'), 'local-file-line\n')
+    await writeFile(join(unitDir, 'dsh-profile-web.service'), [
+      '[Unit]',
+      'Description=DeepSeek Harness profile web',
+      '[Service]',
+      'WorkingDirectory=/other/home/profiles/web',
+      'Environment="DSH_HOME=/other/home"',
+      'ExecStart=/usr/bin/node /usr/bin/dsh --profile web --no-open',
+    ].join('\n'))
+
+    let calledJournal = false
+    const foreignLogs = await collectLogs(dshHome, ['web'], 20, false, {
+      platform: 'linux',
+      home: root,
+      runner: () => {
+        calledJournal = true
+        return { status: 0, stdout: 'should-not-be-read\n', stderr: '' }
+      },
+    })
+    expect(calledJournal).toBe(false)
+    expect(foreignLogs[0]!.tails.some(t => t.lines.includes('local-file-line'))).toBe(true)
+
+    // Matching unit whose journalctl fails returns tail.error and still includes non-empty local log.
+    await writeFile(join(unitDir, 'dsh-profile-web.service'), [
+      '[Unit]',
+      'Description=DeepSeek Harness profile web',
+      '[Service]',
+      `WorkingDirectory=${join(dshHome, 'profiles', 'web')}`,
+      `Environment="DSH_HOME=${dshHome}"`,
+      'ExecStart=/usr/bin/node /usr/bin/dsh --profile web --no-open',
+    ].join('\n'))
+    const failedJournal = await collectLogs(dshHome, ['web'], 20, false, {
+      platform: 'linux',
+      home: root,
+      runner: () => ({ status: 1, stdout: '', stderr: 'Failed to open journal' }),
+    })
+    expect(failedJournal[0]!.tails[0]!.error).toContain('Failed to open journal')
+    expect(failedJournal[0]!.tails.some(t => t.lines.includes('local-file-line'))).toBe(true)
+    expect(formatLogs(failedJournal, 20)).toContain('读取失败：Failed to open journal')
+  })
 })
 
 describe('resolveTargetProfiles', () => {

@@ -274,7 +274,7 @@ describe('web-owner RSI autonomy grants', () => {
     expect(rowConfig(first.grants.patch, 'dsh-ray-assistant-memory-learning').workItemExperiences).toBe(false)
     expect(Object.hasOwn(rowConfig(first.grants.patch, 'dsh-ray-assistant-verifier').memoryReviews, 'workItemExperiences')).toBe(false)
     expect(Object.hasOwn(rowConfig(first.grants.patch, 'dsh-ray-personal-assistant').personalMemory.automaticLearning, 'workItemExperiences')).toBe(false)
-    expect(rowConfig(first.grants.patch, 'dsh-ray-assistant-verifier').requireAcceptance).toBe(true)
+    expect(rowConfig(first.grants.patch, 'dsh-ray-assistant-verifier').requireAcceptance).toBe(false)
 
     // Pause dreaming without mentioning memoryLearning/growth -> preserves both and retains dream.* foreground rules.
     const paused = await applyWebOwnerAutonomySetup(
@@ -528,7 +528,7 @@ describe('web-owner RSI autonomy grants', () => {
     expect(Array.isArray(deliveryCfg.ownerRoutes) && deliveryCfg.ownerRoutes.length > 0).toBe(true)
   })
 
-  test('defaults assistant-verifier requireAcceptance to true even with empty profiles while preserving explicit overrides', async () => {
+  test('defaults assistant-verifier requireAcceptance to false for empty profiles while preserving explicit overrides and non-empty profile fail-closed behavior', async () => {
     const f = await createWebAutonomyFixture()
     const effDoc = parseDocument(f.effective, { customTags: [{ tag: 'tag:yaml.org,2002:js', resolve: (v: string) => v }] })
     const effRows = effDoc.toJS() as Array<{ id?: string; config?: Record<string, unknown> }>
@@ -551,9 +551,9 @@ describe('web-owner RSI autonomy grants', () => {
       basePatch,
       verifierWithoutFlagEffective,
     )
-    expect(rowConfig(compiledDefault.patch, 'dsh-ray-assistant-verifier').requireAcceptance).toBe(true)
+    expect(rowConfig(compiledDefault.patch, 'dsh-ray-assistant-verifier').requireAcceptance).toBe(false)
 
-    // Effective config with requireAcceptance: true & profiles: [] preserves true.
+    // Effective config with stale requireAcceptance: true & profiles: [] normalizes to false when omitted from patch.
     if (verifierIdx >= 0) {
       effDoc.setIn([verifierIdx, 'config', 'requireAcceptance'], true)
       effDoc.setIn([verifierIdx, 'config', 'profiles'], [])
@@ -563,7 +563,7 @@ describe('web-owner RSI autonomy grants', () => {
       basePatch,
       effDoc.toString(),
     )
-    expect(rowConfig(compiledEmptyProfiles.patch, 'dsh-ray-assistant-verifier').requireAcceptance).toBe(true)
+    expect(rowConfig(compiledEmptyProfiles.patch, 'dsh-ray-assistant-verifier').requireAcceptance).toBe(false)
 
     // Non-empty profiles keep requireAcceptance: true when omitted from patch.
     if (verifierIdx >= 0) {

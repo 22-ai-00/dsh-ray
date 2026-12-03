@@ -1,4 +1,5 @@
 import { lstat, open, readFile, realpath, rm, stat } from 'node:fs/promises'
+import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { inspectLaunchdDefinition, inspectLoadedLaunchd, oldPidExited, type LaunchdDefinition } from './launchd-service.ts'
@@ -530,14 +531,74 @@ export async function resolveTargetProfiles(dshHome: string, profile?: string): 
 // 日志查看
 // ---------------------------------------------------------------------------
 
-/** 单个日志文件的尾部读取结果。 */
+/** 单个日志源（文件或 systemd journal）的尾部读取结果。 */
 export interface LogTail {
   path: string
-  /** 文件不存在或为空时为 true，lines 为空。 */
+  /** 日志源不存在或无匹配内容时为 true，lines 为空。 */
   empty: boolean
   lines: string[]
-  /** 文件总字节数，供用户判断是否被截断。 */
+  /** 原始字节数，供用户判断是否被截断。 */
   bytes: number
+  /** 读取失败时的错误说明（例如 journalctl 执行失败）。 */
+  error?: string
+}
+
+export interface CollectLogsOptions {
+  readonly platform?: NodeJS.Platform
+  readonly home?: string
+  readonly runner?: CommandRunner
+}
+
+const DIAGNOSTIC_ERROR_OR_WARN_LINE_RE = /\[(?:WARN|ERROR)\]|(?:^|\s|:|\(|\[)(?:warn(?:ing)?|error|err|fatal|uncaught|unhandled|exception|acceptance-profile-missing|dead_letter)\b/iu
+const JOURNAL_NO_ENTRIES_RE = /^--\s*No entries\s*--$/u
+
+/** 判断一条 journald 日志行是否属于告警或错误诊断（用于 Linux systemd --errors-only）。 */
+export function isDiagnosticErrorOrWarnLine(line: string): boolean {
+  return DIAGNOSTIC_ERROR_OR_WARN_LINE_RE.test(line)
+}
+
+function tailSystemdJournal(
+  unit: string,
+  lines: number,
+  errorOnly: boolean,
+  runner: CommandRunner,
+): LogTail {
+  const sourceLabel = errorOnly
+    ? `journalctl --user -u ${unit} (warn/error)`
+    : `journalctl --user -u ${unit}`
+  if (!SYSTEMD_UNIT_PATTERN.test(unit)) {
+    return { path: sourceLabel, empty: true, lines: [], bytes: 0, error: `非法 systemd unit：${unit}` }
+  }
+  const lookback = errorOnly ? Math.min(Math.max(lines * 20, 400), 10_000) : lines
+  const result = runner('journalctl', [
+    '--user',
+    '-u',
+    unit,
+    '--no-pager',
+    '-q',
+    '--output=short-iso',
+    '-n',
+    String(lookback),
+  ])
+  if (result.status !== 0) {
+    return {
+      path: sourceLabel,
+      empty: true,
+      lines: [],
+      bytes: 0,
+      error: result.stderr.trim() || `journalctl 退出码 ${result.status}`,
+    }
+  }
+  const raw = result.stdout
+  const all = raw.split(/\r?\n/u).filter(line => line.length > 0 && !JOURNAL_NO_ENTRIES_RE.test(line.trim()))
+  const filtered = errorOnly ? all.filter(isDiagnosticErrorOrWarnLine) : all
+  const selected = filtered.slice(-lines)
+  return {
+    path: sourceLabel,
+    empty: selected.length === 0,
+    lines: selected,
+    bytes: Buffer.byteLength(raw, 'utf8'),
+  }
 }
 
 /** 读取单个日志文件的末尾 N 行，只读末尾有界字节，避免把大日志整体载入内存。 */
@@ -579,18 +640,37 @@ export interface ProfileLogs {
 
 /**
  * 读取若干 profile 的受管 stdout/stderr 日志尾部。
- * `errorOnly` 只取 *-host.error.log。
+ * - Linux systemd --user 受管 profile：读取 `journalctl --user -u dsh-profile-<profile>.service`
+ *   （`errorOnly` 过滤告警/错误诊断行），若本地日志文件也非空则一并展示。
+ * - macOS launchd / 非 systemd profile：读取 `$DSH_HOME/logs/<profile>-host{.error,}.log`
+ *   （`errorOnly` 只取 `*-host.error.log`）。
  */
 export async function collectLogs(
   dshHome: string,
   profiles: readonly string[],
   lines: number,
   errorOnly: boolean,
+  options: CollectLogsOptions = {},
 ): Promise<ProfileLogs[]> {
+  const platform = options.platform ?? process.platform
+  const osHome = options.home ?? homedir()
+  const runner = options.runner ?? defaultRunner
   const collected: ProfileLogs[] = []
   for (const profile of profiles) {
     const paths = profileLogPaths(dshHome, profile)
     const selected = errorOnly ? paths.filter(path => path.endsWith('.error.log')) : paths
+    if (platform === 'linux') {
+      const presence = await inspectManagedServiceForDshHome('linux', osHome, profile, dshHome, runner)
+      if (presence.managed) {
+        const tails: LogTail[] = [tailSystemdJournal(systemdUnitName(profile), lines, errorOnly, runner)]
+        for (const path of selected) {
+          const fileTail = await tailLogFile(path, lines)
+          if (!fileTail.empty) tails.push(fileTail)
+        }
+        collected.push({ profile, tails })
+        continue
+      }
+    }
     const tails: LogTail[] = []
     for (const path of selected) tails.push(await tailLogFile(path, lines))
     collected.push({ profile, tails })
@@ -603,6 +683,11 @@ export function formatLogs(collected: readonly ProfileLogs[], lines: number): st
   const out: string[] = []
   for (const entry of collected) {
     for (const tail of entry.tails) {
+      if (tail.error !== undefined) {
+        out.push(`==> ${tail.path}（读取失败：${tail.error}）`)
+        out.push('')
+        continue
+      }
       out.push(`==> ${tail.path}${tail.empty ? '（无内容）' : `（末 ${tail.lines.length} 行 / 共 ${tail.bytes} 字节）`}`)
       for (const line of tail.lines) out.push(line)
       out.push('')

@@ -3923,10 +3923,43 @@ describe('real native Delivery Agent runtime', () => {
         failureCode: 'acceptance-profile-missing',
         attemptCount: 1,
       })
+      expect(fixture.sends).toHaveLength(1)
+      expect(fixture.sends[0]?.text).toContain('dsh-ray-assistant-verifier')
+      expect(fixture.sends[0]?.text).toContain('requireAcceptance')
+      expect(fixture.sends[0]?.text).toContain('profiles')
+      expect(fixture.sends[0]?.text).not.toContain('no Host-approved acceptance profile')
       expect(fixture.sends.some(s => s.text.includes('已有操作的结果尚未确认'))).toBe(false)
       const database = new DatabaseSync(join(root, 'verification.sqlite'), { readOnly: true })
       try { expect(database.prepare('SELECT count(*) AS count FROM acceptance_contracts').get()).toMatchObject({ count: 0 }) }
       finally { database.close() }
+    } finally { await fixture.ctx.fiber.restart() }
+  })
+
+  test('retries pre-dispatch when acceptance-profile-missing notice reply fails before dead-lettering', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'assistant-delivery-acceptance-notice-fail-'))
+    roots.push(root)
+    const fixture = await runtimeHarness(root, new Map())
+    try {
+      const pairing = fixture.service.issuePairing('test', principal)
+      fixture.service.confirmPairing({ challengeId: pairing.challenge.id, principal, code: pairing.code })
+      await fixture.ctx.plugin(AssistantVerifierService, {
+        databasePath: join(root, 'verification.sqlite'), tickIntervalMs: 0, requireAcceptance: true,
+      })
+      const store = runtimeStore(fixture.service) as unknown as DeliveryStore
+      const enqueueSpy = vi.spyOn(store, 'enqueue').mockImplementationOnce(() => {
+        throw new Error('simulated outbox write failure')
+      })
+      const accepted = await fixture.service.acceptInbound(message('evt-acceptance-notice-fail', 'Blocked without profile'))
+      await fixture.service.tick()
+      await fixture.service.whenIdle()
+      expect(enqueueSpy).toHaveBeenCalledTimes(1)
+      expect(fixture.llm.requests).toHaveLength(0)
+      expect(fixture.sends).toHaveLength(0)
+      expect(store.getInbox(accepted.inboxId)).toMatchObject({
+        status: 'retry_wait',
+        failureCode: 'acceptance-profile-missing-notice-failed',
+        attemptCount: 1,
+      })
     } finally { await fixture.ctx.fiber.restart() }
   })
 
@@ -3963,6 +3996,8 @@ describe('real native Delivery Agent runtime', () => {
         failureCode: 'acceptance-profile-missing',
         attemptCount: 1,
       })
+      expect(fixture.sends).toHaveLength(1)
+      expect(fixture.sends[0]?.text).toContain('dsh-ray-assistant-verifier')
       expect(fixture.sends.some(s => s.text.includes('已有操作的结果尚未确认'))).toBe(false)
       await replacement.dispose()
     } finally { await fixture.ctx.fiber.restart() }

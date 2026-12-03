@@ -916,9 +916,14 @@ describe('Tier 3 Cross-Feature Pairwise E2E Suite (F1–F18)', () => {
 
   it('Pair 5 (F4 + F9): ignores candidate verifyTrial/verifyLive self-attestation and enforces independent held-out verification + requireAcceptance', { timeout: TEST_TIMEOUT_MS }, async () => {
     const verifierPatch = await readCordisPatch('assistant-verifier')
-    const parsedPatch = verifierPatch.parsed as Array<{ insert?: Array<{ config?: { requireAcceptance?: boolean } }> }>
+    const parsedPatch = verifierPatch.parsed as Array<{ insert?: Array<{ config?: { profiles?: unknown[]; requireAcceptance?: boolean } }> }>
     const verifierCfg = parsedPatch?.[0]?.insert?.[0]?.config
-    expect(verifierCfg?.requireAcceptance).toBe(true)
+    expect(verifierCfg?.profiles).toEqual([])
+    expect(verifierCfg?.requireAcceptance).toBe(false)
+    const verifierConfigMod = await loadWorkspacePackage<{
+      Config: (input: Record<string, unknown>) => { requireAcceptance?: boolean }
+    }>('assistant-verifier')
+    expect(verifierConfigMod.Config({ databasePath: ':memory:' }).requireAcceptance).toBe(true)
 
     const ws = await tracker.create('t3-f4-f9-')
     const h = await createRayCordisHarness({

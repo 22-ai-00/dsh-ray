@@ -377,23 +377,23 @@ describe('RSI profile compiler', () => {
       const fixedRows = parse(fixedOutput.targetPatch) as Array<{ id: string; config: any }>
       expect(fixedRows.find(row => row.id === 'dsh-ray-assistant-growth-driver')!.config).toMatchObject({ provider: 'custom-gateway', model: 'day1', reasoningEffort: 'high' })
 
-      // Effective requireAcceptance: true with empty profiles must be preserved (mandatory acceptance default).
-      const verifierEffective = targetEffective.replace(
+      // Stale effective requireAcceptance: true with empty profiles must be cleared to false.
+      const staleVerifierEffective = targetEffective.replace(
         '  config: { databasePath: /tmp/verifier.sqlite }',
         '  config: { databasePath: /tmp/verifier.sqlite, profiles: [], requireAcceptance: true }',
       )
-      const preservedOutput = await compileRsiProfiles({ ...input, targetEffective: verifierEffective })
-      const preservedRows = parse(preservedOutput.targetPatch) as Array<{ id: string; config: any }>
-      expect(preservedRows.find(row => row.id === 'dsh-ray-assistant-verifier')!.config.requireAcceptance).toBe(true)
+      const clearedOutput = await compileRsiProfiles({ ...input, targetEffective: staleVerifierEffective })
+      const clearedRows = parse(clearedOutput.targetPatch) as Array<{ id: string; config: any }>
+      expect(clearedRows.find(row => row.id === 'dsh-ray-assistant-verifier')!.config.requireAcceptance).toBe(false)
 
-      // Explicit opt-out requireAcceptance: false remains respected.
-      const optOutVerifierEffective = targetEffective.replace(
+      // Non-empty profiles with requireAcceptance: true must remain true (fail-closed).
+      const configuredProfilesEffective = targetEffective.replace(
         '  config: { databasePath: /tmp/verifier.sqlite }',
-        '  config: { databasePath: /tmp/verifier.sqlite, profiles: [], requireAcceptance: false }',
+        '  config: { databasePath: /tmp/verifier.sqlite, profiles: [{ id: p1 }], requireAcceptance: true }',
       )
-      const optOutOutput = await compileRsiProfiles({ ...input, targetEffective: optOutVerifierEffective })
-      const optOutRows = parse(optOutOutput.targetPatch) as Array<{ id: string; config: any }>
-      expect(optOutRows.find(row => row.id === 'dsh-ray-assistant-verifier')!.config.requireAcceptance).toBe(false)
+      const configuredOutput = await compileRsiProfiles({ ...input, targetEffective: configuredProfilesEffective })
+      const configuredRows = parse(configuredOutput.targetPatch) as Array<{ id: string; config: any }>
+      expect(configuredRows.find(row => row.id === 'dsh-ray-assistant-verifier')!.config.requireAcceptance).toBe(true)
     } finally { await rm(root, { recursive: true, force: true }) }
   })
 })

@@ -1,6 +1,7 @@
 import { Context } from '@deepseek-ai/cordis'
 import { readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
+import { parseDocument } from 'yaml'
 import { apply, name, version } from '../src/index.ts'
 
 const manifest = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')) as {
@@ -11,6 +12,15 @@ describe('dsh-ray-assistant-verifier', () => {
   it('exposes stable plugin identity', () => {
     expect(name).toBe('dsh-ray-assistant-verifier')
     expect(version).toBe(manifest.version)
+  })
+
+  it('ships requireAcceptance: false alongside profiles: [] in bundled cordis.patch.yml so ordinary chat is not deadlocked', () => {
+    const raw = readFileSync(new URL('../cordis.patch.yml', import.meta.url), 'utf8')
+    const rows = parseDocument(raw).toJS() as Array<{ insert?: Array<{ id?: string; config?: Record<string, unknown> }> }>
+    const verifierRow = rows[0]?.insert?.find(entry => entry.id === 'dsh-ray-assistant-verifier')
+    expect(verifierRow).toBeDefined()
+    expect(verifierRow?.config?.['profiles']).toEqual([])
+    expect(verifierRow?.config?.['requireAcceptance']).toBe(false)
   })
 
   it('loads through the Cordis entrypoint, defaults requireAcceptance to true, and supports explicit false opt-out', async () => {

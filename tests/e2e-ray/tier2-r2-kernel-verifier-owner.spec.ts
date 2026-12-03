@@ -744,15 +744,20 @@ describe('Tier 2 R2: Boundary, Bypass Probes, Verifier & Owner Isolation (Featur
   // Feature 9: Independent Held-Out Verifier & Mandatory Acceptance
   // =========================================================================
   describe('Feature 9: Boundary & Anti-Spoofing', () => {
-    it('T2-F9-01: [UNFIXED-R2-GAP] plugins/assistant-verifier/cordis.patch.yml defaults requireAcceptance: true', async () => {
+    it('T2-F9-01: plugins/assistant-verifier/cordis.patch.yml ships profiles: [] with requireAcceptance: false while programmatic Config defaults true', async () => {
       const patch = await readCordisPatch('assistant-verifier')
       const rows = patch.parsed as Array<Record<string, unknown>>
       const insertArr = (rows[0]?.['insert'] as Array<Record<string, unknown>> | undefined) ?? []
       const verifierRow = insertArr.find(r => r['id'] === 'dsh-ray-assistant-verifier')
       expect(verifierRow).toBeDefined()
       const cfg = (verifierRow?.['config'] as Record<string, unknown> | undefined) ?? {}
-      expect(cfg['requireAcceptance']).not.toBe(false)
-      expect(cfg['requireAcceptance']).toBe(true)
+      expect(cfg['profiles']).toEqual([])
+      expect(cfg['requireAcceptance']).toBe(false)
+
+      const verifierMod = await loadWorkspacePackage<{
+        Config: (input: Record<string, unknown>) => { requireAcceptance?: boolean }
+      }>('assistant-verifier')
+      expect(verifierMod.Config({ databasePath: ':memory:' }).requireAcceptance).toBe(true)
     })
 
     it('T2-F9-02: AssistantVerifierService with requireAcceptance: true rejects unprofiled task preparation (fail-closed)', async () => {

@@ -805,6 +805,83 @@ describe('F21 enable / disable / upgradeAssistantAndRecover', () => {
     }
   })
 
+  test('logs 子命令在 Linux systemd 受管 profile 下读取 journalctl，--errors-only 过滤告警/错误，失败返回非零', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'dsh-ray-cli-logs-systemd-'))
+    try {
+      const dshHome = join(root, 'dsh-home')
+      const osHome = join(root, 'os-home')
+      const profileDir = join(dshHome, 'profiles', 'web')
+      const unitDir = join(osHome, '.config', 'systemd', 'user')
+      mkdirSync(profileDir, { recursive: true })
+      mkdirSync(unitDir, { recursive: true })
+      writeFileSync(join(profileDir, 'package.json'), JSON.stringify({ name: 'dsh-profile-web', private: true }), 'utf8')
+      writeFileSync(
+        join(unitDir, 'dsh-profile-web.service'),
+        `[Unit]\nDescription=DeepSeek Harness profile web\n[Service]\nWorkingDirectory=${profileDir}\nEnvironment="DSH_HOME=${dshHome}"\nExecStart=/usr/bin/node /opt/dsh/bin/dsh.js --profile web --no-open\n`,
+        'utf8',
+      )
+
+      const stdout1: string[] = []
+      const outSpy1 = vi.spyOn(process.stdout, 'write').mockImplementation(((chunk: string | Uint8Array) => {
+        stdout1.push(typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString('utf8'))
+        return true
+      }) as typeof process.stdout.write)
+      try {
+        const code1 = await main(
+          ['logs', '--profile', 'web', '--dsh-home', dshHome, '--lines', '30', '--errors-only'],
+          { DSH_HOME: dshHome },
+          {
+            platform: 'linux',
+            osHome,
+            upgradeDeps: {
+              runner: (cmd, args) => {
+                expect(cmd).toBe('journalctl')
+                expect(args).toContain('dsh-profile-web.service')
+                return {
+                  status: 0,
+                  stdout: 'info boot ok\n[2026-12-03T02:00:05.000Z] [WARN] [dsh-ray-assistant-delivery] acceptance-profile-missing\n',
+                  stderr: '',
+                }
+              },
+            },
+          },
+        )
+        expect(code1).toBe(0)
+        const rendered = stdout1.join('')
+        expect(rendered).toContain('journalctl --user -u dsh-profile-web.service (warn/error)')
+        expect(rendered).toContain('acceptance-profile-missing')
+        expect(rendered).not.toContain('info boot ok')
+      } finally {
+        outSpy1.mockRestore()
+      }
+
+      const stdout2: string[] = []
+      const outSpy2 = vi.spyOn(process.stdout, 'write').mockImplementation(((chunk: string | Uint8Array) => {
+        stdout2.push(typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString('utf8'))
+        return true
+      }) as typeof process.stdout.write)
+      try {
+        const code2 = await main(
+          ['logs', '--profile', 'web', '--dsh-home', dshHome],
+          { DSH_HOME: dshHome },
+          {
+            platform: 'linux',
+            osHome,
+            upgradeDeps: {
+              runner: () => ({ status: 1, stdout: '', stderr: 'journal unavailable' }),
+            },
+          },
+        )
+        expect(code2).toBe(1)
+        expect(stdout2.join('')).toContain('读取失败：journal unavailable')
+      } finally {
+        outSpy2.mockRestore()
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
   test('provider 子命令路由：透传 --json / --profile、复用 DSH 包目录并返回语义退出码', async () => {
     const root = mkdtempSync(join(tmpdir(), 'dsh-ray-cli-provider-dispatch-'))
     try {

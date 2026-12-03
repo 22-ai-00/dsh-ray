@@ -1505,6 +1505,17 @@ function sessionFormatUnsupportedReply(): ModelCommandReply {
   }
 }
 
+function acceptanceProfileMissingReply(): ModelCommandReply {
+  return {
+    text: '当前消息未能执行：已启用强制任务验收（dsh-ray-assistant-verifier 的 requireAcceptance: true），'
+      + '但未找到匹配的验收规则（profiles 为空或无匹配项）。\n'
+      + '排查建议：如需恢复普通日常对话，请检查 ~/.dsh/profiles/<profile>/cordis.patch.yml 中 '
+      + 'dsh-ray-assistant-verifier 的 profiles 配置，或在空 profiles 下将 requireAcceptance 设为 false，'
+      + '也可在文鳐控制台 Setup Doctor 一键修复后重启服务（dsh-ray restart）。',
+    format: 'plain',
+  }
+}
+
 function sessionFingerprint(value: string): string {
   return createHash('sha256').update(value).digest('hex').slice(0, 8)
 }
@@ -5565,7 +5576,17 @@ export class DshDeliveryRuntime implements DeliveryInboundRuntime {
         this.ctx.logger.warn(
           `assistant-delivery: acceptance-profile-missing for session ${sessionFingerprint(binding.sessionId)}: ${error instanceof Error ? error.message : String(error)}`,
         )
-        return { outcome: 'not-processed', failureCode: 'acceptance-profile-missing', retryable: false }
+        try {
+          this.options.replyCommand(binding, envelope.eventId, acceptanceProfileMissingReply())
+          // The durable reply is the only user effect.  Dead-letter the original
+          // inbound event so an unsatisfied acceptance requirement cannot
+          // consume the normal retry budget or silently drop the user's message.
+          return { outcome: 'not-processed', failureCode: 'acceptance-profile-missing', retryable: false }
+        } catch {
+          // Do not mark a terminal diagnosis without its owner-authorized,
+          // durable reply; Coordinator may retry this pre-dispatch failure.
+          return { outcome: 'not-processed', failureCode: 'acceptance-profile-missing-notice-failed', retryable: true }
+        }
       }
       this.ctx.logger.warn(
         `assistant-delivery: ${sessionResumeFailureCode(error)} for session ${sessionFingerprint(binding.sessionId)}`,
