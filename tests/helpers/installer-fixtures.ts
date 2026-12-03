@@ -117,6 +117,7 @@ interface LifecycleRunOptions {
   systemdProcPids?: readonly number[]
   sshdProofPids?: readonly number[]
   sdPamProofPids?: readonly number[]
+  systemdUserManagerProofPids?: readonly number[]
   systemdQuiescenceDriftProfile?: string
   systemdReadinessFailsProfile?: string
   systemdRawBlankNumericProfile?: string
@@ -329,6 +330,7 @@ export function createInstallerFixtures() {
     const procLoop = "  const proc = await opendir('/proc')\n  for await (const entry of proc) {"
     const sshdProofAnchor = "async function isStrictlyRootSshdAuthSession(pid, childStatus) {\n"
     const sdPamProofAnchor = "async function isStrictlySystemdUserPamHelper(pid, childStatus) {\n"
+    const systemdUserManagerProofAnchor = "async function isStrictlySystemdUserManager(pid, childStatus, procRoot = '/proc') {\n"
     const guardianReady = "  try {\n    const result = await operation()"
     const guardianCompletion = '  const completion = new Promise((resolveCompletion, rejectCompletion) => {\n'
     const originalRenamed = "    manifest = await writeManifest(physicalTransactionRoot, manifest, 'original-renamed')\n"
@@ -348,6 +350,7 @@ export function createInstallerFixtures() {
     expect(lifecycleSource).toContain(procLoop)
     expect(lifecycleSource).toContain(sshdProofAnchor)
     expect(lifecycleSource).toContain(sdPamProofAnchor)
+    expect(lifecycleSource).toContain(systemdUserManagerProofAnchor)
     expect(lifecycleSource).toContain(guardianReady)
     expect(lifecycleSource).toContain(guardianCompletion)
     expect(lifecycleSource).toContain(originalRenamed)
@@ -473,6 +476,10 @@ async function testSupervisedOperator(action, nonce, direct, context) {
       sdPamProofAnchor,
       sdPamProofAnchor
         + "  if ((process.env.DSH_RAY_TEST_SDPAM_PROOF_PIDS ?? '').split(',').filter(Boolean).map(Number).includes(pid)) return true\n",
+    ).replace(
+      systemdUserManagerProofAnchor,
+      systemdUserManagerProofAnchor
+        + "  if ((process.env.DSH_RAY_TEST_SYSTEMD_USER_PROOF_PIDS ?? '').split(',').filter(Boolean).map(Number).includes(pid)) return true\n",
     ).replace(
       guardianCompletion,
       "  if (process.env.DSH_RAY_TEST_GUARDIAN_PID_FILE) await writeFile(process.env.DSH_RAY_TEST_GUARDIAN_PID_FILE, String(guardian.pid))\n"
@@ -2040,6 +2047,7 @@ export async function verifyScannerRetirementPersistence({plan,completion}){awai
       DSH_RAY_TEST_PROC_PIDS: options.systemdProcPids?.join(',') ?? '',
       DSH_RAY_TEST_SSHD_PROOF_PIDS: options.sshdProofPids?.join(',') ?? '',
       DSH_RAY_TEST_SDPAM_PROOF_PIDS: options.sdPamProofPids?.join(',') ?? '',
+      DSH_RAY_TEST_SYSTEMD_USER_PROOF_PIDS: options.systemdUserManagerProofPids?.join(',') ?? '',
       DSH_RAY_TEST_INCLUDE_ANCESTORS: options.processAncestorReference === undefined ? '' : '1',
       LIFECYCLE_SYSTEMD_QUIESCENCE_DRIFT_PROFILE: options.systemdQuiescenceDriftProfile ?? '',
       LIFECYCLE_SYSTEMD_READINESS_FAILS_PROFILE: options.systemdReadinessFailsProfile ?? '',

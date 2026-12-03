@@ -4939,6 +4939,106 @@ async function isStrictlySystemdUserPamHelper(pid, childStatus) {
   return parentComm === 'systemd'
 }
 
+/**
+ * 严格证明一个同 UID 进程是 systemd --user 用户服务管理器本身。
+ * 在 Debian 13 + systemd 257 等较新内核/发行版上，systemd --user 进程持有部分有效能力位
+ * （如 CapEff 中的 CAP_WAKE_ALARM），导致内核 ptrace_may_access 拒绝同 UID 无能力进程读取
+ * environ/cwd/root/fd/maps（EACCES/EPERM）。只有当所有条件同时严格成立时，才认定这是
+ * systemd 用户会话管理进程自身：
+ * - pid 为 > 1 的安全整数，且 Uid 四个字段全部等于当前用户；
+ * - comm 精确为 systemd；
+ * - PPid 精确为 1，且 PID 1 的 comm=systemd、Uid 四个字段全部为 0；
+ * - cmdline（仅去尾部 NUL、不允许前导/中间空参数）为 /usr/lib/systemd/systemd --user 或
+ *   /lib/systemd/systemd --user（允许无路径的 --option / --option=val 参数）；
+ * - cgroup（systemd 命名层级或 unified v2）为规范绝对路径，且仅精确匹配当前用户的
+ *   user@<uid>.service（或 .../user@<uid>.service/init.scope），不允许嵌套重复。
+ * 任意一步读取失败或条件不满足都返回 false（fail-closed）；本函数不抛异常、不调用 fail()。
+ */
+async function isStrictlySystemdUserManager(pid, childStatus, procRoot = '/proc') {
+  if (!Number.isSafeInteger(pid) || pid <= 1) return false
+  const expectedUid = String(currentUid())
+  const uidMatch = /^Uid:\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)/mu.exec(childStatus)
+  if (!uidMatch
+    || uidMatch[1] !== expectedUid
+    || uidMatch[2] !== expectedUid
+    || uidMatch[3] !== expectedUid
+    || uidMatch[4] !== expectedUid) {
+    return false
+  }
+  let comm
+  try { comm = (await readFile(join(procRoot, String(pid), 'comm'), 'utf8')).trim() }
+  catch { return false }
+  if (comm !== 'systemd') return false
+  const parent = Number(/^PPid:\s+(\d+)/mu.exec(childStatus)?.[1])
+  if (parent !== 1) return false
+  let initStatus
+  try { initStatus = await readFile(join(procRoot, '1', 'status'), 'utf8') }
+  catch { return false }
+  const initUidMatch = /^Uid:\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)/mu.exec(initStatus)
+  if (!initUidMatch
+    || initUidMatch[1] !== '0'
+    || initUidMatch[2] !== '0'
+    || initUidMatch[3] !== '0'
+    || initUidMatch[4] !== '0') {
+    return false
+  }
+  let initComm
+  try { initComm = (await readFile(join(procRoot, '1', 'comm'), 'utf8')).trim() }
+  catch { return false }
+  if (initComm !== 'systemd') return false
+
+  let rawCmdline
+  try { rawCmdline = await readFile(join(procRoot, String(pid), 'cmdline'), 'utf8') }
+  catch { return false }
+  let cmdEnd = rawCmdline.length
+  while (cmdEnd > 0 && rawCmdline.codePointAt(cmdEnd - 1) === 0) cmdEnd -= 1
+  if (cmdEnd === 0) return false
+  const argv = rawCmdline.slice(0, cmdEnd).split('\0')
+  if (argv.length < 2) return false
+  if (argv[0] !== '/usr/lib/systemd/systemd' && argv[0] !== '/lib/systemd/systemd') return false
+  if (argv[1] !== '--user') return false
+  for (let i = 2; i < argv.length; i += 1) {
+    const token = argv[i]
+    if (!/^--[a-z][a-z0-9-]*(?:=[^/\s]+)?$/u.test(token)) return false
+    if (!token.includes('=') && i + 1 < argv.length && !argv[i + 1].startsWith('--')) {
+      if (!/^[^/\s]+$/u.test(argv[i + 1])) return false
+      i += 1
+    }
+  }
+
+  let cgroupRaw
+  try { cgroupRaw = await readFile(join(procRoot, String(pid), 'cgroup'), 'utf8') }
+  catch { return false }
+  const cgroupLines = cgroupRaw.split('\n').map(line => line.trim()).filter(Boolean)
+  let selectedCgroupPath
+  let v2FallbackPath
+  for (const line of cgroupLines) {
+    const firstColon = line.indexOf(':')
+    if (firstColon === -1) continue
+    const secondColon = line.indexOf(':', firstColon + 1)
+    if (secondColon === -1) continue
+    const hierarchyId = line.slice(0, firstColon)
+    const controllers = line.slice(firstColon + 1, secondColon).split(',')
+    const cgroupPath = line.slice(secondColon + 1).trim()
+    if (controllers.includes('name=systemd')) {
+      selectedCgroupPath = cgroupPath
+      break
+    }
+    if (hierarchyId === '0' && controllers.length === 1 && controllers[0] === '') {
+      v2FallbackPath = cgroupPath
+    }
+  }
+  const cgroupPath = selectedCgroupPath ?? v2FallbackPath
+  if (!cgroupPath || !cgroupPath.startsWith('/') || /\s/u.test(cgroupPath)) return false
+  const segments = cgroupPath.split('/')
+  if (segments.includes('..') || segments.slice(1).includes('')) return false
+  const unitName = `user@${expectedUid}.service`
+  const isDirectUnit = segments.at(-1) === unitName
+  const isInitScope = segments.length >= 3 && segments.at(-2) === unitName && segments.at(-1) === 'init.scope'
+  if (!isDirectUnit && !isInitScope) return false
+  return segments.filter(seg => seg === unitName).length === 1
+}
+
 async function assertNoUnmanagedHomeProcesses(homePath, equivalentHomePaths = []) {
   const roots = [homePath, ...equivalentHomePaths]
   const weakReferenceExempt = await processAncestorIds()
@@ -4953,13 +5053,14 @@ async function assertNoUnmanagedHomeProcesses(homePath, equivalentHomePaths = []
     if (uid !== String(currentUid())) continue
     if (/^State:\s+Z\b/mu.test(status)) continue
     // 仅在 environ/cwd/root/fd/maps 遇到 EACCES/EPERM 时惰性证明该进程是否为已知的会话
-    // 基础设施 non-dumpable 进程（root sshd 认证会话或 systemd --user 的 (sd-pam)）；
+    // 基础设施不可读进程（root sshd 认证会话、systemd --user 的 (sd-pam) 或 systemd --user 管理器自身）；
     // 证明结果按进程缓存。其余同 UID 不可读进程仍 fail-closed。
     let provenSessionInfra
     const proveSessionInfra = async () => {
       if (provenSessionInfra === undefined) {
         provenSessionInfra = await isStrictlyRootSshdAuthSession(Number(entry.name), status)
           || await isStrictlySystemdUserPamHelper(Number(entry.name), status)
+          || await isStrictlySystemdUserManager(Number(entry.name), status)
       }
       return provenSessionInfra
     }
@@ -4989,8 +5090,8 @@ async function assertNoUnmanagedHomeProcesses(homePath, equivalentHomePaths = []
         if (error?.code === 'ENOENT') {
           // 进程已退出，保持现有行为
         } else if ((error?.code === 'EACCES' || error?.code === 'EPERM') && await proveSessionInfra()) {
-          // 已证明是 root sshd 直接派生的认证会话：sshd 认证后把子进程设为 non-dumpable，
-          // 同 UID 也读不到 environ 是内核安全策略，不构成 DSH_HOME 被引用的证据。
+          // 已证明是已知的会话基础设施不可读进程（root sshd 认证会话、(sd-pam) 或 systemd --user）：
+          // 内核策略导致同 UID 无能力进程读不到 environ，不构成 DSH_HOME 被引用的证据。
         } else {
           fail(`无法确认当前用户进程 ${entry.name} 的环境。`)
         }
@@ -5003,7 +5104,7 @@ async function assertNoUnmanagedHomeProcesses(homePath, equivalentHomePaths = []
       }
       catch (error) {
         if (error?.code === 'ENOENT') continue
-        // non-dumpable sshd 认证会话的 cwd/root 同 environ/fd/maps 一样被内核拒绝；
+        // 已知会话基础设施进程（root sshd、(sd-pam)、systemd --user）的 cwd/root 同 environ/fd/maps 一样被内核拒绝；
         // 仅在严格证明后才跳过不可读证据，可读的 cwd/root 引用仍会在上面被检测。
         if ((error?.code === 'EACCES' || error?.code === 'EPERM') && await proveSessionInfra()) continue
         fail(`无法确认当前用户进程 ${entry.name} 的 ${name}。`)
@@ -5041,7 +5142,7 @@ async function assertNoUnmanagedHomeProcesses(homePath, equivalentHomePaths = []
       if (error?.code === 'ENOENT') {
         // 进程已退出，保持现有行为
       } else if ((error?.code === 'EACCES' || error?.code === 'EPERM') && await proveSessionInfra()) {
-        // non-dumpable sshd 认证会话：maps 不可读不构成 DSH_HOME 被引用的证据。
+        // 已证明的会话基础设施进程：maps 不可读不构成 DSH_HOME 被引用的证据。
       } else {
         fail(`无法确认当前用户进程 ${entry.name} 的内存映射。`)
       }
@@ -10081,6 +10182,7 @@ export const lifecycleProfileTest = Object.freeze({
   publishReadinessRecoveryReceipt, assertReadinessRecoveryAdmissionGate,
   canonicalJointCandidateHome,
   assertSnapshotTreeSafe, captureOwnerRepairObserverSocket, discardCopiedOwnerObserverSocket,
+  isStrictlySystemdUserManager,
   compactSupervisedSnapshot, validSupervisedLifecycle, validSupervisedManifestPhase, sameHomeOwnershipEvidence,
   validManifestTopLevel, validV3OperationShape, validV3ServiceAcceptance, writeManifest, loadManifest,
   validSupervisedCapabilityProof, assertHostRsiRuntimeSuccessor, hostSandboxRun, MANIFEST_MAX_BYTES,

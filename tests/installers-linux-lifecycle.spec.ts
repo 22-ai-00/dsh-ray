@@ -3886,6 +3886,7 @@ describe('one-click installers', () => {
     expect(source).not.toContain('DSH_RAY_TEST_SERVICE_TOOLS')
     expect(source).not.toContain('DSH_RAY_TEST_SSHD_PROOF_PIDS')
     expect(source).not.toContain('DSH_RAY_TEST_SDPAM_PROOF_PIDS')
+    expect(source).not.toContain('DSH_RAY_TEST_SYSTEMD_USER_PROOF_PIDS')
     expect(source).not.toContain('LIFECYCLE_SYSTEMD_STATE')
     expect(source).toMatch(/entry\.uid !== 0/u)
     expect(source).toMatch(/\['\/usr\/bin', '\/bin'\]\.includes\(dirname\(canonical\)\)/u)
@@ -4059,6 +4060,186 @@ describe('one-click installers', () => {
       expect(result.status, result.stderr).toBe(0)
       expect((await readLifecycleSystemdState(f.systemdState)).units['dsh-profile-web.service'])
         .toMatchObject({ activeState: 'active', subState: 'running' })
+    } finally {
+      opaque.kill('SIGKILL')
+    }
+  }, 15_000)
+
+  test('a proven systemd --user manager process with unreadable cwd/environ/fd/maps does not block the service upgrade', async () => {
+    const f = await lifecycleFixture({ systemd: { units: [{ profile: 'web', active: true }] } })
+    const opaque = spawn('/usr/bin/python3', ['-c', [
+      'import ctypes, time',
+      'libc = ctypes.CDLL(None)',
+      'libc.prctl(4, 0, 0, 0, 0)',
+      'libc.prctl(15, b"systemd", 0, 0, 0)',
+      "print('ready', flush=True)",
+      'time.sleep(30)',
+    ].join(';')], { cwd: f.root, stdio: ['ignore', 'pipe', 'ignore'] })
+    await new Promise<void>((resolveReady, rejectReady) => {
+      opaque.once('error', rejectReady)
+      opaque.stdout.once('data', () => resolveReady())
+    })
+    try {
+      const result = runServiceLifecycle(
+        ['web', f.dshHome, '0', f.lifecycleTarget], f.dshHome, f.fakeBin,
+        { systemdProcPids: [opaque.pid!], systemdUserManagerProofPids: [opaque.pid!] },
+      )
+
+      expect(result.status, result.stderr).toBe(0)
+      expect((await readLifecycleSystemdState(f.systemdState)).units['dsh-profile-web.service'])
+        .toMatchObject({ activeState: 'active', subState: 'running' })
+    } finally {
+      opaque.kill('SIGKILL')
+    }
+  }, 15_000)
+
+  test('an unproven systemd-comm non-dumpable process still fails closed on unreadable cwd/environ', async () => {
+    const f = await lifecycleFixture({ systemd: { units: [{ profile: 'web', active: true }] } })
+    const opaque = spawn('/usr/bin/python3', ['-c', [
+      'import ctypes, time',
+      'libc = ctypes.CDLL(None)',
+      'libc.prctl(4, 0, 0, 0, 0)',
+      'libc.prctl(15, b"systemd", 0, 0, 0)',
+      "print('ready', flush=True)",
+      'time.sleep(30)',
+    ].join(';')], { cwd: f.root, stdio: ['ignore', 'pipe', 'ignore'] })
+    await new Promise<void>((resolveReady, rejectReady) => {
+      opaque.once('error', rejectReady)
+      opaque.stdout.once('data', () => resolveReady())
+    })
+    try {
+      const result = runServiceLifecycle(
+        ['web', f.dshHome, '0', f.lifecycleTarget], f.dshHome, f.fakeBin,
+        { systemdProcPids: [opaque.pid!] },
+      )
+
+      expect(result.status).not.toBe(0)
+      expect(result.stderr).toMatch(/无法确认当前用户进程.*(?:环境|cwd)/u)
+    } finally {
+      opaque.kill('SIGKILL')
+    }
+  }, 15_000)
+
+  test('isStrictlySystemdUserManager validates comm, PID 1 root systemd, Uid, cmdline, and user@<uid>.service cgroup strictly', async () => {
+    const uid = process.getuid!()
+    const uidLine = `Uid:\t${uid}\t${uid}\t${uid}\t${uid}`
+
+    const setupFakeProc = async (overrides: {
+      pid?: number
+      comm?: string
+      ppid?: number
+      uidField?: string
+      capEff?: string
+      cmdline?: string
+      cgroup?: string | null
+      initComm?: string
+      initUid?: string
+    } = {}) => {
+      const procRoot = await temporaryDshHome()
+      const pid = overrides.pid ?? 1818
+      await mkdir(join(procRoot, '1'), { recursive: true })
+      await mkdir(join(procRoot, String(pid)), { recursive: true })
+      await writeFile(join(procRoot, '1', 'comm'), `${overrides.initComm ?? 'systemd'}\n`)
+      await writeFile(join(procRoot, '1', 'status'), `Name:\tsystemd\nUid:\t${overrides.initUid ?? '0\t0\t0\t0'}\n`)
+      const status = [
+        `Name:\t${overrides.comm ?? 'systemd'}`,
+        `PPid:\t${overrides.ppid ?? 1}`,
+        overrides.uidField ?? uidLine,
+        `CapEff:\t${overrides.capEff ?? '0000000800000000'}`,
+      ].join('\n') + '\n'
+      await writeFile(join(procRoot, String(pid), 'status'), status)
+      await writeFile(join(procRoot, String(pid), 'comm'), `${overrides.comm ?? 'systemd'}\n`)
+      await writeFile(join(procRoot, String(pid), 'cmdline'), overrides.cmdline ?? '/usr/lib/systemd/systemd\0--user\0--deserialize=10\0')
+      if (overrides.cgroup !== null) {
+        await writeFile(
+          join(procRoot, String(pid), 'cgroup'),
+          overrides.cgroup ?? `0::/user.slice/user-${uid}.slice/user@${uid}.service/init.scope\n`,
+        )
+      }
+      return { procRoot, pid, status }
+    }
+
+    // Positive cases: Debian 13 systemd 257 (cgroup v2 + CapEff), /lib path + cgroup v1, pre-v244 cgroup, two-token option
+    for (const fixtureArgs of [
+      {},
+      {
+        cmdline: '/lib/systemd/systemd\0--user\0',
+        cgroup: `11:cpuset:/\n1:name=systemd:/user.slice/user-${uid}.slice/user@${uid}.service/init.scope\n`,
+      },
+      {
+        cmdline: ['/usr/lib/systemd/systemd', '--user', '--switched-root', '--deserialize', '10', ''].join('\0'),
+        cgroup: `0::/user.slice/user-${uid}.slice/user@${uid}.service\n`,
+      },
+      {
+        cmdline: '/usr/lib/systemd/systemd\0--user\0',
+        cgroup: `0::/user@${uid}.service\n`,
+      },
+    ]) {
+      const f = await setupFakeProc(fixtureArgs)
+      expect(await lifecycleProfileTest.isStrictlySystemdUserManager(f.pid, f.status, f.procRoot)).toBe(true)
+    }
+
+    // Negative cases: fail-closed on any spoofing or unexpected argument/cgroup/parent/uid
+    for (const badArgs of [
+      { pid: 1 },
+      { comm: 'python3' },
+      { ppid: 2 },
+      { initComm: 'bash' },
+      { initUid: '1000\t1000\t1000\t1000' },
+      { initUid: '0\t1000\t1000\t1000' },
+      { uidField: `Uid:\t${uid + 1}\t${uid + 1}\t${uid + 1}\t${uid + 1}` },
+      { uidField: `Uid:\t${uid}\t0\t0\t0` },
+      { cmdline: '' },
+      { cmdline: '\0\0' },
+      { cmdline: '\0/usr/lib/systemd/systemd\0--user\0' },
+      { cmdline: '/usr/lib/systemd/systemd\0\0--user\0' },
+      { cmdline: '/usr/lib/systemd/systemd\0--user\0\0--deserialize=10\0' },
+      { cmdline: '/usr/bin/systemd\0--user\0' },
+      { cmdline: '/usr/lib/systemd/systemd\0--system\0' },
+      { cmdline: '/usr/lib/systemd/systemd\0--user\0/home/user/.dsh/evil\0' },
+      { cmdline: '/usr/lib/systemd/systemd\0--user\0--unit=/tmp/bad\0' },
+      { cmdline: '/usr/lib/systemd/systemd\0--user\0--deserialize\0/tmp/bad\0' },
+      { cgroup: `0::/user.slice/user-${uid}.slice/user@${uid}.service/app.slice/foo.service\n` },
+      { cgroup: `0::/user.slice/user-${uid}.slice/user@${uid}.service/user@${uid}.service/init.scope\n` },
+      { cgroup: `0::/user.slice/user-${uid}.slice/user@${uid}.service/init.scope (deleted)\n` },
+      { cgroup: `0::/user.slice/..//user@${uid}.service\n` },
+      { cgroup: `0::/user.slice/user-${uid}.slice/session-1.scope\n` },
+      { cgroup: `0::/user.slice/user-${uid + 100}.slice/user@${uid + 100}.service/init.scope\n` },
+      { cgroup: `0::/appuser@${uid}.service\n` },
+      { cgroup: `1:name=systemd:/user.slice/user-${uid}.slice/user@${uid}.service/app.slice/foo.service\n0::/user.slice/user-${uid}.slice/user@${uid}.service\n` },
+      { cgroup: null },
+    ]) {
+      const f = await setupFakeProc(badArgs)
+      expect(
+        await lifecycleProfileTest.isStrictlySystemdUserManager(f.pid, f.status, f.procRoot),
+        JSON.stringify(badArgs),
+      ).toBe(false)
+    }
+  })
+
+  test('a proven systemd --user manager process with a readable cwd inside DSH_HOME still blocks the upgrade', async () => {
+    const f = await lifecycleFixture({ systemd: { units: [{ profile: 'web', active: true }] } })
+    const opaque = spawn('/usr/bin/python3', ['-c', [
+      'import ctypes, time',
+      'libc = ctypes.CDLL(None)',
+      'libc.prctl(15, b"systemd", 0, 0, 0)',
+      "print('ready', flush=True)",
+      'time.sleep(30)',
+    ].join(';')], { cwd: f.dshHome, stdio: ['ignore', 'pipe', 'ignore'] })
+    await new Promise<void>((resolveReady, rejectReady) => {
+      opaque.once('error', rejectReady)
+      opaque.stdout.once('data', () => resolveReady())
+    })
+    try {
+      const result = runServiceLifecycle(
+        ['web', f.dshHome, '0', f.lifecycleTarget], f.dshHome, f.fakeBin,
+        { systemdProcPids: [opaque.pid!], systemdUserManagerProofPids: [opaque.pid!] },
+      )
+
+      expect(result.status).not.toBe(0)
+      expect(result.stderr).toMatch(/拒绝继续/u)
+      expect((await readLifecycleSystemdState(f.systemdState)).units['dsh-profile-web.service'])
+        .toMatchObject({ activeState: 'active', starts: 1 })
     } finally {
       opaque.kill('SIGKILL')
     }

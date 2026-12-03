@@ -39,6 +39,7 @@ export const AUTO_UPDATE_LOG_FILE = 'auto-update.log'
 const DEFAULT_DELAY_MS = 2_500
 const MAX_PRIVATE_JSON_BYTES = 64 * 1024
 const STALE_PENDING_MS = 20 * 60 * 1_000
+const WORKER_VANISHED_GRACE_MS = 10_000
 const COORDINATOR_MARKER_RE = /^\.rsi-coordinator-[a-f0-9]{16}\.json$/u
 const SEMVER_RE = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/u
 const PROFILE_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/u
@@ -697,6 +698,13 @@ function isSystemdUnitActive(unitName: string, runner: CommandRunner): boolean {
   return result.status === 0 && result.stdout.trim() === 'active'
 }
 
+function isTransientSystemdUnitAlive(unitName: string, runner: CommandRunner): boolean {
+  const result = runner('systemctl', ['--user', 'is-active', unitName])
+  const state = result.stdout.trim()
+  if (result.status === 0) return state === 'active' || state === 'reloading'
+  return state === 'activating' || state === 'reloading'
+}
+
 function isPidAlive(pid: number): boolean {
   if (!Number.isInteger(pid) || pid <= 0) return false
   try {
@@ -1327,12 +1335,39 @@ export async function runAutoUpdateWorker(
   }
 }
 
+function buildTerminalAutoUpdateNotification(
+  notify: AutoUpdateNotifyMarker,
+  statusRecord: AutoUpdateStatusRecord,
+): ReconciledAutoUpdateNotification | undefined {
+  if (statusRecord.status === 'succeeded') {
+    const bareVer = stripLeadingV(statusRecord.version ?? notify.targetVersion ?? notify.fromVersion) ?? CLI_VERSION
+    return {
+      ready: true,
+      status: 'succeeded',
+      notify,
+      statusRecord,
+      message: `✅ 自动升级完成：当前版本 v${bareVer}，服务已恢复运行。`,
+    }
+  }
+  if (statusRecord.status === 'failed') {
+    const reason = redactAutoUpdateText(statusRecord.error ?? '请查看 auto-update.log 了解详情', 260)
+    return {
+      ready: true,
+      status: 'failed',
+      notify,
+      statusRecord,
+      message: `⚠️ 自动升级失败并已回滚保护：${reason}`,
+    }
+  }
+  return undefined
+}
+
 /**
  * Reconcile one-shot `auto-update-notify.json` + `auto-update-status.json` for Feishu/channel delivery.
  */
 export async function inspectPendingAutoUpdateNotification(
   dshHome: string,
-  deps: Readonly<{ now?: () => number; runner?: CommandRunner }> = {},
+  deps: Readonly<{ now?: () => number; runner?: CommandRunner; isPidAlive?: (pid: number) => boolean }> = {},
 ): Promise<ReconciledAutoUpdateNotification | undefined> {
   const notify = await readAutoUpdateNotifyMarker(dshHome)
   if (notify === undefined) return undefined
@@ -1341,40 +1376,36 @@ export async function inspectPendingAutoUpdateNotification(
   const nowMs = (deps.now ?? Date.now)()
 
   if (statusRecord && statusRecord.runId === notify.runId) {
-    if (statusRecord.status === 'succeeded') {
-      const bareVer = stripLeadingV(statusRecord.version ?? notify.targetVersion ?? notify.fromVersion) ?? CLI_VERSION
-      return {
-        ready: true,
-        status: 'succeeded',
-        notify,
-        statusRecord,
-        message: `✅ 自动升级完成：当前版本 v${bareVer}，服务已恢复运行。`,
-      }
-    }
-    if (statusRecord.status === 'failed') {
-      const reason = redactAutoUpdateText(statusRecord.error ?? '请查看 auto-update.log 了解详情', 260)
-      return {
-        ready: true,
-        status: 'failed',
-        notify,
-        statusRecord,
-        message: `⚠️ 自动升级失败并已回滚保护：${reason}`,
-      }
-    }
+    const terminal = buildTerminalAutoUpdateNotification(notify, statusRecord)
+    if (terminal !== undefined) return terminal
 
-    // If a pending/running transient systemd unit vanished or marker became stale, surface safe unknown failure.
+    // If a pending/running transient systemd unit or detached worker vanished or marker became stale, surface safe unknown failure.
     const requestedMs = Date.parse(notify.requestedAt)
-    const stale = Number.isFinite(requestedMs) && (nowMs - requestedMs) > STALE_PENDING_MS
+    const ageMs = Number.isFinite(requestedMs) ? nowMs - requestedMs : 0
+    const stale = Number.isFinite(requestedMs) && ageMs > STALE_PENDING_MS
+    const inFlight = statusRecord.status === 'pending' || statusRecord.status === 'running'
     let workerVanished = false
-    if (statusRecord.launcher === 'systemd-run' && statusRecord.unitName && statusRecord.status === 'running') {
-      const unitRunner: CommandRunner = deps.runner ?? ((cmd, args) =>
-        defaultDetailedRunner(cmd, args, { env: ensureLinuxUserSessionEnv(process.env, process.platform) }))
-      const active = isSystemdUnitActive(statusRecord.unitName, unitRunner)
-      const ageMs = Number.isFinite(requestedMs) ? nowMs - requestedMs : 0
-      if (!active && ageMs > 10_000) workerVanished = true
-    } else if (statusRecord.launcher === 'detached' && statusRecord.pid !== undefined && statusRecord.status === 'running') {
-      const ageMs = Number.isFinite(requestedMs) ? nowMs - requestedMs : 0
-      if (!isPidAlive(statusRecord.pid) && ageMs > 10_000) workerVanished = true
+    if (inFlight && ageMs > WORKER_VANISHED_GRACE_MS) {
+      if (statusRecord.launcher === 'systemd-run' && statusRecord.unitName) {
+        const unitRunner: CommandRunner = deps.runner ?? ((cmd, args) =>
+          defaultDetailedRunner(cmd, args, { env: ensureLinuxUserSessionEnv(process.env, process.platform) }))
+        if (!isTransientSystemdUnitAlive(statusRecord.unitName, unitRunner)) {
+          workerVanished = true
+        }
+      } else if (statusRecord.launcher === 'detached' && statusRecord.pid !== undefined) {
+        const pidAlive = deps.isPidAlive ?? isPidAlive
+        if (!pidAlive(statusRecord.pid)) {
+          workerVanished = true
+        }
+      }
+    }
+    if (workerVanished) {
+      // Re-read once to avoid reporting a vanished failure if the worker finished and wrote succeeded/failed right before exiting.
+      const refreshedStatus = await readAutoUpdateStatus(dshHome)
+      if (refreshedStatus && refreshedStatus.runId === notify.runId) {
+        const refreshedTerminal = buildTerminalAutoUpdateNotification(notify, refreshedStatus)
+        if (refreshedTerminal !== undefined) return refreshedTerminal
+      }
     }
     if (stale || workerVanished) {
       return {

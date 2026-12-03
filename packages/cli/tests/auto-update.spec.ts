@@ -809,4 +809,163 @@ describe('packages/cli auto-update shared runtime', () => {
     expect(statSync(targetDir).mode & 0o022).toBe(0)
     expect(statSync(targetFile).mode & 0o022).toBe(0)
   })
+
+  test('inspectPendingAutoUpdateNotification detects early-crashed pending systemd-run worker after startup grace without false positives while alive', async () => {
+    const { dshHome } = makeHome('web')
+    const runId = 'auto-update-pending-systemd-1'
+    const unitName = 'dsh-ray-auto-update-1760000100000'
+    const requestedMs = Date.parse('2026-12-03T01:00:00.000Z')
+    mkdirSync(join(dshHome, '.dsh-ray'), { recursive: true, mode: 0o700 })
+    writeFileSync(autoUpdateNotifyPath(dshHome), JSON.stringify({
+      schemaVersion: 1,
+      runId,
+      channel: 'lark',
+      account: 'primary',
+      chatId: 'oc_123',
+      requestedAt: new Date(requestedMs).toISOString(),
+    }), { mode: 0o600 })
+    writeFileSync(autoUpdateStatusPath(dshHome), JSON.stringify({
+      schemaVersion: 1,
+      runId,
+      status: 'pending',
+      launcher: 'systemd-run',
+      unitName,
+      updatedAt: new Date(requestedMs).toISOString(),
+    }), { mode: 0o600 })
+
+    const runner = vi.fn(() => ({ status: 3, stdout: 'inactive\n', stderr: '' }))
+
+    // Within 10s startup grace (including exact boundary 10_000ms): must stay pending and avoid premature failure.
+    const withinGrace = await inspectPendingAutoUpdateNotification(dshHome, {
+      now: () => requestedMs + 5_000,
+      runner,
+    })
+    expect(withinGrace?.ready).toBe(false)
+    const atBoundary = await inspectPendingAutoUpdateNotification(dshHome, {
+      now: () => requestedMs + 10_000,
+      runner,
+    })
+    expect(atBoundary?.ready).toBe(false)
+    expect(runner).not.toHaveBeenCalled()
+
+    // Alive pending unit (e.g. sleeping through a long custom delayMs > 10s) must NOT false-positive.
+    for (const aliveResult of [
+      { status: 0, stdout: 'active\n', stderr: '' },
+      { status: 3, stdout: 'activating\n', stderr: '' },
+    ]) {
+      const stillAlive = await inspectPendingAutoUpdateNotification(dshHome, {
+        now: () => requestedMs + 30_000,
+        runner: () => aliveResult,
+      })
+      expect(stillAlive?.ready).toBe(false)
+    }
+
+    // Past 10s grace with vanished/failed transient unit: fails fast instead of waiting 20m STALE_PENDING_MS.
+    const vanished = await inspectPendingAutoUpdateNotification(dshHome, {
+      now: () => requestedMs + 10_001,
+      runner,
+    })
+    expect(runner).toHaveBeenCalledWith('systemctl', ['--user', 'is-active', unitName])
+    expect(vanished?.ready).toBe(true)
+    expect(vanished?.status).toBe('failed')
+    expect(vanished?.message).toContain('后台升级任务未正常结束')
+  })
+
+  test('inspectPendingAutoUpdateNotification detects early-crashed pending detached worker after startup grace without false positives while alive', async () => {
+    const { dshHome } = makeHome('web')
+    const runId = 'auto-update-pending-detached-1'
+    const requestedMs = Date.parse('2026-12-03T01:05:00.000Z')
+    mkdirSync(join(dshHome, '.dsh-ray'), { recursive: true, mode: 0o700 })
+    writeFileSync(autoUpdateNotifyPath(dshHome), JSON.stringify({
+      schemaVersion: 1,
+      runId,
+      channel: 'lark',
+      account: 'primary',
+      chatId: 'oc_456',
+      requestedAt: new Date(requestedMs).toISOString(),
+    }), { mode: 0o600 })
+
+    // Live PID in pending state past 10s (e.g. long custom delayMs) must stay not-ready.
+    writeFileSync(autoUpdateStatusPath(dshHome), JSON.stringify({
+      schemaVersion: 1,
+      runId,
+      status: 'pending',
+      launcher: 'detached',
+      pid: process.pid,
+      updatedAt: new Date(requestedMs).toISOString(),
+    }), { mode: 0o600 })
+    const livePending = await inspectPendingAutoUpdateNotification(dshHome, {
+      now: () => requestedMs + 30_000,
+    })
+    expect(livePending?.ready).toBe(false)
+
+    // Exited real subprocess PID in pending state: within grace -> not-ready; past grace -> fast failure.
+    const exited = spawnSync(process.execPath, ['-e', 'process.exit(0)'], { encoding: 'utf8' })
+    expect(exited.status).toBe(0)
+    expect(exited.pid).toBeTypeOf('number')
+    writeFileSync(autoUpdateStatusPath(dshHome), JSON.stringify({
+      schemaVersion: 1,
+      runId,
+      status: 'pending',
+      launcher: 'detached',
+      pid: exited.pid,
+      updatedAt: new Date(requestedMs).toISOString(),
+    }), { mode: 0o600 })
+
+    const earlyCheck = await inspectPendingAutoUpdateNotification(dshHome, {
+      now: () => requestedMs + 10_000,
+    })
+    expect(earlyCheck?.ready).toBe(false)
+
+    const crashedCheck = await inspectPendingAutoUpdateNotification(dshHome, {
+      now: () => requestedMs + 10_001,
+    })
+    expect(crashedCheck?.ready).toBe(true)
+    expect(crashedCheck?.status).toBe('failed')
+    expect(crashedCheck?.message).toContain('后台升级任务未正常结束')
+  })
+
+  test('inspectPendingAutoUpdateNotification re-reads terminal status when worker exits right after writing succeeded', async () => {
+    const { dshHome } = makeHome('web')
+    const runId = 'auto-update-race-succeeded-1'
+    const unitName = 'dsh-ray-auto-update-1760000200000'
+    const requestedMs = Date.parse('2026-12-03T01:10:00.000Z')
+    mkdirSync(join(dshHome, '.dsh-ray'), { recursive: true, mode: 0o700 })
+    writeFileSync(autoUpdateNotifyPath(dshHome), JSON.stringify({
+      schemaVersion: 1,
+      runId,
+      channel: 'lark',
+      account: 'primary',
+      chatId: 'oc_789',
+      targetVersion: '0.3.5',
+      requestedAt: new Date(requestedMs).toISOString(),
+    }), { mode: 0o600 })
+    writeFileSync(autoUpdateStatusPath(dshHome), JSON.stringify({
+      schemaVersion: 1,
+      runId,
+      status: 'running',
+      launcher: 'systemd-run',
+      unitName,
+      updatedAt: new Date(requestedMs + 3_000).toISOString(),
+    }), { mode: 0o600 })
+
+    // Simulate worker writing `succeeded` and exiting right as systemctl probes the unit.
+    const raced = await inspectPendingAutoUpdateNotification(dshHome, {
+      now: () => requestedMs + 30_000,
+      runner: () => {
+        writeFileSync(autoUpdateStatusPath(dshHome), JSON.stringify({
+          schemaVersion: 1,
+          runId,
+          status: 'succeeded',
+          version: '0.3.5',
+          updatedAt: new Date(requestedMs + 29_999).toISOString(),
+          finishedAt: new Date(requestedMs + 29_999).toISOString(),
+        }), { mode: 0o600 })
+        return { status: 3, stdout: 'inactive\n', stderr: '' }
+      },
+    })
+    expect(raced?.ready).toBe(true)
+    expect(raced?.status).toBe('succeeded')
+    expect(raced?.message).toBe('✅ 自动升级完成：当前版本 v0.3.5，服务已恢复运行。')
+  })
 })
