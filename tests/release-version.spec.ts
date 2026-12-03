@@ -72,6 +72,40 @@ function runRelease(root: string, ...args: string[]) {
   })
 }
 
+function runGit(root: string, ...args: string[]) {
+  const env = { ...process.env }
+  delete env.GIT_DIR
+  delete env.GIT_WORK_TREE
+  delete env.GIT_INDEX_FILE
+  delete env.GIT_COMMON_DIR
+  const result = spawnSync('git', ['-C', root, ...args], {
+    encoding: 'utf8',
+    env,
+  })
+  if (result.status !== 0) {
+    throw new Error(`git ${args.join(' ')} failed (${String(result.status)}): ${result.stderr || result.stdout}`)
+  }
+  return result.stdout.trim()
+}
+
+function initGitRepository(root: string, branch = 'dev') {
+  runGit(root, 'init')
+  runGit(root, 'symbolic-ref', 'HEAD', `refs/heads/${branch}`)
+  runGit(
+    root,
+    '-c',
+    'user.name=Release Test',
+    '-c',
+    'user.email=release-test@example.com',
+    '-c',
+    'commit.gpgsign=false',
+    'commit',
+    '--allow-empty',
+    '-m',
+    'init',
+  )
+}
+
 const installerAssets = {
   'common.sh': "#!/usr/bin/env bash\n\n# fixture common source\n\nDSH_RAY_SOURCE_PINNED_HOST_VERSION='0.1.0-rc.7'\n",
   'lifecycle-config.mjs': 'export const fixtureConfig = true\n',
@@ -1401,5 +1435,73 @@ describe('release version workflow', () => {
 
     expect(result.status).toBe(1)
     expect(result.stderr).toContain('@fixture/example runtime version is 0.1.0, expected 0.1.1')
+  })
+
+  test('prepare and supersede succeed on git branch dev', async () => {
+    const root = await createRepository('0.1.0')
+    initGitRepository(root, 'dev')
+
+    const prepared = runRelease(root, 'prepare')
+    expect(prepared.status, prepared.stderr).toBe(0)
+    expect(prepared.stdout).toContain('Prepared release 0.1.1')
+
+    const superseded = runRelease(root, 'supersede', '0.1.2')
+    expect(superseded.status, superseded.stderr).toBe(0)
+    expect(superseded.stdout).toContain('Superseded pending release 0.1.1 with 0.1.2')
+    expect((await readJson(join(root, 'release-manifest.json'))).pending.version).toBe('0.1.2')
+  })
+
+  test.each([
+    ['main', (root: string) => runGit(root, 'checkout', '-B', 'main'), "got 'main'"],
+    ['feature branch', (root: string) => runGit(root, 'checkout', '-B', 'feature/release-test'), "got 'feature/release-test'"],
+    ['detached HEAD', (root: string) => runGit(root, 'checkout', '--detach', 'HEAD'), 'detached HEAD'],
+  ])('prepare rejects git checkout on %s without modifying files', async (_label, switchHead, expectedError) => {
+    const root = await createRepository('0.1.0')
+    initGitRepository(root, 'dev')
+    switchHead(root)
+
+    const result = runRelease(root, 'prepare')
+
+    expect(result.status).toBe(1)
+    expect(result.stderr).toContain("Release prepare must run on branch 'dev'")
+    expect(result.stderr).toContain(expectedError)
+    expect((await readJson(join(root, 'package.json'))).version).toBe('0.1.0')
+    expect((await readJson(join(root, 'release-manifest.json'))).pending).toBeNull()
+  })
+
+  test.each([
+    ['main', (root: string) => runGit(root, 'checkout', '-B', 'main'), "got 'main'"],
+    ['feature branch', (root: string) => runGit(root, 'checkout', '-B', 'feature/release-test'), "got 'feature/release-test'"],
+    ['detached HEAD', (root: string) => runGit(root, 'checkout', '--detach', 'HEAD'), 'detached HEAD'],
+  ])('supersede rejects git checkout on %s without modifying files', async (_label, switchHead, expectedError) => {
+    const root = await createRepository('0.1.0')
+    initGitRepository(root, 'dev')
+    expect(runRelease(root, 'prepare').status).toBe(0)
+    switchHead(root)
+
+    const result = runRelease(root, 'supersede', '0.1.2')
+
+    expect(result.status).toBe(1)
+    expect(result.stderr).toContain("Release supersede must run on branch 'dev'")
+    expect(result.stderr).toContain(expectedError)
+    expect((await readJson(join(root, 'package.json'))).version).toBe('0.1.1')
+    expect((await readJson(join(root, 'release-manifest.json'))).pending.version).toBe('0.1.1')
+  })
+
+  test('verify-tag, status, and record still succeed on detached HEAD', async () => {
+    const root = await createRepository('0.1.0')
+    initGitRepository(root, 'dev')
+    expect(runRelease(root, 'prepare').status).toBe(0)
+    runGit(root, 'checkout', '--detach', 'HEAD')
+
+    const verified = runRelease(root, 'verify-tag', 'v0.1.1')
+    expect(verified.status, verified.stderr).toBe(0)
+
+    const checked = runRelease(root, 'status')
+    expect(checked.status, checked.stderr).toBe(0)
+
+    const recorded = runRelease(root, 'record')
+    expect(recorded.status, recorded.stderr).toBe(0)
+    expect((await readJson(join(root, 'release-manifest.json'))).current.version).toBe('0.1.1')
   })
 })

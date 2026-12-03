@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 
-import { readFile, readdir, writeFile } from 'node:fs/promises'
+import { execFileSync } from 'node:child_process'
+import { lstat, readFile, readdir, writeFile } from 'node:fs/promises'
 import { createHash } from 'node:crypto'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -408,7 +409,44 @@ async function validatePendingRelease(root, operation = 'verify') {
   return { ledger, ledgerPath, pendingVersion }
 }
 
+async function assertDevBranchForPrepare(root, command) {
+  try {
+    await lstat(join(root, '.git'))
+  } catch (error) {
+    if (error?.code === 'ENOENT' && root !== defaultRoot) {
+      // Focused release-version tests intentionally build minimal non-git repositories.
+      return
+    }
+    throw new Error(
+      `Release ${command} must run on branch 'dev' (unable to inspect git metadata in ${root}: ${error instanceof Error ? error.message : String(error)})`,
+    )
+  }
+
+  let branch
+  try {
+    const env = { ...process.env }
+    delete env.GIT_DIR
+    delete env.GIT_WORK_TREE
+    delete env.GIT_INDEX_FILE
+    delete env.GIT_COMMON_DIR
+    branch = execFileSync('git', ['-C', root, 'symbolic-ref', '--quiet', '--short', 'HEAD'], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+      env,
+    }).trim()
+  } catch (error) {
+    const stderr = typeof error?.stderr === 'string' ? error.stderr.trim() : ''
+    const detail = stderr || 'detached HEAD or invalid git repository'
+    throw new Error(`Release ${command} must run on branch 'dev' (${detail})`)
+  }
+
+  if (branch !== 'dev') {
+    throw new Error(`Release ${command} must run on branch 'dev', got '${branch || '<unknown>'}'`)
+  }
+}
+
 async function prepare(root, requestedVersion) {
+  await assertDevBranchForPrepare(root, 'prepare')
   const ledgerPath = join(root, 'release-manifest.json')
   const ledger = await readJson(ledgerPath)
   validateRecordedRelease(ledger)
@@ -489,6 +527,7 @@ async function prepare(root, requestedVersion) {
 }
 
 async function supersede(root, requestedVersion) {
+  await assertDevBranchForPrepare(root, 'supersede')
   if (requestedVersion === undefined) {
     throw new Error('An explicit replacement version is required to supersede a pending release')
   }
