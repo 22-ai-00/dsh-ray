@@ -1375,6 +1375,7 @@ describe('Slice S2: Hebbian reinforcement, decay, owner correction & WP22 parame
 
     const baseTime = 1_700_000_000_000
     service.setNowClock(() => baseTime)
+    service.setHotPathClock(() => 0)
 
     // Seed Hop-0 -> Hop-1 -> Hop-2 chain so Hop-2 item appears under maxHops=2, but disappears when tightened to maxHops=1!
     const e01 = computeDeterministicEdgeId('a:m-wp-seed', 'a:m-wp-hop1', 'entity')

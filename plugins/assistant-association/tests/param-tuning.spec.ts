@@ -5,6 +5,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { afterEach, describe, expect, test } from 'vitest'
 import { growthObjectDigest } from '@dsh-ray/assistant-growth-contract'
 import { normalizeConfig } from '../src/config.js'
+import { runHotPathQuery } from '../src/hot-path.js'
 import { buildMemoryIndex } from '../src/index-memory.js'
 import {
   AssociationParamTuningLedger,
@@ -638,6 +639,7 @@ describe('holdout-replay-gated relaxation & counterfactual runHotPathQuery repla
 
     const ledger = new AssociationParamTuningLedger(db, {
       now: () => now,
+      hotPathClock: () => 0,
       policy: { observationMs: DAY_MS, minHoldoutSamples: 20, autoTightenEnabled: true },
     })
 
@@ -799,6 +801,80 @@ describe('holdout-replay-gated relaxation & counterfactual runHotPathQuery repla
       origin: 'replay',
       parameters: { maxItems: 6, hysteresisDeltaMilli: 200 },
     })
+
+    db.close()
+  })
+
+  test('fails closed with replay-timeouts when parent replay times out even if candidate completes with positive raw usedGain', () => {
+    const db = openAssociationDatabase(':memory:')
+    ensureParamTuningSchema(db)
+    const scopeKey = makeScopeKey('parent-timeout-fail-closed')
+    let now = 2_000_000
+    const index = buildReplayIndex(scopeKey, now)
+
+    let clockCall = 0
+    // Tighten v0->v3 without triggering replay; on the relaxation tick:
+    // parent call crosses the 4.5ms budget (calls 1..3), candidate completes fast (calls 4+).
+    const parentTimeoutClock = () => {
+      clockCall += 1
+      if (clockCall === 1) return 0
+      if (clockCall <= 3) return 10
+      if (clockCall === 4) return 20
+      return 20.2
+    }
+
+    const ledger = new AssociationParamTuningLedger(db, {
+      now: () => now,
+      hotPathClock: parentTimeoutClock,
+      policy: { observationMs: DAY_MS, minHoldoutSamples: 20, autoTightenEnabled: true },
+    })
+
+    ledger.requestChange({ scopeKey, candidate: makeDefaultProfile({ maxItems: 7 }), reason: 't1' })
+    now += DAY_MS
+    ledger.tick({ scopeKey })
+    ledger.requestChange({ scopeKey, candidate: makeDefaultProfile({ maxItems: 6 }), reason: 't2' })
+    now += DAY_MS
+    ledger.tick({ scopeKey })
+    ledger.requestChange({ scopeKey, candidate: makeDefaultProfile({ maxItems: 5 }), reason: 't3' })
+    now += DAY_MS
+    ledger.tick({ scopeKey })
+    expect(ledger.current(scopeKey).version).toBe(3)
+
+    insertHoldoutBatch(db, scopeKey, 'full', 20, now - 500)
+    insertTrainingBatch(db, scopeKey, 'train', 20, now - 500, { usedCount: 16, correctedCount: 0 })
+    db.prepare(
+      `INSERT INTO assoc_replay_episodes (
+        task_id, owner_scope_key, in_holdout, cues_json, used_node_ids_json,
+        corrected_node_ids_json, profile_version, occurred_at
+      ) VALUES (?, ?, 0, ?, ?, ?, 3, ?)`,
+    ).run(
+      'ep-parent-timeout',
+      scopeKey,
+      JSON.stringify([{ kind: 'user', text: 'check alpha_service', weight: 1.0 }]),
+      JSON.stringify(['n-used-1', 'n-used-2', 'n-used-3', 'n-used-4', 'n-used-5']),
+      JSON.stringify(['n-used-6']),
+      now - 100,
+    )
+
+    const prop = ledger.requestChange({
+      scopeKey,
+      candidate: makeDefaultProfile({ maxItems: 6 }),
+      reason: 'relax-parent-timeout',
+    })
+    expect(prop.status).toBe('proposed')
+    now += 10
+    const res = ledger.tick({ scopeKey, index })
+    expect(res).toMatchObject({
+      action: 'relax-rejected',
+      reason: 'holdout-failed',
+      replay: {
+        verdict: 'fail',
+        failureReason: 'replay-timeouts',
+        parent: { timeouts: 1, usedHits: 0 },
+        candidate: { timeouts: 0, usedHits: 5, noiseExposed: 2 },
+      },
+    })
+    expect(ledger.current(scopeKey).version).toBe(3)
 
     db.close()
   })
@@ -1031,12 +1107,39 @@ describe('exact-parent rollback & anti-thrashing', () => {
       synonyms: [],
     })
 
+    const baseCfg = normalizeConfig({ databasePath: ':memory:' })
+    let callsPerQuery = 0
+    runHotPathQuery(
+      index,
+      [{ kind: 'user', text: 'check alpha_service', weight: 1.0 }],
+      {
+        ownerScopeKey: slowScope,
+        workspace: '/ws/param',
+        agentPreset: 'primary',
+        allowLowTrust: false,
+        allowSensitive: false,
+        nowMs: now - 100,
+      },
+      toHotPathProfile(makeDefaultProfile(), baseCfg),
+      {
+        clock: () => {
+          callsPerQuery += 1
+          return 0
+        },
+      },
+    )
+
     let tickCalls = 0
-    // First query (parent) takes <1ms, second query (candidate) exceeds 4.5ms budget
+    // First query (parent) completes in <1ms (`timedOut: false`);
+    // second query (candidate) completes all in-loop checks without timing out
+    // (`timedOut: false`) and measures 5.0ms (> 4.5ms budget) on its final elapsedMs read.
     const clock = () => {
       tickCalls += 1
-      if (tickCalls <= 6) return tickCalls * 0.2
-      return 10 + (tickCalls - 6) * 5
+      if (tickCalls <= callsPerQuery) return tickCalls * 0.05
+      const candidateCall = tickCalls - callsPerQuery
+      if (candidateCall === 1) return 100
+      if (candidateCall < callsPerQuery) return 100 + (candidateCall - 1) * 0.05
+      return 105
     }
     const slowLedger = new AssociationParamTuningLedger(db, {
       now: () => now,
@@ -1053,7 +1156,12 @@ describe('exact-parent rollback & anti-thrashing', () => {
     expect(slowLedger.tick({ scopeKey: slowScope, index })).toMatchObject({
       action: 'relax-rejected',
       reason: 'holdout-failed',
-      replay: { verdict: 'fail', failureReason: 'latency-budget-exceeded' },
+      replay: {
+        verdict: 'fail',
+        failureReason: 'latency-budget-exceeded',
+        parent: { timeouts: 0 },
+        candidate: { timeouts: 0 },
+      },
     })
 
     db.close()

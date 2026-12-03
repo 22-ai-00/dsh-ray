@@ -2344,7 +2344,9 @@ export class AssociationParamTuningLedger {
       noiseExposed: candidateNoise,
     }
 
-    if (candidateTally.timeouts > parentTally.timeouts) {
+    // Fail closed whenever either side times out: a timed-out parent returns truncated hits
+    // and cannot serve as a valid counterfactual baseline (it would artificially inflate usedGain).
+    if (parentTally.timeouts > 0 || candidateTally.timeouts > 0) {
       return fail('replay-timeouts', episodes.length, parentTally, candidateTally)
     }
     if (candidateTally.p99Ms > this.#policy.hotPathBudgetMs) {
