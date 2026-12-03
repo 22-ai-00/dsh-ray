@@ -1,6 +1,6 @@
 import { lstat, open, readFile, realpath, rm, stat } from 'node:fs/promises'
 import { homedir } from 'node:os'
-import { join, resolve } from 'node:path'
+import { basename, dirname, join, resolve } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { inspectLaunchdDefinition, inspectLoadedLaunchd, oldPidExited, type LaunchdDefinition } from './launchd-service.ts'
 import { withLaunchdProfileLock } from './launchd-lock.ts'
@@ -314,10 +314,20 @@ function unquoteSystemdValue(raw: string): string {
 
 async function canonicalExistingOrResolved(targetPath: string): Promise<string> {
   const resolved = resolve(targetPath)
-  try {
-    return await realpath(resolved)
-  } catch {
-    return resolved
+  const suffix: string[] = []
+  let current = resolved
+  for (;;) {
+    try {
+      const real = await realpath(current)
+      return suffix.length === 0 ? real : join(real, ...suffix.reverse())
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException | undefined)?.code
+      if (code !== 'ENOENT' && code !== 'ENOTDIR') return resolved
+      const parent = dirname(current)
+      if (parent === current) return resolved
+      suffix.push(basename(current))
+      current = parent
+    }
   }
 }
 

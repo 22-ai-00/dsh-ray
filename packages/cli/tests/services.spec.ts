@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises'
 import { readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -566,6 +566,40 @@ describe('日志读取', () => {
     expect(failedJournal[0]!.tails[0]!.error).toContain('Failed to open journal')
     expect(failedJournal[0]!.tails.some(t => t.lines.includes('local-file-line'))).toBe(true)
     expect(formatLogs(failedJournal, 20)).toContain('读取失败：Failed to open journal')
+  })
+
+  test('Linux systemd unit 通过符号链接祖先引用尚未创建的 WorkingDirectory 时仍正确匹配 DSH_HOME', async () => {
+    const aliasRoot = join(root, 'home-link')
+    const realRoot = join(root, 'home-real')
+    const realDshHome = join(realRoot, '.dsh')
+    await mkdir(join(realDshHome, 'logs'), { recursive: true })
+    await symlink(realRoot, aliasRoot, process.platform === 'win32' ? 'junction' : 'dir')
+
+    const linkedDshHome = join(aliasRoot, '.dsh')
+    const unitDir = join(aliasRoot, '.config', 'systemd', 'user')
+    await mkdir(unitDir, { recursive: true })
+    await writeFile(join(unitDir, 'dsh-profile-web.service'), [
+      '[Unit]',
+      'Description=DeepSeek Harness profile web',
+      '[Service]',
+      // profiles/web intentionally does not exist on disk (mirrors /var -> /private/var on macOS
+      // and 8.3 short paths on Windows when only DSH_HOME ancestor exists).
+      `WorkingDirectory=${join(linkedDshHome, 'profiles', 'web')}`,
+      `Environment="DSH_HOME=${linkedDshHome}"`,
+      'ExecStart=/usr/bin/node /usr/bin/dsh --profile web --no-open',
+    ].join('\n'))
+
+    const calls: string[] = []
+    const logs = await collectLogs(linkedDshHome, ['web'], 20, false, {
+      platform: 'linux',
+      home: aliasRoot,
+      runner: (command, args) => {
+        calls.push([command, ...args].join(' '))
+        return { status: 0, stdout: '2026-12-03T02:00:00+0000 host node[100]: [WARN] symlinked-ok\n', stderr: '' }
+      },
+    })
+    expect(calls).toHaveLength(1)
+    expect(logs[0]!.tails[0]!.lines).toEqual(['2026-12-03T02:00:00+0000 host node[100]: [WARN] symlinked-ok'])
   })
 })
 
