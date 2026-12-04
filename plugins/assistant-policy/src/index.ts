@@ -56,8 +56,24 @@ export type { HumanApprovalAnswerer } from './approval-routing.js'
 export { isAutoReviewEscalation } from './auto-review.js'
 export type { AutoReviewAssessment, AutoReviewConfig } from './auto-review.js'
 export { AUTO_REVIEW_APPROVAL_REASON, HUMAN_APPROVAL_REASON } from './tool-risk.js'
-export type { AuthorizationOptions, NativeFullReviewerReconciliation, OwnerRequestedChangeContext, OwnerRequestedChangeInput, PolicyBudgetConfig, PolicyHostConfiguration, PolicyPreDispatchRollbackInput, PrincipalAuthorizationOptions } from './service.js'
-export { principalPartitionScope, requiresAssistantPolicyRestart } from './service.js'
+export type {
+  AuthorizationOptions,
+  ExternalPermissionToolRule,
+  NativeFullReviewerReconciliation,
+  OwnerRequestedChangeContext,
+  OwnerRequestedChangeInput,
+  PolicyBudgetConfig,
+  PolicyHostConfiguration,
+  PolicyPreDispatchRollbackInput,
+  PrincipalAuthorizationOptions,
+  ProposalChangeEvent,
+} from './service.js'
+export {
+  isExternalCliModelProvider,
+  principalPartitionScope,
+  requiresAssistantPolicyRestart,
+} from './service.js'
+export type { SessionTaintSnapshot, SurfaceTaintRecord } from './session-taint.js'
 export { APPROVAL_DISPLAY_BUDGET } from './ledger.js'
 export { ApprovalSettlementConflict, validateApprovalSettlement } from './settlement.js'
 export type {

@@ -319,7 +319,7 @@ function permissionPickerCard(
     : intent.current === 'auto'
       ? '帮我批准（auto）'
       : intent.current === 'full'
-        ? '完全访问权限（full）'
+        ? '完全自主（沙箱保护）（full）'
         : '自定义安全组合（custom）'
   const callbackValue = (level: LarkPermissionPickerActionPayload['level']) => ({
     permissionPicker: signLarkPermissionPickerAction(secret, {
@@ -740,11 +740,15 @@ export class LarkDeliveryAdapter implements DeliveryAdapter {
           if (normalized.reason === 'bot-mention-required') this.observeIntake(context, message, false)
           return
         }
-        if (await this.tryAnswerUserQuestion(normalized.envelope, message.messageId)) return
+        if (await this.tryAnswerUserQuestion(normalized.envelope, message.messageId, message.content)) return
         if (this.tryAnswerToolApproval(normalized.envelope, message.messageId)) return
         if (unmentionedQuestionReply) return
+        const rawNormalized = message.content.replaceAll('\r\n', '\n').trim()
+        const observationText = message.chatType === 'group' && message.mentionedBot
+          ? (rawNormalized.replace(/^(?:@_user_\d+\s+)+/u, '').trim() || rawNormalized)
+          : rawNormalized
         this.observeIntake(context, message, message.chatType === 'p2p' || message.mentionedBot
-          || normalized.envelope.kind === 'command', normalized.envelope.text)
+          || normalized.envelope.kind === 'command', observationText)
         const accepted = await context.accept(normalized.envelope)
         if (this.statusReactions && !accepted.duplicate && accepted.status === 'queued') {
           // The durable Inbox acknowledgement is the critical path. A slow or
@@ -1574,6 +1578,15 @@ export class LarkDeliveryAdapter implements DeliveryAdapter {
       }), signal)
       return
     }
+    if (presentation.kind === 'approval-result') {
+      await update.call(this.transport, providerMessageId, rawCard({
+        approvalResult: {
+          decision: presentation.decision,
+          proposalId: presentation.proposalId,
+        },
+      }), signal)
+      return
+    }
     if (presentation.kind !== 'approval-application') {
       throw new Error('Lark presentation kind is unsupported')
     }
@@ -1811,7 +1824,7 @@ export class LarkDeliveryAdapter implements DeliveryAdapter {
     this.userQuestionAnswerEvents.clear()
   }
 
-  private async tryAnswerUserQuestion(envelope: InboundEnvelope, providerMessageId: string): Promise<boolean> {
+  private async tryAnswerUserQuestion(envelope: InboundEnvelope, providerMessageId: string, rawContent?: string): Promise<boolean> {
     if (this.userQuestionAnswerEvents.has(providerMessageId)) return true
     if (envelope.kind !== 'text' || envelope.attachments !== undefined) return false
     const replyTo = envelope.metadata?.replyToProviderMessageId
@@ -1827,7 +1840,7 @@ export class LarkDeliveryAdapter implements DeliveryAdapter {
     if (pending === undefined || pending.providerMessageId === undefined) return false
     const question = pending.input.questions[pending.questionIndex]
     if (question === undefined) return false
-    const typed = envelope.text.trim()
+    const typed = (rawContent ?? envelope.text).replaceAll('\r\n', '\n').trim()
     if (typed.length === 0) return false
     const exactOption = (question.options ?? []).find(option => option.label === typed)
     const staged = [...pending.selectedOptionIndexes].sort((left, right) => left - right)
@@ -1855,6 +1868,15 @@ export class LarkDeliveryAdapter implements DeliveryAdapter {
 
   private tryAnswerToolApproval(envelope: InboundEnvelope, providerMessageId: string): boolean {
     if (envelope.kind !== 'text' || envelope.attachments !== undefined || envelope.conversation.kind !== 'dm') return false
+    const meta = envelope.metadata
+    const rawType = meta?.['lark.rawContentType'] ?? meta?.rawContentType
+    if (meta?.['lark.isForwarded'] === 'true'
+      || meta?.senderIsBot === 'true'
+      || rawType === 'interactive'
+      || rawType === 'merge_forward'
+      || meta?.replyToProviderMessageId !== undefined) {
+      return false
+    }
     const decision = new Map<string, DeliveryToolApprovalOutcome>([
       ['允许', 'allowed-once'],
       ['允许一次', 'allowed-once'],

@@ -309,6 +309,10 @@ export type ConsoleRemote = Readonly<{
   rayWorkerTickets?(): Promise<RemoteResult<OwnerConsoleRayWorkerTickets>>
   rayGrowthReport?(): Promise<RemoteResult<OwnerConsoleRayGrowthReport>>
   pendingApprovals?(): Promise<RemoteResult<OwnerConsolePendingApprovals>>
+  waitForApprovalRevision?(
+    afterRevision: number,
+    timeoutMs: number,
+  ): Promise<RemoteResult<Readonly<{ revision: number; changed: boolean }>>>
   decideApproval?(
     source: 'policy' | 'ray-kernel',
     proposalId: string,
@@ -4194,13 +4198,33 @@ export function DoctorRepairCard({ ctrl }: Readonly<{ ctrl: ConsoleController }>
         onClick: () => setConfirmRestart(false),
       }, '取消')))
 
+  const isolationSummaryCard = doctorReport?.isolation === undefined
+    ? null
+    : el('div', {
+      'data-doctor-isolation': 'summary',
+      style: { display: 'grid', gap: 4, padding: '8px 10px', borderRadius: 8, border: `1px solid ${border}`, background: sunken, fontSize: 12, color: muted },
+    },
+    el('div', { style: { color: ink, fontWeight: 600 } },
+      `沙箱隔离：${doctorReport.isolation.backend}（默认启用${doctorReport.isolation.usernsProbe ? ` · userns ${doctorReport.isolation.usernsProbe.available ? '可用' : '不可用'}` : ''}）`),
+    el('div', {},
+      `可写根目录（${doctorReport.isolation.writableRoots.length}）：${doctorReport.isolation.writableRoots.join(', ') || '无'}`),
+    el('div', {},
+      `统一屏蔽敏感路径（${doctorReport.isolation.denyMaskSummary.totalDenyPaths} 项核心掩码）：${doctorReport.isolation.denyMaskSummary.samplePaths.slice(0, 4).join(', ')}`),
+    doctorReport.isolation.windowsBoundaryNote
+      ? el('div', { 'data-doctor-isolation-windows-note': '' },
+        `Windows 边界说明：${doctorReport.isolation.windowsBoundaryNote}`)
+      : null)
+
   const body = !canDoctor
     ? el('p', { style: hintStyle }, '当前 Host 尚未暴露系统自动体检接口（请升级插件并重启 profile）。')
     : doctorReport === undefined
       ? placeholder('正在扫描插件冲突、Owner 路由与本机 CLI…')
       : doctorReport.issues.length === 0
-        ? el('p', { style: hintStyle }, `当前 Profile（${doctorReport.profileName || 'default'}）插件兼容性、数据库隔离与本地路由均正常。`)
+        ? el('div', { style: { display: 'grid', gap: 10 } },
+          isolationSummaryCard,
+          el('p', { style: hintStyle }, `当前 Profile（${doctorReport.profileName || 'default'}）插件兼容性、数据库隔离与本地路由均正常。`))
         : el('div', { style: { display: 'grid', gap: 10 } },
+          isolationSummaryCard,
           ...doctorReport.issues.map(issue => el('div', {
             key: issue.id,
             'data-doctor-issue': issue.id,

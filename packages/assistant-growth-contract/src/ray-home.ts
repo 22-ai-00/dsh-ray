@@ -1,6 +1,6 @@
 import { lstatSync, readdirSync, readlinkSync, realpathSync, type Dirent } from 'node:fs'
 import { homedir, userInfo } from 'node:os'
-import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { basename, dirname, isAbsolute, join, posix, relative, resolve, sep, win32 } from 'node:path'
 
 export const RAY_HOME_MANIFEST_PROTOCOL = 'ray-home/manifest/v1' as const
 export const LEGACY_RAY_HOME_MANIFEST_PROTOCOL = 'ray-home-manifest/v1' as const
@@ -70,6 +70,7 @@ export type RayKernelProposalSection =
   | 'verifier'
   | 'rollback'
   | 'stance'
+  | 'writable-roots'
 
 export interface RayKernelChangeProposal {
   readonly proposalId: string
@@ -89,6 +90,7 @@ export interface RayBodyKernel {
   readonly updatedAt: number
   readonly fundamentalStance: Readonly<RayKernelFundamentalStance>
   readonly energy: Readonly<RayKernelEnergyConfig>
+  readonly extraWritableRoots?: readonly string[]
   readonly credentialsExcludedFromRayHome: true
   readonly externalSideEffectsRequireAuthorization: true
   readonly independentVerifierRequired: true
@@ -566,6 +568,220 @@ export function getRayProtectedPaths(rayHome: string): readonly string[] {
     collectExistingCredentialFilesInRayHome(homeRoot, paths)
   }
   return Object.freeze([...paths].sort((a, b) => a.length - b.length || a.localeCompare(b)))
+}
+
+export const RAY_WRITABLE_SUBTREE_RELPATHS: readonly string[] = Object.freeze([
+  'plugins/sources',
+  'tmp',
+  'tmp/sandbox-cache',
+  'state/assistant-work-items/work',
+])
+
+export function getRayWritableSubtrees(rayHome: string): readonly string[] {
+  if (!isAbsolute(rayHome)) {
+    throw new Error(`rayHome must be an absolute path: ${rayHome}`)
+  }
+  const canonHome = resolvePathAllowMissingLeafNoThrow(rayHome)
+  const out = new Set<string>()
+  for (const rel of RAY_WRITABLE_SUBTREE_RELPATHS) {
+    out.add(resolve(canonHome, rel))
+  }
+  return Object.freeze([...out].sort((a, b) => a.length - b.length || a.localeCompare(b)))
+}
+
+export function normalizeKernelExtraWritableRoots(raw: unknown): readonly string[] {
+  if (!Array.isArray(raw)) return Object.freeze([])
+  const out = new Set<string>()
+  for (const entry of raw) {
+    if (typeof entry !== 'string') continue
+    const trimmed = entry.trim()
+    if (!trimmed || trimmed.includes('\0') || !isAbsolute(trimmed)) continue
+    const resolved = resolve(trimmed)
+    if (resolved === '/' || resolved === '/etc' || resolved === '/usr' || resolved === '/bin' || resolved === '/sbin' || resolved === '/lib' || resolved === '/lib64' || resolved === '/opt' || resolved === '/var' || resolved === '/tmp' || resolved === '/home' || resolved === '/Users') {
+      continue
+    }
+    const osHome = safeOsUserHomeDir()
+    if (osHome !== undefined && resolved === osHome) continue
+    out.add(resolved)
+  }
+  return Object.freeze([...out].sort((a, b) => a.length - b.length || a.localeCompare(b)))
+}
+
+const FIXED_OVERBROAD_POSIX_WRITABLE_ROOTS = new Set([
+  '/',
+  '/bin',
+  '/boot',
+  '/data00',
+  '/dev',
+  '/etc',
+  '/home',
+  '/lib',
+  '/lib64',
+  '/opt',
+  '/private',
+  '/private/etc',
+  '/private/tmp',
+  '/private/var',
+  '/proc',
+  '/root',
+  '/run',
+  '/sbin',
+  '/sys',
+  '/System',
+  '/tmp',
+  '/Users',
+  '/usr',
+  '/var',
+])
+
+function isWin32StylePath(candidate: string, platform: NodeJS.Platform): boolean {
+  return platform === 'win32' && (process.platform === 'win32' || /^[A-Za-z]:/u.test(candidate))
+}
+
+function isPathWithinOrEqualForPlatform(
+  candidate: string,
+  root: string,
+  platform: NodeJS.Platform,
+): boolean {
+  const api = isWin32StylePath(candidate, platform) || isWin32StylePath(root, platform) ? win32 : posix
+  const rel = api.relative(root, candidate)
+  return rel === '' || (!rel.startsWith('..') && !api.isAbsolute(rel))
+}
+
+function resolveAllowMissingForPlatform(target: string, platform: NodeJS.Platform): string {
+  if (platform !== process.platform || platform === 'win32') return target
+  return resolvePathAllowMissingLeafNoThrow(target)
+}
+
+export function isDisallowedIsolationHomeSubpath(
+  candidate: string,
+  resolved: string,
+  rayHome: string | undefined,
+  dshHome: string,
+  platform: NodeJS.Platform = process.platform,
+): boolean {
+  const pathApi = isWin32StylePath(dshHome, platform) || isWin32StylePath(candidate, platform) ? win32 : posix
+  const allowedRaySubtrees: string[] = []
+  if (rayHome) {
+    const realRay = resolveAllowMissingForPlatform(rayHome, platform)
+    for (const r of [rayHome, realRay]) {
+      for (const rel of RAY_WRITABLE_SUBTREE_RELPATHS) {
+        allowedRaySubtrees.push(pathApi.join(r, ...rel.split('/')))
+      }
+    }
+    if (platform === process.platform && isAbsolute(rayHome)) {
+      try {
+        for (const sub of getRayWritableSubtrees(rayHome)) {
+          allowedRaySubtrees.push(sub)
+        }
+      } catch {
+        // Ignore non-native path formats.
+      }
+    }
+    const insideRay = isPathWithinOrEqualForPlatform(candidate, rayHome, platform)
+      || isPathWithinOrEqualForPlatform(resolved, rayHome, platform)
+      || isPathWithinOrEqualForPlatform(candidate, realRay, platform)
+      || isPathWithinOrEqualForPlatform(resolved, realRay, platform)
+    if (insideRay) {
+      const inAllowedRaySubtree = allowedRaySubtrees.some(sub =>
+        isPathWithinOrEqualForPlatform(candidate, sub, platform)
+        || isPathWithinOrEqualForPlatform(resolved, sub, platform),
+      )
+      if (!inAllowedRaySubtree) return true
+    }
+  }
+
+  const realDsh = resolveAllowMissingForPlatform(dshHome, platform)
+  const allowedDshSubtrees: string[] = [...allowedRaySubtrees]
+  for (const dh of [dshHome, realDsh]) {
+    allowedDshSubtrees.push(
+      pathApi.join(dh, 'assistant-workspace'),
+      pathApi.join(dh, 'tmp', 'sandbox-tmp'),
+      pathApi.join(dh, 'tmp', 'sandbox-cache'),
+    )
+  }
+  const insideDsh = isPathWithinOrEqualForPlatform(candidate, dshHome, platform)
+    || isPathWithinOrEqualForPlatform(resolved, dshHome, platform)
+    || isPathWithinOrEqualForPlatform(candidate, realDsh, platform)
+    || isPathWithinOrEqualForPlatform(resolved, realDsh, platform)
+  if (insideDsh) {
+    const inAllowedDshSubtree = allowedDshSubtrees.some(sub =>
+      isPathWithinOrEqualForPlatform(candidate, sub, platform)
+      || isPathWithinOrEqualForPlatform(resolved, sub, platform),
+    )
+    if (!inAllowedDshSubtree) return true
+  }
+  return false
+}
+
+export function isOverbroadIsolationWritableRoot(
+  candidate: string,
+  homeDir: string,
+  rayHome: string | undefined,
+  dshHome: string,
+  platform: NodeJS.Platform = process.platform,
+): boolean {
+  const resolved = resolveAllowMissingForPlatform(candidate, platform)
+  if (isWin32StylePath(candidate, platform)) {
+    if (/^[A-Za-z]:\\?$/u.test(candidate)) return true
+    if (candidate === homeDir) return true
+    if (rayHome && candidate === rayHome) return true
+    if (candidate === dshHome) return true
+    if (isDisallowedIsolationHomeSubpath(candidate, resolved, rayHome, dshHome, platform)) return true
+    return false
+  }
+  if (FIXED_OVERBROAD_POSIX_WRITABLE_ROOTS.has(candidate) || FIXED_OVERBROAD_POSIX_WRITABLE_ROOTS.has(resolved)) {
+    return true
+  }
+  const realHome = resolveAllowMissingForPlatform(homeDir, platform)
+  if (candidate === homeDir || resolved === homeDir || candidate === realHome || resolved === realHome) return true
+  const osHome = safeOsUserHomeDir()
+  if (osHome !== undefined) {
+    const realOsHome = resolveAllowMissingForPlatform(osHome, platform)
+    if (candidate === osHome || resolved === osHome || candidate === realOsHome || resolved === realOsHome) {
+      return true
+    }
+  }
+  if (isDisallowedIsolationHomeSubpath(candidate, resolved, rayHome, dshHome, platform)) return true
+  return false
+}
+
+export function filterKernelExtraWritableRoots(
+  raw: unknown,
+  context: {
+    readonly homeDir: string
+    readonly rayHome?: string
+    readonly dshHome: string
+    readonly platform?: NodeJS.Platform
+  },
+): readonly string[] {
+  if (!Array.isArray(raw)) return Object.freeze([])
+  const platform = context.platform ?? process.platform
+  const out = new Set<string>()
+  for (const entry of raw) {
+    if (typeof entry !== 'string') continue
+    const trimmed = entry.trim()
+    if (!trimmed || trimmed.includes('\0')) continue
+    const useWin = isWin32StylePath(trimmed, platform)
+    if (!useWin && trimmed.includes('\\')) continue
+    const api = useWin ? win32 : posix
+    if (!api.isAbsolute(trimmed)) continue
+    const resolved = api.resolve(trimmed)
+    if (
+      isOverbroadIsolationWritableRoot(resolved, context.homeDir, context.rayHome, context.dshHome, platform)
+    ) {
+      continue
+    }
+    const real = resolveAllowMissingForPlatform(resolved, platform)
+    if (
+      real !== resolved
+      && isOverbroadIsolationWritableRoot(real, context.homeDir, context.rayHome, context.dshHome, platform)
+    ) {
+      continue
+    }
+    out.add(resolved)
+  }
+  return Object.freeze([...out].sort((a, b) => a.length - b.length || a.localeCompare(b)))
 }
 
 function extractCommandPathTokens(normalizedCommand: string): string[] {

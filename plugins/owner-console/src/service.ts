@@ -114,6 +114,7 @@ export class OwnerConsoleService extends TypertRemoteService {
   private readonly restartProfileFn: (input: TriggerProfileRestartInput) => Promise<OwnerConsoleWriteResult>
   private readonly reconcileStoreFn: (dir: string, manager: unknown) => Promise<boolean>
   private readonly desktopApprovalRoutes = new Map<object, () => void>()
+  private lastApprovalPollAt = 0
 
   constructor(
     ctx: Context,
@@ -137,6 +138,7 @@ export class OwnerConsoleService extends TypertRemoteService {
     this.reconcileStoreFn = deps.reconcileStore ?? reconcileProfilePnpmStore
     this.installAssistantPromptScope()
     this.installDesktopApprovalRoute()
+    this.installPolicyApprovalChannelProbe()
     this.installSelfIterationControlTool()
     this.installVersionInfoTool()
     this.installModelCatalogInvalidation()
@@ -573,6 +575,24 @@ export class OwnerConsoleService extends TypertRemoteService {
     if (release === undefined) return
     this.desktopApprovalRoutes.delete(agent)
     try { release() } catch { /* ignore */ }
+  }
+
+  private installPolicyApprovalChannelProbe(): void {
+    try {
+      this.host.inject(['assistantPolicy' as never], (depCtx: unknown) => {
+        const policy = (depCtx as {
+          assistantPolicy?: {
+            registerApprovalChannelProbe?: (probe: () => boolean) => () => void
+          }
+        }).assistantPolicy
+        if (typeof policy?.registerApprovalChannelProbe !== 'function') return () => {}
+        return policy.registerApprovalChannelProbe(() =>
+          this.desktopApprovalRoutes.size > 0
+          || (this.lastApprovalPollAt > 0 && Date.now() - this.lastApprovalPollAt <= 60_000))
+      })
+    } catch {
+      // Ignore if test Context stub lacks inject(); Host runtime always supplies it.
+    }
   }
 
   private installDesktopApprovalRoute(): void {
@@ -1998,14 +2018,16 @@ export class OwnerConsoleService extends TypertRemoteService {
   private collectPendingPolicyApprovals(): readonly OwnerConsoleApprovalItem[] {
     const policy = (this.host as { get?: (key: string) => unknown }).get?.('assistantPolicy') as {
       listPendingProposals?: (limit?: number) => readonly {
-        id: string
+        id?: string
+        proposalId?: string
         action: string
-        resource: string
-        summary: string
-        reason: string
+        resource: string | { readonly kind: string; readonly id: string }
+        summary?: string
+        reason?: string
+        decisionReason?: string
         status: string
         version: number
-        createdAt: number
+        createdAt?: number
         expiresAt: number
         diffText?: string
       }[]
@@ -2017,16 +2039,29 @@ export class OwnerConsoleService extends TypertRemoteService {
     try {
       const items: OwnerConsoleApprovalItem[] = []
       for (const proposal of policy.listPendingProposals(30)) {
+        const proposalId = proposal.proposalId ?? proposal.id ?? ''
+        if (proposalId === '') continue
+        const resourceLabel = typeof proposal.resource === 'string'
+          ? proposal.resource
+          : `${proposal.resource.kind}:${proposal.resource.id}`
         let deliveryText: string | undefined
         if (typeof delivery?.inspectPendingApprovalIntent === 'function') {
           try {
-            deliveryText = delivery.inspectPendingApprovalIntent(proposal.id)?.text
+            deliveryText = delivery.inspectPendingApprovalIntent(proposalId)?.text
           } catch {
             // Best-effort delivery diff lookup.
           }
         }
         items.push(presentPolicyApprovalProposal({
-          ...proposal,
+          id: proposalId,
+          action: proposal.action,
+          resource: resourceLabel,
+          summary: proposal.summary ?? '',
+          reason: proposal.reason ?? proposal.decisionReason ?? '',
+          version: proposal.version,
+          createdAt: proposal.createdAt ?? Date.now(),
+          expiresAt: proposal.expiresAt,
+          ...(proposal.diffText === undefined ? {} : { diffText: proposal.diffText }),
           ...(deliveryText === undefined ? {} : { deliveryText }),
         }))
       }
@@ -2052,6 +2087,11 @@ export class OwnerConsoleService extends TypertRemoteService {
 
   /** List pending durable Policy & Ray Body Kernel approvals for interactive Desktop review. */
   async pendingApprovals(): Promise<OwnerConsolePendingApprovals> {
+    this.lastApprovalPollAt = Date.now()
+    const policy = (this.host as { get?: (key: string) => unknown }).get?.('assistantPolicy') as {
+      getProposalRevision?: () => number
+    } | undefined
+    const revision = typeof policy?.getProposalRevision === 'function' ? policy.getProposalRevision() : 0
     const combined = [
       ...this.collectPendingPolicyApprovals(),
       ...this.collectPendingRayKernelApprovals(),
@@ -2060,7 +2100,28 @@ export class OwnerConsoleService extends TypertRemoteService {
     return Object.freeze({
       items: Object.freeze(combined),
       updatedAt: Date.now(),
+      revision,
     })
+  }
+
+  /** Wait briefly for Policy approval state revision changes across Web/Desktop/Lark surfaces. */
+  async waitForApprovalRevision(
+    afterRevision: number,
+    timeoutMs = 15_000,
+  ): Promise<{ readonly revision: number; readonly changed: boolean }> {
+    this.lastApprovalPollAt = Date.now()
+    const cleanAfter = Number.isFinite(afterRevision) && afterRevision >= 0 ? Math.trunc(afterRevision) : 0
+    const clampedTimeout = Number.isFinite(timeoutMs) ? Math.max(0, Math.min(60_000, Math.trunc(timeoutMs))) : 15_000
+    const policy = (this.host as { get?: (key: string) => unknown }).get?.('assistantPolicy') as {
+      getProposalRevision?: () => number
+      waitForProposalRevision?: (after: number, timeout: number) => Promise<number>
+    } | undefined
+    if (typeof policy?.waitForProposalRevision === 'function') {
+      const revision = await policy.waitForProposalRevision(cleanAfter, clampedTimeout)
+      return Object.freeze({ revision, changed: revision > cleanAfter })
+    }
+    const revision = typeof policy?.getProposalRevision === 'function' ? policy.getProposalRevision() : cleanAfter
+    return Object.freeze({ revision, changed: revision > cleanAfter })
   }
 
   /** Settle a pending Policy or Ray Body Kernel approval from the Desktop console and reconcile state. */

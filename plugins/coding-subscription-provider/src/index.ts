@@ -1,4 +1,5 @@
 import type { Context } from '@deepseek-ai/cordis'
+import type { TurnIsolationScopeProvider } from '@dsh-ray/assistant-isolation'
 import { createAgentLoopRequestAttestor, registerLlmRouteCapability } from '@dsh-ray/llm-route-capabilities'
 import {
   CodingSubscriptionAdapter,
@@ -33,6 +34,12 @@ export function apply(ctx: Context, input?: CodingSubscriptionProviderConfig): v
     // Attachments are optional and may load/unload after this plugin. Resolve
     // the service for each operation instead of retaining a stale instance.
     getAttachments: () => ctx.get('attachments') as AdapterDependencies['attachments'],
+    resolveTurnIsolationScope: sessionId => {
+      const policy = ctx.get('assistantPolicy' as never, false) as
+        | { resolveTurnIsolationScope?: TurnIsolationScopeProvider }
+        | undefined
+      return policy?.resolveTurnIsolationScope?.(sessionId)
+    },
     onDiagnostic(route, diagnostic) {
       if (config.logDiagnostics) {
         ctx.logger.warn(`${route} CLI diagnostic: ${redactDiagnostic(diagnostic)}`)

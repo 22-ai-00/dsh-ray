@@ -17,11 +17,15 @@ export { buildWindowsCommandLine, buildScrubbedWindowsEnv, buildWindowsHostRunne
   computeWindowsJobLimits, quoteWindowsArg, runWindowsJobProcess, verifyWindowsJobRunner,
   DEFAULT_WINDOWS_POWERSHELL, DEFAULT_WINDOWS_CMD, WINDOWS_JOB_RUNNER_SCRIPT, WINDOWS_JOB_LIMIT_FLAGS, WINDOWS_JOB_UI_RESTRICTIONS_FLAGS,
   type WindowsIsolationTokenMode, type WindowsJobObjectLimits, type WindowsJobSpec, type WindowsJobProcessInput, type WindowsJobProcessResult, type WindowsJobAdapter } from './windows-job.js'
-export { buildIsolatedSubprocessPlan, runIsolatedSubprocess, createIsolatedSubprocessRunner, DEFAULT_BWRAP_PATH,
+export { buildIsolatedSubprocessPlan, runIsolatedSubprocess, runIsolatedSubprocessSync, createIsolatedSubprocessRunner, DEFAULT_BWRAP_PATH,
   type IsolatedSubprocessNetworkMode, type IsolatedSubprocessLimits, type IsolatedSubprocessLimitsEnforced, type IsolatedSubprocessRequest,
   type IsolatedSubprocessResult, type IsolatedSubprocessPlan, type IsolatedSubprocessPlanOptions, type IsolatedSubprocessAdapter } from './subprocess.js'
-export { installRayHostKernelIsolation, resolveRayHostDenyPaths, wrapHostArgvWithOsIsolation,
+export { installRayHostKernelIsolation, resolveHostIsolationScope, resolveRayHostDenyPaths, wrapHostArgvWithOsIsolation,
   type HostKernelIsolationOptions, type RayHomeResolver } from './host-kernel-isolation.js'
+export { resolveDshHomeDir, resolvePathAllowMissingLeaf, resolveReadOnlyInstallPaths, resolveUnifiedDenyPaths,
+  type ResolveUnifiedDenyPathsInput, type UnifiedDenyPathsResult } from './deny-paths.js'
+export { buildSandboxEnvAllowlist, ensureSandboxCacheDirs, isForbiddenSandboxEnvKey, resolveSandboxCacheDirs,
+  type BuildSandboxEnvAllowlistInput, type SandboxCacheDirs } from './env-allowlist.js'
 export { runNativeMacProcess, type NativeMacProcessInput, type NativeMacProcessResult, type NativeMacReadRoot } from './native-macos.js'
 export { validateNativeMacRuntime, verifyNativeMacRuntime, hashNativeMacRuntimeTree, nativeMacRuntimeDigest, type NativeMacRuntime } from './native-runtime.js'
 export { NativeMacVerifierRunner, type NativeMacVerifierRunnerConfig } from './native-verifier-runner.js'
@@ -39,6 +43,7 @@ export { migrateLinuxVerifierRunnerState, prepareLinuxVerifierHandoverState, pre
   type LinuxVerifierHandoverPreparation, type LinuxVerifierHandoverPreparationInput,
   type LinuxVerifierStagingPreparation } from './linux-runner-state-migration.js'
 export { grantDigest } from './ledger.js'
+export type { TurnIsolationScope, TurnIsolationScopeProvider } from '@dsh-ray/assistant-growth-contract'
 export { consumeLinuxRepositoryAdmissionRefusal } from './linux-repository-admission.js'
 export { LinuxRepositoryRunner, type LinuxRepositoryRunnerConfig, type LinuxRepositoryRunnerRequest, type LinuxRepositoryRunnerResult } from './linux-repository-runner.js'
 export { prepareLinuxSystemSnapshot, verifyLinuxSystemSnapshot, verifyLinuxSystemSnapshotRuntimeDependencies, type LinuxSystemSnapshot } from './linux-system-snapshot.js'
@@ -55,8 +60,11 @@ export { linuxExecutionContractDigest, linuxExecutionIntentDigest, linuxExecutio
   type LinuxExecutionIntent, type LinuxExecutionIntentV1, type LinuxRepositoryExecutionIntent,
   type LinuxExecutionResources, type LinuxReceiptBinding,
   type LinuxExecutionPartialCleanupProof } from './linux-execution-contract.js'
-export { inspectIsolationGrant, type IsolationGrantDiagnostic, type IsolationGrantDiagnosticReason } from './diagnostics.js'
-export { probeLinuxIsolationRuntime, type LinuxIsolationProbeConfig } from './probe.js'
+export { inspectHostIsolationDiagnostics, inspectIsolationGrant,
+  type HostIsolationDiagnostic, type HostIsolationDiagnosticInput, type IsolationGrantDiagnostic, type IsolationGrantDiagnosticReason } from './diagnostics.js'
+export { clearLinuxBwrapUsernsProbeCacheForTests, DEFAULT_LINUX_BWRAP_PATH, LINUX_USERNS_REMEDIATION,
+  probeLinuxBwrapUserns, probeLinuxBwrapUsernsSync, probeLinuxIsolationRuntime,
+  type LinuxBwrapUsernsProbeResult, type LinuxIsolationProbeConfig } from './probe.js'
 export * from './audit-archive.js'
 export { isolationPrincipalDigest } from './service.js'
 export type * from './types.js'

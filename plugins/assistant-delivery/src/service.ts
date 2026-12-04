@@ -13,7 +13,7 @@ import { isProxy } from 'node:util/types'
 import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import { Context, Service, symbols } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import type { GenerateOptions, StreamChunk } from '@deepseek-ai/dsh-llm'
+import { createUserMessage, type GenerateOptions, type StreamChunk } from '@deepseek-ai/dsh-llm'
 import type { ToolDefinition, ToolExecution } from '@deepseek-ai/dsh-tools'
 import type {} from '@deepseek-ai/dsh-tool-executor-ptc/types'
 import { SessionId, type SessionEvent } from '@deepseek-ai/dsh-session'
@@ -27,10 +27,12 @@ import { version } from './version.js'
 import { acceptanceCanonicalJson, goalDefinitionSituation } from '@dsh-ray/task-acceptance-contract'
 import {
   approvalReviewerOf,
+  type ApprovalProposalSnapshot,
   type ApprovalReviewer,
   type ApprovalDispatchRouteV2,
   type AssistantPolicyService,
   type PolicyDecision,
+  type ProposalChangeEvent,
 } from '@dsh-ray/assistant-policy'
 import type {
   AssistantEvaluationService,
@@ -642,6 +644,11 @@ export interface DeliveryInboundRuntime extends InboundMessageProcessor {
   wakeFrontForHandback?(
     binding: Readonly<ConversationBinding>,
     ticket: Readonly<RayWorkerTicketSnapshot>,
+    signal: AbortSignal,
+  ): Promise<void>
+  wakeSessionForApprovedTool?(
+    binding: Readonly<ConversationBinding>,
+    input: Readonly<{ proposalId: string; summary: string }>,
     signal: AbortSignal,
   ): Promise<void>
   createSession(input: {
@@ -1744,6 +1751,31 @@ export class AssistantDeliveryService extends Service {
           getModelSelection: conversation => this.deliveryStore.getModelSelection(conversation),
           isOwnerSessionAgent: agent => this.isOwnerSessionAgent(agent),
           getRaySelf: () => this.raySelfRuntime(),
+          resolveWritableRootsForDispatch: (frontAgent, binding) => {
+            const scope = policy.resolveTurnIsolationScope?.(String(frontAgent.session.id))
+            if (scope?.tainted) {
+              return [scope.boundWorkspace ?? binding.workspace]
+            }
+            const registryWorkspaces = (() => {
+              try {
+                const reg = (this.context as { get?: (key: string) => unknown }).get?.('workspaceRegistry') as {
+                  list?: () => ReadonlyArray<{ path?: unknown }>
+                } | undefined
+                return (reg?.list?.() ?? [])
+                  .map(w => (typeof w?.path === 'string' ? w.path : ''))
+                  .filter(Boolean)
+              } catch {
+                return [] as string[]
+              }
+            })()
+            const extraRoots = policy.getExtraWritableRoots?.() ?? []
+            return [...new Set([
+              binding.workspace,
+              config.defaultWorkspace,
+              ...registryWorkspaces,
+              ...extraRoots,
+            ])]
+          },
           publishNarration: ticket => this.publishWorkerTicketNarration(ticket),
           wakeFrontOnHandback: ticket => this.scheduleHandbackFrontWake(ticket),
           onTicketUpdated: ticket => this.syncWorkerTicketToMirrors(ticket),
@@ -2078,6 +2110,31 @@ export class AssistantDeliveryService extends Service {
       return approvalCtx.assistantPolicy.registerHumanApprovalAnswerer((request, next) =>
         this.requestToolApproval(approvalCtx, request, next))
     }, 'assistant-delivery.tool-approval-route'))
+    ctx.effect(() => {
+      const policy = this.policy
+      const cleanups: Array<() => void> = []
+      if (typeof policy.registerApprovalChannelProbe === 'function') {
+        cleanups.push(policy.registerApprovalChannelProbe(() => this.hasActiveApprovalChannel()))
+      }
+      if (typeof policy.registerOwnerDirectReplyPredicate === 'function') {
+        cleanups.push(policy.registerOwnerDirectReplyPredicate(execution =>
+          this.isOwnerDirectReplyExecution(execution)))
+      }
+      if (typeof policy.registerOwnerPrincipalResolver === 'function') {
+        cleanups.push(policy.registerOwnerPrincipalResolver(() =>
+          this.resolveOwnerApprovalPrincipalId()))
+      }
+      if (typeof policy.onProposalChanged === 'function') {
+        cleanups.push(policy.onProposalChanged(event => {
+          this.handleToolProposalChanged(event)
+        }))
+      }
+      return () => {
+        for (const cleanup of cleanups.splice(0).reverse()) {
+          try { cleanup() } catch {}
+        }
+      }
+    }, 'assistant-delivery.sm2-policy-hooks')
     ctx.inject(['tools', 'assistantPolicy'], toolsCtx => registerDeliveryTools(toolsCtx, this))
     // rc.1 exposes questions as an Agent-scoped waterfall. Delivery is one
     // answerer in that chain, so Web and other frontends may call `next()` and
@@ -9463,6 +9520,182 @@ export class AssistantDeliveryService extends Service {
     })
   }
 
+  private listApprovalCapableOwnerDmBindings(): readonly ConversationBinding[] {
+    if (!this.active) return []
+    return this.deliveryStore.listActiveBindings().filter(binding => {
+      if (binding.conversation.kind !== 'dm') return false
+      const principal = this.deliveryStore.getPrincipal(binding.principal)
+      if (principal?.status !== 'active' || principal.role !== 'owner') return false
+      const adapter = this.registry.get(binding.conversation.channel, binding.conversation.account)
+      return adapter?.capabilities.toolApprovals === true
+    })
+  }
+
+  private hasActiveApprovalChannel(): boolean {
+    return this.listApprovalCapableOwnerDmBindings().length > 0
+  }
+
+  private resolveOwnerApprovalPrincipalId(): string | undefined {
+    if (!this.active) return undefined
+    const approvalDm = this.listApprovalCapableOwnerDmBindings()[0]
+    if (approvalDm !== undefined) return externalPrincipalId(approvalDm.principal)
+    const owner = this.deliveryStore.activeOwnerPrincipal()
+    return owner?.status === 'active' ? externalPrincipalId(owner.principal) : undefined
+  }
+
+  private isOwnerDirectReplyExecution(execution: Readonly<ToolExecution>): boolean {
+    if (!this.active) return false
+    const cleanId = String(execution.agent?.session?.id ?? '').trim()
+    if (cleanId === '') return false
+    if (this.workerTickets?.ownsWorkerSession(cleanId) === true) return false
+    const explicitTargetKeys = [
+      'chatId', 'chat_id', 'receiveId', 'receive_id', 'openId', 'open_id',
+      'recipient', 'to', 'target', 'email', 'userId', 'user_id',
+      'bindingId', 'binding_id', 'channel',
+    ] as const
+    const explicitTargets: string[] = []
+    const params = typeof execution.arguments === 'object' && execution.arguments !== null
+      ? (execution.arguments as Record<string, unknown>)
+      : undefined
+    if (params !== undefined) {
+      for (const key of explicitTargetKeys) {
+        const val = params[key]
+        if (typeof val === 'string' && val.trim() !== '') {
+          explicitTargets.push(val.trim())
+        }
+      }
+    }
+    const binding = this.deliveryStore.getBindingBySession(cleanId)
+    if (binding !== undefined) {
+      if (binding.status !== 'active' || binding.conversation.kind !== 'dm') return false
+      const principal = this.deliveryStore.getPrincipal(binding.principal)
+      if (principal?.status !== 'active' || principal.role !== 'owner') return false
+      if (explicitTargets.length === 0) return true
+      const allowedTargets = new Set<string>([
+        binding.id,
+        binding.conversation.chat,
+        binding.principal.user,
+      ])
+      return explicitTargets.every(t => allowedTargets.has(t))
+    }
+    if (!this.ownsSession(cleanId)) return false
+    return explicitTargets.length === 0
+  }
+
+  private handleToolProposalChanged(event: ProposalChangeEvent): void {
+    if (!this.active) return
+    if (event.action !== undefined && event.action !== 'tool.execute') return
+    const proposal = this.policy.getProposal(event.proposalId)
+    if (proposal === undefined || proposal.action !== 'tool.execute') return
+    const operationId = `tool-proposal:${proposal.proposalId}`
+    const outboxIdempotencyKey = `${operationId}:v1`
+    if (event.kind === 'created') {
+      const pending = this.policy.listPendingProposals?.(100)
+        ?.find(p => p.proposalId === proposal.proposalId)
+      const diffText = pending?.diffText ?? proposal.summary
+      const dmBindings = this.listApprovalCapableOwnerDmBindings()
+      const targetBinding = dmBindings.find(b => externalPrincipalId(b.principal) === proposal.principal)
+        ?? dmBindings[0]
+      if (targetBinding === undefined) return
+      try {
+        const route = this.deliveryStore.resolveApprovalRouteByBinding({
+          sourceId: 'assistant-policy',
+          bindingId: targetBinding.id,
+          scope: { workspace: targetBinding.workspace, preset: targetBinding.agentPreset },
+          principalId: proposal.principal,
+        })
+        if (route === undefined) return
+        this.enqueueApproval({
+          route,
+          idempotencyKey: outboxIdempotencyKey,
+          text: diffText,
+          approval: {
+            operationId,
+            proposalId: proposal.proposalId,
+            expectedVersion: proposal.version,
+            expiresAt: proposal.expiresAt,
+            title: proposal.summary,
+            diffHash: proposal.diffHash,
+          },
+        })
+      } catch (error) {
+        // Card dispatch is best-effort alongside other approval surfaces (Desktop/Web),
+        // but log failures so policy/route misconfigurations remain observable.
+        const detail = error instanceof Error ? error.message : String(error)
+        try {
+          this.ctx.logger.warn(`assistant-delivery: failed to dispatch Lark approval card for proposal ${proposal.proposalId}: ${detail}`)
+        } catch {
+          // Ignore logger errors during teardown.
+        }
+      }
+      return
+    }
+    if (event.kind === 'decided' || event.kind === 'expired') {
+      const decision = proposal.status === 'approved' || proposal.status === 'rejected' || proposal.status === 'expired'
+        ? proposal.status
+        : 'expired'
+      try {
+        this.deliveryStore.publishDeliveryPresentation({
+          presentationKey: operationId,
+          originalOutboxIdempotencyKey: outboxIdempotencyKey,
+          revision: Math.max(1, proposal.version),
+          presentation: {
+            kind: 'approval-result',
+            decision,
+            proposalId: proposal.proposalId,
+          },
+        })
+        void this.drainDeliveryPresentations()
+      } catch {
+        // Proposal may have originated from Web/Desktop without a Lark Outbox card.
+      }
+      if (event.kind === 'decided' && proposal.status === 'approved' && event.sessionId) {
+        this.wakeSessionForApprovedTool(proposal, event.sessionId)
+      }
+    }
+  }
+
+  private wakeSessionForApprovedTool(
+    proposal: Readonly<ApprovalProposalSnapshot>,
+    targetSessionId: string,
+  ): void {
+    const sessionId = targetSessionId.trim()
+    if (!sessionId || !this.active) return
+    const agents = this.ctx.get('agents')
+    const agent = agents?.get(SessionId(sessionId))
+    if (agent !== undefined) {
+      try {
+        const text = [
+          `主人已批准高风险工具执行授权（proposalId: ${proposal.proposalId}`,
+          `；摘要：${proposal.summary}`,
+          '）。该一次性精确授权仅在当前参数完全一致时有效，现在可继续重试原操作。',
+        ].join('')
+        agent.followup(createUserMessage({
+          content: [{ type: 'text', text }],
+          source: { kind: 'assistant-policy' },
+        }))
+        return
+      } catch {
+        // Fall through to lease-backed wakeup when handle cannot accept followup.
+      }
+    }
+    const binding = this.deliveryStore.getBindingBySession(sessionId)
+    if (binding === undefined || binding.status !== 'active') return
+    const wakeFn = this.runtime?.wakeSessionForApprovedTool
+    if (typeof wakeFn !== 'function') return
+    const flight = wakeFn.call(
+      this.runtime,
+      binding,
+      { proposalId: proposal.proposalId, summary: proposal.summary },
+      this.handbackWakeController.signal,
+    ).catch(() => {
+      // Best-effort session wakeup.
+    }).finally(() => {
+      this.handbackWakeFlights.delete(flight)
+    })
+    this.handbackWakeFlights.add(flight)
+  }
+
   private restartCapabilityDigest(): string {
     return restartDigest({ protocol: 'assistant-delivery/restart/v1', version, code: this.restartCodeDigest,
       config: this.config.restart, maxOutputTokens: this.config.agentMaxOutputTokens })
@@ -10178,6 +10411,10 @@ export class AssistantDeliveryService extends Service {
 
   workerTicketsRuntime(): RayWorkerTicketRuntime | undefined {
     return this.active ? this.workerTickets : undefined
+  }
+
+  defaultWorkspaceDir(): string {
+    return this.config.defaultWorkspace
   }
 
   listRayWorkerTickets(limit = 20): readonly RayWorkerTicketSnapshot[] {

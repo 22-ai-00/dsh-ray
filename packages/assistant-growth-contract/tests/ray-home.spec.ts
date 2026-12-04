@@ -15,13 +15,17 @@ import {
   commandReferencesRayProtectedPath,
   createDefaultBodyKernel,
   expandTildeHomePrefix,
+  filterKernelExtraWritableRoots,
   getRayProtectedPaths,
+  getRayWritableSubtrees,
   isPathInsideRoot,
   isRayCredentialPath,
   isRayEnergyPath,
   isRayKernelPath,
   isRayProtectedPath,
   isWithinAllowedHomes,
+  normalizeKernelExtraWritableRoots,
+  probeLinuxBwrapUsernsSync,
   resolveConfiguredRayHome,
 } from '../src/index.js'
 
@@ -195,5 +199,73 @@ describe('ray-home contracts', () => {
     }
     expect(entry.kind).toBe('evolution-adopted')
     expect(entry.targetRef).toBe('evolution:rule-123')
+  })
+
+  test('getRayWritableSubtrees returns bounded Ray Home subtrees excluding kernel/self/state DBs', () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), 'ray-home-writable-')))
+    dirs.push(root)
+    const rayHome = join(root, 'ray-home')
+    mkdirSync(rayHome, { recursive: true })
+    const subtrees = getRayWritableSubtrees(rayHome)
+    expect(subtrees).toContain(join(rayHome, 'plugins', 'sources'))
+    expect(subtrees).toContain(join(rayHome, 'tmp'))
+    expect(subtrees).toContain(join(rayHome, 'tmp', 'sandbox-cache'))
+    expect(subtrees).toContain(join(rayHome, 'state', 'assistant-work-items', 'work'))
+    expect(subtrees).not.toContain(rayHome)
+    expect(subtrees).not.toContain(join(rayHome, 'kernel'))
+    expect(subtrees).not.toContain(join(rayHome, 'self'))
+    expect(subtrees).not.toContain(join(rayHome, 'state'))
+  })
+
+  test('normalizeKernelExtraWritableRoots filters overbroad and relative paths', () => {
+    expect(normalizeKernelExtraWritableRoots([
+      '/',
+      '/etc',
+      '/tmp',
+      'relative/path',
+      '/data00/projects/app',
+      '/data00/projects/app/../app2',
+      '/data00/projects/app',
+    ])).toEqual(['/data00/projects/app', '/data00/projects/app2'])
+  })
+
+  test('filterKernelExtraWritableRoots rejects overbroad roots and protected home subpaths', () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), 'ray-extra-roots-')))
+    dirs.push(root)
+    const homeDir = join(root, 'home')
+    const rayHome = join(root, 'ray-home')
+    const dshHome = join(root, 'dsh-home')
+    const extraAllowed = join(root, 'extra-allowed')
+    const symToSelf = join(root, 'sym-to-self')
+    mkdirSync(join(rayHome, 'self'), { recursive: true })
+    mkdirSync(join(dshHome, 'credentials-keychain'), { recursive: true })
+    mkdirSync(extraAllowed, { recursive: true })
+    mkdirSync(homeDir, { recursive: true })
+    symlinkSync(join(rayHome, 'self'), symToSelf)
+
+    expect(filterKernelExtraWritableRoots([
+      '/',
+      '/data00',
+      homeDir,
+      rayHome,
+      join(rayHome, 'self'),
+      symToSelf,
+      dshHome,
+      join(dshHome, 'credentials-keychain'),
+      extraAllowed,
+      join(rayHome, 'plugins', 'sources'),
+    ], { homeDir, rayHome, dshHome, platform: 'linux' })).toEqual([
+      extraAllowed,
+      join(rayHome, 'plugins', 'sources'),
+    ].sort((a, b) => a.length - b.length || a.localeCompare(b)))
+  })
+
+  test('probeLinuxBwrapUsernsSync fails closed when bwrap path is missing', () => {
+    if (process.platform !== 'linux') return
+    const missing = probeLinuxBwrapUsernsSync('/nonexistent/bwrap', { noCache: true })
+    expect(missing.available).toBe(false)
+    expect(missing.usernsSupported).toBe(false)
+    expect(missing.reason).toBe('bwrap-not-executable')
+    expect(missing.remediation).toContain('kernel.unprivileged_userns_clone')
   })
 })

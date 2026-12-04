@@ -298,4 +298,46 @@ describe('doctor repair card, models provider card and easy feishu UI', () => {
     await act(async () => { await Promise.resolve() })
     expect(base.setDefaultModelRoute).toHaveBeenCalledWith('traex-agent', 'default', 'high')
   })
+
+  it('renders all active writableRoots (>6) and windowsBoundaryNote in DoctorRepairCard without truncation', async () => {
+    const { remote } = makeRemote()
+    const manyRoots = Array.from({ length: 8 }, (_, idx) => `/tmp/ws-root-${idx + 1}`)
+    const reportWithManyRoots: SetupDoctorReport = {
+      protocol: 'owner-console/setup-doctor/v1',
+      checkedAt: 200,
+      profileName: 'desktop',
+      dshHome: '/tmp/.dsh',
+      frozenSystemdProfile: false,
+      writable: true,
+      healthy: true,
+      autoFixableCount: 0,
+      restartRequiredHint: false,
+      issues: [],
+      isolation: {
+        backend: 'windows-job',
+        defaultOn: true,
+        writableRoots: manyRoots,
+        denyMaskSummary: {
+          totalDenyPaths: 42,
+          dshHome: '/tmp/.dsh',
+          samplePaths: ['/tmp/.dsh/.credentials.yaml'],
+        },
+        windowsBoundaryNote: 'Windows 仅提供 Job Object 限制与环境变量白名单清理，不具备 Linux/macOS OS 文件系统路径掩码对等能力。',
+      },
+    }
+    const customRemote: ConsoleRemote = {
+      ...remote,
+      setupDoctor: vi.fn(async () => ({ ok: true as const, value: reportWithManyRoots })),
+    }
+    const navigation = { openConversation: vi.fn(), openPlugins: vi.fn() }
+    await act(async () => {
+      root.render(createElement(WenyaoSettingsSection, { remote: customRemote, navigation }))
+    })
+    await act(async () => { await Promise.resolve() })
+
+    for (const r of manyRoots) {
+      expect(container.textContent).toContain(r)
+    }
+    expect(container.querySelector('[data-doctor-isolation-windows-note]')?.textContent).toContain('Job Object')
+  })
 })

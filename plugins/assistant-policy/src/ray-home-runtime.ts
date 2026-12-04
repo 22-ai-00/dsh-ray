@@ -63,6 +63,7 @@ import {
   isPathInsideRoot,
   isRayKernelPath,
   isRayProtectedPath,
+  normalizeKernelExtraWritableRoots,
   resolveConfiguredRayHome,
   type AutobiographyKind,
   type RayAutobiographyEntry,
@@ -445,14 +446,22 @@ function normalizeLoadedBodyKernel(existing: RayBodyKernel): RayBodyKernel {
     && rawEnergy.windDownUtilizationRatio < 1
     ? rawEnergy.windDownUtilizationRatio
     : RAY_DEFAULT_WIND_DOWN_UTILIZATION_RATIO
+  const hasRawExtraWritableRoots = Array.isArray((existing as { extraWritableRoots?: unknown }).extraWritableRoots)
+  const normalizedExtraWritableRoots = hasRawExtraWritableRoots
+    ? normalizeKernelExtraWritableRoots((existing as { extraWritableRoots?: unknown }).extraWritableRoots)
+    : undefined
+  const extraRootsChanged = hasRawExtraWritableRoots
+    && JSON.stringify(normalizedExtraWritableRoots) !== JSON.stringify((existing as { extraWritableRoots?: unknown }).extraWritableRoots)
   const needsUpdate = rawEnergy.maxConcurrentWorkers === undefined
     || rawEnergy.freeEnergyReserveRatio === undefined
     || rawEnergy.windDownUtilizationRatio === undefined
     || existing.credentialsExcludedFromRayHome !== true
+    || extraRootsChanged
   if (!needsUpdate) return existing
   return Object.freeze({
     ...existing,
     credentialsExcludedFromRayHome: true as const,
+    ...(normalizedExtraWritableRoots !== undefined ? { extraWritableRoots: normalizedExtraWritableRoots } : {}),
     energy: Object.freeze({
       dailyTokenCap,
       freeEnergyRatioBp,
@@ -647,6 +656,15 @@ export class RayHomeRuntime {
   growthReport(): RayKernelGrowthReport {
     this.assertActive()
     return this.energy.growthReport()
+  }
+
+  extraWritableRoots(): readonly string[] {
+    this.assertActive()
+    const raw = this.kernel.extraWritableRoots
+    if (!raw || raw.length === 0) return Object.freeze([])
+    return normalizeKernelExtraWritableRoots(raw).filter(
+      root => !isPathInsideRoot(this.rayHome, root) && !isRayProtectedPath(this.rayHome, root),
+    )
   }
 
   checkOwnerEnergyBudget(requestedTokens: number): RayEnergyBudgetCheck {
@@ -1367,7 +1385,7 @@ export class RayHomeRuntime {
           parameters: {
             section: {
               type: 'string',
-              enum: ['energy', 'concurrency', 'side-effects', 'verifier', 'rollback', 'stance'],
+              enum: ['energy', 'concurrency', 'side-effects', 'verifier', 'rollback', 'stance', 'writable-roots'],
               required: true,
             },
             summary: { type: 'string', required: true },
@@ -1665,10 +1683,17 @@ export class RayHomeRuntime {
           nextEnergy.windDownUtilizationRatio = windDownRatio
         }
       }
+      let nextExtraWritableRoots = this.kernel.extraWritableRoots
+      if (existing.section === 'writable-roots' && Array.isArray(existing.patch['extraWritableRoots'])) {
+        nextExtraWritableRoots = normalizeKernelExtraWritableRoots(existing.patch['extraWritableRoots']).filter(
+          root => !isPathInsideRoot(this.rayHome, root) && !isRayProtectedPath(this.rayHome, root),
+        )
+      }
       this.kernel = {
         ...this.kernel,
         version: this.kernel.version + 1,
         updatedAt: now,
+        ...(nextExtraWritableRoots !== undefined ? { extraWritableRoots: nextExtraWritableRoots } : {}),
         energy: Object.freeze(nextEnergy),
       }
       atomicWritePrivateText(this.kernelPath(), `${JSON.stringify(this.kernel, null, 2)}\n`)

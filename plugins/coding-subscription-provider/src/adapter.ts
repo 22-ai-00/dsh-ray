@@ -37,6 +37,7 @@ import {
 import { buildPrompt, CLI_PROMPT_LIMIT_CAUSE, parseDelegatedToolCalls } from './prompt.js'
 import { runCliText, type ProviderFailureContext, type PromptSubmissionState, type RunCliTextOptions } from './process.js'
 import { buildInvocation, type CliInvocation, type ProviderId } from './providers.js'
+import type { TurnIsolationScope, TurnIsolationScopeProvider } from '@dsh-ray/assistant-isolation'
 import { resolveTrustedSessionCwd, TrustedSessionCwdError, type LiveSessionLookup } from './session-cwd.js'
 import {
   discoverClaudeModels,
@@ -130,6 +131,8 @@ export interface AdapterDependencies {
   requestAttestor?: AgentLoopRequestAttestor
   /** Injectable monotonic-enough wall clock for deterministic catalog-cache tests. */
   now?: () => number
+  /** Optional Host policy scope resolver consulted before spawning local CLI processes. */
+  resolveTurnIsolationScope?: (sessionId: string | undefined) => TurnIsolationScope | undefined
 }
 
 const CATALOG_TTL_MS = 5 * 60_000
@@ -313,6 +316,7 @@ export class CodingSubscriptionAdapter extends LlmAdapter {
   private readonly liveSessions: LiveSessionLookup | undefined
   private readonly requestAttestor: AgentLoopRequestAttestor | undefined
   private readonly now: () => number
+  private readonly resolveTurnIsolationScope: TurnIsolationScopeProvider | undefined
   private readonly lifecycle = new AbortController()
   private codexCatalogCache: { readonly catalog: CodexCatalog; readonly expiresAt: number } | undefined
   private readonly subscriptionCatalogCache = new Map<NonCodexProvider, {
@@ -341,6 +345,7 @@ export class CodingSubscriptionAdapter extends LlmAdapter {
     this.liveSessions = dependencies.liveSessions
     this.requestAttestor = dependencies.requestAttestor
     this.now = dependencies.now ?? Date.now
+    this.resolveTurnIsolationScope = dependencies.resolveTurnIsolationScope
   }
 
   private trustedCwd(request: GenerateOptions): string {
@@ -732,6 +737,8 @@ export class CodingSubscriptionAdapter extends LlmAdapter {
         outcome = outcomeFor(error)
         throw cliFailure(definition, profile.command, error)
       }
+      const requestSessionId = typeof options.sessionId === 'string' ? options.sessionId : undefined
+      const turnIsolationScope = this.resolveTurnIsolationScope?.(requestSessionId)
       const runnerOptions: RunCliTextOptions = {
         timeoutMs: this.config.timeoutMs,
         killGraceMs: this.config.killGraceMs,
@@ -741,6 +748,8 @@ export class CodingSubscriptionAdapter extends LlmAdapter {
         extraEnvNames: this.config.extraEnvNames,
         onDiagnostic: diagnostic => this.onDiagnostic?.(definition.route, redactDiagnostic(diagnostic)),
         onSettled: context => { transportContext = context },
+        ...(requestSessionId !== undefined ? { sessionId: requestSessionId } : {}),
+        ...(turnIsolationScope !== undefined ? { turnIsolationScope } : {}),
         signal,
       }
 

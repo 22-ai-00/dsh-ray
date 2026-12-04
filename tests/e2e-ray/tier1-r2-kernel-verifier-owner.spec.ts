@@ -265,7 +265,7 @@ describe('Tier 1 R2: Kernel Isolation, Independent Verifier & Owner Boundary (Fe
 
       expect(plan.backend).toBe('linux-native')
       expect(plan.executable).toBe('/usr/bin/bwrap')
-      expect(plan.args).toContain('--unshare-user-try')
+      expect(plan.args).toContain('--unshare-user')
       expect(plan.args).toContain('--unshare-pid')
       expect(plan.args).toContain('--unshare-net')
       expect(plan.args).toContain('--clearenv')

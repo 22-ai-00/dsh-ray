@@ -298,7 +298,10 @@ async function admin(command: string, config: BrokerCliConfig, args: readonly st
 }
 
 async function productionCore(config: BrokerServeConfig): Promise<GitHubBrokerCorePort> {
-  const { createExternalBrokerCore, normalizeExternalBrokerCoreConfig } = await import('./broker-core.js')
+  const [{ createExternalBrokerCore, normalizeExternalBrokerCoreConfig }, { resolveUnifiedDenyPaths }] = await Promise.all([
+    import('./broker-core.js'),
+    import('@dsh-ray/assistant-isolation'),
+  ])
   return createExternalBrokerCore(normalizeExternalBrokerCoreConfig({
     instanceId: config.brokerId,
     statePath: config.statePath,
@@ -309,7 +312,11 @@ async function productionCore(config: BrokerServeConfig): Promise<GitHubBrokerCo
     ...(config.controllerTtlMs === undefined ? {} : { controllerTtlMs: config.controllerTtlMs }),
     ...(config.credentialMaxBytes === undefined ? {} : { credentialMaxBytes: config.credentialMaxBytes }),
     ...(config.platform && config.platform !== 'auto' ? { platform: config.platform } : {}),
-  }))
+  }), {
+    shell: {
+      denyPaths: resolveUnifiedDenyPaths({}).denyPaths,
+    },
+  })
 }
 
 async function serve(config: BrokerServeConfig, dependencies: BrokerCliDependencies): Promise<void> {

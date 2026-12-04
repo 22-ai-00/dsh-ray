@@ -1,5 +1,6 @@
 import { execFile as nodeExecFile } from 'node:child_process'
 import { isAbsolute } from 'node:path'
+import { wrapCodingCliWithOsIsolation } from './isolation.js'
 import { buildSubscriptionEnv } from './process.js'
 import { version } from './version.js'
 
@@ -167,14 +168,29 @@ export async function discoverCursorModels(
 
 export const runCatalogCommand: CatalogCommandRunner = (command, args, options) => new Promise((resolve, reject) => {
   let settled = false
+  let cleanupIsolation: (() => void) | undefined
   const settle = (operation: () => void): void => {
     if (settled) return
     settled = true
+    try { cleanupIsolation?.() } catch {}
     operation()
   }
-  const child = nodeExecFile(command, [...args], {
+  let isolated: ReturnType<typeof wrapCodingCliWithOsIsolation>
+  try {
+    isolated = wrapCodingCliWithOsIsolation({
+      command,
+      args,
+      cwd: options.cwd,
+      env: buildSubscriptionEnv(options.extraEnvNames),
+    })
+    cleanupIsolation = isolated.cleanup
+  } catch (error) {
+    settle(() => reject(error))
+    return
+  }
+  const child = nodeExecFile(isolated.command, [...isolated.args], {
     cwd: options.cwd,
-    env: buildSubscriptionEnv(options.extraEnvNames),
+    env: isolated.env,
     encoding: 'utf8',
     maxBuffer: options.maxOutputBytes,
     timeout: options.timeoutMs,

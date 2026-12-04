@@ -11,7 +11,9 @@ import {
   buildIsolatedSubprocessPlan,
   createIsolatedSubprocessRunner,
   installRayHostKernelIsolation,
+  resolveUnifiedDenyPaths,
   runIsolatedSubprocess,
+  runIsolatedSubprocessSync,
   wrapHostArgvWithOsIsolation,
   type IsolatedSubprocessRequest,
 } from '../src/index.js'
@@ -59,7 +61,20 @@ describe('standalone cross-platform isolated subprocess API', () => {
     expect(linuxOffline.args).toContain('--bind')
     expect(linuxOffline.args).toContain('/var/tmp/learn-1')
     expect(linuxOffline.env.HTTP_PROXY).toBeUndefined()
-    expect(linuxOffline.env.CUSTOM).toBe('1')
+    expect(linuxOffline.env.CUSTOM).toBeUndefined()
+
+    const linuxWithExtraEnv = buildIsolatedSubprocessPlan({
+      command: '/usr/bin/node',
+      args: ['/opt/app/worker.mjs'],
+      cwd: '/var/tmp/learn-1',
+      env: { PATH: '/usr/bin:/bin', HTTP_PROXY: 'http://127.0.0.1:8080', CUSTOM: '1' },
+      network: 'none',
+      readOnlyPaths: ['/opt/app'],
+      extraAllowedEnvKeys: ['CUSTOM'],
+      timeoutMs: 5000,
+    }, { platform: 'linux', backend: 'auto' })
+    expect(linuxWithExtraEnv.env.CUSTOM).toBe('1')
+    expect(linuxWithExtraEnv.env.HTTP_PROXY).toBeUndefined()
 
     const linuxOnline = buildIsolatedSubprocessPlan({
       command: '/usr/bin/node',
@@ -120,7 +135,7 @@ describe('standalone cross-platform isolated subprocess API', () => {
     expect(winPlan.windowsJobLimits?.memoryLimitBytes).toBe(512 * 1024 * 1024)
     expect(winPlan.limitsEnforced).toEqual({ memoryMiB: true, pidsLimit: true, cpus: true })
     expect(winPlan.env.HTTP_PROXY).toBeUndefined()
-    expect(winPlan.env.CUSTOM_WIN).toBe('yes')
+    expect(winPlan.env.CUSTOM_WIN).toBeUndefined()
 
     // Locks PATH/HOME/TMPDIR/NODE_OPTIONS/LD_*/DYLD_* case-insensitively on Linux, macOS, and Windows
     const linuxLocked = buildIsolatedSubprocessPlan({
@@ -153,7 +168,7 @@ describe('standalone cross-platform isolated subprocess API', () => {
     expect(linuxLocked.env.LD_AUDIT).toBeUndefined()
     expect(linuxLocked.env.ld_preload).toBeUndefined()
     expect(linuxLocked.env.DYLD_INSERT_LIBRARIES).toBeUndefined()
-    expect(linuxLocked.env.SAFE_KEY).toBe('ok')
+    expect(linuxLocked.env.SAFE_KEY).toBeUndefined()
     expect(linuxLocked.limitsEnforced).toEqual({ memoryMiB: false, pidsLimit: false, cpus: true })
     expect(linuxLocked.args).toContain('/usr/bin/prlimit')
     expect(linuxLocked.args).toContain('--cpu=5')
@@ -328,7 +343,7 @@ describe('standalone cross-platform isolated subprocess API', () => {
           runJob: async spec => {
             winJobRan = true
             expect(spec.env.PATH).not.toBe('C:\\evil')
-            expect(spec.env.CustomKey).toBe('1')
+            expect(spec.env.CustomKey).toBeUndefined()
             return { status: 'succeeded', quiescent: true, exitCode: 0, stdout: 'win-partial-ok', stderr: '', artifacts: [] }
           },
         },
@@ -444,10 +459,31 @@ describe.skipIf(!bwrapFunctional())('real Linux bwrap execution via runIsolatedS
     const parsed = JSON.parse(res.stdout) as { cwd: string; keys: string[]; input: string }
     expect(parsed.cwd).toBe(cwd)
     expect(parsed.input).toBe('ping-stdin')
-    expect(parsed.keys).toContain('ALLOWED_KEY')
+    expect(parsed.keys).not.toContain('ALLOWED_KEY')
     expect(parsed.keys).not.toContain('HTTP_PROXY')
     expect(parsed.keys).not.toContain('NODE_OPTIONS')
     expect(parsed.keys).not.toContain('LD_AUDIT')
+
+    const resExtra = await runIsolatedSubprocess({
+      command: process.execPath,
+      args: ['-e', script],
+      cwd,
+      env: {
+        ALLOWED_FLAG: 'ok',
+        ALLOWED_KEY: 'blocked-by-secret-pattern',
+        OPENAI_API_KEY: 'sk-secret',
+      },
+      extraAllowedEnvKeys: ['ALLOWED_FLAG', 'ALLOWED_KEY'],
+      stdin: 'ping-extra',
+      network: 'none',
+      readOnlyPaths: [nodeDir],
+      writablePaths: [cwd],
+      timeoutMs: 10_000,
+    })
+    const parsedExtra = JSON.parse(resExtra.stdout) as { keys: string[] }
+    expect(parsedExtra.keys).toContain('ALLOWED_FLAG')
+    expect(parsedExtra.keys).not.toContain('ALLOWED_KEY')
+    expect(parsedExtra.keys).not.toContain('OPENAI_API_KEY')
   })
 
   test('orders --tmpfs /tmp before extraRoBinds, preserves T2-F8-02 without denyPaths, and blocks denyPaths under readOnlyPaths and fullHostAccess', async () => {
@@ -834,5 +870,508 @@ describe('win32 bare-argv host isolation readOnlyPaths', () => {
     })
     expect(run.exitCode).toBe(0)
     expect(run.stdout).toMatch(/EROFS|EACCES|EPERM/u)
+  })
+
+  test('runIsolatedSubprocess(fullHostAccess: true) blocks nested missing deny paths inside writablePaths with zero host residue', async () => {
+    if (!bwrapFunctional()) return
+    const root = await makeTempDir('subproc-nested-missing-')
+    const ws = join(root, 'ws')
+    await mkdir(ws, { recursive: true, mode: 0o700 })
+    const nestedMissingDb = join(ws, 'nested-nonexistent', 'sub.sqlite')
+    const nestedMissingWal = `${nestedMissingDb}-wal`
+
+    const res = await runIsolatedSubprocess({
+      command: process.execPath,
+      args: [
+        '-e',
+        `const fs = require('node:fs'); fs.writeFileSync(${JSON.stringify(join(ws, 'ok.txt'))}, 'ok'); try { fs.mkdirSync(${JSON.stringify(join(ws, 'nested-nonexistent'))}, { recursive: true }); fs.writeFileSync(${JSON.stringify(nestedMissingWal)}, 'PWN'); console.log('WROTE'); } catch (e) { console.log('BLOCKED:' + e.code); }`,
+      ],
+      cwd: ws,
+      env: process.env as Record<string, string>,
+      fullHostAccess: true,
+      writablePaths: [ws],
+      denyPaths: [nestedMissingDb],
+      timeoutMs: 10_000,
+    })
+
+    expect(res.status).toBe('succeeded')
+    expect(res.stdout.trim()).toMatch(/^BLOCKED:(?:EEXIST|EACCES|EROFS|EPERM)$/u)
+    const { existsSync } = await import('node:fs')
+    expect(existsSync(join(ws, 'ok.txt'))).toBe(true)
+    expect(existsSync(join(ws, 'nested-nonexistent'))).toBe(false)
+    expect(existsSync(nestedMissingWal)).toBe(false)
+  })
+
+  test('direct buildIsolatedSubprocessPlan(fullHostAccess: true) executes cleanly on Linux without maskDirPath or /var/empty', async () => {
+    if (!bwrapFunctional()) return
+    const root = await makeTempDir('subproc-direct-plan-')
+    const ws = join(root, 'ws')
+    const secretDir = join(root, '.ssh')
+    const dshHome = join(root, '.dsh')
+    const outsideDir = join(root, 'outside')
+    await mkdir(ws, { recursive: true, mode: 0o700 })
+    await mkdir(secretDir, { recursive: true, mode: 0o700 })
+    await mkdir(dshHome, { recursive: true, mode: 0o700 })
+    await mkdir(outsideDir, { recursive: true, mode: 0o700 })
+    await writeFile(join(secretDir, 'id_ed25519'), 'SSH_KEY_CANARY', { mode: 0o600 })
+    await writeFile(join(dshHome, '.credentials.yaml'), 'API_KEY: SECRET_CANARY', { mode: 0o600 })
+
+    const plan = buildIsolatedSubprocessPlan({
+      command: process.execPath,
+      args: [
+        '-e',
+        [
+          'const fs = require("node:fs");',
+          'const out = {};',
+          `try { out.ssh = fs.readFileSync(${JSON.stringify(join(secretDir, 'id_ed25519'))}, "utf8"); } catch (e) { out.sshErr = e.code; }`,
+          `try { out.cred = fs.readFileSync(${JSON.stringify(join(dshHome, '.credentials.yaml'))}, "utf8"); } catch (e) { out.credErr = e.code; }`,
+          `try { fs.writeFileSync(${JSON.stringify(join(outsideDir, 'escape.txt'))}, "x"); out.wrote = true; } catch (e) { out.writeErr = e.code; }`,
+          'console.log(JSON.stringify(out));',
+        ].join(' '),
+      ],
+      cwd: ws,
+      env: { PATH: process.env.PATH ?? '/usr/bin:/bin' },
+      fullHostAccess: true,
+      denyPaths: [secretDir, join(dshHome, '.credentials.yaml'), join(root, 'missing-dir-not-on-host')],
+      timeoutMs: 10_000,
+    }, { backend: 'linux-native', platform: 'linux' })
+
+    const { spawnSync } = await import('node:child_process')
+    const run = spawnSync(plan.executable, [...plan.args], {
+      cwd: plan.cwd,
+      env: plan.env,
+      encoding: 'utf8',
+      timeout: 15_000,
+    })
+    plan.cleanup?.()
+    expect(run.status).toBe(0)
+    const parsed = JSON.parse(run.stdout) as Record<string, unknown>
+    expect(parsed['ssh']).toBeUndefined()
+    expect(['EACCES', 'ENOENT', 'EPERM']).toContain(parsed['sshErr'])
+    expect(parsed['cred'] === '' || ['EACCES', 'EPERM', 'ENOENT'].includes(String(parsed['credErr']))).toBe(true)
+    expect(parsed['wrote']).toBeUndefined()
+    expect(parsed['writeErr']).toBe('EROFS')
+  })
+
+  test('direct buildIsolatedSubprocessPlan(fullHostAccess: true) avoids EROFS crash when cwd != writablePaths and leaves zero host residue via plan.cleanup()', async () => {
+    if (!bwrapFunctional()) return
+    const root = await makeTempDir('subproc-direct-edge-')
+    const ws1 = join(root, 'ws1')
+    const ws2 = join(root, 'ws2')
+    await mkdir(ws1, { recursive: true, mode: 0o700 })
+    await mkdir(ws2, { recursive: true, mode: 0o700 })
+
+    // 1) cwd (ws2) != writablePaths ([ws1]) with missing deny file inside ws2 must NOT crash bwrap with EROFS
+    const missingInWs2 = join(ws2, 'missing-in-cwd.sqlite')
+    const { spawnSync } = await import('node:child_process')
+    const { existsSync, readdirSync } = await import('node:fs')
+    const planCrossCwd = buildIsolatedSubprocessPlan({
+      command: process.execPath,
+      args: [
+        '-e',
+        [
+          'const fs = require("node:fs");',
+          'const out = {};',
+          `fs.writeFileSync(${JSON.stringify(join(ws1, 'ws1-ok.txt'))}, "OK");`,
+          `try { fs.writeFileSync(${JSON.stringify(join(ws2, 'ws2-pwn.txt'))}, "PWN"); out.ws2Wrote = true; } catch (e) { out.ws2Err = e.code; }`,
+          'console.log(JSON.stringify(out));',
+        ].join(' '),
+      ],
+      cwd: ws2,
+      env: { PATH: process.env.PATH ?? '/usr/bin:/bin' },
+      fullHostAccess: true,
+      writablePaths: [ws1],
+      denyPaths: [missingInWs2],
+      timeoutMs: 10_000,
+    }, { backend: 'linux-native', platform: 'linux' })
+    try {
+      const run1 = spawnSync(planCrossCwd.executable, [...planCrossCwd.args], {
+        cwd: planCrossCwd.cwd,
+        env: planCrossCwd.env,
+        encoding: 'utf8',
+        timeout: 15_000,
+      })
+      expect(run1.status).toBe(0)
+      const out1 = JSON.parse(run1.stdout) as Record<string, unknown>
+      expect(out1['ws2Wrote']).toBeUndefined()
+      expect(out1['ws2Err']).toBe('EROFS')
+      expect(existsSync(join(ws1, 'ws1-ok.txt'))).toBe(true)
+      expect(existsSync(missingInWs2)).toBe(false)
+    } finally {
+      planCrossCwd.cleanup?.()
+    }
+
+    // 2) Missing and nested missing deny paths inside writablePaths ([ws1]) are blocked inside bwrap and leave ZERO host residue after plan.cleanup()
+    const missingDirectDb = join(ws1, 'missing-direct.sqlite')
+    const missingDirectWal = `${missingDirectDb}-wal`
+    const nestedMissingDb = join(ws1, 'no-such-dir', 'sub.sqlite')
+    const planInWritable = buildIsolatedSubprocessPlan({
+      command: process.execPath,
+      args: [
+        '-e',
+        [
+          'const fs = require("node:fs");',
+          'const out = {};',
+          `try { fs.writeFileSync(${JSON.stringify(missingDirectDb)}, "PWN"); out.dbWrote = true; } catch (e) { out.dbErr = e.code; }`,
+          `try { fs.writeFileSync(${JSON.stringify(missingDirectWal)}, "PWN"); out.walWrote = true; } catch (e) { out.walErr = e.code; }`,
+          `try { fs.mkdirSync(${JSON.stringify(join(ws1, 'no-such-dir'))}, { recursive: true }); fs.writeFileSync(${JSON.stringify(nestedMissingDb)}, "PWN"); out.nestedWrote = true; } catch (e) { out.nestedErr = e.code; }`,
+          'console.log(JSON.stringify(out));',
+        ].join(' '),
+      ],
+      cwd: ws1,
+      env: { PATH: process.env.PATH ?? '/usr/bin:/bin' },
+      fullHostAccess: true,
+      writablePaths: [ws1],
+      denyPaths: [missingDirectDb, nestedMissingDb],
+      timeoutMs: 10_000,
+    }, { backend: 'linux-native', platform: 'linux' })
+    try {
+      const run2 = spawnSync(planInWritable.executable, [...planInWritable.args], {
+        cwd: planInWritable.cwd,
+        env: planInWritable.env,
+        encoding: 'utf8',
+        timeout: 15_000,
+      })
+      expect(run2.status).toBe(0)
+      const out2 = JSON.parse(run2.stdout) as Record<string, unknown>
+      expect(out2['dbWrote']).toBeUndefined()
+      expect(out2['walWrote']).toBeUndefined()
+      expect(out2['nestedWrote']).toBeUndefined()
+    } finally {
+      planInWritable.cleanup?.()
+    }
+    expect(existsSync(missingDirectDb)).toBe(false)
+    expect(existsSync(missingDirectWal)).toBe(false)
+    expect(existsSync(join(ws1, 'no-such-dir'))).toBe(false)
+    expect(readdirSync(ws1)).toEqual(['ws1-ok.txt'])
+  })
+
+  test('widens .sqlite3/.db sidecars, passes macOS extraAllowedEnvKeys/fullHostAccess, excludes selective deny paths, and runs runIsolatedSubprocessSync', async () => {
+    const stateDir = await makeTempDir('sqlite-parity-')
+    const alphaDb = join(stateDir, 'alpha.sqlite3')
+    const betaDb = join(stateDir, 'beta.DB')
+    const linuxPlan = buildIsolatedSubprocessPlan({
+      command: '/usr/bin/node',
+      args: ['-e', 'console.log(1)'],
+      cwd: stateDir,
+      env: {},
+      denyPaths: [alphaDb, betaDb],
+      timeoutMs: 5_000,
+    }, { backend: 'linux-native', platform: 'linux', maskDirPath: '/var/empty', maskFilePath: '/dev/null' })
+    try {
+      expect(linuxPlan.denyPaths).toEqual(expect.arrayContaining([
+        alphaDb,
+        `${alphaDb}-wal`,
+        `${alphaDb}-shm`,
+        `${alphaDb}-journal`,
+        betaDb,
+        `${betaDb}-wal`,
+        `${betaDb}-shm`,
+        `${betaDb}-journal`,
+      ]))
+      expect(linuxPlan.args).toContain(`${alphaDb}-wal`)
+      expect(linuxPlan.args).toContain(`${betaDb}-shm`)
+    } finally {
+      linuxPlan.cleanup?.()
+    }
+
+    const macPlan = buildIsolatedSubprocessPlan({
+      command: '/usr/bin/node',
+      args: ['-e', 'console.log(1)'],
+      cwd: '/private/tmp/ws-mac-parity',
+      env: {
+        PATH: '/opt/custom/bin:/usr/bin:/bin',
+        CUSTOM_FLAG: 'yes',
+        OPENAI_API_KEY: 'must-drop',
+      },
+      fullHostAccess: true,
+      extraAllowedEnvKeys: ['CUSTOM_FLAG', 'OPENAI_API_KEY'],
+      denyPaths: ['/private/tmp/protected.sqlite3'],
+      timeoutMs: 5_000,
+    }, { backend: 'macos-seatbelt', platform: 'darwin' })
+    expect(macPlan.env.CUSTOM_FLAG).toBe('yes')
+    expect(macPlan.env.OPENAI_API_KEY).toBeUndefined()
+    expect(macPlan.env.PATH).toContain('/opt/custom/bin')
+    expect(macPlan.denyPaths).toContain('/private/tmp/protected.sqlite3-wal')
+
+    const codexAuth = '/tmp/fake-home/.codex/auth.json'
+    const resolved = resolveUnifiedDenyPaths({
+      homeDir: '/tmp/fake-home',
+      dshHome: '/tmp/fake-dsh',
+      rayHome: '/tmp/fake-ray',
+      platform: 'linux',
+      excludePaths: [codexAuth],
+    })
+    expect(resolved.denyPaths).not.toContain(codexAuth)
+    expect(resolved.denyPaths).toContain('/tmp/fake-home/.ssh')
+    expect(resolved.denyPaths).toContain('/tmp/fake-dsh/.credentials.yaml')
+
+    const emptySync = runIsolatedSubprocessSync({
+      command: process.execPath,
+      args: ['-e', 'console.log(1)'],
+      cwd: await makeTempDir('sync-fail-closed-'),
+      env: {},
+      denyPaths: [],
+      requireDenyPaths: true,
+      timeoutMs: 5_000,
+    })
+    expect(emptySync.sandboxed).toBe(false)
+    expect(emptySync.status).toBe('failed')
+
+    // Cross-platform DI parity: requireDenyPaths: true and fullHostAccess: true with empty/omitted denyPaths fail closed on ALL 3 backends
+    const parityDir = await makeTempDir('deny-parity-')
+    let paritySpawnCalled = false
+    const noSpawn = (() => {
+      paritySpawnCalled = true
+      throw new Error('must not spawn when denyPaths is empty')
+    }) as never
+
+    for (const [denyInput, flag] of [
+      [[], { requireDenyPaths: true }],
+      [undefined, { requireDenyPaths: true }],
+      [[], { fullHostAccess: true }],
+    ] as const) {
+      const linuxFail = await runIsolatedSubprocess({
+        command: process.execPath,
+        args: ['-e', '0'],
+        cwd: parityDir,
+        env: {},
+        ...(denyInput !== undefined ? { denyPaths: denyInput } : {}),
+        ...flag,
+        timeoutMs: 5_000,
+      }, {
+        backend: 'linux-native',
+        adapter: {
+          platform: 'linux',
+          verifyExecutable: () => true,
+          probeUserns: () => ({ available: true, usernsSupported: true, bwrapPath: '/usr/bin/bwrap' }),
+          spawn: noSpawn,
+        },
+      })
+      expect(linuxFail).toMatchObject({ backend: 'linux-native', sandboxed: false, status: 'failed', exitCode: null, reason: 'empty-deny-paths' })
+
+      const macFail = await runIsolatedSubprocess({
+        command: '/usr/bin/env',
+        args: ['true'],
+        cwd: parityDir,
+        env: {},
+        ...(denyInput !== undefined ? { denyPaths: denyInput } : {}),
+        ...flag,
+        timeoutMs: 5_000,
+      }, {
+        backend: 'macos-seatbelt',
+        adapter: {
+          platform: 'darwin',
+          uid: 501,
+          macos: {
+            platform: 'darwin',
+            uid: 501,
+            verifySandboxExec: async () => true,
+            spawn: noSpawn,
+            runCommand: noSpawn,
+          },
+        },
+      })
+      expect(macFail).toMatchObject({ backend: 'macos-seatbelt', sandboxed: false, status: 'failed', exitCode: null, reason: 'empty-deny-paths' })
+
+      const winFail = await runIsolatedSubprocess({
+        command: 'C:\\Windows\\System32\\cmd.exe',
+        args: ['/c', 'echo blocked'],
+        cwd: parityDir,
+        env: {},
+        ...(denyInput !== undefined ? { denyPaths: denyInput } : {}),
+        ...flag,
+        timeoutMs: 5_000,
+      }, {
+        backend: 'windows-job',
+        adapter: {
+          platform: 'win32',
+          windows: {
+            platform: 'win32',
+            verifyRunner: async () => true,
+            spawn: noSpawn,
+            runJob: noSpawn,
+          },
+        },
+      })
+      expect(winFail).toMatchObject({ backend: 'windows-job', sandboxed: false, status: 'failed', exitCode: null, reason: 'empty-deny-paths' })
+    }
+    expect(paritySpawnCalled).toBe(false)
+
+    // Cross-platform DI tests for runIsolatedSubprocessSync on windows-job (-Passthrough + buildWindowsHostRunnerEnv)
+    const winUnavailable = runIsolatedSubprocessSync({
+      command: 'C:\\Windows\\System32\\cmd.exe',
+      args: ['/c', 'echo ok'],
+      cwd: 'C:\\Users\\alice\\ws',
+      env: {},
+      denyPaths: ['C:\\Users\\alice\\.ray\\kernel'],
+      requireDenyPaths: true,
+      timeoutMs: 5_000,
+    }, {
+      backend: 'windows-job',
+      adapter: {
+        platform: 'win32',
+        verifyExecutable: () => false,
+        spawnSync: noSpawn,
+      },
+    })
+    expect(winUnavailable).toMatchObject({
+      backend: 'windows-job',
+      sandboxed: false,
+      status: 'failed',
+      reason: 'windows-job-runner-unavailable',
+    })
+    expect(paritySpawnCalled).toBe(false)
+
+    const { readFileSync: readSync } = await import('node:fs')
+    let seenArgs: readonly string[] = []
+    let seenEnv: NodeJS.ProcessEnv | undefined
+    let seenSpecControlOnStdin: boolean | undefined
+    let seenSpecDenyPaths: readonly string[] | undefined
+    const winSyncOk = runIsolatedSubprocessSync({
+      command: 'C:\\Windows\\System32\\cmd.exe',
+      args: ['/c', 'echo win-sync-ok'],
+      cwd: 'C:\\Users\\alice\\ws',
+      env: { NODE_OPTIONS: '--require evil.js', OPENAI_API_KEY: 'sk-secret', PUBLIC_FLAG: 'yes' },
+      extraAllowedEnvKeys: ['PUBLIC_FLAG', 'OPENAI_API_KEY'],
+      denyPaths: ['C:\\Users\\alice\\.ray\\kernel'],
+      requireDenyPaths: true,
+      timeoutMs: 5_000,
+    }, {
+      backend: 'windows-job',
+      adapter: {
+        platform: 'win32',
+        verifyExecutable: () => true,
+        spawnSync: ((_cmd: string, args: readonly string[], opts?: { env?: NodeJS.ProcessEnv }) => {
+          seenArgs = args
+          seenEnv = opts?.env
+          const specIdx = args.indexOf('-SpecPath')
+          const specPath = specIdx >= 0 ? String(args[specIdx + 1]) : ''
+          const parsedSpec = JSON.parse(readSync(specPath, 'utf8')) as {
+            controlOnStdin?: boolean
+            denyPaths?: string[]
+            env?: Record<string, string>
+          }
+          seenSpecControlOnStdin = parsedSpec.controlOnStdin
+          seenSpecDenyPaths = parsedSpec.denyPaths
+          expect(parsedSpec.env?.PUBLIC_FLAG).toBe('yes')
+          expect(parsedSpec.env?.OPENAI_API_KEY).toBeUndefined()
+          expect(parsedSpec.env?.NODE_OPTIONS).toBeUndefined()
+          expect(opts?.env?.TEMP).toBe(dirname(specPath))
+          expect(opts?.env?.TMP).toBe(dirname(specPath))
+          return {
+            pid: 1234,
+            output: [null, Buffer.from('win-sync-ok\n'), Buffer.from('')],
+            stdout: Buffer.from('win-sync-ok\n'),
+            stderr: Buffer.from(''),
+            status: 0,
+            signal: null,
+          } as never
+        }) as never,
+      },
+    })
+    expect(seenArgs).toContain('-Passthrough')
+    expect(seenSpecControlOnStdin).toBe(false)
+    expect(seenSpecDenyPaths).toContain('C:\\Users\\alice\\.ray\\kernel')
+    expect(seenEnv?.NODE_OPTIONS).toBeUndefined()
+    expect(seenEnv?.OPENAI_API_KEY).toBeUndefined()
+    expect(winSyncOk).toMatchObject({
+      backend: 'windows-job',
+      sandboxed: true,
+      status: 'succeeded',
+      exitCode: 0,
+      stdout: 'win-sync-ok\n',
+      stderr: '',
+    })
+
+    const winSyncFail = runIsolatedSubprocessSync({
+      command: 'C:\\Windows\\System32\\cmd.exe',
+      args: ['/c', 'exit 42'],
+      cwd: 'C:\\Users\\alice\\ws',
+      env: {},
+      denyPaths: ['C:\\Users\\alice\\.ray\\kernel'],
+      requireDenyPaths: true,
+      timeoutMs: 5_000,
+    }, {
+      backend: 'windows-job',
+      adapter: {
+        platform: 'win32',
+        verifyExecutable: () => true,
+        spawnSync: ((_cmd: string, args: readonly string[]) => {
+          expect(args).toContain('-Passthrough')
+          return {
+            pid: 1235,
+            output: [null, Buffer.from('partial-out'), Buffer.from('child-boom\n')],
+            stdout: Buffer.from('partial-out'),
+            stderr: Buffer.from('child-boom\n'),
+            status: 42,
+            signal: null,
+          } as never
+        }) as never,
+      },
+    })
+    expect(winSyncFail).toMatchObject({
+      backend: 'windows-job',
+      sandboxed: true,
+      status: 'failed',
+      exitCode: 42,
+      stdout: 'partial-out',
+      stderr: 'child-boom\n',
+    })
+
+    const winSyncTimeout = runIsolatedSubprocessSync({
+      command: 'C:\\Windows\\System32\\cmd.exe',
+      args: ['/c', 'timeout'],
+      cwd: 'C:\\Users\\alice\\ws',
+      env: {},
+      denyPaths: ['C:\\Users\\alice\\.ray\\kernel'],
+      requireDenyPaths: true,
+      timeoutMs: 5_000,
+    }, {
+      backend: 'windows-job',
+      adapter: {
+        platform: 'win32',
+        verifyExecutable: () => true,
+        spawnSync: (() => ({
+          pid: 1236,
+          output: [null, Buffer.from(''), Buffer.from('')],
+          stdout: Buffer.from(''),
+          stderr: Buffer.from(''),
+          status: null,
+          signal: 'SIGTERM',
+          error: Object.assign(new Error('ETIMEDOUT'), { code: 'ETIMEDOUT' }),
+        }) as never) as never,
+      },
+    })
+    expect(winSyncTimeout).toMatchObject({
+      backend: 'windows-job',
+      sandboxed: true,
+      status: 'timed-out',
+      reason: 'timeout',
+    })
+
+    if (!bwrapFunctional()) return
+    const root = await makeTempDir('subproc-sync-')
+    const ws = join(root, 'ws')
+    const secretFile = join(root, 'secret.txt')
+    await mkdir(ws, { mode: 0o700 })
+    await writeFile(secretFile, 'SECRET_SYNC_CANARY', { mode: 0o600 })
+    const syncRes = runIsolatedSubprocessSync({
+      command: process.execPath,
+      args: ['-e', `const fs=require('node:fs'); let s='OK'; try { s=fs.readFileSync(${JSON.stringify(secretFile)},'utf8'); } catch (e) { s='ERR:'+e.code; } console.log(JSON.stringify({ s, secretEnv: process.env.OPENAI_API_KEY ?? 'none', pub: process.env.PUBLIC_VAR ?? 'none' }));`],
+      cwd: ws,
+      env: { OPENAI_API_KEY: 'sk-sync-secret', PUBLIC_VAR: 'visible' },
+      extraAllowedEnvKeys: ['PUBLIC_VAR', 'OPENAI_API_KEY'],
+      denyPaths: [secretFile],
+      requireDenyPaths: true,
+      timeoutMs: 10_000,
+    })
+    expect(syncRes.sandboxed).toBe(true)
+    expect(syncRes.status).toBe('succeeded')
+    expect(JSON.parse(syncRes.stdout)).toEqual({
+      s: 'ERR:EACCES',
+      secretEnv: 'none',
+      pub: 'visible',
+    })
   })
 })

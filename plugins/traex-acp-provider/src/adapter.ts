@@ -37,6 +37,7 @@ import { CatalogObservationCache, type CatalogCacheKeyParts, type CachedCatalog 
 import { resolveAcpCommand, type AcpCommandResolver } from './command-resolve.js'
 import type { TraexAcpProviderConfig } from './config.js'
 import { buildPromptPayload, parseDelegatedToolCalls, type ImageAttachmentRef } from './prompt.js'
+import type { TurnIsolationScope, TurnIsolationScopeProvider } from '@dsh-ray/assistant-isolation'
 import { resolveTrustedSessionCwd, TrustedSessionCwdError, type LiveSessionLookup } from './session-cwd.js'
 
 export const TRAEX_PROVIDER_ROUTE = 'traex-agent'
@@ -166,6 +167,8 @@ export interface AdapterDependencies {
   attachments?: AcpImageAttachmentReader
   /** Dynamic attachment store lookup called per operation so plugin reload/unload stays current. */
   getAttachments?: () => AcpImageAttachmentReader | undefined
+  /** Optional Host policy scope resolver consulted before spawning local ACP processes. */
+  resolveTurnIsolationScope?: (sessionId: string | undefined) => TurnIsolationScope | undefined
 }
 
 const noAutomaticRetry: ResolvedRetryPolicy = Object.freeze({
@@ -398,6 +401,7 @@ export class TraexAcpAdapter extends LlmAdapter {
   private readonly liveSessions: LiveSessionLookup | undefined
   private readonly requestAttestor: AgentLoopRequestAttestor | undefined
   private readonly getAttachments: () => AcpImageAttachmentReader | undefined
+  private readonly resolveTurnIsolationScope: TurnIsolationScopeProvider | undefined
   private readonly lifecycle = new AbortController()
   private readonly catalogRefreshInFlight = new Map<AcpProviderRoute, Promise<CatalogObservation | undefined>>()
 
@@ -421,6 +425,7 @@ export class TraexAcpAdapter extends LlmAdapter {
     this.liveSessions = dependencies.liveSessions
     this.requestAttestor = dependencies.requestAttestor
     this.getAttachments = dependencies.getAttachments ?? (() => dependencies.attachments)
+    this.resolveTurnIsolationScope = dependencies.resolveTurnIsolationScope
   }
 
   /** Apply a live volatile configuration update in-place without tearing down the adapter. */
@@ -817,6 +822,8 @@ export class TraexAcpAdapter extends LlmAdapter {
         throw preflightFailure(error, spec.label)
       }
       let terminal: TraexSuccessfulStopReason | undefined
+      const requestSessionId = typeof options.sessionId === 'string' ? options.sessionId : undefined
+      const turnIsolationScope = this.resolveTurnIsolationScope?.(requestSessionId)
       const runnerOptions: RunTraexAcpOptions = {
         timeoutMs: this.config.timeoutMs,
         killGraceMs: this.config.killGraceMs,
@@ -831,6 +838,8 @@ export class TraexAcpAdapter extends LlmAdapter {
         onSettled: context => { transportContext = context },
         ...(authProbeDurationMs !== undefined ? { authProbeDurationMs } : {}),
         onCatalogObserved: observation => this.handleCatalogObserved(spec, observation),
+        ...(requestSessionId !== undefined ? { sessionId: requestSessionId } : {}),
+        ...(turnIsolationScope !== undefined ? { turnIsolationScope } : {}),
         signal,
       }
 

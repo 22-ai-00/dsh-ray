@@ -42,9 +42,14 @@ const SLASH_UPDATE_ATTEMPT_PATTERN = /^\/(?:update|upgrade)(?:$|[^a-z0-9_-])/iu
 
 export const OWNER_UPDATE_SLASH_USAGE = '用法：/update 或 /upgrade（不接受额外参数）；如需升级并恢复整体助手，请直接发送 /update。'
 
+function isQuotedOrQuarantinedInput(trimmed: string): boolean {
+  return trimmed.startsWith('>') || /^<(?:untrusted|data)\b/iu.test(trimmed)
+}
+
 export function parseOwnerUpdateSlashUsageError(text: string): string | undefined {
   if (typeof text !== 'string') return undefined
   const trimmed = text.trim()
+  if (isQuotedOrQuarantinedInput(trimmed)) return undefined
   if (EXACT_SLASH_UPDATE_PATTERN.test(trimmed)) return undefined
   return SLASH_UPDATE_ATTEMPT_PATTERN.test(trimmed) ? OWNER_UPDATE_SLASH_USAGE : undefined
 }
@@ -108,7 +113,7 @@ export function parseOwnerSelfIterationCommand(
 ): ParsedOwnerSelfIterationCommand | undefined {
   if (typeof text !== 'string') return undefined
   const trimmed = text.trim()
-  if (trimmed === '') return undefined
+  if (trimmed === '' || isQuotedOrQuarantinedInput(trimmed)) return undefined
   if (EXACT_SLASH_UPDATE_PATTERN.test(trimmed)) {
     return { action: 'upgradeAssistantAndRecover', sourceText: trimmed }
   }
@@ -138,7 +143,7 @@ export function parseOwnerVersionQuery(
 ): ParsedOwnerVersionQuery | undefined {
   if (typeof text !== 'string') return undefined
   const trimmed = text.trim()
-  if (trimmed === '') return undefined
+  if (trimmed === '' || isQuotedOrQuarantinedInput(trimmed)) return undefined
   if (SLASH_VERSION_PATTERN.test(trimmed)) {
     return Object.freeze({ intent: 'slash', sourceText: trimmed })
   }
@@ -158,7 +163,7 @@ export function parseOwnerVersionQuery(
 export function parseOwnerVetoCommand(text: string): ParsedOwnerVetoCommand | undefined {
   if (typeof text !== 'string') return undefined
   const trimmed = text.trim()
-  if (trimmed === '') return undefined
+  if (trimmed === '' || isQuotedOrQuarantinedInput(trimmed)) return undefined
   const match = OWNER_VETO_COMMAND_PATTERN.exec(trimmed)
   if (match === null) return undefined
   const rawArgs = (match[1] ?? '').trim()

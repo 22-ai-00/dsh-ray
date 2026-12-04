@@ -8476,7 +8476,7 @@ describe('real native Delivery Agent runtime', () => {
     expect(first.sends.at(-1)?.text).toContain('当前权限：请求批准（ask）')
     expect(first.sends.at(-1)?.text).toContain('请求批准（ask）')
     expect(first.sends.at(-1)?.text).toContain('帮我批准（auto）')
-    expect(first.sends.at(-1)?.text).toContain('完全访问权限（full）')
+    expect(first.sends.at(-1)?.text).toContain('完全自主（沙箱保护）（full）')
     expect(first.sends.at(-1)).toMatchObject({
       format: 'permission-picker',
       permissionPicker: {
@@ -8767,7 +8767,7 @@ describe('real native Delivery Agent runtime', () => {
     expect(flush).toHaveBeenCalled()
     expect(fixture.ctx.assistantPolicy.getEmergencyStop()).toMatchObject({ enabled: false, version: 2 })
     expectSafeAskPermission(fixture.permissionPresets!, activeSessionEvents(fixture.service, saved))
-    expect(fixture.sends.some(send => send.text.includes('已切换到完全访问权限'))).toBe(false)
+    expect(fixture.sends.some(send => send.text.includes('已切换到 完全自主（沙箱保护）（full）') || send.text.includes('已切换到完全访问权限'))).toBe(false)
     flush.mockRestore()
     await fixture.ctx.fiber.restart()
   })
@@ -9061,7 +9061,7 @@ describe('real native Delivery Agent runtime', () => {
     expect(lastSandboxMode(events)).toBe('danger-full-access')
     expect(lastApprovalPolicy(events)).toBe('never')
     expect(approvalReviewerOf(events)).toBe('none')
-    expect(fixture.sends.at(-1)?.text).toContain('已切换到 完全访问权限（full）')
+    expect(fixture.sends.at(-1)?.text).toContain('已切换到 完全自主（沙箱保护）（full）')
 
     await expect(fixture.service.settlePermissionSelection(selection)).resolves.toMatchObject({
       duplicate: true,
@@ -9357,7 +9357,7 @@ describe('real native Delivery Agent runtime', () => {
     await drive(restarted.service)
 
     const reconciled = activeSessionEvents(restarted.service, saved)
-    expect(restarted.sends.at(-1)?.text).toContain('当前权限：完全访问权限（full）')
+    expect(restarted.sends.at(-1)?.text).toContain('当前权限：完全自主（沙箱保护）（full）')
     expect(approvalReviewerOf(reconciled)).toBe('none')
     expect(reconciled.filter(event => event.type === 'assistant-policy/approval-reviewer')).toEqual([
       expect.objectContaining({ data: { reviewer: 'none' } }),
@@ -9419,7 +9419,7 @@ describe('real native Delivery Agent runtime', () => {
           expect.objectContaining({ data: { reviewer: 'none' } }),
         ])
         if (kind === 'text') expect(restarted.llm.requests).toHaveLength(1)
-        else expect(restarted.sends.at(-1)?.text).toContain('完全访问权限（full）')
+        else expect(restarted.sends.at(-1)?.text).toContain('完全自主（沙箱保护）（full）')
       } finally {
         restoreReader()
         now.mockRestore()
@@ -9594,7 +9594,7 @@ describe('real native Delivery Agent runtime', () => {
     const beforeConfirm = activeSessionEvents(fixture.service, saved)
     expect(fixture.sends.at(-1)?.text).toContain('🟠')
     expect(fixture.sends.at(-1)?.text).toContain('danger-full-access')
-    expect(fixture.sends.at(-1)?.text).toContain('任意文件')
+    expect(fixture.sends.at(-1)?.text).toContain('可写范围见 doctor')
     expect(fixture.sends.at(-1)?.text).toContain('网络')
     expect(fixture.sends.at(-1)?.text).toContain('/permission full confirm')
     expect(fixture.llm.requests).toHaveLength(0)
@@ -9613,7 +9613,7 @@ describe('real native Delivery Agent runtime', () => {
     expect(reviewerNone).toBeGreaterThan(sandboxDanger)
     expect(lastPermissionPreset(upgraded)).toBe('unlocked-dynamic-id')
     expect(approvalReviewerOf(upgraded)).toBe('none')
-    expect(fixture.sends.at(-1)?.text).toContain('已切换到 完全访问权限（full）')
+    expect(fixture.sends.at(-1)?.text).toContain('已切换到 完全自主（沙箱保护）（full）')
 
     const beforeDowngrade = upgraded.length
     await fixture.service.acceptInbound(message('evt-permission-ask', '/permission ask', 'command'))

@@ -1,5 +1,6 @@
 import { execFile as nodeExecFile } from 'node:child_process'
 import { buildTraexEnv } from './acp-client.js'
+import { wrapTraexWithOsIsolation } from './isolation.js'
 
 export interface AuthCommandResult {
   readonly exitCode: number
@@ -48,9 +49,22 @@ export async function verifyTraexAuth(
 }
 
 export const runAuthCommand: AuthCommandRunner = (command, args, options) => new Promise((resolve, reject) => {
-  nodeExecFile(command, [...args], {
+  let isolated: ReturnType<typeof wrapTraexWithOsIsolation>
+  try {
+    isolated = wrapTraexWithOsIsolation({
+      backend: 'traex',
+      command,
+      args,
+      cwd: options.cwd,
+      env: buildTraexEnv(options.extraEnvNames),
+    })
+  } catch (error) {
+    reject(error)
+    return
+  }
+  nodeExecFile(isolated.command, [...isolated.args], {
     cwd: options.cwd,
-    env: buildTraexEnv(options.extraEnvNames),
+    env: isolated.env,
     encoding: 'utf8',
     maxBuffer: options.maxOutputBytes,
     timeout: options.timeoutMs,
@@ -58,6 +72,7 @@ export const runAuthCommand: AuthCommandRunner = (command, args, options) => new
     shell: false,
     windowsHide: true,
   }, (error, stdout, stderr) => {
+    try { isolated.cleanup() } catch {}
     if (error === null) {
       resolve({ exitCode: 0, signal: null, stdout, stderr })
       return

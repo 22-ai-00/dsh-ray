@@ -625,6 +625,9 @@ export async function apply(ctx: ClientContext): Promise<() => Promise<void>> {
         ...(typeof remote.pendingApprovals === 'function'
           ? { pendingApprovals: () => remote.pendingApprovals!() }
           : {}),
+        ...(typeof remote.waitForApprovalRevision === 'function'
+          ? { waitForApprovalRevision: (afterRevision, timeoutMs) => remote.waitForApprovalRevision!(afterRevision, timeoutMs) }
+          : {}),
         ...(typeof remote.decideApproval === 'function'
           ? {
               decideApproval: async (source, proposalId, decision, reason) => {

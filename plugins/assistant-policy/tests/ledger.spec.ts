@@ -133,15 +133,20 @@ async function concurrentlyMigrate(path: string): Promise<MigrationWorkerResult[
   }
 }
 
-function seedLegacyVersion(path: string, version: 1 | 2 | 3 | 5 | 6): void {
+function seedLegacyVersion(path: string, version: 1 | 2 | 3 | 5 | 6 | 7): void {
   new PolicyLedger({ path }).close()
   const database = new DatabaseSync(path)
   database.exec('PRAGMA foreign_keys = OFF')
-  database.exec(`
-    DROP TABLE IF EXISTS policy_leases;
-    DROP TABLE IF EXISTS policy_commit_heads;
-    DROP TABLE IF EXISTS policy_idempotency_bindings;
-  `)
+  if (version <= 7) {
+    database.exec('DROP TABLE IF EXISTS tool_approval_consumptions;')
+  }
+  if (version <= 6) {
+    database.exec(`
+      DROP TABLE IF EXISTS policy_leases;
+      DROP TABLE IF EXISTS policy_commit_heads;
+      DROP TABLE IF EXISTS policy_idempotency_bindings;
+    `)
+  }
   if (version <= 3) database.exec('DROP TABLE approval_idempotency_tombstones')
   if (version <= 5) {
     database.exec('DROP INDEX approval_dispatches_pending_idx')
@@ -208,7 +213,7 @@ describe('policy ledger', () => {
     `).all() as { name: string }[]
     database.close()
 
-    expect(version.user_version).toBe(7)
+    expect(version.user_version).toBe(8)
     expect(dispatchColumns.map(column => column.name)).toEqual([
       'proposal_id',
       'route_version',
@@ -239,6 +244,7 @@ describe('policy ledger', () => {
       'policy_idempotency_bindings',
       'policy_leases',
       'schema_meta',
+      'tool_approval_consumptions',
     ])
   })
 
@@ -332,7 +338,7 @@ describe('policy ledger', () => {
       .get() as { count: number }
     migrated.close()
 
-    expect(version.user_version).toBe(7)
+    expect(version.user_version).toBe(8)
     expect(proposal.diff_text).toBeNull()
     expect(dispatches.count).toBe(0)
   })
@@ -462,7 +468,7 @@ describe('policy ledger', () => {
       ORDER BY id
     `).all() as Array<{ id: string; diff_text: string | null }>
     inspected.close()
-    expect(schema.user_version).toBe(7)
+    expect(schema.user_version).toBe(8)
     expect(dispatch).toEqual({
       route_version: 1,
       binding_version: null,
@@ -515,8 +521,8 @@ describe('policy ledger', () => {
       ORDER BY name
     `).all() as { name: string }[]
     migrated.close()
-    expect(schema.user_version).toBe(7)
-    expect(meta.value).toBe('7')
+    expect(schema.user_version).toBe(8)
+    expect(meta.value).toBe('8')
     expect(tables.map(t => t.name)).toEqual([
       'policy_commit_heads',
       'policy_idempotency_bindings',
@@ -524,7 +530,7 @@ describe('policy ledger', () => {
     ])
   })
 
-  test.each([0, 1, 2, 3, 5, 6] as const)(
+  test.each([0, 1, 2, 3, 5, 6, 7] as const)(
     'serializes two process openers while migrating schema v%s',
     async version => {
       const path = await temporaryDatabase()
@@ -536,7 +542,7 @@ describe('policy ledger', () => {
       const schema = migrated.prepare('PRAGMA user_version').get() as { user_version: number }
       const journal = migrated.prepare('PRAGMA journal_mode').get() as { journal_mode: string }
       migrated.close()
-      expect(schema.user_version).toBe(7)
+      expect(schema.user_version).toBe(8)
       expect(journal.journal_mode).toBe('wal')
     },
   )
@@ -625,7 +631,7 @@ describe('policy ledger', () => {
     `).all() as Array<{ name: string; dflt_value: string | null }>)
       .find(column => column.name === 'intent_hash')
     migrated.close()
-    expect(schema.user_version).toBe(7)
+    expect(schema.user_version).toBe(8)
     expect(tombstone.intent_hash).toBe('legacy-v4-unbound')
     expect(intentColumn?.dflt_value).toBeNull()
   })

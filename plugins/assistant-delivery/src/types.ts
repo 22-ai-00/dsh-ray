@@ -933,7 +933,16 @@ export interface AutomationIncidentPresentation {
   resolvedAt?: number
 }
 
-export type DeliveryPresentation = ApprovalApplicationPresentation | AutomationIncidentPresentation
+export interface ApprovalResultPresentation {
+  kind: 'approval-result'
+  decision: 'approved' | 'rejected' | 'expired'
+  proposalId: string
+}
+
+export type DeliveryPresentation =
+  | ApprovalApplicationPresentation
+  | ApprovalResultPresentation
+  | AutomationIncidentPresentation
 
 export interface DeliveryPresentationUpdate {
   /** Stable producer-owned lifecycle identity. */

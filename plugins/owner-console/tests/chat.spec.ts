@@ -558,7 +558,7 @@ describe('owner console chat sending and permissions', () => {
     expect(permissionValue({ currentValue: '' })).toBeUndefined()
     expect(permissionValue(null)).toBeUndefined()
     expect(permissionLabel('workspace-write', catalog)).toBe('工作区写入')
-    expect(permissionLabel('danger-full-access')).toBe('完全访问')
+    expect(permissionLabel('danger-full-access')).toBe('完全自主（沙箱保护）')
     expect(permissionLabel('unconfigured', catalog)).toBe('unconfigured')
     expect(permissionLabel(undefined)).toBe('权限不可用')
     expect(permissionOptions(catalog, 'custom').map(option => option.value))

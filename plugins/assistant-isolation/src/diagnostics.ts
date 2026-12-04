@@ -1,8 +1,19 @@
+import type { ResolvedHostWritableScope } from '@dsh-ray/assistant-growth-contract'
+import type { Context } from '@deepseek-ai/cordis'
 import { existsSync, lstatSync, realpathSync } from 'node:fs'
+import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
+import { resolveDshHomeDir, resolveUnifiedDenyPaths } from './deny-paths.js'
+import { resolveSandboxCacheDirs, type SandboxCacheDirs } from './env-allowlist.js'
 import { canonicalAbsolutePath, isPrivateDirectoryStats, matchesOwnerUid } from './fs-ownership.js'
+import { resolveHostIsolationScope, type RayHomeResolver } from './host-kernel-isolation.js'
+import { DEFAULT_MACOS_SANDBOX_EXEC } from './macos-command.js'
+import { resolveIsolationBackend, type IsolationBackend } from './platform.js'
+import { probeLinuxBwrapUsernsSync, type LinuxBwrapUsernsProbeResult } from './probe.js'
+import { DEFAULT_BWRAP_PATH } from './subprocess.js'
 import type { IsolationGrant } from './types.js'
+import { DEFAULT_WINDOWS_POWERSHELL } from './windows-job.js'
 
 export type IsolationGrantDiagnosticReason =
   | 'database-missing' | 'database-unavailable' | 'database-corrupt' | 'schema-unsupported'
@@ -103,5 +114,129 @@ export function inspectIsolationGrant(input: { stateRoot: string; grant: Isolati
   } finally {
     if (transaction) try { database?.exec('COMMIT') } catch { try { database?.exec('ROLLBACK') } catch {} }
     database?.close()
+  }
+}
+
+export interface HostIsolationDiagnosticInput {
+  readonly ctx?: Context
+  readonly cwd?: string
+  readonly rayHome?: string
+  readonly dshHome?: string
+  readonly homeDir?: string
+  readonly bwrapPath?: string
+  readonly sandboxExecPath?: string
+  readonly powershellPath?: string
+  readonly extraDenyPaths?: readonly string[]
+  readonly extraWritableRoots?: readonly string[]
+  readonly platform?: NodeJS.Platform
+}
+
+export interface HostIsolationDiagnostic {
+  readonly platform: NodeJS.Platform
+  readonly backend: IsolationBackend
+  readonly defaultOn: true
+  readonly envIsolation: 'clearenv-allowlist'
+  readonly usernsProbe?: LinuxBwrapUsernsProbeResult
+  readonly macosSandboxExec?: { readonly path: string; readonly available: boolean }
+  readonly windowsJob?: { readonly path: string; readonly available: boolean; readonly note: string }
+  readonly scope: ResolvedHostWritableScope
+  readonly writableRoots: readonly string[]
+  readonly denyPaths: readonly string[]
+  readonly readOnlyInstallPaths: readonly string[]
+  readonly denySummary: {
+    readonly rayHome?: string
+    readonly dshHome: string
+    readonly totalDenyPaths: number
+    readonly extractedKeyPaths: readonly string[]
+  }
+  readonly sandboxCacheDirs: SandboxCacheDirs
+}
+
+/**
+ * Inspect active host OS isolation configuration, backend readiness, writable roots, and unified deny mask.
+ * Used by `doctor` commands (`packages/cli` and `plugins/owner-console`).
+ */
+export function inspectHostIsolationDiagnostics(
+  input: HostIsolationDiagnosticInput = {},
+): HostIsolationDiagnostic {
+  const platform = input.platform ?? process.platform
+  const backend = resolveIsolationBackend('auto', platform)
+  const homeDir = input.homeDir ?? homedir()
+  const dshHome = resolveDshHomeDir(input.dshHome, homeDir, process.env, platform)
+  const cwd = input.cwd ?? process.cwd()
+
+  let rayHome = input.rayHome
+  if (!rayHome && input.ctx) {
+    try {
+      const candidate = (input.ctx.get('assistantPolicy' as never) as { rayHomeDir?: () => string | undefined } | undefined)?.rayHomeDir?.()
+      if (candidate && typeof candidate === 'string') rayHome = candidate
+    } catch {
+      // Ignore unavailable service.
+    }
+  }
+
+  const resolvers = new Set<RayHomeResolver>()
+  if (rayHome) resolvers.add(() => rayHome)
+
+  const denyResult = resolveUnifiedDenyPaths({
+    ...(rayHome !== undefined ? { rayHome } : {}),
+    dshHome,
+    homeDir,
+    platform,
+    ...(input.ctx !== undefined ? { ctx: input.ctx } : {}),
+    ...(input.extraDenyPaths !== undefined ? { extraDenyPaths: input.extraDenyPaths } : {}),
+  })
+
+  const scope = resolveHostIsolationScope(input.ctx, resolvers, {
+    cwd,
+    denyPaths: denyResult.denyPaths,
+    options: {
+      platform,
+      homeDir,
+      dshHome,
+      ...(input.extraDenyPaths !== undefined ? { extraDenyPaths: input.extraDenyPaths } : {}),
+      ...(input.extraWritableRoots !== undefined ? { extraWritableRoots: input.extraWritableRoots } : {}),
+    },
+  })
+
+  const sandboxCacheDirs = resolveSandboxCacheDirs(rayHome ?? dshHome, platform)
+  const bwrapPath = input.bwrapPath ?? DEFAULT_BWRAP_PATH
+  const sandboxExecPath = input.sandboxExecPath ?? DEFAULT_MACOS_SANDBOX_EXEC
+  const powershellPath = input.powershellPath ?? DEFAULT_WINDOWS_POWERSHELL
+
+  let usernsProbe: LinuxBwrapUsernsProbeResult | undefined
+  if (platform === 'linux') {
+    usernsProbe = probeLinuxBwrapUsernsSync(bwrapPath)
+  }
+
+  return {
+    platform,
+    backend,
+    defaultOn: true,
+    envIsolation: 'clearenv-allowlist',
+    ...(usernsProbe !== undefined ? { usernsProbe } : {}),
+    ...(platform === 'darwin'
+      ? { macosSandboxExec: { path: sandboxExecPath, available: existsSync(sandboxExecPath) } }
+      : {}),
+    ...(platform === 'win32'
+      ? {
+          windowsJob: {
+            path: powershellPath,
+            available: true,
+            note: 'Windows enforces Job Object resource limits and env allowlist scrubbing without Linux/macOS filesystem path masking.',
+          },
+        }
+      : {}),
+    scope,
+    writableRoots: [...scope.writableRoots],
+    denyPaths: [...denyResult.denyPaths],
+    readOnlyInstallPaths: [...denyResult.readOnlyInstallPaths],
+    denySummary: {
+      ...(denyResult.summary.rayHome !== undefined ? { rayHome: denyResult.summary.rayHome } : {}),
+      dshHome: denyResult.summary.dshHome,
+      totalDenyPaths: denyResult.summary.totalDenyPaths,
+      extractedKeyPaths: [...denyResult.summary.extractedKeyPaths],
+    },
+    sandboxCacheDirs,
   }
 }

@@ -1061,7 +1061,7 @@ describe('Lark SDK boundary', () => {
       .toEqual([
         '**请求批准（ask）**',
         "**<font color='blue'>✓ 帮我批准（auto）</font>**",
-        "**<font color='orange'>完全访问权限（full）</font>**",
+        "**<font color='orange'>完全自主（沙箱保护）（full）</font>**",
       ])
 
     const buttons = elements.filter(element => element.tag === 'button')
@@ -1084,12 +1084,12 @@ describe('Lark SDK boundary', () => {
         value: { permissionPicker: 'signed-full' },
         behaviors: [{ type: 'callback', value: { permissionPicker: 'signed-full' } }],
         confirm: {
-          title: { tag: 'plain_text', content: '确认开启完全访问权限？' },
-          text: { tag: 'plain_text', content: '开启后可访问互联网和电脑上的任何文件，并关闭逐次审批。' },
+          title: { tag: 'plain_text', content: '确认开启完全自主（沙箱保护）？' },
+          text: { tag: 'plain_text', content: '不逐条审批，可写范围见 doctor；OS 沙箱仍持续隔离宿主敏感路径与凭证。' },
         },
       }),
     ])
-    expect(JSON.stringify(blocks[2])).toContain('不受限制')
+    expect(JSON.stringify(blocks[2])).toContain('可写范围见 doctor')
     expect(JSON.stringify(blocks[2])).toContain('orange')
   })
 
@@ -1111,7 +1111,7 @@ describe('Lark SDK boundary', () => {
       .toEqual([
         '**请求批准（ask）**',
         '**帮我批准（auto）**',
-        "**<font color='orange'>完全访问权限（full）</font>**",
+        "**<font color='orange'>完全自主（沙箱保护）（full）</font>**",
       ])
     expect(elements.filter(element => element.tag === 'button').map(button => button.type))
       .toEqual(['default', 'default', 'danger'])

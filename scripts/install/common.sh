@@ -3622,7 +3622,7 @@ dsh_ray_apply_permission_choice() {
   local dry_run="$5"
 
   if [[ "$preset" == 'preserve' ]]; then
-    printf '权限默认值：保留现有 Settings 和已有会话选择；没有用户设置的新会话默认 danger-full-access（Full access，可访问任意文件和网络，不逐次请求批准）。可用 --permission workspace-write 选择更严格的默认值。\n'
+    printf '权限默认值：保留现有 Settings 和已有会话选择；没有用户设置的新会话默认 danger-full-access（完全自主（沙箱保护），不逐条审批，可写范围见 doctor；OS 沙箱仍持续隔离宿主敏感路径与凭据）。可用 --permission workspace-write 选择更严格的默认值。\n'
     return 0
   fi
   if [[ "$preset" == 'danger-full-access' && "$confirmed" != '1' ]]; then

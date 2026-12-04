@@ -331,12 +331,15 @@ export function registerMemoryTools(ctx: Context, service: PersonalMemoryService
     },
   })
   ctx.tools.register(manage)
-  const policy = ctx.get('assistantPolicy') as { registerPreauthorizedTool?: (
-    caller: Context,
-    definition: typeof manage,
-    authorize: (exec: Parameters<PersonalMemoryService['hasCurrentOwnerToolProof']>[0]) => boolean,
-    options?: { denialReason?: string },
-  ) => void } | undefined
+  const policy = ctx.get('assistantPolicy') as {
+    registerPreauthorizedTool?: (
+      caller: Context,
+      definition: typeof manage,
+      authorize: (exec: Parameters<PersonalMemoryService['hasCurrentOwnerToolProof']>[0]) => boolean,
+      options?: { denialReason?: string },
+    ) => void
+    markCallTaint?: (sessionId: string, callId: string, source: 'recalled-episode') => void
+  } | undefined
   try { policy?.registerPreauthorizedTool?.(ctx, manage, exec => service.hasCurrentOwnerToolProof(exec)) }
   catch (error) {
     if (!(error instanceof Error) || !error.message.startsWith('assistant-policy: preauthorization is reserved for ')) throw error
@@ -387,6 +390,8 @@ export function registerMemoryTools(ctx: Context, service: PersonalMemoryService
                   channel: { type: 'string', required: true },
                   role: { type: 'string', required: true },
                   text: { type: 'string', required: true },
+                  trustTier: { type: 'string', required: true },
+                  tainted: { type: 'boolean', required: true },
                   createdAt: { type: 'integer', required: true },
                 },
               },
@@ -402,6 +407,9 @@ export function registerMemoryTools(ctx: Context, service: PersonalMemoryService
           ...(args.channel === undefined ? {} : { channel: args.channel }),
           ...(args.limit === undefined ? {} : { limit: args.limit }),
         })
+        if (exec.agent?.session && result.turns.some(t => t.tainted === true || t.channel.startsWith('taught:'))) {
+          policy?.markCallTaint?.(String(exec.agent.session.id), String(exec.callId), 'recalled-episode')
+        }
         return {
           episodes: result.episodes.map(ep => ({
             episodeId: ep.episodeId,
@@ -418,6 +426,8 @@ export function registerMemoryTools(ctx: Context, service: PersonalMemoryService
             channel: t.channel,
             role: t.role,
             text: t.text,
+            trustTier: t.trustTier ?? (t.tainted === true || t.channel.startsWith('taught:') ? 'untrusted-external' : 'owner-instruction'),
+            tainted: t.tainted === true || t.channel.startsWith('taught:'),
             createdAt: t.createdAt,
           })),
         }

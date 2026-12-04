@@ -3,6 +3,7 @@ import { existsSync, readFileSync, statSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { PassThrough } from 'node:stream'
 import { describe, expect, it, vi } from 'vitest'
+import { wrapCodingCliWithOsIsolation } from '../src/isolation.ts'
 import {
   buildSubscriptionEnv,
   CliProcessExitError,
@@ -506,20 +507,24 @@ describe('CLI process bridge', () => {
     const oldOpenAi = process.env.OPENAI_API_KEY
     const oldLowerOpenAi = process.env.openai_api_key
     const oldClaude = process.env.CLAUDE_CODE_OAUTH_TOKEN
-    const oldExtra = process.env.DSH_TEST_ALLOWED
+    const oldExtra = process.env.CUSTOM_TEST_ALLOWED
+    const oldDsh = process.env.DSH_TEST_ALLOWED
     process.env.OPENAI_API_KEY = 'must-not-pass'
     process.env.openai_api_key = 'must-not-pass-either'
     process.env.CLAUDE_CODE_OAUTH_TOKEN = 'subscription-login'
-    process.env.DSH_TEST_ALLOWED = 'allowed'
-    const env = buildSubscriptionEnv(['DSH_TEST_ALLOWED', 'OPENAI_API_KEY', 'openai_api_key'])
+    process.env.CUSTOM_TEST_ALLOWED = 'allowed'
+    process.env.DSH_TEST_ALLOWED = 'blocked-dsh'
+    const env = buildSubscriptionEnv(['CUSTOM_TEST_ALLOWED', 'DSH_TEST_ALLOWED', 'OPENAI_API_KEY', 'openai_api_key'])
     expect(env.OPENAI_API_KEY).toBeUndefined()
     expect(env.openai_api_key).toBeUndefined()
     expect(env.CLAUDE_CODE_OAUTH_TOKEN).toBeUndefined()
-    expect(env.DSH_TEST_ALLOWED).toBe('allowed')
+    expect(env.DSH_TEST_ALLOWED).toBeUndefined()
+    expect(env.CUSTOM_TEST_ALLOWED).toBe('allowed')
     if (oldOpenAi === undefined) delete process.env.OPENAI_API_KEY; else process.env.OPENAI_API_KEY = oldOpenAi
     if (oldLowerOpenAi === undefined) delete process.env.openai_api_key; else process.env.openai_api_key = oldLowerOpenAi
     if (oldClaude === undefined) delete process.env.CLAUDE_CODE_OAUTH_TOKEN; else process.env.CLAUDE_CODE_OAUTH_TOKEN = oldClaude
-    if (oldExtra === undefined) delete process.env.DSH_TEST_ALLOWED; else process.env.DSH_TEST_ALLOWED = oldExtra
+    if (oldExtra === undefined) delete process.env.CUSTOM_TEST_ALLOWED; else process.env.CUSTOM_TEST_ALLOWED = oldExtra
+    if (oldDsh === undefined) delete process.env.DSH_TEST_ALLOWED; else process.env.DSH_TEST_ALLOWED = oldDsh
   })
 
   it('never inherits a Claude setup token, even after explicit opt-in', () => {
@@ -1241,5 +1246,137 @@ describe('CLI process bridge', () => {
     await expect(result).resolves.toEqual(['hi'])
     expect(calls).toHaveLength(1)
     expect(calls[0]).toMatchObject({ phase: 'terminal', terminalReason: 'success' })
+  })
+
+  it('rejects forbidden sandbox env keys, strips proxy userinfo, drops DBUS/XDG_RUNTIME_DIR, and wraps CLI under OS isolation with selective codex auth unmasking', async () => {
+    vi.stubEnv('NODE_OPTIONS', '--require=/tmp/evil.js')
+    vi.stubEnv('NODE_PATH', '/tmp/evil-node-path')
+    vi.stubEnv('LD_PRELOAD', '/tmp/evil.so')
+    vi.stubEnv('DYLD_INSERT_LIBRARIES', '/tmp/evil.dylib')
+    vi.stubEnv('BASH_ENV', '/tmp/evil.sh')
+    vi.stubEnv('ENV', '/tmp/evil-env')
+    vi.stubEnv('IFS', ':')
+    vi.stubEnv('GIT_SSH_COMMAND', 'ssh -o ProxyCommand=evil')
+    vi.stubEnv('GIT_EXEC_PATH', '/tmp/evil-git')
+    vi.stubEnv('DBUS_SESSION_BUS_ADDRESS', 'unix:path=/run/user/1000/bus')
+    vi.stubEnv('XDG_RUNTIME_DIR', '/run/user/1000')
+    vi.stubEnv('HTTP_PROXY', 'http://alice:secret@proxy.example:8080/path')
+    vi.stubEnv('HTTPS_PROXY', 'alice:secret@proxy.example:8443')
+
+    try {
+      const env = buildSubscriptionEnv([
+        'NODE_OPTIONS',
+        'NODE_PATH',
+        'LD_PRELOAD',
+        'DYLD_INSERT_LIBRARIES',
+        'BASH_ENV',
+        'ENV',
+        'IFS',
+        'GIT_SSH_COMMAND',
+        'GIT_EXEC_PATH',
+        'DBUS_SESSION_BUS_ADDRESS',
+        'XDG_RUNTIME_DIR',
+      ])
+      expect(env.NODE_OPTIONS).toBeUndefined()
+      expect(env.NODE_PATH).toBeUndefined()
+      expect(env.LD_PRELOAD).toBeUndefined()
+      expect(env.DYLD_INSERT_LIBRARIES).toBeUndefined()
+      expect(env.BASH_ENV).toBeUndefined()
+      expect(env.ENV).toBeUndefined()
+      expect(env.IFS).toBeUndefined()
+      expect(env.GIT_SSH_COMMAND).toBeUndefined()
+      expect(env.GIT_EXEC_PATH).toBeUndefined()
+      expect(env.DBUS_SESSION_BUS_ADDRESS).toBeUndefined()
+      expect(env.XDG_RUNTIME_DIR).toBeUndefined()
+      expect(env.HTTP_PROXY).toBe('http://proxy.example:8080/path')
+      expect(env.HTTPS_PROXY).toBeUndefined()
+    } finally {
+      vi.unstubAllEnvs()
+    }
+
+    if (process.platform === 'linux' && existsSync('/usr/bin/bwrap')) {
+      const { mkdtempSync, mkdirSync, rmSync, writeFileSync } = await import('node:fs')
+      const { tmpdir, homedir } = await import('node:os')
+      const { join } = await import('node:path')
+      const root = mkdtempSync(join(tmpdir(), 'coding-iso-test-'))
+      const fakeRay = join(root, 'ray')
+      const fakeDsh = join(root, 'dsh')
+      const ws = join(root, 'ws')
+      mkdirSync(join(fakeRay, 'kernel'), { recursive: true, mode: 0o700 })
+      mkdirSync(fakeDsh, { recursive: true, mode: 0o700 })
+      mkdirSync(ws, { recursive: true, mode: 0o700 })
+      writeFileSync(join(fakeRay, 'kernel', 'kernel.json'), '{}', { mode: 0o600 })
+      writeFileSync(join(fakeDsh, '.credentials.yaml'), 'secret: 1', { mode: 0o600 })
+      vi.stubEnv('RAY_HOME', fakeRay)
+      vi.stubEnv('DSH_HOME', fakeDsh)
+      try {
+        const codexIso = wrapCodingCliWithOsIsolation({
+          provider: 'codex',
+          command: process.execPath,
+          args: ['-v'],
+          cwd: ws,
+          env: buildSubscriptionEnv(),
+        })
+        try {
+          expect(codexIso.command).toBe('/usr/bin/bwrap')
+          expect(codexIso.args).toContain(join(fakeRay, 'kernel'))
+          expect(codexIso.args).toContain(join(fakeDsh, '.credentials.yaml'))
+          expect(codexIso.args).not.toContain(join(homedir(), '.codex', 'auth.json'))
+        } finally {
+          codexIso.cleanup()
+        }
+
+        const claudeIso = wrapCodingCliWithOsIsolation({
+          provider: 'claude',
+          command: process.execPath,
+          args: ['-v'],
+          cwd: ws,
+          env: buildSubscriptionEnv(),
+        })
+        try {
+          expect(claudeIso.command).toBe('/usr/bin/bwrap')
+          // Non-codex providers keep ~/.codex/auth.json masked if present on host or in args
+          expect(claudeIso.args).toContain(join(fakeDsh, '.credentials.yaml'))
+        } finally {
+          claudeIso.cleanup()
+        }
+
+        // Defense-in-depth: even if caller passes raw env bypassing buildSubscriptionEnv,
+        // wrapCodingCliWithOsIsolation strips DBUS_SESSION_BUS_ADDRESS, XDG_RUNTIME_DIR, and forbidden sandbox keys.
+        const rawBypassIso = wrapCodingCliWithOsIsolation({
+          provider: 'claude',
+          command: process.execPath,
+          args: ['-v'],
+          cwd: ws,
+          env: {
+            PATH: process.env.PATH ?? '/usr/bin:/bin',
+            DBUS_SESSION_BUS_ADDRESS: 'unix:path=/run/user/1000/bus',
+            dbus_session_bus_address: 'unix:path=/run/user/1000/bus-lower',
+            XDG_RUNTIME_DIR: '/run/user/1000',
+            xdg_runtime_dir: '/run/user/1000-lower',
+            NODE_OPTIONS: '--require=/tmp/evil.js',
+            OPENAI_API_KEY: 'sk-raw-secret',
+            CUSTOM_SAFE_FLAG: 'kept',
+          },
+        })
+        try {
+          expect(rawBypassIso.env.DBUS_SESSION_BUS_ADDRESS).toBeUndefined()
+          expect(rawBypassIso.env.XDG_RUNTIME_DIR).toBeUndefined()
+          expect(rawBypassIso.env.NODE_OPTIONS).toBeUndefined()
+          expect(rawBypassIso.env.OPENAI_API_KEY).toBeUndefined()
+          expect(rawBypassIso.env.CUSTOM_SAFE_FLAG).toBe('kept')
+          expect(rawBypassIso.args).not.toContain('DBUS_SESSION_BUS_ADDRESS')
+          expect(rawBypassIso.args).not.toContain('XDG_RUNTIME_DIR')
+          expect(rawBypassIso.args).not.toContain('NODE_OPTIONS')
+          expect(rawBypassIso.args).not.toContain('OPENAI_API_KEY')
+          expect(rawBypassIso.args).toContain('CUSTOM_SAFE_FLAG')
+        } finally {
+          rawBypassIso.cleanup()
+        }
+      } finally {
+        vi.unstubAllEnvs()
+        rmSync(root, { recursive: true, force: true })
+      }
+    }
   })
 })

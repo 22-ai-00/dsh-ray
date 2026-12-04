@@ -969,4 +969,59 @@ describe('RayHomeRuntime & Body Kernel', () => {
 
     await ctx.fiber.dispose()
   })
+
+  test('SM1a extraWritableRoots is Body-Kernel-owned (owner approval only) and resolveTurnIsolationScope latches taint monotonically', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'ray-home-sm1a-kernel-'))
+    tempDirs.push(root)
+    const rayHome = join(root, 'ray-home')
+    const extraDir = join(root, 'owner-extra-dir')
+    mkdirSync(extraDir, { recursive: true })
+
+    const ctx = new Context()
+    const policy = new AssistantPolicyService(ctx, {
+      databasePath: join(root, 'policy.sqlite'),
+      rayHome,
+      proposalMaintenanceIntervalMs: 0,
+    })
+    const raySelf = policy.raySelf!
+    await raySelf.whenReady()
+
+    // Initially empty; Ray proposing a writable-roots change does not activate it until owner approves.
+    expect(policy.getExtraWritableRoots()).toEqual([])
+    const proposal = raySelf.proposeKernelChange({
+      section: 'writable-roots',
+      summary: 'Allow owner extra dir',
+      reason: 'Owner needs access to external build directory',
+      patch: { extraWritableRoots: [extraDir, '/', '/etc', join(rayHome, 'kernel')] },
+    })
+    expect(policy.getExtraWritableRoots()).toEqual([])
+
+    // Owner approves -> extraDir is added, overbroad/kernel paths are filtered out.
+    const decision = raySelf.applyOwnerKernelDecision(proposal.proposalId, 'approved', 'owner:sm1a-proof')
+    expect(decision.kernel.extraWritableRoots).toEqual([extraDir])
+    expect(policy.getExtraWritableRoots()).toEqual([extraDir])
+
+    // Monotonic TurnIsolationScope provider hook
+    const disposeUntainted = policy.registerTurnIsolationScopeProvider(sessionId => ({
+      ...(sessionId !== undefined ? { sessionId } : {}),
+      tainted: false,
+    }))
+    const disposeTainted = policy.registerTurnIsolationScopeProvider(sessionId => ({
+      ...(sessionId !== undefined ? { sessionId } : {}),
+      tainted: true,
+      boundWorkspace: extraDir,
+    }))
+    expect(policy.resolveTurnIsolationScope('sess-1')).toMatchObject({
+      sessionId: 'sess-1',
+      tainted: true,
+      boundWorkspace: extraDir,
+    })
+    disposeTainted()
+    expect(policy.resolveTurnIsolationScope('sess-1')).toMatchObject({
+      tainted: false,
+    })
+    disposeUntainted()
+
+    await ctx.fiber.dispose()
+  })
 })

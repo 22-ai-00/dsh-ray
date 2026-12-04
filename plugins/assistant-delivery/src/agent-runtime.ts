@@ -147,6 +147,11 @@ import type {
   PermissionPickerIntent,
   PermissionPickerLevel,
 } from './types.js'
+import {
+  wrapQuarantinedData,
+  type TaintSourceKind,
+  type TrustTier,
+} from '@dsh-ray/assistant-growth-contract'
 
 declare module '@deepseek-ai/dsh-llm' {
   interface MessageSourceMap {
@@ -156,8 +161,51 @@ declare module '@deepseek-ai/dsh-llm' {
       account: string
       eventId: string
       trust: 'untrusted'
+      tainted?: boolean
+      taintSource?: TaintSourceKind
+      trustTier?: TrustTier
     }
   }
+}
+
+function isUnquotedNonForwardedBody(
+  envelope: Readonly<InboundEnvelope>,
+  options?: { readonly allowReply?: boolean },
+): boolean {
+  if (envelope.metadata?.senderIsBot === 'true') return false
+  if (envelope.metadata?.['lark.isForwarded'] === 'true') return false
+  const rawType = envelope.metadata?.['lark.rawContentType']
+  if (rawType === 'merge_forward' || rawType === 'interactive') return false
+  if (rawType !== undefined && rawType !== 'text' && rawType !== 'post' && rawType !== 'image' && rawType !== 'file') {
+    return false
+  }
+  if (!options?.allowReply) {
+    if (envelope.metadata?.replyToProviderMessageId !== undefined) return false
+    if (envelope.metadata?.replyToMessageId !== undefined) return false
+    const trimmed = envelope.text.trimStart()
+    if (trimmed.startsWith('>') || /^<(?:untrusted|data)\b/iu.test(trimmed)) return false
+  }
+  return true
+}
+
+function isPlainOwnerBody(
+  envelope: Readonly<InboundEnvelope>,
+  options?: { readonly allowReply?: boolean },
+): boolean {
+  if (!isUnquotedNonForwardedBody(envelope, options)) return false
+  if ((envelope.attachments?.length ?? 0) > 0) return false
+  const rawType = envelope.metadata?.['lark.rawContentType']
+  if (rawType !== undefined && rawType !== 'text' && rawType !== 'post') return false
+  if (!options?.allowReply && envelope.metadata?.['lark.hasNonTextOrForwardedData'] === 'true') return false
+  return true
+}
+
+function isUntrustedExternalEnvelope(envelope: Readonly<InboundEnvelope>): boolean {
+  if (envelope.metadata?.senderIsBot === 'true') return true
+  if (envelope.metadata?.['lark.isForwarded'] === 'true') return true
+  const rawType = envelope.metadata?.['lark.rawContentType']
+  if (rawType === 'merge_forward' || rawType === 'interactive') return true
+  return false
 }
 
 interface DshDeliveryRuntimeOptions {
@@ -1017,7 +1065,7 @@ function ensureApprovalPolicy(
 function permissionLevelLabel(level: 'ask' | 'auto' | 'full' | 'custom'): string {
   if (level === 'ask') return '请求批准（ask）'
   if (level === 'auto') return '帮我批准（auto）'
-  if (level === 'full') return '完全访问权限（full）'
+  if (level === 'full') return '完全自主（沙箱保护）（full）'
   return '自定义安全组合（custom）'
 }
 
@@ -1055,7 +1103,7 @@ function permissionOverview(level: PermissionPickerLevel, picker?: PermissionPic
     '三档说明：',
     '- 请求批准（ask）：仅可写工作区；需要授权时由你确认。',
     '- 帮我批准（auto）：仅可写工作区；由自动审核器处理授权请求。',
-    '- 完全访问权限（full）：🟠 Host sandbox 可访问网络及任意文件，且不再请求批准；管理员 Policy 硬门仍生效。',
+    '- 完全自主（沙箱保护）（full）：🟠 不逐条审批，可写范围见 doctor；系统内核、凭据与数据库仍受 OS 沙箱保护，管理员 Policy 硬门仍生效。',
     '',
     '档位只控制运行权限，不会安装或挂载技能/插件；已挂载工具还必须有 Policy 可达规则。',
     'full 仍不绕过显式 Policy 拒绝、紧急停止、身份和预算硬门。',
@@ -1075,8 +1123,8 @@ const PERMISSION_USAGE: ModelCommandReply = {
 }
 
 const PERMISSION_FULL_WARNING: ModelCommandReply = {
-  text: '🟠 危险：full 会启用 danger-full-access，可访问网络及任意文件，并关闭批准请求。'
-    + '管理员 Policy 的显式拒绝、紧急停止、身份和预算硬门仍生效。'
+  text: '🟠 危险：full 会启用 danger-full-access（完全自主（沙箱保护）），允许访问网络并在可写范围内免逐条审批，可写范围见 doctor。'
+    + '系统内核、凭据与数据库仍受 OS 沙箱保护，管理员 Policy 的显式拒绝、紧急停止、身份和预算硬门仍生效。'
     + '如确需切换，请明确发送 /permission full confirm。当前权限未改变。',
   format: 'plain',
 }
@@ -1785,17 +1833,78 @@ export class DshDeliveryRuntime implements DeliveryInboundRuntime {
     ticket: Readonly<RayWorkerTicketSnapshot>,
     outerSignal: AbortSignal,
   ): Promise<void> {
+    const summaryText = ticket.resultSummary
+      ? (ticket.tainted
+        ? wrapQuarantinedData('untrusted', { kind: 'worker-result', ticket_id: ticket.ticketId }, ticket.resultSummary)
+        : ticket.resultSummary)
+      : undefined
+    const handbackReasonText = ticket.tainted && ticket.handbackReason
+      ? wrapQuarantinedData('untrusted', { kind: 'worker-result', ticket_id: ticket.ticketId }, ticket.handbackReason)
+      : ticket.handbackReason
+    const wakeupLines = [
+      '持久后台 Worker 工单已交回前台协调（handback）：',
+      `- ticketId: ${ticket.ticketId}`,
+      `- title: ${ticket.title}`,
+      '- status: handed_back',
+      `- handbackReason: ${handbackReasonText ?? '需要前台协调或主人确认'}`,
+      ...(summaryText ? [`- resultSummary: ${summaryText}`] : []),
+      '请根据交回原因向主人同步并重路由处理：可直接答复、用 `ticket_followup` 补充指令或用 `ticket_dispatch` 派发后续工单。',
+    ]
+    const msg = createUserMessage({
+      content: [{ type: 'text', text: wakeupLines.join('\n') }],
+      source: {
+        kind: 'ray-worker-handback',
+        ticketId: ticket.ticketId,
+        ...(ticket.tainted
+          ? {
+              tainted: true,
+              taintSource: 'worker-tainted' as const,
+              trustTier: 'untrusted-external' as const,
+            }
+          : {}),
+      },
+    })
+    await this.wakeBindingWithMessage(
+      binding,
+      msg,
+      outerSignal,
+    )
+  }
+
+  async wakeSessionForApprovedTool(
+    binding: Readonly<ConversationBinding>,
+    input: Readonly<{ proposalId: string; summary: string }>,
+    outerSignal: AbortSignal,
+  ): Promise<void> {
+    const text = [
+      `主人已批准高风险工具执行授权（proposalId: ${input.proposalId}`,
+      `；摘要：${input.summary}`,
+      '）。该一次性精确授权仅在当前参数完全一致时有效，现在可继续重试原操作。',
+    ].join('')
+    const msg = createUserMessage({
+      content: [{ type: 'text', text }],
+      source: { kind: 'assistant-policy' },
+    })
+    await this.wakeBindingWithMessage(binding, msg, outerSignal)
+  }
+
+  private async wakeBindingWithMessage(
+    binding: Readonly<ConversationBinding>,
+    msg: ReturnType<typeof createUserMessage>,
+    outerSignal: AbortSignal,
+    taint?: { readonly source: TaintSourceKind; readonly inherited?: boolean },
+  ): Promise<void> {
     if (outerSignal.aborted) return
     const agents = this.ctx.get('agents')
     const sessions = this.ctx.get('sessions')
     if (agents === undefined || sessions === undefined) {
-      throw new Error('assistant-delivery: agent runtime unavailable for handback wakeup')
+      throw new Error('assistant-delivery: agent runtime unavailable for binding wakeup')
     }
     const persisted = this.options.getModelSelection(binding.conversation)
     const requestedRoute = toModelRoute(persisted ?? { provider: this.options.provider, model: this.options.model })
     const resolvedRoute = await this.resolveExecutionRoute(binding.conversation, persisted, requestedRoute, outerSignal)
     if ('retry' in resolvedRoute) {
-      throw new Error('assistant-delivery: model selection changed before handback wakeup')
+      throw new Error('assistant-delivery: model selection changed before binding wakeup')
     }
     const selected = agentSelection(resolvedRoute.route)
     const agentPresets = this.options.getAgentPresets()
@@ -1868,19 +1977,9 @@ export class DshDeliveryRuntime implements DeliveryInboundRuntime {
       const agent = handle.agent
       await this.reconcileNativeFullPermissionReviewer(agent.session)
       control.controller.signal.throwIfAborted()
-      const wakeupLines = [
-        '持久后台 Worker 工单已交回前台协调（handback）：',
-        `- ticketId: ${ticket.ticketId}`,
-        `- title: ${ticket.title}`,
-        '- status: handed_back',
-        `- handbackReason: ${ticket.handbackReason ?? '需要前台协调或主人确认'}`,
-        ...(ticket.resultSummary ? [`- resultSummary: ${ticket.resultSummary}`] : []),
-        '请根据交回原因向主人同步并重路由处理：可直接答复、用 `ticket_followup` 补充指令或用 `ticket_dispatch` 派发后续工单。',
-      ]
-      const msg = createUserMessage({
-        content: [{ type: 'text', text: wakeupLines.join('\n') }],
-        source: { kind: 'ray-worker-handback', ticketId: ticket.ticketId },
-      })
+      if (taint !== undefined) {
+        this.policy.markSessionTaint?.(String(agent.session.id), taint)
+      }
       await this.followupTurn(agent, msg, undefined, undefined, undefined, control.controller.signal)
       await sessions.flush(agent.session)
     } finally {
@@ -2590,7 +2689,7 @@ export class DshDeliveryRuntime implements DeliveryInboundRuntime {
           if (this.options.isOwnerSessionAgent && !this.options.isOwnerSessionAgent(agent)) return ''
           if (this.options.ownsSession && !this.options.ownsSession(String(agent.session.id))) return ''
           pendingToMark = workerTickets.pendingFrontNarrationIds()
-          return workerTickets.renderFrontPromptContext()
+          return workerTickets.renderFrontPromptContext(String(agent.session.id))
         },
       }))
       agentCtx.on('session/event', (eventSession, event) => {
@@ -4082,7 +4181,13 @@ export class DshDeliveryRuntime implements DeliveryInboundRuntime {
     signal: AbortSignal,
     markDispatching: MarkInboundDispatching | undefined,
   ): Promise<InboundProcessResult> {
-    if (query.kind !== 'natural-language' && (envelope.attachments?.length ?? 0) > 0) {
+    if (!isUnquotedNonForwardedBody(envelope)) {
+      return this.replySessionCommand(binding, envelope, {
+        text: '版本查询命令仅接受纯文本消息；本次未执行。',
+        format: 'plain',
+      }, signal, markDispatching)
+    }
+    if ((envelope.attachments?.length ?? 0) > 0) {
       return this.replySessionCommand(binding, envelope, {
         text: '版本查询命令不接受文件、图片或其他附件；本次未执行。',
         format: 'plain',
@@ -4717,23 +4822,30 @@ export class DshDeliveryRuntime implements DeliveryInboundRuntime {
     markDispatching?: MarkInboundDispatching,
     restartContinuation?: RestartRecord,
   ): Promise<InboundProcessResult> {
-    const sessionCommand = parseDeliveryCommand(envelope)
-    const isAutonomyCommand = envelope.kind === 'command' && /^\/autonomy(?:[\t ]|$)/iu.test(envelope.text)
-    const isUpdateSlash = envelope.kind === 'command' && isOwnerUpdateSlashAttempt(envelope.text)
-    if (envelope.kind === 'command' && sessionCommand === undefined && !isAutonomyCommand && !isUpdateSlash) {
+    const plainOwnerBody = isPlainOwnerBody(envelope)
+    const commandEligibleBody = isUnquotedNonForwardedBody(envelope)
+    const replyCommandEligibleBody = isUnquotedNonForwardedBody(envelope, { allowReply: true })
+    const rawSessionCommand = parseDeliveryCommand(envelope)
+    const sessionCommand = rawSessionCommand !== undefined && (
+      commandEligibleBody
+      || ((rawSessionCommand.name === 'feedback' || rawSessionCommand.name === 'workflow') && replyCommandEligibleBody)
+    ) ? rawSessionCommand : undefined
+    const isAutonomyCommand = commandEligibleBody && envelope.kind === 'command' && /^\/autonomy(?:[\t ]|$)/iu.test(envelope.text)
+    const isUpdateSlash = commandEligibleBody && envelope.kind === 'command' && isOwnerUpdateSlashAttempt(envelope.text)
+    if (envelope.kind === 'command' && commandEligibleBody && sessionCommand === undefined && !isAutonomyCommand && !isUpdateSlash) {
       return this.replySessionCommand(binding, envelope, {
         text: '命令格式无效。命令必须以小写 /name 开头，并使用普通空格分隔参数；发送 /help 查看用法。',
         format: 'plain',
       }, outerSignal, markDispatching)
     }
-    if (isExactDeliveryCommand(sessionCommand, 'new', 'clear')) {
+    if (plainOwnerBody && isExactDeliveryCommand(sessionCommand, 'new', 'clear')) {
       return this.replySessionCommand(binding, envelope, {
         text: `已开始新会话（第 ${binding.generation} 代，${sessionFingerprint(binding.sessionId)}）；`
           + '旧会话已保留。新 session 的对话上下文为空。',
         format: 'plain',
       }, outerSignal, markDispatching)
     }
-    if (isExactDeliveryCommand(sessionCommand, 'stop')) {
+    if (plainOwnerBody && isExactDeliveryCommand(sessionCommand, 'stop')) {
       return this.replySessionCommand(binding, envelope, {
         text: '已处理停止请求；当前 session 与已完成上下文保留。',
         format: 'plain',
@@ -4819,7 +4931,10 @@ export class DshDeliveryRuntime implements DeliveryInboundRuntime {
     restartContinuation?: RestartRecord,
     activeControl?: ActiveSessionControl,
   ): Promise<InboundProcessResult> {
-    if (sessionCommand?.name === 'feedback') {
+    const plainOwnerBody = isPlainOwnerBody(envelope)
+    const commandEligibleBody = isUnquotedNonForwardedBody(envelope)
+    const replyCommandEligibleBody = isUnquotedNonForwardedBody(envelope, { allowReply: true })
+    if (sessionCommand?.name === 'feedback' && replyCommandEligibleBody) {
       return await this.runFeedbackCommand(
         sessionCommand,
         binding,
@@ -4828,7 +4943,7 @@ export class DshDeliveryRuntime implements DeliveryInboundRuntime {
         markDispatching,
       )
     }
-    if (sessionCommand?.name === 'workflow') {
+    if (sessionCommand?.name === 'workflow' && replyCommandEligibleBody) {
       return await this.runWorkflowCommand(
         sessionCommand,
         binding,
@@ -4837,7 +4952,7 @@ export class DshDeliveryRuntime implements DeliveryInboundRuntime {
         markDispatching,
       )
     }
-    if (sessionCommand?.name === 'learning') {
+    if (sessionCommand?.name === 'learning' && commandEligibleBody) {
       return await this.runLearningCommand(
         sessionCommand,
         binding,
@@ -4846,23 +4961,26 @@ export class DshDeliveryRuntime implements DeliveryInboundRuntime {
         markDispatching,
       )
     }
-    const versionQuery = parseOwnerVersionQuery(envelope.text)
+    const versionQuery = commandEligibleBody ? parseOwnerVersionQuery(envelope.text) : undefined
     if (
       versionQuery !== undefined
       && (versionQuery.kind !== 'natural-language' || (envelope.attachments?.length ?? 0) === 0)
     ) {
       return await this.runVersionQuery(versionQuery, binding, envelope, signal, markDispatching)
     }
-    if (sessionCommand?.name === 'version') {
+    if (commandEligibleBody && sessionCommand?.name === 'version') {
       return this.replySessionCommand(binding, envelope, {
         text: '/version 不接受参数。发送 /help 查看用法。',
         format: 'plain',
       }, signal, markDispatching)
     }
-    const rawSelfIterationCommand = parseOwnerSelfIterationCommand(envelope.text)
-    const isAutonomyCommand = envelope.kind === 'command' && /^\/autonomy(?:[\t ]|$)/iu.test(envelope.text)
-    const isUpdateCommand = isOwnerUpdateSlashAttempt(envelope.text)
-    if (sessionCommand?.name === 'autonomy' || isAutonomyCommand || isUpdateCommand || rawSelfIterationCommand !== undefined) {
+    const rawSelfIterationCommand = commandEligibleBody ? parseOwnerSelfIterationCommand(envelope.text) : undefined
+    const isAutonomyCommand = commandEligibleBody && envelope.kind === 'command' && /^\/autonomy(?:[\t ]|$)/iu.test(envelope.text)
+    const isUpdateCommand = commandEligibleBody && isOwnerUpdateSlashAttempt(envelope.text)
+    if (
+      commandEligibleBody
+      && (sessionCommand?.name === 'autonomy' || isAutonomyCommand || isUpdateCommand || rawSelfIterationCommand !== undefined)
+    ) {
       return await this.runOwnerSelfIterationCommand(
         rawSelfIterationCommand,
         binding,
@@ -4871,8 +4989,14 @@ export class DshDeliveryRuntime implements DeliveryInboundRuntime {
         markDispatching,
       )
     }
-    const permissions = permissionCommand(sessionCommand)
+    const permissions = commandEligibleBody ? permissionCommand(sessionCommand) : undefined
     if (permissions !== undefined) {
+      if (!plainOwnerBody) {
+        return this.replySessionCommand(binding, envelope, {
+          text: '/permission 命令不接受文件、图片或其他附件；本次未执行。',
+          format: 'plain',
+        }, signal, markDispatching)
+      }
       if (markDispatching === undefined) {
         return { outcome: 'not-processed', failureCode: 'dispatch-gate-unavailable', retryable: true }
       }
@@ -4885,7 +5009,7 @@ export class DshDeliveryRuntime implements DeliveryInboundRuntime {
         prepared?.permissionDispatchRecovery,
       )
     }
-    const command = modelCommand(sessionCommand)
+    const command = plainOwnerBody ? modelCommand(sessionCommand) : undefined
     if (command !== undefined) {
       const llm = this.ctx.get('llm')
       if (llm === undefined) {
@@ -4914,13 +5038,25 @@ export class DshDeliveryRuntime implements DeliveryInboundRuntime {
         return modelCommandFailure(error)
       }
     }
-    if (sessionCommand?.name === 'veto') {
+    if (commandEligibleBody && sessionCommand?.name === 'veto') {
+      if (!plainOwnerBody) {
+        return this.replySessionCommand(binding, envelope, {
+          text: '/veto 命令不接受文件、图片或其他附件；本次未执行。',
+          format: 'plain',
+        }, signal, markDispatching)
+      }
       return await this.runOwnerVetoCommand(sessionCommand, binding, envelope, signal, markDispatching)
     }
-    if (sessionCommand?.name === 'config') {
+    if (commandEligibleBody && sessionCommand?.name === 'config') {
       return await this.runConfigCommand(sessionCommand, binding, envelope, signal, markDispatching)
     }
-    if (sessionCommand !== undefined) {
+    if (
+      sessionCommand !== undefined
+      && (
+        plainOwnerBody
+        || ((sessionCommand.name === 'feedback' || sessionCommand.name === 'workflow') && replyCommandEligibleBody)
+      )
+    ) {
       return await this.runSessionCommand(sessionCommand, binding, envelope, signal, markDispatching)
     }
     const imageDescriptorCount = (envelope.attachments ?? [])
@@ -4948,8 +5084,75 @@ export class DshDeliveryRuntime implements DeliveryInboundRuntime {
       const authorizationFailure = preDispatchAuthorizationFailure()
       if (authorizationFailure !== undefined) return authorizationFailure
     }
+    const senderIsBot = envelope.metadata?.senderIsBot === 'true'
+    const isForwarded = envelope.metadata?.['lark.isForwarded'] === 'true'
+      || envelope.metadata?.['lark.rawContentType'] === 'merge_forward'
+      || envelope.metadata?.['lark.rawContentType'] === 'interactive'
+    const alreadyQuarantinedAtIngress = envelope.metadata?.['lark.quarantinedWrapped'] === 'true'
+    const alreadyDataWrappedAtIngress = envelope.metadata?.['lark.dataWrapped'] === 'true'
+    let inboundText = envelope.text
+    if (inboundText !== '' && senderIsBot && !alreadyQuarantinedAtIngress) {
+      const senderId = envelope.metadata?.['lark.senderId'] ?? envelope.principal.user
+      const senderName = envelope.metadata?.['lark.senderName']
+      inboundText = wrapQuarantinedData(
+        'untrusted',
+        {
+          kind: 'peer-bot',
+          ...(senderId ? { sender_id: senderId } : {}),
+          ...(senderName ? { sender_name: senderName } : {}),
+        },
+        inboundText,
+      )
+    } else if (inboundText !== '' && isForwarded && !alreadyQuarantinedAtIngress) {
+      inboundText = wrapQuarantinedData(
+        'untrusted',
+        {
+          kind: 'forwarded',
+          content_type: envelope.metadata?.['lark.rawContentType'] ?? 'forwarded',
+        },
+        inboundText,
+      )
+    } else if (!senderIsBot && !isForwarded && !alreadyDataWrappedAtIngress) {
+      const rawType = envelope.metadata?.['lark.rawContentType'] ?? envelope.metadata?.rawContentType
+      const nonImageAttachments = (envelope.attachments ?? []).filter(a => a.resourceType !== 'image')
+      const hasNonImageStub = /\[(?:File|Folder|Audio|Video|Sticker) attachment\]/u.test(inboundText)
+      const isNonImageRawType = rawType === 'folder' || rawType === 'file' || rawType === 'audio' || rawType === 'video' || rawType === 'sticker'
+      const replyToId = envelope.metadata?.replyToProviderMessageId ?? envelope.metadata?.replyToMessageId
+      if (replyToId !== undefined && inboundText !== '') {
+        inboundText = wrapQuarantinedData(
+          'data',
+          { kind: 'quoted-message', reply_to: replyToId },
+          inboundText,
+        )
+      }
+      if (isNonImageRawType || hasNonImageStub) {
+        if (replyToId === undefined) {
+          inboundText = wrapQuarantinedData(
+            'data',
+            { kind: 'attachment', ...(rawType ? { raw_type: rawType } : {}) },
+            inboundText || `[${rawType ?? 'file'}]`,
+          )
+        }
+      } else if (nonImageAttachments.length > 0) {
+        const stubLines = nonImageAttachments.map(a =>
+          `[${a.resourceType[0]!.toUpperCase()}${a.resourceType.slice(1)} attachment${a.fileName ? `: ${a.fileName}` : ''}]`,
+        ).join('\n')
+        const attachmentBlock = wrapQuarantinedData(
+          'data',
+          { kind: 'attachment', resource_type: nonImageAttachments.map(a => a.resourceType).join(',') },
+          stubLines,
+        )
+        inboundText = inboundText === '' ? attachmentBlock : `${inboundText}\n${attachmentBlock}`
+      }
+    }
+    const inboundTainted = isUntrustedExternalEnvelope(envelope)
+    const inboundTaintSource: TaintSourceKind | undefined = senderIsBot
+      ? 'peer-bot'
+      : isForwarded
+        ? 'forwarded-message'
+        : undefined
     const content: ContentBlock[] = [
-      ...(envelope.text === '' ? [] : [{ type: 'text' as const, text: envelope.text }]),
+      ...(inboundText === '' ? [] : [{ type: 'text' as const, text: inboundText }]),
       ...imageAttachments.map(attachment => ({ type: 'image' as const, attachment })),
     ]
     if (content.length === 0) {
@@ -5184,9 +5387,15 @@ export class DshDeliveryRuntime implements DeliveryInboundRuntime {
         if (update !== undefined) publishProgress(update, progressOrigin)
       })
       publishProgress({ kind: 'started' })
+      this.policy.setSessionIsolationBinding?.(String(agent.session.id), {
+        boundWorkspace: binding.workspace,
+      })
       const message = restartContinuation === undefined ? createUserMessage({ content, source: {
         kind: 'delivery', channel: envelope.channel, account: envelope.account, eventId: envelope.eventId,
         trust: 'untrusted',
+        ...(inboundTainted ? { tainted: true } : {}),
+        ...(inboundTaintSource !== undefined ? { taintSource: inboundTaintSource } : {}),
+        ...(inboundTainted ? { trustTier: 'untrusted-external' as const } : {}),
       } }) : createRestartContinuation({ continuationId: restartContinuation.id, text: restartContinuationText })
       deliveryTurn = await this.followupTurn(agent, message, claimForegroundTurn, undefined, restartContinuation === undefined ? undefined
         : () => admitRestartContinuation(agent, message, { signal,

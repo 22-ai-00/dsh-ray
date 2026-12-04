@@ -1198,8 +1198,8 @@ export function renderLarkMessage(input: LarkSendInput): { msgType: 'file' | 'in
           value,
           behaviors: [{ type: 'callback', value }],
           ...(full ? { confirm: {
-            title: { tag: 'plain_text', content: '确认开启完全访问权限？' },
-            text: { tag: 'plain_text', content: '开启后可访问互联网和电脑上的任何文件，并关闭逐次审批。' },
+            title: { tag: 'plain_text', content: '确认开启完全自主（沙箱保护）？' },
+            text: { tag: 'plain_text', content: '不逐条审批，可写范围见 doctor；OS 沙箱仍持续隔离宿主敏感路径与凭证。' },
           } } : {}),
         },
       ])
@@ -1225,7 +1225,7 @@ export function renderLarkMessage(input: LarkSendInput): { msgType: 'file' | 'in
           elements: [
             level('ask', '请求批准（ask）', '编辑外部文件和使用互联网时始终询问'),
             level('auto', '帮我批准（auto）', '仅对检测到的风险操作请求批准'),
-            level('full', '完全访问权限（full）', '不受限制地访问互联网和电脑上的任何文件，并关闭逐次审批'),
+            level('full', '完全自主（沙箱保护）（full）', '不逐条审批，可写范围见 doctor'),
           ],
         },
       }),
@@ -1672,8 +1672,27 @@ export function renderLarkMessage(input: LarkSendInput): { msgType: 'file' | 'in
     return renderLarkApprovalCard(input.approval, { surfaceContainer, equalButtonColumnSet })
   }
   if ('approvalResult' in input) {
-    const approved = input.approvalResult.decision === 'approved'
-    const tone = approved ? 'green' : 'red'
+    const decision = input.approvalResult.decision
+    const approved = decision === 'approved'
+    const expired = decision === 'expired'
+    const tone = approved ? 'green' : expired ? 'grey' : 'red'
+    const summaryText = approved
+      ? '提案审批已记录（已批准）'
+      : expired
+        ? '提案审批已过期'
+        : '提案审批已拒绝，不会应用变更'
+    const titleText = approved ? '审批已记录' : expired ? '已过期' : '已拒绝'
+    const subtitleText = approved
+      ? '已批准该提案，等待持久化账本结算'
+      : expired
+        ? '该审批请求已过期，按钮已失效'
+        : '已拒绝该提案，系统不会应用变更'
+    const bodyText = approved
+      ? '已批准该提案。系统将按持久化账本完成结算；此回执不表示变更已经生效。'
+      : expired
+        ? '该审批请求已超过有效期，未执行任何操作。'
+        : '已拒绝该提案，系统不会应用这项变更。'
+    const iconToken = approved ? 'done_outlined' : expired ? 'time_outlined' : 'close_outlined'
     return {
       msgType: 'interactive',
       content: JSON.stringify({
@@ -1681,16 +1700,16 @@ export function renderLarkMessage(input: LarkSendInput): { msgType: 'file' | 'in
         config: {
           update_multi: true,
           enable_forward_interaction: false,
-          summary: { content: approved ? '提案审批已记录，等待账本结算' : '提案审批已拒绝，不会应用变更' },
+          summary: { content: summaryText },
         },
         header: {
           template: tone,
-          title: { tag: 'plain_text', content: approved ? '审批已记录' : '审批已拒绝' },
+          title: { tag: 'plain_text', content: titleText },
           subtitle: {
             tag: 'plain_text',
-            content: approved ? '已批准该提案，等待持久化账本结算' : '已拒绝该提案，系统不会应用变更',
+            content: subtitleText,
           },
-          icon: { tag: 'standard_icon', token: approved ? 'done_outlined' : 'close_outlined' },
+          icon: { tag: 'standard_icon', token: iconToken },
         },
         body: {
           padding: '12px 12px 16px 12px',
@@ -1702,9 +1721,7 @@ export function renderLarkMessage(input: LarkSendInput): { msgType: 'file' | 'in
                 tag: 'div',
                 text: {
                   tag: 'plain_text',
-                  content: approved
-                    ? '已批准该提案。系统将按持久化账本完成结算；此回执不表示变更已经生效。'
-                    : '已拒绝该提案，系统不会应用这项变更。',
+                  content: bodyText,
                 },
               },
               { tag: 'div', text: { tag: 'plain_text', content: `提案 ID：${input.approvalResult.proposalId}` } },

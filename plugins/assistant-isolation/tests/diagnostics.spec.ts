@@ -3,7 +3,7 @@ import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { DatabaseSync } from 'node:sqlite'
 import { afterEach, describe, expect, it } from 'vitest'
-import { inspectIsolationGrant } from '../src/diagnostics.ts'
+import { inspectHostIsolationDiagnostics, inspectIsolationGrant } from '../src/diagnostics.ts'
 import { IsolationLedger } from '../src/ledger.ts'
 import type { IsolationGrant, IsolationIdentity } from '../src/types.ts'
 
@@ -105,5 +105,40 @@ describe('read-only isolation grant diagnostics', () => {
     chmodSync(actualState, 0o755)
     expect(inspectIsolationGrant({ stateRoot: actualState, grant: configured, now: 10_000 })).toMatchObject({ status: 'unavailable', reasons: ['database-unavailable'] })
     expect((statSync(actualState).mode & 0o777)).toBe(0o755)
+  })
+
+  it('reports host OS isolation diagnostics including backend, userns probe, writable roots, and unified deny summary', () => {
+    const base = root()
+    const rayHome = join(base, 'ray-home')
+    const dshHome = join(base, 'dsh-home')
+    const ws = join(base, 'workspace')
+    const diag = inspectHostIsolationDiagnostics({
+      cwd: ws,
+      rayHome,
+      dshHome,
+      homeDir: base,
+      platform: 'linux',
+    })
+    expect(diag.platform).toBe('linux')
+    expect(diag.backend).toBe('linux-native')
+    expect(diag.defaultOn).toBe(true)
+    expect(diag.envIsolation).toBe('clearenv-allowlist')
+    expect(diag.usernsProbe).toBeDefined()
+    expect(diag.writableRoots).toContain(ws)
+    expect(diag.writableRoots).toContain(join(rayHome, 'plugins', 'sources'))
+    expect(diag.denySummary.dshHome).toBe(dshHome)
+    expect(diag.denySummary.rayHome).toBe(rayHome)
+    expect(diag.denySummary.totalDenyPaths).toBeGreaterThan(20)
+    expect(diag.denyPaths).toContain(join(dshHome, '.credentials.yaml'))
+    expect(diag.denyPaths).toContain(join(rayHome, 'kernel'))
+
+    const winDiag = inspectHostIsolationDiagnostics({
+      cwd: 'C:\\Users\\ray\\ws',
+      dshHome: 'C:\\Users\\ray\\.dsh',
+      homeDir: 'C:\\Users\\ray',
+      platform: 'win32',
+    })
+    expect(winDiag.backend).toBe('windows-job')
+    expect(winDiag.windowsJob?.note).toMatch(/without Linux\/macOS filesystem path masking/iu)
   })
 })

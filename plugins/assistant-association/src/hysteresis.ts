@@ -1,3 +1,4 @@
+import { wrapQuarantinedData } from '@dsh-ray/assistant-growth-contract'
 import type { AgentAssocState, RetainedAssociationItem } from './cues.js'
 import type { AssociationMemoryIndex } from './index-memory.js'
 import type {
@@ -110,7 +111,10 @@ export function selectFormattedItems(
     const lines: string[] = []
     for (const cand of candidates) {
       if (selected.length >= cap) break
-      const line = formatAssociationLine(cand.item, summaryChars, reasonChars)
+      const rawLine = formatAssociationLine(cand.item, summaryChars, reasonChars)
+      const line = (cand.item.trust === 'low' || cand.item.id.startsWith('a:web-'))
+        ? wrapQuarantinedData('untrusted', { kind: 'web-learning', trust: cand.item.trust, id: cand.item.id }, rawLine)
+        : rawLine
       const trialBlock = renderAssociationBlock([...lines, line])
       if (estimateAssociationTokens(trialBlock) <= maxContextTokens) {
         lines.push(line)
@@ -149,7 +153,10 @@ export function selectFormattedItems(
     // Fail-safe: shrink item #1 summary so at least one match fits <= maxContextTokens
     const first = candidates[0]!
     for (const summaryCap of [40, 24, 12, 4]) {
-      const compactLine = formatAssociationLine(first.item, summaryCap, 16)
+      const rawCompact = formatAssociationLine(first.item, summaryCap, 16)
+      const compactLine = (first.item.trust === 'low' || first.item.id.startsWith('a:web-'))
+        ? wrapQuarantinedData('untrusted', { kind: 'web-learning', trust: first.item.trust, id: first.item.id }, rawCompact)
+        : rawCompact
       const compactBlock = renderAssociationBlock([compactLine])
       if (estimateAssociationTokens(compactBlock) <= maxContextTokens) {
         return {

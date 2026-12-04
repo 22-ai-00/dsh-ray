@@ -1644,6 +1644,21 @@ function canonicalDeliveryPresentation(input: DeliveryPresentation): DeliveryPre
       ...(input.resolvedAt === undefined ? {} : { resolvedAt: input.resolvedAt }),
     })
   }
+  if (input.kind === 'approval-result') {
+    const allowed = new Set(['kind', 'decision', 'proposalId'])
+    if (Object.keys(input).some(key => !allowed.has(key))) {
+      throw new DeliveryStoreError('invalid-intent', 'approval result presentation shape is invalid')
+    }
+    const proposalId = validateBindingText(input.proposalId, 'proposalId', 200)
+    if (input.decision !== 'approved' && input.decision !== 'rejected' && input.decision !== 'expired') {
+      throw new DeliveryStoreError('invalid-intent', 'approval result decision is invalid')
+    }
+    return Object.freeze({
+      kind: 'approval-result' as const,
+      decision: input.decision,
+      proposalId,
+    })
+  }
   if (input.kind !== 'approval-application') {
     throw new DeliveryStoreError('invalid-intent', 'delivery presentation kind is invalid')
   }

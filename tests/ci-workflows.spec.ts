@@ -244,6 +244,8 @@ describe('CI and Release workflows', () => {
       join('plugins', 'assistant-isolation', 'tests', 'macos-seatbelt-backend.spec.ts'),
       join('plugins', 'assistant-isolation', 'tests', 'cross-platform-config.spec.ts'),
       join('plugins', 'assistant-isolation', 'tests', 'isolated-subprocess.spec.ts'),
+      join('tests', 'fh1-penetration.spec.ts'),
+      join('tests', 'fh1-upgrade-compat.spec.ts'),
     ]
     for (const requiredPath of requiredMacosSpecs) {
       expect(macosPaths).toContain(requiredPath)
@@ -257,6 +259,8 @@ describe('CI and Release workflows', () => {
       join('plugins', 'assistant-actions', 'tests', 'broker-policy-wp08.spec.ts'),
       join('plugins', 'assistant-actions', 'tests', 'broker-peer-cross-platform.spec.ts'),
       join('plugins', 'assistant-actions', 'tests', 'broker-transport.spec.ts'),
+      join('tests', 'fh1-penetration.spec.ts'),
+      join('tests', 'fh1-upgrade-compat.spec.ts'),
     ]
     for (const requiredPath of requiredWindowsSpecs) {
       expect(windowsPaths).toContain(requiredPath)

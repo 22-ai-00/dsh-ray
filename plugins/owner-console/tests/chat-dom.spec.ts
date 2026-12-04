@@ -297,7 +297,7 @@ describe('文鳐 chat window rendering', () => {
     const fake = harness()
     await render(createElement(OwnerConsoleChat, { runtime: fake.runtime, onOpenSettings: vi.fn() }))
     await act(async () => { fake.setPermission({ currentValue: 'danger-full-access' }) })
-    expect(container.textContent).toContain('完全访问')
+    expect(container.textContent).toContain('完全自主（沙箱保护）')
   })
 
   it('reports missing session services and delegates to the native conversation instead of faking a session', async () => {

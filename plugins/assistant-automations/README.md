@@ -54,9 +54,11 @@ dsh --profile web --dump-config
     schedulerEnabled: true
 ```
 
-生产使用还必须由 systemd、launchd、Docker restart policy 或等价 supervisor 拉起 DSH。插件能恢复停机期间的账本状态，但不能在宿主进程没有运行时主动执行。
+生产使用还必须由 systemd、launchd 或等价进程 supervisor 拉起 DSH。插件能恢复停机期间的账本状态，但不能在宿主进程没有运行时主动执行。
 
 ## 工具与审批
+
+- **外部事件触发隔离与污染传播（`src/native-agent-execution.ts`）**：`event-triggers` 投递的 `externalEvent` 负载（如 GitHub webhook、外部文件变更、日历/邮件触发器）一律通过 `wrapQuarantinedData('untrusted', { kind: 'event-trigger', ... })` 包裹并由 `assistant-policy` `SessionTaintLedger` 标记执行会话污染（`tainted` / `taintSource: 'event-trigger'`）；受污染执行回合自动对 `bash` 启用 `--unshare-net`（或 Seatbelt 断网）、收缩可写范围至绑定工作区，并要求受控外部操作获得绑定审批，直至 `ray-episodic` 裁剪将不可信内容移出有效上下文。
 
 - `automation_create`：只提交 ID、名称、prompt、schedule 和 `allowed_tools`；workspace/preset/owner/投递绑定从当前 Agent 与 Delivery 派生，provider/model、执行上限、策略和预算来自可信配置，不会直接创建。
 - `automation_list`：只读、有限输出；不回显 prompt、principal、数据库路径或运行目录。

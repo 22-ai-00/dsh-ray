@@ -648,6 +648,51 @@ describe('Domain Guards (http, lark, calendar, shell)', () => {
         signal: new AbortController().signal,
         deps: { denyPaths: [rayKernel] },
       })).rejects.toMatchObject({ name: 'ShellGuardError', code: 'grant-invalid', dispatched: false })
+
+      // Empty denyPaths without spawnImpl fails closed (never falls back to unsandboxed spawn)
+      await expect(executeShellGuardedAction({
+        grantDestination: grant,
+        requestDestination: { classification: 'shell-command', executable: realExec, cwd: safeCwd },
+        payload: { executable: realExec, args: ['-e', 'console.log(1)'], cwd: safeCwd, timeoutMs: 5_000 },
+        remainingLeaseMs: 5_000,
+        signal: new AbortController().signal,
+        deps: { denyPaths: [] },
+      })).rejects.toMatchObject({ name: 'ShellGuardError', code: 'transport-failed', dispatched: false })
+
+      // Forbidden sandbox env keys (DSH_*, GIT_SSH_COMMAND, *_SECRET) rejected
+      for (const badKey of ['DSH_HOME', 'GIT_SSH_COMMAND', 'CUSTOM_SECRET']) {
+        const badGrant = { ...grant, allowedEnvKeys: [badKey] }
+        await expect(validateShellAgainstGrant(
+          badGrant,
+          { classification: 'shell-command', executable: realExec, cwd: safeCwd },
+          { executable: realExec, args: ['-e', 'console.log(1)'], cwd: safeCwd, env: { [badKey]: 'bad' }, timeoutMs: 1_000 },
+        )).rejects.toThrow(/forbidden environment variable/)
+      }
+
+      // Without fullHostAccess, writes outside safeCwd fail with EROFS and allowNetwork: false isolates network on Linux
+      const outsideDir = join(dir, 'outside')
+      await mkdir(outsideDir, { mode: 0o700 })
+      const probeBoundJs = [
+        'const fs = require("node:fs");',
+        'const net = require("node:net");',
+        'let writeErr = "NONE";',
+        `try { fs.writeFileSync(${JSON.stringify(join(outsideDir, 'escape.txt'))}, "x"); } catch (e) { writeErr = e.code; }`,
+        'const sock = net.createConnection({ host: "127.0.0.1", port: 9, timeout: 250 });',
+        'sock.once("error", e => { console.log(JSON.stringify({ writeErr, netErr: e.code })); sock.destroy(); });',
+        'sock.once("timeout", () => { console.log(JSON.stringify({ writeErr, netErr: "TIMEOUT" })); sock.destroy(); });',
+        'sock.once("connect", () => { console.log(JSON.stringify({ writeErr, netErr: "CONNECTED" })); sock.destroy(); });',
+      ].join(' ')
+      const boundedRes = await executeShellGuardedAction({
+        grantDestination: grant,
+        requestDestination: { classification: 'shell-command', executable: realExec, cwd: safeCwd },
+        payload: { executable: realExec, args: ['-e', probeBoundJs], cwd: safeCwd, timeoutMs: 8_000 },
+        remainingLeaseMs: 8_000,
+        signal: new AbortController().signal,
+      })
+      expect(boundedRes.exitCode).toBe(0)
+      const boundedOut = JSON.parse(boundedRes.stdout) as { writeErr: string; netErr: string }
+      expect(['EROFS', 'EACCES', 'EPERM', 'ENOENT']).toContain(boundedOut.writeErr)
+      expect(boundedOut.netErr).not.toBe('CONNECTED')
     })
   })
 })

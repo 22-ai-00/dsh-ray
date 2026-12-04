@@ -41,11 +41,12 @@ function clipText(value: string, maxChars: number): string {
   return `${trimmed.slice(0, maxChars - 1)}…`
 }
 
-function singleLine(value: string): string {
-  return value.replace(/\s+/gu, ' ').trim()
+function singleLine(value: string | undefined | null): string {
+  return typeof value === 'string' ? value.replace(/\s+/gu, ' ').trim() : ''
 }
 
 function policyCategoryLabel(action: string, resource: string, summary: string): string {
+  if (action.trim() === 'tool.execute') return '高风险工具授权'
   const haystack = `${action} ${resource} ${summary}`.toLowerCase()
   if (haystack.includes('memory') || haystack.includes('personal-memory') || haystack.includes('记忆')) return '个人记忆'
   if (haystack.includes('wiki') || haystack.includes('personal-wiki') || haystack.includes('知识库')) return '个人知识库'
@@ -83,6 +84,66 @@ function kernelSectionCategory(section: string): string {
 }
 
 export function presentPolicyApprovalProposal(input: PolicyApprovalPresentationInput): OwnerConsoleApprovalView {
+  if (input.action.trim() === 'tool.execute') {
+    let parsed: Record<string, unknown> | undefined
+    if (typeof input.diffText === 'string' && input.diffText.trim() !== '') {
+      try {
+        const raw = JSON.parse(input.diffText) as unknown
+        if (raw !== null && typeof raw === 'object' && !Array.isArray(raw)) {
+          parsed = raw as Record<string, unknown>
+        }
+      } catch {
+        // Fallback to raw diffText.
+      }
+    }
+    const toolName = typeof parsed?.toolName === 'string' && parsed.toolName.trim() !== ''
+      ? singleLine(parsed.toolName)
+      : (singleLine(input.resource) || 'tool')
+    const target = typeof parsed?.target === 'string' && parsed.target.trim() !== ''
+      ? singleLine(parsed.target)
+      : undefined
+    const paramsPreview = typeof parsed?.paramsPreview === 'string' && parsed.paramsPreview.trim() !== ''
+      ? parsed.paramsPreview.trim()
+      : undefined
+    const workspace = typeof parsed?.workspace === 'string' && parsed.workspace.trim() !== ''
+      ? singleLine(parsed.workspace)
+      : undefined
+    const sessionId = typeof parsed?.sessionId === 'string' && parsed.sessionId.trim() !== ''
+      ? singleLine(parsed.sessionId)
+      : undefined
+    const taintSources = Array.isArray(parsed?.taintSources)
+      ? parsed.taintSources.filter((s): s is string => typeof s === 'string' && s.trim() !== '')
+      : []
+    const title = clipText(singleLine(input.summary) || `授权执行工具：${toolName}`, 180)
+    const cleanReason = singleLine(input.reason)
+    const summaryParts = [
+      `工具 ${toolName}`,
+      ...(target === undefined ? [] : [`目标 ${target}`]),
+      ...(cleanReason !== '' ? [cleanReason] : []),
+    ]
+    const detailLines = [
+      `工具：${toolName}`,
+      ...(target === undefined ? [] : [`目标：${target}`]),
+      ...(workspace === undefined ? [] : [`工作区：${workspace}`]),
+      ...(sessionId === undefined ? [] : [`会话：${sessionId}`]),
+      ...(taintSources.length === 0 ? [] : [`受污来源：${taintSources.join(', ')}`]),
+      ...(paramsPreview === undefined ? (input.diffText ? [`内容：\n${input.diffText.trim()}`] : []) : [`参数摘要：${paramsPreview}`]),
+      ...(input.expiresAt === null ? [] : [`有效期至：${new Date(input.expiresAt).toLocaleString()}`]),
+    ]
+    return Object.freeze({
+      id: input.id,
+      source: 'policy' as const,
+      category: '高风险工具授权',
+      title,
+      summary: clipText(summaryParts.join(' · '), 580),
+      detail: clipText(detailLines.join('\n'), 3_900),
+      createdAt: input.createdAt,
+      expiresAt: input.expiresAt,
+      version: input.version,
+      action: 'tool.execute',
+      resource: clipText(singleLine(input.resource), 400),
+    })
+  }
   const category = policyCategoryLabel(input.action, input.resource, input.summary)
   const title = policyTitleLabel(category, input.summary, input.action, input.resource)
   const cleanReason = singleLine(input.reason)

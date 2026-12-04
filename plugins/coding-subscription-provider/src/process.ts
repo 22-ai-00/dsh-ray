@@ -1,7 +1,10 @@
+import { isForbiddenSandboxEnvKey } from '@dsh-ray/assistant-isolation'
 import { spawn as nodeSpawn } from 'node:child_process'
 import { chmod, mkdtemp, open, rmdir, unlink } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import type { TurnIsolationScope } from '@dsh-ray/assistant-isolation'
+import { wrapCodingCliWithOsIsolation } from './isolation.js'
 import type { CliInvocation } from './providers.js'
 
 export interface SpawnedProcess {
@@ -72,6 +75,8 @@ export interface RunCliTextOptions {
   readonly onDiagnostic?: (diagnostic: string) => void
   /** Receives credential-free lifecycle facts exactly once at settlement (success or failure); never affects the stream. */
   readonly onSettled?: (context: ProviderFailureContext) => void
+  readonly sessionId?: string
+  readonly turnIsolationScope?: TurnIsolationScope
 }
 
 export type CliProtocolFailureReason =
@@ -183,10 +188,10 @@ const defaultSpawn: SpawnProcess = (command, args, options) => nodeSpawn(command
 
 const inheritedEnvNames = new Set([
   'PATH', 'HOME', 'USER', 'LOGNAME', 'SHELL', 'USERPROFILE',
-  'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_CACHE_HOME', 'XDG_RUNTIME_DIR',
-  'TMPDIR', 'TMP', 'TEMP', 'LANG', 'LC_ALL', 'DBUS_SESSION_BUS_ADDRESS',
+  'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_CACHE_HOME',
+  'TMPDIR', 'TMP', 'TEMP', 'LANG', 'LC_ALL',
   'SystemRoot', 'WINDIR', 'ComSpec', 'PATHEXT', 'APPDATA', 'LOCALAPPDATA',
-  'HTTP_PROXY', 'HTTPS_PROXY', 'NO_PROXY', 'http_proxy', 'https_proxy', 'no_proxy',
+  'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY', 'http_proxy', 'https_proxy', 'all_proxy', 'no_proxy',
   'NODE_EXTRA_CA_CERTS', 'SSL_CERT_FILE', 'SSL_CERT_DIR', 'REQUESTS_CA_BUNDLE',
   'CODEX_HOME', 'CLAUDE_CONFIG_DIR', 'CURSOR_CONFIG_DIR',
   'GROK_HOME', 'GROK_CONFIG_DIR', 'XAI_CONFIG_DIR',
@@ -200,19 +205,43 @@ const excludedEnvNames = new Set([
   'CLAUDE_CODE_USE_BEDROCK', 'CLAUDE_CODE_USE_VERTEX', 'CLAUDE_CODE_USE_FOUNDRY', 'ANTHROPIC_PROFILE',
 ])
 
+const envNamePattern = /^[A-Za-z_][A-Za-z0-9_]*$/
+const proxyEnvNamePattern = /^(?:HTTP|HTTPS|ALL)_PROXY$/i
+
+function sanitizeProxyEnvValue(name: string, value: string): string | undefined {
+  if (!proxyEnvNamePattern.test(name)) return value
+  if (!/^[A-Za-z][A-Za-z\d+.-]*:\/\//.test(value)) return value.includes('@') ? undefined : value
+  try {
+    const proxy = new URL(value)
+    if (proxy.username.length === 0 && proxy.password.length === 0) return value
+    proxy.username = ''
+    proxy.password = ''
+    return proxy.toString()
+  } catch {
+    return value.includes('@') ? undefined : value
+  }
+}
+
+const blockedHostRuntimeEnvNames = new Set(['DBUS_SESSION_BUS_ADDRESS', 'XDG_RUNTIME_DIR'])
+
 /** Build an inherited environment that favours the local CLI's subscription login over API-key billing. */
 export function buildSubscriptionEnv(extraEnvNames: readonly string[] = []): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {}
   for (const name of new Set([...inheritedEnvNames, ...extraEnvNames])) {
-    if (excludedEnvNames.has(name.toUpperCase())) continue
+    if (!envNamePattern.test(name)) continue
+    const upper = name.toUpperCase()
+    if (excludedEnvNames.has(upper) || blockedHostRuntimeEnvNames.has(upper) || isForbiddenSandboxEnvKey(name)) continue
     const value = process.env[name]
-    if (value !== undefined) env[name] = value
+    if (value === undefined) continue
+    const sanitized = sanitizeProxyEnvValue(name, value)
+    if (sanitized !== undefined) env[name] = sanitized
   }
   return env
 }
 
 interface PreparedPromptTransport {
   readonly args: readonly string[]
+  readonly promptDir?: string
   readonly cleanup: () => Promise<void>
 }
 
@@ -265,6 +294,7 @@ async function preparePromptTransport(invocation: CliInvocation): Promise<Prepar
   }
   return {
     args: ['--prompt-file', promptPath, ...invocation.args],
+    promptDir: directory,
     cleanup,
   }
 }
@@ -310,15 +340,39 @@ export async function* runCliText(invocation: CliInvocation, options: RunCliText
     throw cleanupError ?? abortError('aborted before CLI spawn')
   }
   let child: SpawnedProcess
+  let cleanupIsolation: (() => void) | undefined
   try {
-    child = (options.spawn ?? defaultSpawn)(invocation.command, prepared.args, {
-      cwd: invocation.cwd,
-      shell: false,
-      detached: process.platform !== 'win32',
-      stdio: ['pipe', 'pipe', 'pipe'],
-      env: buildSubscriptionEnv(options.extraEnvNames),
-    })
+    const baseEnv = buildSubscriptionEnv(options.extraEnvNames)
+    if (options.spawn !== undefined) {
+      child = options.spawn(invocation.command, prepared.args, {
+        cwd: invocation.cwd,
+        shell: false,
+        detached: process.platform !== 'win32',
+        stdio: ['pipe', 'pipe', 'pipe'],
+        env: baseEnv,
+      })
+    } else {
+      const isolated = wrapCodingCliWithOsIsolation({
+        provider: invocation.provider,
+        command: invocation.command,
+        args: prepared.args,
+        cwd: invocation.cwd,
+        env: baseEnv,
+        ...(prepared.promptDir !== undefined ? { extraWritablePaths: [prepared.promptDir] } : {}),
+        ...(options.sessionId !== undefined ? { sessionId: options.sessionId } : {}),
+        ...(options.turnIsolationScope !== undefined ? { turnIsolationScope: options.turnIsolationScope } : {}),
+      })
+      cleanupIsolation = isolated.cleanup
+      child = defaultSpawn(isolated.command, isolated.args, {
+        cwd: invocation.cwd,
+        shell: false,
+        detached: process.platform !== 'win32',
+        stdio: ['pipe', 'pipe', 'pipe'],
+        env: isolated.env,
+      })
+    }
   } catch (error) {
+    try { cleanupIsolation?.() } catch {}
     let cleanupError: Error | undefined
     try {
       await prepared.cleanup()
@@ -470,6 +524,7 @@ export async function* runCliText(invocation: CliInvocation, options: RunCliText
       closeAt ??= performance.now()
       if (teardownState === 'in-progress') teardownState = 'completed'
       cleanupChildTracking()
+      try { cleanupIsolation?.() } catch {}
     } else {
       // The request is bounded, while minimal background listeners keep draining
       // pipes and observe a late close without ever reporting a second settlement.

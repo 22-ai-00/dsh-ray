@@ -82,6 +82,7 @@ const managedApprovalSources = [
   'dsh-ray-personal-wiki',
   'dsh-ray-assistant-automations',
   'dsh-ray-assistant-evolution',
+  'assistant-policy',
 ] as const
 const managedProfileRows = [
   { id: 'dsh-ray-lark-channel', packageName: '@dsh-ray/lark-channel' },

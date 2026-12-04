@@ -569,7 +569,7 @@ jobs:
           pnpm --filter @dsh-ray/lark-channel exec vitest run --testTimeout=15000 tests/rsi-native-profile.spec.ts tests/rsi-native-install.spec.ts tests/rsi-native-launchd.spec.ts tests/rsi-native-runtime-bootstrap.spec.ts tests/native-lifecycle-lock.spec.ts tests/rsi-local-install.spec.ts tests/rsi-release-build.spec.ts tests/rsi-source.spec.ts tests/rsi-source-cli.spec.ts tests/setup.spec.ts
           pnpm --filter @dsh-ray/lark-channel exec vitest run --testTimeout=15000 tests/launchd.spec.ts tests/launchd-control.spec.ts
           pnpm --filter ./packages/cli exec vitest run --testTimeout=15000
-          pnpm exec vitest run --config ./tests/vitest.config.ts --testTimeout=15000 --dir tests tests/macos-launchd-lock.spec.ts tests/macos-launchd-service.spec.ts tests/macos-purge-fallback.spec.ts tests/install-setup-runtime.spec.ts tests/ci-workflows.spec.ts tests/verify-npm-release.spec.ts tests/workspace-version-alignment.spec.ts tests/dsh-compatibility.spec.ts
+          pnpm exec vitest run --config ./tests/vitest.config.ts --testTimeout=15000 --dir tests tests/macos-launchd-lock.spec.ts tests/macos-launchd-service.spec.ts tests/macos-purge-fallback.spec.ts tests/install-setup-runtime.spec.ts tests/ci-workflows.spec.ts tests/verify-npm-release.spec.ts tests/workspace-version-alignment.spec.ts tests/dsh-compatibility.spec.ts tests/fh1-penetration.spec.ts tests/fh1-upgrade-compat.spec.ts
 
   windows-acp-smoke:
     runs-on: windows-2025
@@ -628,7 +628,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "@dsh-ray/assistant-actions Windows suite failed with exit code $LASTEXITCODE" }
 
           Write-Host "::notice::Running Windows cross-platform root tests"
-          pnpm exec vitest run --config ./tests/vitest.config.ts --testTimeout=15000 --dir tests tests/ci-workflows.spec.ts tests/verify-npm-release.spec.ts tests/workspace-version-alignment.spec.ts tests/dsh-compatibility.spec.ts tests/root-test-sequencer.spec.ts tests/require-pnpm-publish.spec.ts
+          pnpm exec vitest run --config ./tests/vitest.config.ts --testTimeout=15000 --dir tests tests/ci-workflows.spec.ts tests/verify-npm-release.spec.ts tests/workspace-version-alignment.spec.ts tests/dsh-compatibility.spec.ts tests/root-test-sequencer.spec.ts tests/require-pnpm-publish.spec.ts tests/fh1-penetration.spec.ts tests/fh1-upgrade-compat.spec.ts
           if ($LASTEXITCODE -ne 0) { throw "Windows cross-platform root tests failed with exit code $LASTEXITCODE" }
 
       - name: Pack ACP plugin

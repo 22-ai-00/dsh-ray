@@ -1,8 +1,9 @@
-import { accessSync, constants, existsSync, readFileSync, statSync } from 'node:fs'
+import { probeLinuxBwrapUsernsSync } from '@dsh-ray/assistant-growth-contract'
+import { accessSync, constants, existsSync, lstatSync, readdirSync, readFileSync, readlinkSync, realpathSync, statSync } from 'node:fs'
 import { access, lstat, readFile, stat } from 'node:fs/promises'
 import { createConnection } from 'node:net'
 import { userInfo } from 'node:os'
-import { delimiter, isAbsolute, join, resolve } from 'node:path'
+import { basename, delimiter, isAbsolute, join, posix, resolve, win32 } from 'node:path'
 import { parseDocument } from 'yaml'
 import {
   collectStatus,
@@ -106,6 +107,25 @@ export interface LiveDoctorReport {
   profiles: ProfileDoctorDiagnosis[]
   logFindings: DoctorFinding[]
   checks: DoctorCheck[]
+  isolation?: {
+    backend: 'linux-native' | 'macos-seatbelt' | 'windows-job' | 'unsupported'
+    defaultOn: true
+    usernsProbe?: {
+      available: boolean
+      usernsSupported: boolean
+      bwrapPath: string
+      reason?: string
+      remediation?: string
+    }
+    writableRoots: string[]
+    denyMaskSummary: {
+      rayHome?: string
+      dshHome: string
+      totalDenyPaths: number
+      samplePaths: string[]
+    }
+    windowsBoundaryNote?: string
+  }
 }
 
 export interface LiveDoctorOptions {
@@ -464,6 +484,45 @@ function probePlatformPrerequisites(
       summary: bwrap ? `bubblewrap (bwrap) 可用：${bwrap}` : '未在 PATH 中找到 bubblewrap (bwrap)',
       ...(!bwrap ? { advice: 'autonomy 隔离运行需要安装 bubblewrap (bwrap)。' } : {}),
     })
+    if (bwrap) {
+      if (runner === defaultDetailedRunner) {
+        const probe = probeLinuxBwrapUsernsSync(bwrap, { noCache: true, timeoutMs: 3_000 })
+        checks.push({
+          id: 'platform.bwrap-userns',
+          category: 'platform',
+          status: probe.available ? 'ok' : 'fail',
+          summary: probe.available
+            ? 'Linux bwrap user namespace (--unshare-user) 探测可用'
+            : 'Linux bwrap user namespace (--unshare-user) 不可用',
+          ...(!probe.available
+            ? {
+                detail: probe.reason ?? 'bwrap userns probe failed',
+                advice: probe.remediation ?? '检查 `sysctl kernel.unprivileged_userns_clone=1` 或 AppArmor unprivileged userns 配置。',
+              }
+            : {}),
+        })
+      } else {
+        const userns = runner(
+          bwrap,
+          ['--unshare-user', '--unshare-pid', '--die-with-parent', '--ro-bind', '/', '/', '--proc', '/proc', '--', '/bin/sh', '-c', 'id -u'],
+          { timeoutMs: 3_000, env },
+        )
+        checks.push({
+          id: 'platform.bwrap-userns',
+          category: 'platform',
+          status: userns.status === 0 ? 'ok' : 'fail',
+          summary: userns.status === 0
+            ? 'Linux bwrap user namespace (--unshare-user) 探测可用'
+            : 'Linux bwrap user namespace (--unshare-user) 不可用',
+          ...(userns.status !== 0
+            ? {
+                detail: userns.stderr.trim() || `bwrap --unshare-user 退出码 ${userns.status}`,
+                advice: '检查 `sysctl kernel.unprivileged_userns_clone=1` 或 AppArmor unprivileged userns 配置。',
+              }
+            : {}),
+        })
+      }
+    }
 
     const cgroupRoot = linuxPaths.cgroupRoot ?? '/sys/fs/cgroup'
     const hasFreezer = fileExists(join(cgroupRoot, 'freezer'))
@@ -548,6 +607,16 @@ function probePlatformPrerequisites(
         summary: `未在 ${cgroupRoot} 检测到标准 cgroup 目录`,
       })
     }
+    return checks
+  }
+
+  if (platform === 'win32') {
+    checks.push({
+      id: 'platform.windows-job',
+      category: 'platform',
+      status: 'ok',
+      summary: 'Windows 沙箱仅提供 Job Object 资源限制与环境变量白名单清理（无 Linux/macOS OS 文件系统路径掩码对等能力）',
+    })
     return checks
   }
 
@@ -1105,6 +1174,76 @@ export async function collectLiveDoctorReport(options: LiveDoctorOptions): Promi
     })
   }
 
+  const bwrapCheck = prerequisites.find(c => c.id === 'platform.bwrap')
+  const usernsCheck = prerequisites.find(c => c.id === 'platform.bwrap-userns')
+  const detectedBwrapPath = bwrapCheck?.status === 'ok'
+    ? (bwrapCheck.summary.split('：')[1]?.trim() || '/usr/bin/bwrap')
+    : '/usr/bin/bwrap'
+  const isolationBackend: NonNullable<LiveDoctorReport['isolation']>['backend'] = options.platform === 'linux'
+    ? 'linux-native'
+    : options.platform === 'darwin'
+      ? 'macos-seatbelt'
+      : options.platform === 'win32'
+        ? 'windows-job'
+        : 'unsupported'
+
+  const usernsProbe = options.platform === 'linux'
+    ? (() => {
+        if (usernsCheck !== undefined) {
+          return {
+            available: usernsCheck.status === 'ok',
+            usernsSupported: usernsCheck.status === 'ok',
+            bwrapPath: detectedBwrapPath,
+            ...(usernsCheck.status !== 'ok'
+              ? {
+                  reason: 'userns-denied',
+                  remediation: usernsCheck.advice ?? '检查 sysctl kernel.unprivileged_userns_clone=1 或 AppArmor userns 配置。',
+                }
+              : {}),
+          }
+        }
+        return {
+          available: false,
+          usernsSupported: false,
+          bwrapPath: detectedBwrapPath,
+          reason: 'bwrap-missing',
+          remediation: '安装 bubblewrap (bwrap) 并确保 unprivileged user namespace 可用。',
+        }
+      })()
+    : undefined
+
+  const rawRayHome = env.RAY_HOME?.trim()
+  const doctorRayHome = rawRayHome === 'false' || rawRayHome === '0' || rawRayHome === 'off'
+    ? undefined
+    : rawRayHome && isAbsolute(rawRayHome)
+      ? rawRayHome
+      : fileExists(join(options.home, '.ray'))
+        ? join(options.home, '.ray')
+        : undefined
+  const kernelExtraWritableRoots = doctorRayHome
+    ? readKernelExtraWritableRoots(doctorRayHome, options.home, dshHome, options.platform)
+    : []
+  const writableRoots: string[] = [...new Set([
+    join(dshHome, 'assistant-workspace'),
+    ...kernelExtraWritableRoots,
+    ...(doctorRayHome
+      ? [
+          join(doctorRayHome, 'plugins', 'sources'),
+          join(doctorRayHome, 'tmp'),
+          join(doctorRayHome, 'tmp', 'sandbox-cache'),
+          join(doctorRayHome, 'state', 'assistant-work-items', 'work'),
+        ]
+      : []),
+  ])]
+  const denyMaskSummary = collectDoctorUnifiedDenyMask({
+    ...(doctorRayHome !== undefined ? { rayHome: doctorRayHome } : {}),
+    dshHome,
+    home: options.home,
+    platform: options.platform,
+    env,
+    ...(options.linuxPaths?.uid !== undefined ? { uid: options.linuxPaths.uid } : {}),
+  })
+
   const summary = { ok: 0, warn: 0, fail: 0, skip: 0 }
   for (const check of checks) summary[check.status] += 1
 
@@ -1134,6 +1273,21 @@ export async function collectLiveDoctorReport(options: LiveDoctorOptions): Promi
     profiles: profileDiagnoses,
     logFindings,
     checks,
+    isolation: {
+      backend: isolationBackend,
+      defaultOn: true,
+      ...(usernsProbe !== undefined ? { usernsProbe } : {}),
+      writableRoots,
+      denyMaskSummary: {
+        ...(doctorRayHome !== undefined ? { rayHome: doctorRayHome } : {}),
+        dshHome,
+        totalDenyPaths: denyMaskSummary.totalDenyPaths,
+        samplePaths: denyMaskSummary.samplePaths,
+      },
+      ...(options.platform === 'win32'
+        ? { windowsBoundaryNote: 'Windows 仅提供 Job Object 限制与环境变量白名单清理，不具备 Linux/macOS OS 文件系统路径掩码对等能力。' }
+        : {}),
+    },
   }
 }
 
@@ -1160,6 +1314,20 @@ export function formatLiveDoctorReport(report: LiveDoctorReport): string {
   )
   lines.push(`本机 TraeX：${report.agentTools.traex.detail}`)
   lines.push(`本机 Antigravity (agy)：${report.agentTools.agy.detail}`)
+  if (report.isolation) {
+    lines.push(
+      `OS 沙箱隔离：backend=${report.isolation.backend} defaultOn=${report.isolation.defaultOn}${
+        report.isolation.usernsProbe
+          ? ` userns=${report.isolation.usernsProbe.available ? 'ok' : `unavailable(${report.isolation.usernsProbe.reason ?? 'failed'})`}`
+          : ''
+      }`,
+    )
+    lines.push(`  可写根目录（${report.isolation.writableRoots.length}）：${report.isolation.writableRoots.join(', ')}`)
+    lines.push(`  统一屏蔽掩码（${report.isolation.denyMaskSummary.totalDenyPaths}）：${report.isolation.denyMaskSummary.samplePaths.slice(0, 6).join(', ')}`)
+    if (report.isolation.windowsBoundaryNote) {
+      lines.push(`  Windows 边界说明：${report.isolation.windowsBoundaryNote}`)
+    }
+  }
 
   if (report.profiles.length > 0) {
     lines.push('Profile 运行与能力详情：')
@@ -1191,4 +1359,401 @@ export function formatLiveDoctorReport(report: LiveDoctorReport): string {
   lines.push('')
   lines.push(formatFindings(report.logFindings))
   return lines.join('\n')
+}
+
+const DOCTOR_SENSITIVE_FILE_RE = /\.(?:sqlite|sqlite3|db|seal\.key|intake-seal\.key|secret|key|pem|p12|pfx)$|^\.env(?:\.|$)/iu
+
+const DOCTOR_OVERBROAD_ROOTS = new Set([
+  '/', '/bin', '/boot', '/data00', '/dev', '/etc', '/home', '/lib', '/lib64',
+  '/opt', '/private', '/private/etc', '/private/tmp', '/private/var', '/proc',
+  '/root', '/run', '/sbin', '/sys', '/System', '/tmp', '/Users', '/usr', '/var',
+])
+
+const DOCTOR_RAY_WRITABLE_SUBTREE_RELPATHS = [
+  'plugins/sources',
+  'tmp',
+  'tmp/sandbox-cache',
+  'state/assistant-work-items/work',
+] as const
+
+function isDoctorWin32StylePath(candidate: string, platform: NodeJS.Platform): boolean {
+  return platform === 'win32' && (process.platform === 'win32' || /^[A-Za-z]:/u.test(candidate))
+}
+
+function resolveDoctorPathAllowMissingLeaf(target: string, platform: NodeJS.Platform, depth = 0): string {
+  if (platform !== process.platform || platform === 'win32' || depth > 16) return target
+  try {
+    return realpathSync(target)
+  } catch {
+    try {
+      const info = lstatSync(target)
+      if (info.isSymbolicLink()) {
+        const linkTarget = readlinkSync(target)
+        const resolvedTarget = linkTarget.startsWith('/') ? linkTarget : posix.resolve(posix.dirname(target), linkTarget)
+        return resolveDoctorPathAllowMissingLeaf(resolvedTarget, platform, depth + 1)
+      }
+    } catch {
+      // Fall through to ancestor walk.
+    }
+    let cur = target
+    const tail: string[] = []
+    while (cur !== '/' && cur !== '.' && !existsSync(cur)) {
+      const parent = posix.dirname(cur)
+      if (parent === cur) break
+      tail.unshift(posix.basename(cur))
+      cur = parent
+    }
+    try {
+      const base = realpathSync(cur)
+      return tail.length > 0 ? posix.join(base, ...tail) : base
+    } catch {
+      return target
+    }
+  }
+}
+
+function isDoctorPathWithinOrEqual(candidate: string, root: string, platform: NodeJS.Platform): boolean {
+  const api = isDoctorWin32StylePath(candidate, platform) || isDoctorWin32StylePath(root, platform) ? win32 : posix
+  const rel = api.relative(root, candidate)
+  return rel === '' || (!rel.startsWith('..') && !api.isAbsolute(rel))
+}
+
+// Kept aligned with packages/assistant-growth-contract/src/ray-home.ts
+function isDoctorDisallowedHomeSubpath(
+  candidate: string,
+  resolved: string,
+  rayHome: string | undefined,
+  dshHome: string,
+  platform: NodeJS.Platform,
+): boolean {
+  const pathApi = isDoctorWin32StylePath(dshHome, platform) || isDoctorWin32StylePath(candidate, platform) ? win32 : posix
+  const allowedRaySubtrees: string[] = []
+  if (rayHome) {
+    const realRay = resolveDoctorPathAllowMissingLeaf(rayHome, platform)
+    for (const r of [rayHome, realRay]) {
+      for (const rel of DOCTOR_RAY_WRITABLE_SUBTREE_RELPATHS) {
+        allowedRaySubtrees.push(pathApi.join(r, ...rel.split('/')))
+      }
+    }
+    const insideRay = isDoctorPathWithinOrEqual(candidate, rayHome, platform)
+      || isDoctorPathWithinOrEqual(resolved, rayHome, platform)
+      || isDoctorPathWithinOrEqual(candidate, realRay, platform)
+      || isDoctorPathWithinOrEqual(resolved, realRay, platform)
+    if (insideRay) {
+      const inAllowedRaySubtree = allowedRaySubtrees.some(sub =>
+        isDoctorPathWithinOrEqual(candidate, sub, platform) || isDoctorPathWithinOrEqual(resolved, sub, platform),
+      )
+      if (!inAllowedRaySubtree) return true
+    }
+  }
+
+  const realDsh = resolveDoctorPathAllowMissingLeaf(dshHome, platform)
+  const allowedDshSubtrees: string[] = [...allowedRaySubtrees]
+  for (const dh of [dshHome, realDsh]) {
+    allowedDshSubtrees.push(
+      pathApi.join(dh, 'assistant-workspace'),
+      pathApi.join(dh, 'tmp', 'sandbox-tmp'),
+      pathApi.join(dh, 'tmp', 'sandbox-cache'),
+    )
+  }
+  const insideDsh = isDoctorPathWithinOrEqual(candidate, dshHome, platform)
+    || isDoctorPathWithinOrEqual(resolved, dshHome, platform)
+    || isDoctorPathWithinOrEqual(candidate, realDsh, platform)
+    || isDoctorPathWithinOrEqual(resolved, realDsh, platform)
+  if (insideDsh) {
+    const inAllowedDshSubtree = allowedDshSubtrees.some(sub =>
+      isDoctorPathWithinOrEqual(candidate, sub, platform) || isDoctorPathWithinOrEqual(resolved, sub, platform),
+    )
+    if (!inAllowedDshSubtree) return true
+  }
+  return false
+}
+
+// Kept aligned with packages/assistant-growth-contract/src/ray-home.ts
+function isDoctorOverbroadWritableRoot(
+  candidate: string,
+  homeDir: string,
+  rayHome: string | undefined,
+  dshHome: string,
+  platform: NodeJS.Platform,
+): boolean {
+  const resolved = resolveDoctorPathAllowMissingLeaf(candidate, platform)
+  if (isDoctorWin32StylePath(candidate, platform)) {
+    if (/^[A-Za-z]:\\?$/u.test(candidate)) return true
+    if (candidate === homeDir) return true
+    if (rayHome && candidate === rayHome) return true
+    if (candidate === dshHome) return true
+    return isDoctorDisallowedHomeSubpath(candidate, resolved, rayHome, dshHome, platform)
+  }
+  if (DOCTOR_OVERBROAD_ROOTS.has(candidate) || DOCTOR_OVERBROAD_ROOTS.has(resolved)) return true
+  const realHome = resolveDoctorPathAllowMissingLeaf(homeDir, platform)
+  if (candidate === homeDir || resolved === homeDir || candidate === realHome || resolved === realHome) return true
+  try {
+    const osHome = userInfo().homedir
+    if (osHome && isAbsolute(osHome)) {
+      const resolvedOsHome = resolve(osHome)
+      const realOsHome = resolveDoctorPathAllowMissingLeaf(resolvedOsHome, platform)
+      if (candidate === resolvedOsHome || resolved === resolvedOsHome || candidate === realOsHome || resolved === realOsHome) {
+        return true
+      }
+    }
+  } catch {
+    // Ignore unavailable userInfo.
+  }
+  return isDoctorDisallowedHomeSubpath(candidate, resolved, rayHome, dshHome, platform)
+}
+
+function filterDoctorKernelExtraWritableRoots(
+  rawList: unknown,
+  rayHome: string,
+  homeDir: string,
+  dshHome: string,
+  platform: NodeJS.Platform,
+): string[] {
+  if (!Array.isArray(rawList)) return []
+  const out = new Set<string>()
+  for (const raw of rawList) {
+    if (typeof raw !== 'string') continue
+    const trimmed = raw.trim()
+    if (!trimmed || trimmed.includes('\0')) continue
+    const useWin = isDoctorWin32StylePath(trimmed, platform)
+    if (!useWin && trimmed.includes('\\')) continue
+    const api = useWin ? win32 : posix
+    if (!api.isAbsolute(trimmed)) continue
+    const resolved = api.resolve(trimmed)
+    if (isDoctorOverbroadWritableRoot(resolved, homeDir, rayHome, dshHome, platform)) continue
+    const real = resolveDoctorPathAllowMissingLeaf(resolved, platform)
+    if (real !== resolved && isDoctorOverbroadWritableRoot(real, homeDir, rayHome, dshHome, platform)) continue
+    out.add(resolved)
+  }
+  return [...out].sort((a, b) => a.length - b.length || a.localeCompare(b))
+}
+
+function readKernelExtraWritableRoots(
+  rayHome: string,
+  homeDir: string,
+  dshHome: string,
+  platform: NodeJS.Platform = process.platform,
+): string[] {
+  const kernelPath = join(rayHome, 'kernel', 'kernel.json')
+  if (!existsSync(kernelPath)) return []
+  try {
+    const parsed = JSON.parse(readFileSync(kernelPath, 'utf8')) as { extraWritableRoots?: unknown }
+    return filterDoctorKernelExtraWritableRoots(parsed?.extraWritableRoots, rayHome, homeDir, dshHome, platform)
+  } catch {
+    return []
+  }
+}
+
+function scanDoctorSensitiveFiles(
+  rootDir: string,
+  out: Set<string>,
+  maxDepth: number,
+  skipDirNames: ReadonlySet<string>,
+  depth = 0,
+  visitedDirs = new Set<string>(),
+): void {
+  if (depth > maxDepth) return
+  if (depth === 0) {
+    try {
+      visitedDirs.add(realpathSync(rootDir))
+    } catch {
+      visitedDirs.add(rootDir)
+    }
+  }
+  let entries
+  try {
+    entries = readdirSync(rootDir, { withFileTypes: true })
+  } catch {
+    return
+  }
+  for (const entry of entries) {
+    const full = join(rootDir, entry.name)
+    if (entry.isSymbolicLink()) {
+      if (DOCTOR_SENSITIVE_FILE_RE.test(entry.name)) {
+        out.add(full)
+      } else {
+        try {
+          const target = realpathSync(full)
+          const tInfo = lstatSync(target)
+          if (tInfo.isFile() && DOCTOR_SENSITIVE_FILE_RE.test(basename(target))) {
+            out.add(full)
+            out.add(target)
+          } else if (tInfo.isDirectory() && !skipDirNames.has(entry.name) && !skipDirNames.has(basename(target))) {
+            if (!visitedDirs.has(target)) {
+              visitedDirs.add(target)
+              scanDoctorSensitiveFiles(full, out, maxDepth, skipDirNames, depth + 1, visitedDirs)
+            }
+          }
+        } catch {
+          try {
+            const linkTarget = readlinkSync(full)
+            if (DOCTOR_SENSITIVE_FILE_RE.test(basename(linkTarget))) {
+              out.add(full)
+            }
+          } catch {}
+        }
+      }
+      continue
+    }
+    if (entry.isDirectory()) {
+      if (skipDirNames.has(entry.name)) continue
+      let realDir = full
+      try {
+        realDir = realpathSync(full)
+      } catch {}
+      if (visitedDirs.has(realDir)) continue
+      visitedDirs.add(realDir)
+      scanDoctorSensitiveFiles(full, out, maxDepth, skipDirNames, depth + 1, visitedDirs)
+      continue
+    }
+    if (entry.isFile() && DOCTOR_SENSITIVE_FILE_RE.test(entry.name)) {
+      out.add(full)
+    }
+  }
+}
+
+function collectDoctorUnifiedDenyMask(input: {
+  rayHome?: string
+  dshHome: string
+  home: string
+  platform: NodeJS.Platform
+  env: NodeJS.ProcessEnv
+  uid?: number
+}): { totalDenyPaths: number; samplePaths: string[] } {
+  const denySet = new Set<string>()
+  const prioritySamples: string[] = []
+  const addDeny = (p: string, sample = false): void => {
+    denySet.add(p)
+    if (sample && !prioritySamples.includes(p)) prioritySamples.push(p)
+    const lower = p.toLowerCase()
+    if (lower.endsWith('.sqlite') || lower.endsWith('.sqlite3') || lower.endsWith('.db')) {
+      denySet.add(`${p}-wal`)
+      denySet.add(`${p}-shm`)
+      denySet.add(`${p}-journal`)
+    }
+  }
+
+  addDeny(join(input.dshHome, '.credentials.yaml'), true)
+  addDeny(join(input.dshHome, 'credentials-keychain'), true)
+  for (const rel of [
+    '.dsh-ray-host.json',
+    'credentials-keychain/ledger.sqlite',
+    'rsi-authorities',
+    'assistant-policy/policy.sqlite',
+    'assistant-verifier/verification.sqlite',
+    'assistant-verifier/creation-reviews.sqlite',
+    'assistant-verifier/source-reviews.sqlite',
+    'personal-memory/memory.sqlite',
+    'personal-wiki/state.sqlite',
+    'assistant-delivery/state.sqlite',
+    'state/control-plane/control.sqlite',
+    'state/control-plane/creation-adoptions.sqlite',
+    'state/control-plane/revision-adoptions.sqlite',
+  ]) {
+    addDeny(join(input.dshHome, ...rel.split('/')))
+  }
+  if (input.platform === process.platform) {
+    try {
+      for (const entry of readdirSync(input.dshHome, { withFileTypes: true })) {
+        if (entry.name.startsWith('.rsi-')) {
+          const rsiDir = join(input.dshHome, entry.name)
+          addDeny(rsiDir)
+          addDeny(join(rsiDir, 'key'))
+        }
+      }
+    } catch {}
+    scanDoctorSensitiveFiles(
+      input.dshHome,
+      denySet,
+      3,
+      new Set(['assistant-workspace', 'profiles', 'node_modules', '.git', 'tmp', 'workspaces']),
+    )
+  }
+
+  if (input.rayHome) {
+    for (const sub of ['kernel', 'energy', 'credentials', 'credentials-keychain']) {
+      addDeny(join(input.rayHome, sub), sub === 'kernel' || sub === 'energy')
+    }
+    for (const rel of [
+      'self',
+      'self/autobiography.jsonl',
+      'self/self-model.json',
+      'life-stream',
+      'episodes',
+      'episodes/episodes.sqlite',
+      'ideas',
+      'ideas/ideas.sqlite',
+      'reflections',
+      'manifest.json',
+      'plugins/hotplug.sqlite',
+      'plugins/artifacts',
+      'state/tickets.sqlite',
+      'state/assistant-verifier/verification.sqlite',
+      'state/assistant-policy/policy.sqlite',
+      'state/personal-memory/memory.sqlite',
+      'state/personal-wiki/state.sqlite',
+      'state/assistant-delivery/state.sqlite',
+      'state/assistant-work-items/state.sqlite',
+      'state/assistant-work-items/state.sqlite.intake-seal.key',
+      'state/assistant-actions/state.sqlite',
+      'state/assistant-actions/ledger.sqlite',
+      'state/assistant-isolation/ledger.sqlite',
+      'state/credentials-keychain/ledger.sqlite',
+      'state/assistant-automations/state.sqlite',
+      'state/assistant-association/state.sqlite',
+      'state/assistant-evaluation/evaluation.sqlite',
+      'state/assistant-evolution/evolution.sqlite',
+      'state/assistant-goals/goals.sqlite',
+      'state/assistant-growth-driver/usage.sqlite',
+      'state/assistant-growth-experiments/growth.sqlite',
+      'state/assistant-memory-learning/learning.sqlite',
+      'state/assistant-proactive/state.sqlite',
+      'state/assistant-recovery/recovery.sqlite',
+      'state/assistant-skills/skills.sqlite',
+      'state/assistant-dreaming/state.sqlite',
+      'state/event-triggers/state.sqlite',
+      'state/preference-learning/preferences.sqlite',
+      'state/plugin-control-plane/control.sqlite',
+    ]) {
+      const sample = rel === 'self/autobiography.jsonl'
+        || rel === 'plugins/hotplug.sqlite'
+        || rel === 'episodes/episodes.sqlite'
+        || rel === 'ideas/ideas.sqlite'
+        || rel === 'state/assistant-verifier/verification.sqlite'
+        || rel === 'state/assistant-policy/policy.sqlite'
+        || rel === 'state/personal-memory/memory.sqlite'
+        || rel === 'state/personal-wiki/state.sqlite'
+      addDeny(join(input.rayHome, ...rel.split('/')), sample)
+    }
+    if (input.platform === process.platform) {
+      scanDoctorSensitiveFiles(join(input.rayHome, 'state'), denySet, 2, new Set(['work', 'node_modules', '.git']))
+      scanDoctorSensitiveFiles(join(input.rayHome, 'credentials-keychain'), denySet, 2, new Set(['node_modules', '.git']))
+      scanDoctorSensitiveFiles(join(input.rayHome, 'plugins'), denySet, 2, new Set(['sources', 'node_modules', '.git']))
+    }
+  }
+
+  addDeny(join(input.home, '.codex', 'auth.json'), true)
+  const codexHome = input.env.CODEX_HOME?.trim()
+  if (codexHome && isAbsolute(codexHome)) addDeny(join(codexHome, 'auth.json'))
+  addDeny(join(input.home, '.ssh'), true)
+  if (input.platform === 'linux') {
+    addDeny(join(input.home, '.config', 'systemd', 'user'), true)
+    const uid = input.uid ?? process.getuid?.()
+    if (typeof uid === 'number' && Number.isSafeInteger(uid) && uid >= 0) {
+      addDeny(`/run/user/${uid}/bus`)
+      addDeny(`/run/user/${uid}/systemd`)
+    }
+    const xdgRuntimeDir = input.env.XDG_RUNTIME_DIR?.trim()
+    if (xdgRuntimeDir && isAbsolute(xdgRuntimeDir)) {
+      addDeny(join(xdgRuntimeDir, 'bus'))
+      addDeny(join(xdgRuntimeDir, 'systemd'))
+    }
+  }
+
+  const remaining = [...denySet].filter(p => !prioritySamples.includes(p)).sort()
+  return {
+    totalDenyPaths: denySet.size,
+    samplePaths: [...prioritySamples, ...remaining].slice(0, 64),
+  }
 }

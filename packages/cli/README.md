@@ -21,7 +21,7 @@ dsh-ray web-url --profile web         # 仅读取受管服务最近的 Web 授�
 dsh-ray restart --profile web         # 重启已注册的常驻服务
 ```
 
-首次 `supervised` 安装需要在交互式终端完成飞书 owner 配对和模型配置；未完成配对时，`--yes` 不会跳过 onboarding。新会话默认 Full access，可访问任意文件和网络，不逐次审批；按需收紧权限见[安装指南](../../scripts/install/README.md)。完整安装参数用 `dsh-ray install --help` 查看。若只需轻量场景，可运行 `dsh-ray install --scenario core --yes`；本地 checkout 用 `dsh-ray install --local <checkout目录>`。
+首次 `supervised` 安装需要在交互式终端完成飞书 owner 配对和模型配置；未完成配对时，`--yes` 不会跳过 onboarding。新会话默认 `danger-full-access`（「**完全自主（沙箱保护）**」，不逐条审批，可写范围见 `doctor`；OS 沙箱仍持续隔离宿主敏感路径与凭据）；按需收紧权限见[安装指南](../../scripts/install/README.md)。完整安装参数用 `dsh-ray install --help` 查看。若只需轻量场景，可运行 `dsh-ray install --scenario core --yes`；本地 checkout 用 `dsh-ray install --local <checkout目录>`。
 
 Linux native 安装及运行要求已委派给当前用户的 cgroup v1 四控制器或统一 cgroup v2 子树（`/sys/fs/cgroup/dsh-native/uid-<uid>` 或 `systemd --user` `.../user@<uid>.service/dsh-native/uid-<uid>`），不会自动委派或提权。完整准备条件见[安装指南](../../scripts/install/README.md)。
 

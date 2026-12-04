@@ -388,6 +388,10 @@ export type ChatRuntime = Readonly<{
   pendingInteraction?(sessionId: string): ChatPendingInteraction | undefined
   subscribePendingInteraction?(sessionId: string, listener: () => void): () => void
   pendingApprovals?(): Promise<RemoteResult<OwnerConsolePendingApprovals>>
+  waitForApprovalRevision?(
+    afterRevision: number,
+    timeoutMs: number,
+  ): Promise<RemoteResult<Readonly<{ revision: number; changed: boolean }>>>
   decideApproval?(
     source: 'policy' | 'ray-kernel',
     proposalId: string,
@@ -1648,7 +1652,7 @@ export async function sendChatMessage(input: Readonly<{
 const PERMISSION_LABELS: Readonly<Record<string, string>> = {
   'read-only': '只读',
   'workspace-write': '工作区写入',
-  'danger-full-access': '完全访问',
+  'danger-full-access': '完全自主（沙箱保护）',
   'auto': '自动审查',
   'custom': '自定义',
 }

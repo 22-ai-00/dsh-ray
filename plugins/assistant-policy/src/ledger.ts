@@ -1104,7 +1104,7 @@ export class PolicyLedger {
       input.resource.kind,
       input.resource.id,
       diffHash,
-      input.dispatch === undefined ? null : input.diff,
+      input.dispatch === undefined && input.action !== 'tool.execute' ? null : input.diff,
       input.summary,
       createdAt,
       expiresAt,
@@ -1423,6 +1423,242 @@ export class PolicyLedger {
     })))
   }
 
+  findPendingToolApprovalProposal(input: {
+    principal: string
+    toolName: string
+    diffHash: string
+  }): ApprovalProposalSnapshot | undefined {
+    requireBoundedText(input.principal, 'principal', textLimits.id)
+    requireBoundedText(input.toolName, 'toolName', textLimits.resourceId)
+    const now = this.#now()
+    const row = this.#database.prepare(`
+      SELECT id, idempotency_key, requester, principal, action, resource_kind,
+             resource_id, diff_hash, diff_text, summary, status, created_at, expires_at, decided_by,
+             decision_reason, version
+      FROM approval_proposals
+      WHERE status = 'pending'
+        AND expires_at > ?
+        AND principal = ?
+        AND action = 'tool.execute'
+        AND resource_kind = 'tool'
+        AND resource_id = ?
+        AND diff_hash = ?
+      ORDER BY created_at DESC, id DESC
+      LIMIT 1
+    `).get(now, input.principal, input.toolName, input.diffHash) as unknown as ProposalRow | undefined
+    return row === undefined ? undefined : this.#proposalSnapshot(row)
+  }
+
+  peekApprovedToolGrant(input: {
+    toolName: string
+    target: string
+    paramsHash: string
+    principal: string
+    workspace: string
+    sessionId: string
+    expectedDiffHash: string
+  }):
+    | { status: 'allowed'; proposalId: string; expiresAt: number }
+    | { status: 'missing' }
+    | { status: 'rejected'; reasonCode: string; proposalId?: string } {
+    requireBoundedText(input.toolName, 'toolName', textLimits.resourceId)
+    requireBoundedText(input.target, 'target', textLimits.resourceId, { allowEmpty: true })
+    requireBoundedText(input.principal, 'principal', textLimits.id)
+    requireBoundedText(input.workspace, 'workspace', textLimits.workspace)
+    requireBoundedText(input.sessionId, 'sessionId', textLimits.id)
+    if (this.getEmergencyStop().enabled) {
+      return { status: 'rejected', reasonCode: 'emergency-stop' }
+    }
+    const now = this.#now()
+    const candidates = this.#database.prepare(`
+      SELECT p.id, p.expires_at, c.proposal_id AS consumed_proposal_id
+      FROM approval_proposals p
+      LEFT JOIN tool_approval_consumptions c ON c.proposal_id = p.id
+      WHERE p.principal = ?
+        AND p.action = 'tool.execute'
+        AND p.resource_kind = 'tool'
+        AND p.resource_id = ?
+        AND p.diff_hash = ?
+        AND p.status = 'approved'
+      ORDER BY p.decided_at ASC, p.created_at ASC
+    `).all(input.principal, input.toolName, input.expectedDiffHash) as unknown as Array<{
+      id: string
+      expires_at: number
+      consumed_proposal_id: string | null
+    }>
+
+    let sawExpired = false
+    let expiredId: string | undefined
+    for (const row of candidates) {
+      if (row.consumed_proposal_id !== null) continue
+      if (now >= row.expires_at) {
+        sawExpired = true
+        expiredId = row.id
+        continue
+      }
+      return { status: 'allowed', proposalId: row.id, expiresAt: row.expires_at }
+    }
+    if (sawExpired) {
+      return { status: 'rejected', reasonCode: 'tool-grant-expired', ...(expiredId ? { proposalId: expiredId } : {}) }
+    }
+    return { status: 'missing' }
+  }
+
+  consumeApprovedToolGrant(input: {
+    toolName: string
+    target: string
+    paramsHash: string
+    principal: string
+    workspace: string
+    sessionId: string
+    callId: string
+    expectedDiffHash: string
+  }):
+    | { status: 'allowed'; proposalId: string; expiresAt: number }
+    | { status: 'missing' }
+    | { status: 'rejected'; reasonCode: string; proposalId?: string } {
+    requireBoundedText(input.toolName, 'toolName', textLimits.resourceId)
+    requireBoundedText(input.target, 'target', textLimits.resourceId, { allowEmpty: true })
+    requireBoundedText(input.principal, 'principal', textLimits.id)
+    requireBoundedText(input.workspace, 'workspace', textLimits.workspace)
+    requireBoundedText(input.sessionId, 'sessionId', textLimits.id)
+    requireBoundedText(input.callId, 'callId', textLimits.id)
+    return this.#transaction(() => {
+      if (this.getEmergencyStop().enabled) {
+        return { status: 'rejected', reasonCode: 'emergency-stop' }
+      }
+      const now = this.#now()
+      const candidates = this.#database.prepare(`
+        SELECT p.id, p.principal, p.action, p.resource_kind, p.resource_id, p.diff_hash, p.status, p.expires_at,
+               c.proposal_id AS consumed_proposal_id, c.call_id AS consumed_call_id
+        FROM approval_proposals p
+        LEFT JOIN tool_approval_consumptions c ON c.proposal_id = p.id
+        WHERE p.principal = ?
+          AND p.action = 'tool.execute'
+          AND p.resource_kind = 'tool'
+          AND p.resource_id = ?
+          AND p.diff_hash = ?
+          AND p.status = 'approved'
+        ORDER BY p.decided_at ASC, p.created_at ASC
+      `).all(input.principal, input.toolName, input.expectedDiffHash) as unknown as Array<{
+        id: string
+        principal: string
+        action: string
+        resource_kind: string
+        resource_id: string
+        diff_hash: string
+        status: string
+        expires_at: number
+        consumed_proposal_id: string | null
+        consumed_call_id: string | null
+      }>
+
+      let sawExpired = false
+      let expiredId: string | undefined
+      let sawSameCallReplay = false
+      let replayedId: string | undefined
+      for (const row of candidates) {
+        if (row.consumed_proposal_id !== null) {
+          if (row.consumed_call_id === input.callId) {
+            sawSameCallReplay = true
+            replayedId = row.id
+          }
+          continue
+        }
+        if (now >= row.expires_at) {
+          sawExpired = true
+          expiredId = row.id
+          continue
+        }
+        this.#database.prepare(`
+          INSERT INTO tool_approval_consumptions(
+            proposal_id, tool_name, target, params_hash, principal, workspace, session_id, call_id, consumed_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `).run(
+          row.id,
+          input.toolName,
+          input.target,
+          input.paramsHash,
+          input.principal,
+          input.workspace,
+          input.sessionId,
+          input.callId,
+          now,
+        )
+        return { status: 'allowed', proposalId: row.id, expiresAt: row.expires_at }
+      }
+      if (sawSameCallReplay) {
+        return { status: 'rejected', reasonCode: 'tool-grant-replayed', ...(replayedId ? { proposalId: replayedId } : {}) }
+      }
+      if (sawExpired) {
+        return { status: 'rejected', reasonCode: 'tool-grant-expired', ...(expiredId ? { proposalId: expiredId } : {}) }
+      }
+      return { status: 'missing' }
+    })
+  }
+
+  verifyAndConsumeToolGrantProposal(input: {
+    proposalId: string
+    toolName: string
+    target: string
+    paramsHash: string
+    principal: string
+    workspace: string
+    sessionId: string
+    callId: string
+    expectedDiffHash: string
+  }): { status: 'allowed'; proposalId: string; expiresAt: number } | { status: 'rejected'; reasonCode: string } {
+    requireBoundedText(input.proposalId, 'proposalId', textLimits.id)
+    return this.#transaction(() => {
+      if (this.getEmergencyStop().enabled) {
+        return { status: 'rejected', reasonCode: 'emergency-stop' }
+      }
+      const row = this.#database.prepare(`
+        SELECT p.id, p.principal, p.action, p.resource_kind, p.resource_id, p.diff_hash, p.status, p.expires_at,
+               c.proposal_id AS consumed_proposal_id
+        FROM approval_proposals p
+        LEFT JOIN tool_approval_consumptions c ON c.proposal_id = p.id
+        WHERE p.id = ?
+      `).get(input.proposalId) as unknown as {
+        id: string
+        principal: string
+        action: string
+        resource_kind: string
+        resource_id: string
+        diff_hash: string
+        status: string
+        expires_at: number
+        consumed_proposal_id: string | null
+      } | undefined
+      if (row === undefined) return { status: 'rejected', reasonCode: 'not-found' }
+      if (row.action !== 'tool.execute' || row.resource_kind !== 'tool' || row.resource_id !== input.toolName) {
+        return { status: 'rejected', reasonCode: 'tool-mismatch' }
+      }
+      if (row.principal !== input.principal) return { status: 'rejected', reasonCode: 'principal-mismatch' }
+      if (row.diff_hash !== input.expectedDiffHash) return { status: 'rejected', reasonCode: 'binding-mismatch' }
+      if (row.status !== 'approved') return { status: 'rejected', reasonCode: `status-${row.status}` }
+      if (row.consumed_proposal_id !== null) return { status: 'rejected', reasonCode: 'tool-grant-replayed' }
+      const now = this.#now()
+      if (now >= row.expires_at) return { status: 'rejected', reasonCode: 'tool-grant-expired' }
+      this.#database.prepare(`
+        INSERT INTO tool_approval_consumptions(
+          proposal_id, tool_name, target, params_hash, principal, workspace, session_id, call_id, consumed_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(
+        row.id,
+        input.toolName,
+        input.target,
+        input.paramsHash,
+        input.principal,
+        input.workspace,
+        input.sessionId,
+        input.callId,
+        now,
+      )
+      return { status: 'allowed', proposalId: row.id, expiresAt: row.expires_at }
+    })
+  }
+
   #proposalSnapshot(row: ProposalRow): ApprovalProposalSnapshot {
     return Object.freeze({
       proposalId: row.id,
@@ -1601,6 +1837,10 @@ export class PolicyLedger {
   }
 
   expireProposals(limit = 100): number {
+    return this.expireProposalsReturningIds(limit).length
+  }
+
+  expireProposalsReturningIds(limit = 100): readonly string[] {
     if (!Number.isSafeInteger(limit) || limit <= 0 || limit > 1_000) {
       throw new PolicyLedgerError('invalid-input', 'proposal expiry limit must be between 1 and 1000')
     }
@@ -1618,9 +1858,13 @@ export class PolicyLedger {
             decision_reason = 'expired', diff_text = NULL, version = version + 1
         WHERE id = ? AND status = 'pending'
       `)
-      let changed = 0
-      for (const row of rows) changed += Number(expire.run(now, row.id).changes)
-      return changed
+      const expiredIds: string[] = []
+      for (const row of rows) {
+        if (Number(expire.run(now, row.id).changes) === 1) {
+          expiredIds.push(row.id)
+        }
+      }
+      return expiredIds
     })
   }
 

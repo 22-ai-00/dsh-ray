@@ -1817,8 +1817,9 @@ describe('Lark Web-profile onboarding patch', () => {
     expect(toolRules.some((rule: { subject: { id: string; workspace: string } }) =>
       rule.subject.id === '*' || rule.subject.workspace.includes('*'))).toBe(false)
     const approvalRules = rules.filter((rule: { id: string }) => rule.id.startsWith('lark-owner-approval-'))
-    expect(approvalRules).toHaveLength(4)
+    expect(approvalRules).toHaveLength(5)
     expect(approvalRules.map((rule: { subject: { id: string } }) => rule.subject.id).sort()).toEqual([
+      'assistant-policy',
       'dsh-ray-assistant-evolution',
       'dsh-ray-assistant-automations',
       'dsh-ray-personal-memory',

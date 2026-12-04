@@ -1,8 +1,9 @@
+import { getRayProtectedPaths, probeLinuxBwrapUsernsSync } from '@dsh-ray/assistant-growth-contract'
 import { spawnSync } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
 import {
-  accessSync, chmodSync, constants, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync,
-  readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync, type Dirent,
+  accessSync, chmodSync, closeSync, constants, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync,
+  openSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmdirSync, rmSync, unlinkSync, writeFileSync, type Dirent,
 } from 'node:fs'
 import { createRequire } from 'node:module'
 import { homedir, tmpdir, userInfo } from 'node:os'
@@ -1634,12 +1635,20 @@ function isUnsafeRel(rel: string): boolean {
 }
 
 function collectCliProtectedPaths(rayHome: string | undefined): string[] {
-  if (!rayHome) return []
   const out = new Set<string>()
   const addPath = (p: string): void => {
-    out.add(p)
+    if (!p || !isAbsolute(p)) return
+    const addWithSidecars = (target: string): void => {
+      out.add(target)
+      if (/\.(?:sqlite|sqlite3|db)$/iu.test(target)) {
+        out.add(`${target}-wal`)
+        out.add(`${target}-shm`)
+        out.add(`${target}-journal`)
+      }
+    }
+    addWithSidecars(p)
     try {
-      out.add(realpathSync(p))
+      addWithSidecars(realpathSync(p))
     } catch {
       // Unresolved canonical path remains included; ancestor resolution handled below.
       let cur = p
@@ -1652,40 +1661,73 @@ function collectCliProtectedPaths(rayHome: string | undefined): string[] {
       }
       try {
         const base = realpathSync(cur)
-        out.add(tail.length > 0 ? join(base, ...tail) : base)
+        addWithSidecars(tail.length > 0 ? join(base, ...tail) : base)
       } catch { /* ignore */ }
     }
   }
-  for (const dir of ['kernel', 'energy', 'credentials', 'credentials-keychain']) {
-    addPath(join(rayHome, dir))
-  }
-  const db = join(rayHome, 'energy', 'energy.sqlite')
-  for (const suffix of ['', '-wal', '-shm', '-journal']) {
-    addPath(`${db}${suffix}`)
-  }
-  const credFileRe = /^(?:\.env(?:\.[^/]+)?|[^/]+\.(?:key|pem|p12|pfx)|energy\.sqlite(?:-(?:wal|shm|journal))?)$/iu
-  const skipTopDirs = new Set(['kernel', 'energy', 'credentials', 'credentials-keychain', 'node_modules', '.git', 'tmp', 'evidence'])
-  const walkCredFiles = (dir: string, depth: number): void => {
-    if (depth > 6) return
-    let entries: Dirent[]
-    try {
-      entries = readdirSync(dir, { withFileTypes: true })
-    } catch {
-      return
+  if (rayHome) {
+    for (const p of getRayProtectedPaths(rayHome)) {
+      addPath(p)
     }
-    for (const entry of entries) {
-      if (entry.isSymbolicLink()) continue
-      const full = join(dir, entry.name)
-      if (entry.isDirectory()) {
-        if (depth === 0 && skipTopDirs.has(entry.name)) continue
-        if (entry.name === 'node_modules' || entry.name === '.git') continue
-        walkCredFiles(full, depth + 1)
-      } else if (entry.isFile() && credFileRe.test(entry.name)) {
-        addPath(full)
+    const credFileRe = /^(?:\.env(?:\.[^/]+)?|[^/]+\.(?:key|pem|p12|pfx)|[^/]+\.(?:sqlite|sqlite3|db)(?:-(?:wal|shm|journal))?)$/iu
+    const skipTopDirs = new Set(['kernel', 'energy', 'credentials', 'credentials-keychain', 'node_modules', '.git', 'tmp', 'evidence'])
+    const walkCredFiles = (dir: string, depth: number): void => {
+      if (depth > 6) return
+      let entries: Dirent[]
+      try {
+        entries = readdirSync(dir, { withFileTypes: true })
+      } catch {
+        return
+      }
+      for (const entry of entries) {
+        if (entry.isSymbolicLink()) continue
+        const full = join(dir, entry.name)
+        if (entry.isDirectory()) {
+          if (depth === 0 && skipTopDirs.has(entry.name)) continue
+          if (entry.name === 'node_modules' || entry.name === '.git') continue
+          walkCredFiles(full, depth + 1)
+        } else if (entry.isFile() && credFileRe.test(entry.name)) {
+          addPath(full)
+        }
       }
     }
+    walkCredFiles(rayHome, 0)
   }
-  walkCredFiles(rayHome, 0)
+  const home = homedir()
+  const dshHome = process.env['DSH_HOME'] && isAbsolute(process.env['DSH_HOME'])
+    ? process.env['DSH_HOME']
+    : join(home, '.dsh')
+  for (const dshDir of new Set([dshHome, join(home, '.dsh')])) {
+    for (const rel of [
+      '.credentials.yaml',
+      '.dsh-ray-host.json',
+      'credentials-keychain',
+      'credentials-keychain/ledger.sqlite',
+      'rsi-authorities',
+      'assistant-policy/policy.sqlite',
+      'assistant-verifier/verification.sqlite',
+      'personal-memory/memory.sqlite',
+      'personal-wiki/state.sqlite',
+    ]) {
+      addPath(join(dshDir, rel))
+    }
+  }
+  addPath(join(home, '.ssh'))
+  addPath(join(home, '.aws'))
+  addPath(join(home, '.codex', 'auth.json'))
+  if (process.env['CODEX_HOME'] && isAbsolute(process.env['CODEX_HOME'])) {
+    addPath(join(process.env['CODEX_HOME'], 'auth.json'))
+  }
+  addPath(join(home, '.config', 'systemd', 'user'))
+  const uid = process.getuid?.()
+  if (typeof uid === 'number' && Number.isSafeInteger(uid) && uid >= 0) {
+    addPath(`/run/user/${uid}/bus`)
+    addPath(`/run/user/${uid}/systemd`)
+  }
+  if (process.env['XDG_RUNTIME_DIR'] && isAbsolute(process.env['XDG_RUNTIME_DIR'])) {
+    addPath(join(process.env['XDG_RUNTIME_DIR'], 'bus'))
+    addPath(join(process.env['XDG_RUNTIME_DIR'], 'systemd'))
+  }
   return [...out].sort((a, b) => a.length - b.length || a.localeCompare(b))
 }
 
@@ -1892,16 +1934,19 @@ function verifyTaughtPluginIsolatedSubprocess(
   })
   const denyPaths = collectCliProtectedPaths(rayHome)
 
+  const createdPlaceholders: Array<{ path: string; kind: 'file' | 'dir' }> = []
   try {
     let command: string
     let args: string[]
 
     if (process.platform === 'linux') {
       const bwrap = '/usr/bin/bwrap'
-      try {
-        accessSync(bwrap, constants.X_OK)
-      } catch {
-        return { ok: false, reason: `OS sandbox unavailable (${bwrap}); failing closed` }
+      const usernsProbe = probeLinuxBwrapUsernsSync(bwrap, { noCache: true, timeoutMs: 3_000 })
+      if (!usernsProbe.available) {
+        return {
+          ok: false,
+          reason: `OS sandbox unavailable (${bwrap}: ${usernsProbe.reason ?? 'userns-failed'}). ${usernsProbe.remediation ?? ''}`.trim(),
+        }
       }
       const maskDir = join(workRoot, 'mask-d')
       const maskFile = join(workRoot, 'mask-f')
@@ -1915,7 +1960,7 @@ function verifyTaughtPluginIsolatedSubprocess(
         .filter(p => !baseRo.some(b => isWithin(b, p)))
         .sort((a, b) => a.length - b.length || a.localeCompare(b))
       args = [
-        '--unshare-user-try',
+        '--unshare-user',
         '--unshare-ipc',
         '--unshare-pid',
         '--unshare-net',
@@ -1933,14 +1978,62 @@ function verifyTaughtPluginIsolatedSubprocess(
       for (const denied of denyPaths) {
         const realDenied = (() => { try { return realpathSync(denied) } catch { return denied } })()
         if (maskedDirs.some(d => isWithin(d, denied) || isWithin(d, realDenied))) continue
+        const resolveDenyTarget = (candidate: string, depth = 0): string => {
+          if (depth > 8) return candidate
+          try {
+            return realpathSync(candidate)
+          } catch {
+            try {
+              const linkInfo = lstatSync(candidate)
+              if (linkInfo.isSymbolicLink()) {
+                const target = readlinkSync(candidate)
+                const next = target.startsWith('/') ? target : posix.resolve(posix.dirname(candidate), target)
+                return resolveDenyTarget(next, depth + 1)
+              }
+            } catch {
+              // Ignore missing target.
+            }
+            return candidate
+          }
+        }
+        const resolvedDenied = resolveDenyTarget(denied)
         let info: ReturnType<typeof lstatSync> | undefined
-        try { info = lstatSync(denied) } catch { info = undefined }
-        if (!info || info.isSymbolicLink()) continue
+        try { info = lstatSync(resolvedDenied) } catch { info = undefined }
+        if (!info) {
+          if (resolvedDenied !== workRoot && isWithin(workRoot, resolvedDenied)) {
+            const parent = posix.dirname(resolvedDenied)
+            let parentIsDir = false
+            try { parentIsDir = lstatSync(parent).isDirectory() } catch { parentIsDir = false }
+            if (parentIsDir) {
+              const isFileLeaf = /\.(?:sqlite|sqlite3|db)(?:-(?:wal|shm|journal))?$/iu.test(resolvedDenied)
+                || /\.[A-Za-z0-9]{1,8}$/u.test(posix.basename(resolvedDenied))
+              if (isFileLeaf) {
+                try {
+                  const fd = openSync(resolvedDenied, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, 0o000)
+                  closeSync(fd)
+                  createdPlaceholders.push({ path: resolvedDenied, kind: 'file' })
+                } catch { /* ignore */ }
+                args.push('--ro-bind', maskFile, resolvedDenied)
+              } else {
+                try {
+                  mkdirSync(resolvedDenied, { mode: 0o000 })
+                  createdPlaceholders.push({ path: resolvedDenied, kind: 'dir' })
+                } catch { /* ignore */ }
+                args.push('--ro-bind', maskDir, resolvedDenied)
+                maskedDirs.push(resolvedDenied)
+              }
+            }
+          }
+          continue
+        }
+        if (info.isSymbolicLink()) continue
+        const deniedMountTarget = resolvedDenied
+        if (maskedDirs.some(dir => isWithin(dir, deniedMountTarget))) continue
         if (info.isDirectory()) {
-          args.push('--ro-bind', maskDir, denied)
-          maskedDirs.push(denied)
+          args.push('--ro-bind', maskDir, deniedMountTarget)
+          maskedDirs.push(deniedMountTarget)
         } else {
-          args.push('--ro-bind', maskFile, denied)
+          args.push('--ro-bind', maskFile, deniedMountTarget)
         }
       }
       args.push(
@@ -2050,6 +2143,12 @@ function verifyTaughtPluginIsolatedSubprocess(
       return { ok: false, reason: 'invalid subprocess verifier output' }
     }
   } finally {
+    for (const placeholder of createdPlaceholders.reverse()) {
+      try {
+        if (placeholder.kind === 'file') unlinkSync(placeholder.path)
+        else rmdirSync(placeholder.path)
+      } catch { /* ignore */ }
+    }
     try {
       rmSync(workRoot, { recursive: true, force: true })
     } catch { /* ignore */ }

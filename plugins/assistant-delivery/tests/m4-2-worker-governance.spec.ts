@@ -16,7 +16,7 @@ import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { AssistantPolicyService } from '@dsh-ray/assistant-policy'
 import { execFile } from 'node:child_process'
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -1248,5 +1248,54 @@ try {
     for (let i = 0; i < 150; i += 1) {
       expect(syncedBulkIds.has(`tkt_bulk_${String(i).padStart(3, '0')}`)).toBe(true)
     }
+  })
+
+  test('SM1a: dispatchTicket freezes writable roots at dispatch time and followup does not expand scope', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'm42-worker-freeze-'))
+    roots.push(root)
+    const ws1 = join(root, 'ws1')
+    const ws2 = join(root, 'ws2')
+    const ws3Later = join(root, 'ws3-added-later')
+    await mkdir(ws1, { recursive: true })
+    await mkdir(ws2, { recursive: true })
+    await mkdir(ws3Later, { recursive: true })
+
+    const { ctx, workers, store } = await createGovernanceStack(root)
+    const registeredWorkspaces = [ws1, ws2]
+    ctx.provide('workspaceRegistry' as never, {
+      list: () => registeredWorkspaces.map((p, idx) => ({ id: `ws-${idx}`, path: p, title: p })),
+    } as never)
+
+    const frontBinding = store.createBinding({
+      conversation: larkConv,
+      principal: larkOwner,
+      workspace: ws1,
+      agentPreset: 'primary',
+      sessionId: SessionId('front-freeze-session'),
+      policyRef: 'owner-dm',
+    })
+    const frontHandle = await ctx.agents.create({
+      sessionId: SessionId(frontBinding.sessionId),
+      agentOptions: { provider: 'mock', model: 'delivery-model' },
+      meta: { cwd: ws1, agentPreset: 'primary' },
+    })
+
+    const ticket = await workers.dispatchTicket(frontHandle.agent, {
+      title: 'Frozen Scope Worker',
+      objective: 'Check frozenWritableRoots snapshot at dispatch time',
+    })
+    expect(ticket.frozenWritableRoots).toContain(ws1)
+    expect(ticket.frozenWritableRoots).toContain(ws2)
+    expect(ticket.frozenWritableRoots).not.toContain(ws3Later)
+
+    // Adding a new workspace AFTER dispatch must NOT expand the worker's frozen snapshot on follow-up
+    registeredWorkspaces.push(ws3Later)
+    await workers.followupTicket(frontHandle.agent, {
+      ticketId: ticket.ticketId,
+      message: 'follow up after workspaceRegistry added ws3',
+    })
+    const afterFollowup = workers.getTicketBySession(ticket.sessionId)!
+    expect(afterFollowup.frozenWritableRoots).toEqual(ticket.frozenWritableRoots)
+    expect(afterFollowup.frozenWritableRoots).not.toContain(ws3Later)
   })
 })

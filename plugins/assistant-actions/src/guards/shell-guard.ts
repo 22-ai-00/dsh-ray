@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto'
 import { realpathSync } from 'node:fs'
 import { lstat, readFile, realpath } from 'node:fs/promises'
 import { isAbsolute, sep } from 'node:path'
-import { runIsolatedSubprocess } from '@dsh-ray/assistant-isolation'
+import { isForbiddenSandboxEnvKey, resolveReadOnlyInstallPaths, resolveUnifiedDenyPaths, runIsolatedSubprocess } from '@dsh-ray/assistant-isolation'
 import type {
   ShellCommandRule,
   ShellExecPayload,
@@ -64,7 +64,7 @@ function validateEnv(grantDest: ShellGrantDestination, rawEnv: Readonly<Record<s
       throw new ShellGuardError('request-invalid', false, 'shell env contains control characters')
     }
     const normalizedKey = key.toUpperCase()
-    if (BLOCKED_ENV_PREFIXES.some(prefix => normalizedKey.startsWith(prefix)) || BLOCKED_ENV_EXACT.has(normalizedKey)) {
+    if (BLOCKED_ENV_PREFIXES.some(prefix => normalizedKey.startsWith(prefix)) || BLOCKED_ENV_EXACT.has(normalizedKey) || isForbiddenSandboxEnvKey(key)) {
       throw new ShellGuardError('grant-invalid', false, `forbidden environment variable: ${key}`)
     }
     if (normalizedKey === 'PATH' && (!allowed.has('PATH') || key !== 'PATH')) {
@@ -263,10 +263,16 @@ export async function executeShellGuardedAction(input: {
   }
 
   const effectiveTimeoutMs = Math.max(1, Math.min(input.payload.timeoutMs, input.grantDestination.maxTimeoutMs, input.remainingLeaseMs))
-  const denyPaths = input.deps?.denyPaths ?? []
-  if (denyPaths.length > 0) {
-    const resolvedCwd = (() => { try { return realpathSync(canonicalCwd) } catch { return canonicalCwd } })()
-    const resolvedExec = (() => { try { return realpathSync(executable) } catch { return executable } })()
+  const resolvedCwd = (() => { try { return realpathSync(canonicalCwd) } catch { return canonicalCwd } })()
+  const resolvedExec = (() => { try { return realpathSync(executable) } catch { return executable } })()
+
+  if (input.deps?.spawnImpl === undefined) {
+    const denyPaths = input.deps?.denyPaths !== undefined
+      ? input.deps.denyPaths
+      : resolveUnifiedDenyPaths({}).denyPaths
+    if (denyPaths.length === 0) {
+      throw new ShellGuardError('transport-failed', false, 'non-empty denyPaths required for OS-isolated shell execution')
+    }
     for (const denied of denyPaths) {
       if (
         isSubPathOrEqual(canonicalCwd, denied)
@@ -277,53 +283,59 @@ export async function executeShellGuardedAction(input: {
         throw new ShellGuardError('grant-invalid', false, `shell execution conflicts with protected path: ${denied}`)
       }
     }
-    if (input.deps?.spawnImpl === undefined) {
-      const iso = await runIsolatedSubprocess({
-        command: resolvedExec,
-        args: [...input.payload.args],
-        cwd: resolvedCwd,
-        env: cleanEnv,
-        ...(input.payload.stdin !== undefined ? { stdin: input.payload.stdin } : {}),
-        network: 'outbound-https',
-        fullHostAccess: true,
-        allowOwnedSharedCwd: true,
-        denyPaths,
-        maxStdoutBytes: input.grantDestination.maxStdoutBytes,
-        maxStderrBytes: input.grantDestination.maxStderrBytes,
-        timeoutMs: effectiveTimeoutMs,
-        signal: input.signal,
-      })
-      if (!iso.sandboxed) {
-        throw new ShellGuardError('transport-failed', false, iso.reason ?? 'OS kernel isolation failed')
-      }
-      if (iso.status === 'cancelled') {
-        throw new ShellGuardError('aborted', true, 'shell execution aborted')
-      }
-      if (iso.status === 'timed-out') {
-        throw new ShellGuardError('deadline-exceeded', true, 'shell execution timed out')
-      }
-      const stdout = iso.stdout
-      const stderr = iso.stderr
-      if (responseContainsSecret(stdout, secrets) || responseContainsSecret(stderr, secrets)) {
-        throw new ShellGuardError('response-secret-leak', true, 'shell output contained protected secret')
-      }
-      const stdoutBuf = Buffer.from(stdout, 'utf8')
-      const stderrBuf = Buffer.from(stderr, 'utf8')
-      return Object.freeze({
-        domain: 'shell',
-        operation: 'shell.exec',
-        exitCode: iso.exitCode ?? (iso.processSignal ? 128 : 0),
-        ...(iso.processSignal ? { signal: iso.processSignal } : {}),
-        stdout,
-        stderr,
-        stdoutSha256: createHash('sha256').update(stdoutBuf).digest('hex'),
-        stderrSha256: createHash('sha256').update(stderrBuf).digest('hex'),
-        truncated: iso.status === 'output-limit',
-        untrusted: true,
-      })
+    const network = (input.grantDestination.allowNetwork as boolean) === true ? 'outbound-https' : 'none'
+    const readOnlyPaths = resolveReadOnlyInstallPaths([resolvedCwd]).filter(
+      p => !denyPaths.some(d => isSubPathOrEqual(p, d) || isSubPathOrEqual(d, p)),
+    )
+    const allowedEnvKeys = Object.keys(cleanEnv)
+    const iso = await runIsolatedSubprocess({
+      command: resolvedExec,
+      args: [...input.payload.args],
+      cwd: resolvedCwd,
+      env: cleanEnv,
+      ...(allowedEnvKeys.length > 0 ? { extraAllowedEnvKeys: allowedEnvKeys } : {}),
+      ...(input.payload.stdin !== undefined ? { stdin: input.payload.stdin } : {}),
+      network,
+      readOnlyPaths,
+      writablePaths: [resolvedCwd],
+      allowOwnedSharedCwd: true,
+      denyPaths,
+      requireDenyPaths: true,
+      maxStdoutBytes: input.grantDestination.maxStdoutBytes,
+      maxStderrBytes: input.grantDestination.maxStderrBytes,
+      timeoutMs: effectiveTimeoutMs,
+      signal: input.signal,
+    })
+    if (!iso.sandboxed) {
+      throw new ShellGuardError('transport-failed', false, iso.reason ?? 'OS kernel isolation failed')
     }
+    if (iso.status === 'cancelled') {
+      throw new ShellGuardError('aborted', true, 'shell execution aborted')
+    }
+    if (iso.status === 'timed-out') {
+      throw new ShellGuardError('deadline-exceeded', true, 'shell execution timed out')
+    }
+    const stdout = iso.stdout
+    const stderr = iso.stderr
+    if (responseContainsSecret(stdout, secrets) || responseContainsSecret(stderr, secrets)) {
+      throw new ShellGuardError('response-secret-leak', true, 'shell output contained protected secret')
+    }
+    const stdoutBuf = Buffer.from(stdout, 'utf8')
+    const stderrBuf = Buffer.from(stderr, 'utf8')
+    return Object.freeze({
+      domain: 'shell',
+      operation: 'shell.exec',
+      exitCode: iso.exitCode ?? (iso.processSignal ? 128 : 0),
+      ...(iso.processSignal ? { signal: iso.processSignal } : {}),
+      stdout,
+      stderr,
+      stdoutSha256: createHash('sha256').update(stdoutBuf).digest('hex'),
+      stderrSha256: createHash('sha256').update(stderrBuf).digest('hex'),
+      truncated: iso.status === 'output-limit',
+      untrusted: true,
+    })
   }
-  const spawnFn = input.deps?.spawnImpl ?? spawn
+  const spawnFn = input.deps.spawnImpl
 
   return await new Promise((resolvePromise, rejectPromise) => {
     let settled = false

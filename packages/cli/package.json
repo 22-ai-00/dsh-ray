@@ -54,6 +54,7 @@
     "vitest": "catalog:"
   },
   "dependencies": {
+    "@dsh-ray/assistant-growth-contract": "workspace:*",
     "yaml": "2.9.0"
   }
 }

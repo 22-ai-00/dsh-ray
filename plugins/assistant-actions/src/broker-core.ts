@@ -62,6 +62,7 @@ import { commitOnGitHub, createPullRequestOnGitHub, inspectGitHub } from './gith
 import { CalendarGuardError, executeCalendarGuardedAction, validateCalendarAgainstGrant, type CalendarGuardDeps } from './guards/calendar-guard.js'
 import { HttpGuardError, executeHttpGuardedAction, validateHttpAgainstGrant, type HttpGuardDeps } from './guards/http-guard.js'
 import { LarkGuardError, executeLarkGuardedAction, validateLarkAgainstGrant, type LarkGuardDeps } from './guards/lark-guard.js'
+import { resolveUnifiedDenyPaths } from '@dsh-ray/assistant-isolation'
 import { ShellGuardError, executeShellGuardedAction, validateShellAgainstGrant, type ShellGuardDeps } from './guards/shell-guard.js'
 import type { ActionGrant } from './types.js'
 
@@ -469,13 +470,14 @@ export class ExternalBrokerCore {
       } else if (domain === 'shell') {
         const req2 = request as ActionBrokerClientRequest
         const grant2 = grant as ExternalActionGrant
+        const denyPaths = this.#shellDeps?.denyPaths ?? resolveUnifiedDenyPaths({}).denyPaths
         result = await executeShellGuardedAction({
           grantDestination: grant2.destination as ShellGrantDestination,
           requestDestination: req2.destination as ShellRequestDestination,
           payload: req2.payload as ShellExecPayload,
           remainingLeaseMs: remainingMs,
           signal: combined,
-          deps: { ...this.#shellDeps, secrets },
+          deps: { ...this.#shellDeps, denyPaths, secrets },
         })
       }
 

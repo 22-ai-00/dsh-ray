@@ -1,9 +1,16 @@
 import { acceptanceDigest } from '@dsh-ray/task-acceptance-contract'
+import { wrapQuarantinedData, type TaintSourceKind } from '@dsh-ray/assistant-growth-contract'
 import { hostAgentToolSchemaDigest } from './host-agent-execution.js'
 import type { HostAgentExecutionContract } from './types.js'
 declare module '@deepseek-ai/dsh-llm' {
   interface MessageSourceMap {
-    'assistant-automations': { kind: 'assistant-automations'; form?: 'notice'; summary?: string }
+    'assistant-automations': {
+      kind: 'assistant-automations'
+      form?: 'notice'
+      summary?: string
+      tainted?: boolean
+      taintSource?: TaintSourceKind
+    }
   }
 }
 
@@ -612,12 +619,44 @@ class NativeAgentExecution implements AutomationRunner {
       this.hostContract?.deadline.check()
       phase = 'prompt-submission'
       promptSubmissionState = 'unknown'
+      const isExternalTrigger = input.occurrence.triggerKind === 'external'
+        || input.occurrence.externalEvent !== undefined
+      let promptText = definition.prompt
+      if (isExternalTrigger) {
+        this.policy.setSessionIsolationBinding?.(String(agent.session.id), {
+          boundWorkspace: definition.workspace,
+        })
+        if (input.occurrence.externalEvent !== undefined) {
+          const eventBlock = wrapQuarantinedData(
+            'untrusted',
+            {
+              kind: 'event-trigger',
+              source_id: input.occurrence.externalEvent.source.id,
+              event_id: input.occurrence.externalEvent.event.id,
+              ...(input.occurrence.externalEventDigest ? { digest: input.occurrence.externalEventDigest } : {}),
+            },
+            JSON.stringify(input.occurrence.externalEvent.event),
+          )
+          promptText = `${definition.prompt}\n\n${eventBlock}`
+        } else {
+          promptText = wrapQuarantinedData(
+            'untrusted',
+            {
+              kind: 'event-trigger',
+              automation_id: input.automation.id,
+              trigger_key: input.occurrence.triggerKey,
+            },
+            definition.prompt,
+          )
+        }
+      }
       agent.followup(createUserMessage({
-        content: [{ type: 'text', text: definition.prompt }],
+        content: [{ type: 'text', text: promptText }],
         source: {
           kind: 'assistant-automations',
           form: 'notice',
           summary: `Automation: ${definition.name}`,
+          ...(isExternalTrigger ? { tainted: true, taintSource: 'event-trigger' as const } : {}),
         },
       }))
       promptSubmissionState = 'submitted'

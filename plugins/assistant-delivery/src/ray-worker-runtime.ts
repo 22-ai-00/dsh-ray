@@ -9,6 +9,7 @@ import { createUserMessage, ReasoningEffortId } from '@deepseek-ai/dsh-llm'
 import { SessionId, type SessionEvent } from '@deepseek-ai/dsh-session'
 import type {} from '@deepseek-ai/dsh-system-prompt'
 import type { AssistantPolicyService } from '@dsh-ray/assistant-policy'
+import { wrapQuarantinedData } from '@dsh-ray/assistant-growth-contract'
 import { externalPrincipalId } from './canonical.js'
 import type { DeliveryStore } from './store.js'
 import type { ConversationBinding, ConversationRef, ModelRouteRef } from './types.js'
@@ -23,6 +24,9 @@ declare module '@deepseek-ai/dsh-llm' {
     'ray-worker-handback': {
       kind: 'ray-worker-handback'
       ticketId: string
+      tainted?: boolean
+      taintSource?: import('@dsh-ray/assistant-growth-contract').TaintSourceKind
+      trustTier?: import('@dsh-ray/assistant-growth-contract').TrustTier
     }
   }
 }
@@ -55,6 +59,7 @@ export interface RayWorkerTicketSnapshot {
   readonly sourceChat?: string
   readonly principalId: string
   readonly workspace: string
+  readonly frozenWritableRoots?: readonly string[]
   readonly agentPreset: string
   readonly provider: string
   readonly model: string
@@ -67,6 +72,8 @@ export interface RayWorkerTicketSnapshot {
   readonly narrationText?: string
   readonly narrationSent: boolean
   readonly frontNarrated: boolean
+  readonly tainted: boolean
+  readonly provenanceJson?: string
   readonly createdAt: number
   readonly updatedAt: number
   readonly completedAt?: number
@@ -88,6 +95,7 @@ interface RayWorkerTicketRow {
   source_chat: string | null
   principal_id: string
   workspace: string
+  frozen_writable_roots_json: string | null
   agent_preset: string
   provider: string
   model: string
@@ -100,6 +108,8 @@ interface RayWorkerTicketRow {
   narration_text: string | null
   narration_sent: number
   front_narrated: number
+  tainted: number
+  provenance_json: string | null
   created_at: number
   updated_at: number
   completed_at: number | null
@@ -158,6 +168,7 @@ export interface RayWorkerRuntimeOptions {
   readonly getModelSelection: (conversation: ConversationRef) => ModelRouteRef | undefined
   readonly isOwnerSessionAgent: (agent: Agent | undefined) => boolean
   readonly getRaySelf: () => RaySelfWorkerBridge | undefined
+  readonly resolveWritableRootsForDispatch?: (frontAgent: Agent, binding: Readonly<ConversationBinding>) => readonly string[]
   readonly publishNarration: (ticket: RayWorkerTicketSnapshot) => Promise<boolean> | boolean
   readonly wakeFrontOnHandback?: (ticket: RayWorkerTicketSnapshot) => void
   readonly onTicketUpdated?: (ticket: RayWorkerTicketSnapshot) => void
@@ -189,7 +200,20 @@ function isSubagentHeader(
   return typeof depth !== 'number' || !Number.isSafeInteger(depth) || depth !== 0
 }
 
+function parseFrozenWritableRoots(raw: string | null | undefined): readonly string[] | undefined {
+  if (typeof raw !== 'string' || raw.trim() === '') return undefined
+  try {
+    const parsed = JSON.parse(raw) as unknown
+    if (!Array.isArray(parsed)) return undefined
+    const valid = parsed.filter((item): item is string => typeof item === 'string' && item.trim() !== '')
+    return Object.freeze([...new Set(valid)])
+  } catch {
+    return undefined
+  }
+}
+
 function rowToSnapshot(row: RayWorkerTicketRow): RayWorkerTicketSnapshot {
+  const frozenWritableRoots = parseFrozenWritableRoots(row.frozen_writable_roots_json)
   return Object.freeze({
     ticketId: row.ticket_id,
     sessionId: row.session_id,
@@ -206,6 +230,7 @@ function rowToSnapshot(row: RayWorkerTicketRow): RayWorkerTicketSnapshot {
     ...(row.source_chat === null ? {} : { sourceChat: row.source_chat }),
     principalId: row.principal_id,
     workspace: row.workspace,
+    ...(frozenWritableRoots === undefined ? {} : { frozenWritableRoots }),
     agentPreset: row.agent_preset,
     provider: row.provider,
     model: row.model,
@@ -218,6 +243,8 @@ function rowToSnapshot(row: RayWorkerTicketRow): RayWorkerTicketSnapshot {
     ...(row.narration_text === null ? {} : { narrationText: row.narration_text }),
     narrationSent: row.narration_sent === 1,
     frontNarrated: row.front_narrated === 1,
+    tainted: row.tainted === 1,
+    ...(row.provenance_json === null ? {} : { provenanceJson: row.provenance_json }),
     createdAt: row.created_at,
     updatedAt: row.updated_at,
     ...(row.completed_at === null ? {} : { completedAt: row.completed_at }),
@@ -360,6 +387,7 @@ export class RayWorkerTicketRuntime {
         source_chat TEXT,
         principal_id TEXT NOT NULL,
         workspace TEXT NOT NULL,
+        frozen_writable_roots_json TEXT,
         agent_preset TEXT NOT NULL,
         provider TEXT NOT NULL,
         model TEXT NOT NULL,
@@ -372,6 +400,8 @@ export class RayWorkerTicketRuntime {
         narration_text TEXT,
         narration_sent INTEGER NOT NULL DEFAULT 0,
         front_narrated INTEGER NOT NULL DEFAULT 0,
+        tainted INTEGER NOT NULL DEFAULT 0,
+        provenance_json TEXT,
         created_at INTEGER NOT NULL,
         updated_at INTEGER NOT NULL,
         completed_at INTEGER
@@ -404,8 +434,45 @@ export class RayWorkerTicketRuntime {
     if (!cols.some(c => c.name === 'revision')) {
       db.exec('ALTER TABLE ray_tickets ADD COLUMN revision INTEGER NOT NULL DEFAULT 1;')
     }
+    if (!cols.some(c => c.name === 'frozen_writable_roots_json')) {
+      db.exec('ALTER TABLE ray_tickets ADD COLUMN frozen_writable_roots_json TEXT;')
+    }
+    if (!cols.some(c => c.name === 'tainted')) {
+      db.exec('ALTER TABLE ray_tickets ADD COLUMN tainted INTEGER NOT NULL DEFAULT 0;')
+    }
+    if (!cols.some(c => c.name === 'provenance_json')) {
+      db.exec('ALTER TABLE ray_tickets ADD COLUMN provenance_json TEXT;')
+    }
     this.db = db
     this.hydratePersistedSessionRoles()
+    this.hydratePersistedPolicyTaint()
+  }
+
+  private hydratePersistedPolicyTaint(): void {
+    if (this.closed || this.db === undefined) return
+    const rows = this.db.prepare(
+      'SELECT session_id, workspace, frozen_writable_roots_json, tainted FROM ray_tickets',
+    ).all() as Array<{
+      session_id: string
+      workspace: string
+      frozen_writable_roots_json: string | null
+      tainted: number
+    }>
+    for (const row of rows) {
+      const clean = typeof row.session_id === 'string' ? row.session_id.trim() : ''
+      if (clean === '') continue
+      const frozenWritableRoots = parseFrozenWritableRoots(row.frozen_writable_roots_json)
+      this.options.policy.setSessionIsolationBinding?.(clean, {
+        boundWorkspace: row.workspace,
+        ...(frozenWritableRoots === undefined ? {} : { frozenWritableRoots }),
+      })
+      if (row.tainted === 1) {
+        this.options.policy.markSessionTaint?.(clean, {
+          source: 'worker-tainted',
+          inherited: true,
+        })
+      }
+    }
   }
 
   hydratePersistedSessionRoles(targetRaySelf?: Pick<RaySelfWorkerBridge, 'setSessionRole'>): number {
@@ -836,6 +903,8 @@ export class RayWorkerTicketRuntime {
       ? (turnState.errorMessage ?? `turn ended with ${turnState.turnEndKind ?? 'unknown'}`)
       : null
 
+    const workerScope = this.options.policy.resolveTurnIsolationScope?.(String(agent.session.id))
+    const finalTainted = row.tainted === 1 || workerScope?.tainted === true
     const draft = rowToSnapshot({
       ...row,
       status: nextStatus,
@@ -843,15 +912,16 @@ export class RayWorkerTicketRuntime {
       used_tokens: usedTokens,
       result_summary: resultSummary ?? null,
       error_message: errorMessage,
+      tainted: finalTainted ? 1 : 0,
       updated_at: now,
       completed_at: now,
     })
     const narration = buildNaturalNarration(draft)
     const updated = this.db.prepare(`
       UPDATE ray_tickets
-      SET status = ?, revision = revision + 1, used_tokens = ?, result_summary = ?, error_message = ?, narration_text = ?, updated_at = ?, completed_at = ?
+      SET status = ?, revision = revision + 1, used_tokens = ?, result_summary = ?, error_message = ?, narration_text = ?, tainted = ?, updated_at = ?, completed_at = ?
       WHERE ticket_id = ? AND status = 'running'
-    `).run(nextStatus, usedTokens, resultSummary ?? null, errorMessage, narration, now, now, ticketId)
+    `).run(nextStatus, usedTokens, resultSummary ?? null, errorMessage, narration, finalTainted ? 1 : 0, now, now, ticketId)
     if (Number(updated.changes) === 0) return
 
     this.appendEvent(ticketId, nextStatus === 'completed' ? 'completed' : 'failed', {
@@ -967,6 +1037,15 @@ export class RayWorkerTicketRuntime {
       throw new Error('assistant-delivery: active conversation binding not found for front session')
     }
     const route = this.resolveFrozenRoute(frontAgent, binding)
+    const frontScope = this.options.policy.resolveTurnIsolationScope?.(frontSessionId)
+    const frontTainted = frontScope?.tainted === true
+    const provenanceJson = frontScope?.taintSources && frontScope.taintSources.length > 0
+      ? JSON.stringify({ inheritedFromFront: frontScope.taintSources })
+      : null
+    const rawFrozen = this.options.resolveWritableRootsForDispatch?.(frontAgent, binding)
+      ?? [binding.workspace, ...(this.options.policy.getExtraWritableRoots?.() ?? [])]
+    const frozenWritableRoots = Object.freeze([...new Set(rawFrozen.filter(p => typeof p === 'string' && p.trim() !== ''))])
+    const frozenWritableRootsJson = JSON.stringify(frozenWritableRoots)
     const now = Date.now()
     const ticketId = `tkt_${randomUUID().replaceAll('-', '').slice(0, 12)}`
     const sessionId = `ray_worker_${randomUUID()}`
@@ -977,9 +1056,9 @@ export class RayWorkerTicketRuntime {
         INSERT INTO ray_tickets (
           ticket_id, session_id, title, objective, scope_summary, status, lane,
           handback_count, revision, source_binding_id, source_channel, source_account, source_chat,
-          principal_id, workspace, agent_preset, provider, model, reasoning_effort,
-          token_budget, used_tokens, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, 'running', ?, 0, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
+          principal_id, workspace, frozen_writable_roots_json, agent_preset, provider, model, reasoning_effort,
+          token_budget, used_tokens, tainted, provenance_json, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, 'running', ?, 0, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)
       `).run(
         ticketId,
         sessionId,
@@ -993,11 +1072,14 @@ export class RayWorkerTicketRuntime {
         binding.conversation.chat,
         externalPrincipalId(binding.principal),
         binding.workspace,
+        frozenWritableRootsJson,
         binding.agentPreset,
         route.provider,
         route.model,
         route.reasoningEffort ?? null,
         tokenBudget,
+        frontTainted ? 1 : 0,
+        provenanceJson,
         now,
         now,
       )
@@ -1007,9 +1089,22 @@ export class RayWorkerTicketRuntime {
         provider: route.provider,
         model: route.model,
         lane,
+        frozenWritableRoots,
+        tainted: frontTainted,
       }, now)
       return this.getTicket(ticketId)!
     })
+
+    this.options.policy.setSessionIsolationBinding?.(sessionId, {
+      boundWorkspace: binding.workspace,
+      frozenWritableRoots,
+    })
+    if (frontTainted) {
+      this.options.policy.markSessionTaint?.(sessionId, {
+        source: 'worker-tainted',
+        inherited: true,
+      })
+    }
 
     try {
       const agentPresets = this.options.getAgentPresets()
@@ -1039,11 +1134,17 @@ export class RayWorkerTicketRuntime {
       })
       const tracked = this.observeWorkerHandle(ticketId, handle)
       await sessions.flush(handle.agent.session)
+      const promptObjective = frontTainted
+        ? wrapQuarantinedData('untrusted', { kind: 'worker-dispatch', ticket_id: ticketId }, objective)
+        : objective
+      const promptScope = frontTainted
+        ? wrapQuarantinedData('untrusted', { kind: 'worker-dispatch-scope', ticket_id: ticketId }, scopeSummary)
+        : scopeSummary
       const promptText = [
         `请作为文鳐的持久后台 Worker 执行以下工单（${ticketId}）：`,
         `标题：${title}`,
-        `目标：${objective}`,
-        `范围边界：${scopeSummary}`,
+        `目标：${promptObjective}`,
+        `范围边界：${promptScope}`,
         '请独立完成并给出清晰可向主人转述的最终结论；如果发现范围明显超出或需主人重新决策，请调用 ticket_handback。',
       ].join('\n')
       tracked.pendingFollowups += 1
@@ -1239,6 +1340,17 @@ export class RayWorkerTicketRuntime {
     }
 
     const agent = tracked.handle.agent
+    const frontScope = this.options.policy.resolveTurnIsolationScope?.(String(frontAgent.session.id))
+    const taintFollowup = frontScope?.tainted === true
+    if (taintFollowup) {
+      this.withWriteTransaction(txDb => {
+        txDb.prepare('UPDATE ray_tickets SET tainted = 1, updated_at = ? WHERE ticket_id = ?').run(now, row.ticket_id)
+      })
+      this.options.policy.markSessionTaint?.(row.session_id, {
+        source: 'worker-tainted',
+        inherited: true,
+      })
+    }
     const deliveryMode: 'steer' | 'followup' = input.mode === 'followup'
       ? 'followup'
       : input.mode === 'steer'
@@ -1247,10 +1359,13 @@ export class RayWorkerTicketRuntime {
           ? 'followup'
           : 'steer'
 
+    const bodyText = taintFollowup
+      ? wrapQuarantinedData('untrusted', { kind: 'worker-followup', ticket_id: row.ticket_id }, messageText)
+      : messageText
     const payloadMsg = createUserMessage({
       content: [{
         type: 'text',
-        text: `[主人补充/插话 - ${deliveryMode === 'steer' ? '不中断实时调整' : '追加指令'}] ${messageText}`,
+        text: `[主人补充/插话 - ${deliveryMode === 'steer' ? '不中断实时调整' : '追加指令'}] ${bodyText}`,
       }],
       source: { kind: 'ray-worker', ticketId: row.ticket_id, action: deliveryMode },
     })
@@ -1302,6 +1417,8 @@ export class RayWorkerTicketRuntime {
     const fullSummary = input.suggestedNextStep?.trim()
       ? `${summary}\n建议下一步：${input.suggestedNextStep.trim()}`
       : summary
+    const workerScope = this.options.policy.resolveTurnIsolationScope?.(sessionId)
+    const finalTainted = row.tainted === 1 || workerScope?.tainted === true
     const draft = rowToSnapshot({
       ...row,
       status: 'handed_back',
@@ -1311,6 +1428,7 @@ export class RayWorkerTicketRuntime {
       handback_reason: reason,
       result_summary: fullSummary,
       error_message: null,
+      tainted: finalTainted ? 1 : 0,
       updated_at: now,
       completed_at: now,
     })
@@ -1320,9 +1438,9 @@ export class RayWorkerTicketRuntime {
       SET status = 'handed_back', handback_count = handback_count + 1, revision = revision + 1,
           used_tokens = ?, handback_reason = ?, result_summary = ?,
           error_message = NULL, narration_text = ?, narration_sent = 0, front_narrated = 0,
-          updated_at = ?, completed_at = ?
+          tainted = ?, updated_at = ?, completed_at = ?
       WHERE ticket_id = ?
-    `).run(usedTokens, reason, fullSummary, narration, now, now, row.ticket_id)
+    `).run(usedTokens, reason, fullSummary, narration, finalTainted ? 1 : 0, now, now, row.ticket_id)
     this.appendEvent(row.ticket_id, 'handed_back', {
       reason: clipText(reason, 300),
       summary: clipText(fullSummary, 400),
@@ -1449,7 +1567,7 @@ export class RayWorkerTicketRuntime {
     return rows.map(row => row.ticket_id)
   }
 
-  renderFrontPromptContext(): string {
+  renderFrontPromptContext(frontSessionId?: string): string {
     if (this.closed || this.db === undefined) return ''
     const running = this.listTickets({ status: 'running', limit: 8 })
     const pendingNarration = this.db.prepare(`
@@ -1460,6 +1578,15 @@ export class RayWorkerTicketRuntime {
     const recentTerminal = pendingNarration.length > 0
       ? pendingNarration.map(rowToSnapshot)
       : this.listTickets({ limit: 4 }).filter(t => t.status !== 'running')
+
+    const hasTaintedPendingNarration = pendingNarration.some(row => row.tainted === 1)
+    if (frontSessionId !== undefined && frontSessionId.trim() !== '') {
+      this.options.policy.setRuntimeContextTaint?.(
+        frontSessionId,
+        'worker-tainted',
+        hasTaintedPendingNarration,
+      )
+    }
 
     const lines = [
       '## 前台意识与持久 Worker 协作策略',
@@ -1476,12 +1603,19 @@ export class RayWorkerTicketRuntime {
       lines.push('', '### 待自然转述给主人的 Worker 结果（请在本轮回复中用自然语言主动同步关键结果，不要直接贴原始 JSON）')
       for (const row of pendingNarration) {
         const snap = rowToSnapshot(row)
-        lines.push(`- ${snap.ticketId} | ${snap.title} | ${snap.status}: ${snap.narrationText ?? snap.resultSummary ?? snap.handbackReason ?? snap.errorMessage ?? ''}`)
+        const rawSummary = snap.narrationText ?? snap.resultSummary ?? snap.handbackReason ?? snap.errorMessage ?? ''
+        const formattedSummary = snap.tainted && rawSummary !== ''
+          ? wrapQuarantinedData('untrusted', { kind: 'worker-result', ticket_id: snap.ticketId }, rawSummary)
+          : rawSummary
+        lines.push(`- ${snap.ticketId} | ${snap.title} | ${snap.status}: ${formattedSummary}`)
       }
     } else if (recentTerminal.length > 0) {
       lines.push('', '### 近期已结算工单')
       for (const t of recentTerminal) {
-        lines.push(`- ${t.ticketId} | ${t.title} | ${t.status}: ${clipText(t.narrationText ?? t.resultSummary ?? t.handbackReason ?? '', 180)}`)
+        const summary = t.tainted
+          ? '[已转述的受污外部 Worker 结果已省略，必要时请用 ticket_list 查看]'
+          : clipText(t.narrationText ?? t.resultSummary ?? t.handbackReason ?? '', 180)
+        lines.push(`- ${t.ticketId} | ${t.title} | ${t.status}: ${summary}`)
       }
     }
     return lines.join('\n')

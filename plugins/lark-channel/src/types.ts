@@ -43,7 +43,7 @@ export interface LarkApprovalCard {
 }
 
 export interface LarkApprovalResultCard {
-  decision: 'approved' | 'rejected'
+  decision: 'approved' | 'rejected' | 'expired'
   proposalId: string
 }
 

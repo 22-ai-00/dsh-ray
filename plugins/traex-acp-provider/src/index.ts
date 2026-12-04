@@ -1,5 +1,6 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type { AdapterRegistrationHandle, LlmConfigurableProvider, LlmRuntime } from '@deepseek-ai/dsh-llm'
+import type { TurnIsolationScopeProvider } from '@dsh-ray/assistant-isolation'
 import { createAgentLoopRequestAttestor, registerLlmRouteCapability } from '@dsh-ray/llm-route-capabilities'
 import {
   ACP_PROVIDER_ROUTES,
@@ -132,6 +133,12 @@ export function apply(ctx: Context, input?: TraexAcpProviderConfig): void {
       requestAttestor,
       // Attachments are optional and may mount/unmount independently; resolve per operation.
       getAttachments: () => ctx.get('attachments') as AcpImageAttachmentReader | undefined,
+      resolveTurnIsolationScope: sessionId => {
+        const policy = ctx.get('assistantPolicy' as never, false) as
+          | { resolveTurnIsolationScope?: TurnIsolationScopeProvider }
+          | undefined
+        return policy?.resolveTurnIsolationScope?.(sessionId)
+      },
       onDiagnostic(diagnostic) {
         if (currentConfig.logDiagnostics) {
           ctx.logger.warn(`${name} diagnostic: ${redactDiagnostic(diagnostic)}`)

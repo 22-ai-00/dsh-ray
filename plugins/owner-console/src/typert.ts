@@ -118,6 +118,27 @@ export const SetupDoctorIssueSchema = z.object({
 }).readonly()
 export type SetupDoctorIssue = Readonly<z.infer<typeof SetupDoctorIssueSchema>>
 
+export const SetupDoctorIsolationSchema = z.object({
+  backend: z.string().min(1).max(64),
+  defaultOn: z.boolean(),
+  usernsProbe: z.object({
+    available: z.boolean(),
+    usernsSupported: z.boolean(),
+    bwrapPath: z.string().max(1_024),
+    reason: z.string().max(200).optional(),
+    remediation: z.string().max(1_024).optional(),
+  }).readonly().optional(),
+  writableRoots: z.array(z.string().max(1_024)).max(256).readonly(),
+  denyMaskSummary: z.object({
+    totalDenyPaths: z.number().int().nonnegative(),
+    rayHome: z.string().max(1_024).optional(),
+    dshHome: z.string().max(1_024).optional(),
+    samplePaths: z.array(z.string().max(1_024)).max(64).readonly(),
+  }).readonly(),
+  windowsBoundaryNote: z.string().max(400).optional(),
+}).readonly()
+export type SetupDoctorIsolation = Readonly<z.infer<typeof SetupDoctorIsolationSchema>>
+
 export const SetupDoctorReportSchema = z.object({
   protocol: z.literal('owner-console/setup-doctor/v1'),
   checkedAt: z.number().int().nonnegative(),
@@ -129,6 +150,7 @@ export const SetupDoctorReportSchema = z.object({
   autoFixableCount: z.number().int().nonnegative(),
   restartRequiredHint: z.boolean(),
   issues: z.array(SetupDoctorIssueSchema).max(64).readonly(),
+  isolation: SetupDoctorIsolationSchema.optional(),
 }).readonly()
 export type SetupDoctorReport = Readonly<z.infer<typeof SetupDoctorReportSchema>>
 
@@ -1036,8 +1058,15 @@ export type OwnerConsoleApprovalItem = Readonly<z.infer<typeof OwnerConsoleAppro
 export const OwnerConsolePendingApprovalsSchema = z.object({
   items: z.array(OwnerConsoleApprovalItemSchema).max(60).readonly(),
   updatedAt: z.number().int().nonnegative(),
+  revision: z.number().int().nonnegative().optional(),
 }).readonly()
 export type OwnerConsolePendingApprovals = Readonly<z.infer<typeof OwnerConsolePendingApprovalsSchema>>
+
+export const OwnerConsoleWaitForApprovalRevisionSchema = z.object({
+  revision: z.number().int().nonnegative(),
+  changed: z.boolean(),
+}).readonly()
+export type OwnerConsoleWaitForApprovalRevision = Readonly<z.infer<typeof OwnerConsoleWaitForApprovalRevisionSchema>>
 
 /** Strict Host and client descriptors: three reads plus owner-clicked one-step writes. */
 export const TYPERT = {
@@ -1539,6 +1568,17 @@ export const TYPERT = {
       ],
       result: codec('@dsh-ray/owner-console#write', () => WRITE_RESULT),
       sourceLocation: { file: 'plugins/owner-console/src/typert.ts', line: 1530, column: 3 },
+    },
+    {
+      id: '@dsh-ray/owner-console#ownerConsole/waitForApprovalRevision',
+      service: 'ownerConsole', namespace: 'ownerConsole', method: 'waitForApprovalRevision',
+      invocation: { kind: 'direct' },
+      parameters: [
+        { name: 'afterRevision', wire: 'afterRevision', source: 'json', codec: codec('owner-console#afterRevision', () => z.number().int().nonnegative()) },
+        { name: 'timeoutMs', wire: 'timeoutMs', source: 'json', codec: codec('owner-console#waitApprovalTimeoutMs', () => z.number().int().min(0).max(60_000)) },
+      ],
+      result: codec('@dsh-ray/owner-console#OwnerConsoleWaitForApprovalRevision', () => OwnerConsoleWaitForApprovalRevisionSchema),
+      sourceLocation: { file: 'plugins/owner-console/src/typert.ts', line: 1575, column: 3 },
     },
   ],
   model: { services: [], events: [], objects: [] },

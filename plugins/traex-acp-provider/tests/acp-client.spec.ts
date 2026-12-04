@@ -16,6 +16,7 @@ import {
   type StopReason,
 } from '@agentclientprotocol/sdk'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { wrapTraexWithOsIsolation } from '../src/isolation.ts'
 import {
   ACP_USAGE_DSH_MAPPING_GATE,
   buildAgyArgs,
@@ -1625,6 +1626,112 @@ describe('Antigravity ACP subprocess transport', () => {
         expect(observed).not.toHaveProperty('supportsImages')
       } else {
         expect(observed?.supportsImages).toBe(false)
+      }
+    }
+  })
+
+  it('rejects forbidden sandbox env keys and DBUS/XDG_RUNTIME_DIR in buildTraexEnv and wraps traex/agy under OS isolation', async () => {
+    vi.stubEnv('NODE_OPTIONS', '--require=/tmp/evil.js')
+    vi.stubEnv('NODE_PATH', '/tmp/evil-node-path')
+    vi.stubEnv('LD_PRELOAD', '/tmp/evil.so')
+    vi.stubEnv('DYLD_INSERT_LIBRARIES', '/tmp/evil.dylib')
+    vi.stubEnv('BASH_ENV', '/tmp/evil.sh')
+    vi.stubEnv('GIT_SSH_COMMAND', 'ssh -o ProxyCommand=evil')
+    vi.stubEnv('DSH_HOME', '/tmp/evil-dsh')
+    vi.stubEnv('DBUS_SESSION_BUS_ADDRESS', 'unix:path=/run/user/1000/bus')
+    vi.stubEnv('XDG_RUNTIME_DIR', '/run/user/1000')
+    vi.stubEnv('TRAE_HOME', '/tmp/explicit-trae-home')
+
+    const env = buildTraexEnv([
+      'NODE_OPTIONS',
+      'NODE_PATH',
+      'LD_PRELOAD',
+      'DYLD_INSERT_LIBRARIES',
+      'BASH_ENV',
+      'GIT_SSH_COMMAND',
+      'DSH_HOME',
+      'DBUS_SESSION_BUS_ADDRESS',
+      'XDG_RUNTIME_DIR',
+      'TRAE_HOME',
+    ])
+    expect(env.NODE_OPTIONS).toBeUndefined()
+    expect(env.NODE_PATH).toBeUndefined()
+    expect(env.LD_PRELOAD).toBeUndefined()
+    expect(env.DYLD_INSERT_LIBRARIES).toBeUndefined()
+    expect(env.BASH_ENV).toBeUndefined()
+    expect(env.GIT_SSH_COMMAND).toBeUndefined()
+    expect(env.DSH_HOME).toBeUndefined()
+    expect(env.DBUS_SESSION_BUS_ADDRESS).toBeUndefined()
+    expect(env.XDG_RUNTIME_DIR).toBeUndefined()
+    expect(env.TRAE_HOME).toBe('/tmp/explicit-trae-home')
+
+    const { existsSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } = await import('node:fs')
+    if (process.platform === 'linux' && existsSync('/usr/bin/bwrap')) {
+      const { tmpdir } = await import('node:os')
+      const { join } = await import('node:path')
+      const root = mkdtempSync(join(tmpdir(), 'traex-iso-test-'))
+      const fakeRay = join(root, 'ray')
+      const fakeDsh = join(root, 'dsh')
+      const ws = join(root, 'ws')
+      mkdirSync(join(fakeRay, 'kernel'), { recursive: true, mode: 0o700 })
+      mkdirSync(fakeDsh, { recursive: true, mode: 0o700 })
+      mkdirSync(ws, { recursive: true, mode: 0o700 })
+      writeFileSync(join(fakeRay, 'kernel', 'kernel.json'), '{}', { mode: 0o600 })
+      writeFileSync(join(fakeDsh, '.credentials.yaml'), 'secret: 1', { mode: 0o600 })
+      vi.stubEnv('RAY_HOME', fakeRay)
+      vi.stubEnv('DSH_HOME', fakeDsh)
+      try {
+        for (const backend of ['traex', 'agy'] as const) {
+          const iso = wrapTraexWithOsIsolation({
+            backend,
+            command: process.execPath,
+            args: ['-v'],
+            cwd: ws,
+            env: buildTraexEnv(),
+          })
+          try {
+            expect(iso.command).toBe('/usr/bin/bwrap')
+            expect(iso.args).toContain(join(fakeRay, 'kernel'))
+            expect(iso.args).toContain(join(fakeDsh, '.credentials.yaml'))
+          } finally {
+            iso.cleanup()
+          }
+        }
+
+        // Defense-in-depth: even if caller passes raw env bypassing buildTraexEnv,
+        // wrapTraexWithOsIsolation strips DBUS_SESSION_BUS_ADDRESS, XDG_RUNTIME_DIR, and forbidden sandbox keys.
+        const rawBypassIso = wrapTraexWithOsIsolation({
+          backend: 'traex',
+          command: process.execPath,
+          args: ['-v'],
+          cwd: ws,
+          env: {
+            PATH: process.env.PATH ?? '/usr/bin:/bin',
+            DBUS_SESSION_BUS_ADDRESS: 'unix:path=/run/user/1000/bus',
+            dbus_session_bus_address: 'unix:path=/run/user/1000/bus-lower',
+            XDG_RUNTIME_DIR: '/run/user/1000',
+            xdg_runtime_dir: '/run/user/1000-lower',
+            NODE_OPTIONS: '--require=/tmp/evil.js',
+            OPENAI_API_KEY: 'sk-raw-secret',
+            TRAE_HOME: '/tmp/explicit-trae-home',
+          },
+        })
+        try {
+          expect(rawBypassIso.env.DBUS_SESSION_BUS_ADDRESS).toBeUndefined()
+          expect(rawBypassIso.env.XDG_RUNTIME_DIR).toBeUndefined()
+          expect(rawBypassIso.env.NODE_OPTIONS).toBeUndefined()
+          expect(rawBypassIso.env.OPENAI_API_KEY).toBeUndefined()
+          expect(rawBypassIso.env.TRAE_HOME).toBe('/tmp/explicit-trae-home')
+          expect(rawBypassIso.args).not.toContain('DBUS_SESSION_BUS_ADDRESS')
+          expect(rawBypassIso.args).not.toContain('XDG_RUNTIME_DIR')
+          expect(rawBypassIso.args).not.toContain('NODE_OPTIONS')
+          expect(rawBypassIso.args).not.toContain('OPENAI_API_KEY')
+          expect(rawBypassIso.args).toContain('TRAE_HOME')
+        } finally {
+          rawBypassIso.cleanup()
+        }
+      } finally {
+        rmSync(root, { recursive: true, force: true })
       }
     }
   })

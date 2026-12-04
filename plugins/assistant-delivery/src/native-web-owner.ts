@@ -498,14 +498,26 @@ export class NativeWebOwner implements NativeWebOwnerAccess {
     invoke: () => Promise<T>, signal: AbortSignal): Promise<T> {
     if (this.#disposed) throw new SessionLeaseUnavailable('denied')
     signal.throwIfAborted()
-    if (!input.content.length || input.content.some(part => typeof part !== 'object' || part === null
-      || (part as { type?: unknown }).type !== 'text' || typeof (part as { text?: unknown }).text !== 'string')) {
-      throw new Error('assistant-delivery: native Web owner currently accepts text input only')
+    if (!input.content.length || input.content.some((part) => {
+      if (typeof part !== 'object' || part === null) return true
+      const p = part as { type?: unknown; text?: unknown }
+      if (p.type === 'text') return typeof p.text !== 'string'
+      return p.type !== 'file' && p.type !== 'image'
+    })) {
+      throw new Error('assistant-delivery: native Web owner accepts text, file, or image parts only')
     }
-    if (input.text !== input.content.map(part => (part as { text: string }).text).join('')) throw new Error('assistant-delivery: native input text does not match its content')
+    const hasNonTextParts = input.content.some(part => (part as { type?: unknown }).type !== 'text')
+    const joinedText = input.content
+      .filter((part): part is { type: 'text'; text: string } => (part as { type?: unknown }).type === 'text')
+      .map(part => part.text)
+      .join('')
+    if (input.text !== joinedText) throw new Error('assistant-delivery: native input text does not match its content')
     const resolvedBinding = this.#binding(input.sessionId)
     const trimmedText = input.text.trimStart()
-    const parsedVeto = parseDeliveryCommand({ kind: 'command', text: trimmedText })
+    const isPlainTextBody = !hasNonTextParts
+      && !trimmedText.startsWith('>')
+      && !/^<(?:untrusted|data)\b/iu.test(trimmedText)
+    const parsedVeto = isPlainTextBody ? parseDeliveryCommand({ kind: 'command', text: trimmedText }) : undefined
     if (parsedVeto?.name === 'veto' && typeof this.port.executeOwnerVeto === 'function') {
       const binding = this.#ensureWebBinding(resolvedBinding.sessionId)
       const vetoEnvelope: InboundEnvelope = {

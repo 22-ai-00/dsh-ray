@@ -284,3 +284,8 @@ and writes a real artifact within the remaining budget. It uses the pinned
 SessionPersistence, native Goal driver and repair runtime with a deterministic
 model adapter and fixture owner/policy evidence. It does not establish live-model
 crash recovery, arbitrary subprocess cleanup or cross-platform cold recovery.
+
+### Subprocess authority
+
+- `openHoldoutProcess` (`src/external-holdout.ts`) spawns only the operator-configured holdout authority executable under a scrubbed minimal environment (`PATH`, `LANG`, `LC_ALL`, and Windows system keys by default, plus explicit allowlisted `environment` overrides) without inheriting Host secrets or `NODE_OPTIONS`.
+- Workspace precondition `git --no-optional-locks status --porcelain` (`src/service.ts`) disables repository hooks, fsmonitor, attributes, and global/system Git config (`-c core.hooksPath=/dev/null -c core.fsmonitor=false -c core.attributesFile=/dev/null -c protocol.file.allow=user`, `HOME=/nonexistent`, `GIT_CONFIG_NOSYSTEM=1`). Both paths sit within Tier 1 local execution under [Network & Capability Tiering Truth](../../docs/compatibility.md#network--capability-tiering-truth-3-tier-model) (full repository-wide `GIT_*` parent env stripping across all `git` call sites is scheduled in FH4a).

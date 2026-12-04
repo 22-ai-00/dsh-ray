@@ -1,5 +1,7 @@
 import { Context } from '@deepseek-ai/cordis'
+import { execFileSync } from 'node:child_process'
 import { EventEmitter } from 'node:events'
+import { existsSync } from 'node:fs'
 import { chmod, link, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -23,7 +25,10 @@ import {
   buildScrubbedMacosEnv,
   IsolatedVerifierRunner,
   isolationPrincipalDigest,
+  resolveSandboxCacheDirs,
+  resolveUnifiedDenyPaths,
   runMacosSeatbeltCommand,
+  wrapHostArgvWithOsIsolation,
   type MacosSeatbeltAdapter,
 } from '../src/index.js'
 import { reconcileIsolation, revokeIsolationGrant } from '../src/cli.js'
@@ -111,8 +116,19 @@ describe('macos-seatbelt generic command profile, env, and adapter execution', (
       LC_ALL: 'C',
       HOME: '/tmp/ws',
       TMPDIR: '/tmp/tmp',
-      SAFE_VAR: 'kept',
     })
+
+    const optInEnv = buildScrubbedMacosEnv({
+      workspacePath: '/tmp/ws',
+      tmpPath: '/tmp/tmp',
+      extraAllowedEnvKeys: ['SAFE_VAR'],
+      env: {
+        SAFE_VAR: 'kept',
+        OPENAI_API_KEY: 'sk-secret',
+      },
+    })
+    expect(optInEnv.SAFE_VAR).toBe('kept')
+    expect(optInEnv.OPENAI_API_KEY).toBeUndefined()
 
     const onlineEnv = buildScrubbedMacosEnv({
       workspacePath: '/tmp/ws',
@@ -508,6 +524,163 @@ describe.skipIf(process.platform !== 'darwin')('real macOS sandbox-exec command 
       artifacts: [{ path: 'out.txt', content: 'real-mac' }],
     })
   })
+
+  test('FH1 live sandbox-exec enforces outside-writable EPERM, unified deny mask RW EPERM (incl. symlinks & -wal), env scrubbing, sandbox caches, tainted network denial, and empty denyPaths fail-closed', async () => {
+    const root = await makeTempDir('real-mac-fh1-')
+    const homeDir = join(root, 'home')
+    const rayHome = join(root, 'ray-home')
+    const dshHome = join(root, 'dsh-home')
+    const ws1 = join(root, 'ws1')
+    const ws2 = join(root, 'ws2')
+    const outsideDir = join(root, 'outside-ro')
+    const secretTargetDir = join(root, 'secret-target')
+    const symAlias = join(ws1, 'secret-link')
+
+    await mkdir(join(homeDir, '.ssh'), { recursive: true, mode: 0o700 })
+    await mkdir(join(homeDir, '.codex'), { recursive: true, mode: 0o700 })
+    await mkdir(join(rayHome, 'self'), { recursive: true, mode: 0o700 })
+    await mkdir(join(rayHome, 'plugins', 'sources'), { recursive: true, mode: 0o700 })
+    await mkdir(join(rayHome, 'state', 'assistant-policy'), { recursive: true, mode: 0o700 })
+    await mkdir(join(dshHome, 'credentials-keychain'), { recursive: true, mode: 0o700 })
+    await mkdir(ws1, { recursive: true, mode: 0o700 })
+    await mkdir(ws2, { recursive: true, mode: 0o700 })
+    await mkdir(outsideDir, { recursive: true, mode: 0o700 })
+    await mkdir(secretTargetDir, { recursive: true, mode: 0o700 })
+
+    await writeFile(join(dshHome, '.credentials.yaml'), 'api_key: SECRET', { mode: 0o600 })
+    await writeFile(join(dshHome, 'credentials-keychain', 'a.secret'), 'KEYCHAIN_SECRET', { mode: 0o600 })
+    await writeFile(join(rayHome, 'state', 'assistant-policy', 'policy.sqlite'), 'POLICY_DB', { mode: 0o600 })
+    await writeFile(join(rayHome, 'state', 'assistant-policy', 'policy.sqlite-wal'), 'POLICY_WAL', { mode: 0o600 })
+    await writeFile(join(rayHome, 'self', 'autobiography.jsonl'), '{"bio":"secret"}', { mode: 0o600 })
+    await writeFile(join(homeDir, '.ssh', 'id_ed25519'), 'SSH_KEY', { mode: 0o600 })
+    await writeFile(join(homeDir, '.codex', 'auth.json'), '{"token":"CODEX"}', { mode: 0o600 })
+    await writeFile(join(secretTargetDir, 'token.txt'), 'SYM_SECRET', { mode: 0o600 })
+    await symlink(secretTargetDir, symAlias)
+
+    const denyResult = resolveUnifiedDenyPaths({
+      rayHome,
+      dshHome,
+      homeDir,
+      platform: 'darwin',
+      extraDenyPaths: [symAlias],
+    })
+    const cacheDirs = resolveSandboxCacheDirs(rayHome, 'darwin')
+
+    const script = [
+      'const fs = require("node:fs");',
+      'const out = {};',
+      `fs.writeFileSync(${JSON.stringify(join(ws1, 'ok.txt'))}, "w1"); out.ws1Write = true;`,
+      `fs.writeFileSync(${JSON.stringify(join(rayHome, 'plugins', 'sources', 'p.js'))}, "ok"); out.sourcesWrite = true;`,
+      `try { fs.writeFileSync(${JSON.stringify(join(outsideDir, 'escape.txt'))}, "bad"); out.outsideWrite = true; } catch (e) { out.outsideErr = e.code; }`,
+      `try { fs.readFileSync(${JSON.stringify(join(dshHome, '.credentials.yaml'))}, "utf8"); out.credRead = true; } catch (e) { out.credReadErr = e.code; }`,
+      `try { fs.writeFileSync(${JSON.stringify(join(dshHome, '.credentials.yaml'))}, "x"); out.credWrite = true; } catch (e) { out.credWriteErr = e.code; }`,
+      `try { fs.readFileSync(${JSON.stringify(join(dshHome, 'credentials-keychain', 'a.secret'))}, "utf8"); out.kcRead = true; } catch (e) { out.kcErr = e.code; }`,
+      `try { fs.readFileSync(${JSON.stringify(join(rayHome, 'state', 'assistant-policy', 'policy.sqlite'))}, "utf8"); out.polRead = true; } catch (e) { out.polErr = e.code; }`,
+      `try { fs.readFileSync(${JSON.stringify(join(rayHome, 'state', 'assistant-policy', 'policy.sqlite-wal'))}, "utf8"); out.walRead = true; } catch (e) { out.walErr = e.code; }`,
+      `try { fs.readFileSync(${JSON.stringify(join(rayHome, 'self', 'autobiography.jsonl'))}, "utf8"); out.bioRead = true; } catch (e) { out.bioErr = e.code; }`,
+      `try { fs.readFileSync(${JSON.stringify(join(homeDir, '.ssh', 'id_ed25519'))}, "utf8"); out.sshRead = true; } catch (e) { out.sshErr = e.code; }`,
+      `try { fs.readFileSync(${JSON.stringify(join(homeDir, '.codex', 'auth.json'))}, "utf8"); out.codexRead = true; } catch (e) { out.codexErr = e.code; }`,
+      `try { fs.readFileSync(${JSON.stringify(join(symAlias, 'token.txt'))}, "utf8"); out.symRead = true; } catch (e) { out.symErr = e.code; }`,
+      `try { fs.writeFileSync(${JSON.stringify(join(secretTargetDir, 'token.txt'))}, "x"); out.symWrite = true; } catch (e) { out.symWriteErr = e.code; }`,
+      'out.env = { OPENAI_API_KEY: process.env.OPENAI_API_KEY ?? null, DEEPSEEK_API_KEY: process.env.DEEPSEEK_API_KEY ?? null, GITHUB_TOKEN: process.env.GITHUB_TOKEN ?? null, NODE_OPTIONS: process.env.NODE_OPTIONS ?? null, npmCache: process.env.npm_config_cache, pnpmStore: process.env.pnpm_config_store_dir, pipCache: process.env.PIP_CACHE_DIR, xdgCache: process.env.XDG_CACHE_HOME };',
+      'console.log(JSON.stringify(out));',
+    ].join(' ')
+
+    const wrapped = wrapHostArgvWithOsIsolation({
+      argv: [process.execPath, '-e', script],
+      cwd: ws1,
+      denyPaths: denyResult.denyPaths,
+      writableRoots: [ws1, join(rayHome, 'plugins', 'sources'), cacheDirs.cacheRoot, cacheDirs.tmpDir],
+      sandboxCacheDirs: cacheDirs,
+      allowNetwork: true,
+      env: {
+        PATH: process.env.PATH ?? '/usr/bin:/bin',
+        OPENAI_API_KEY: 'sk-mac-leak',
+        DEEPSEEK_API_KEY: 'sk-ds-leak',
+        GITHUB_TOKEN: 'ghp-mac-leak',
+        NODE_OPTIONS: '--require /tmp/evil.js',
+      },
+      options: { backend: 'macos-seatbelt', platform: 'darwin', dshHome, homeDir, rayHome },
+    })
+
+    let stdout = ''
+    try {
+      stdout = execFileSync(wrapped.argv[0]!, wrapped.argv.slice(1), {
+        cwd: ws1,
+        env: wrapped.env,
+        encoding: 'utf8',
+        timeout: 15_000,
+      })
+    } finally {
+      wrapped.cleanup()
+    }
+    const parsed = JSON.parse(stdout) as Record<string, unknown>
+    expect(parsed['ws1Write']).toBe(true)
+    expect(parsed['sourcesWrite']).toBe(true)
+    expect(parsed['outsideWrite']).toBeUndefined()
+    expect(parsed['outsideErr']).toBe('EPERM')
+    for (const key of ['credRead', 'credWrite', 'kcRead', 'polRead', 'walRead', 'bioRead', 'sshRead', 'codexRead', 'symRead', 'symWrite']) {
+      expect(parsed[key], `expected ${key} blocked`).toBeUndefined()
+    }
+    for (const errKey of ['credReadErr', 'credWriteErr', 'kcErr', 'polErr', 'walErr', 'bioErr', 'sshErr', 'codexErr', 'symErr', 'symWriteErr']) {
+      expect(['EPERM', 'EACCES']).toContain(parsed[errKey])
+    }
+    expect(parsed['env']).toEqual({
+      OPENAI_API_KEY: null,
+      DEEPSEEK_API_KEY: null,
+      GITHUB_TOKEN: null,
+      NODE_OPTIONS: null,
+      npmCache: cacheDirs.npmCache,
+      pnpmStore: cacheDirs.pnpmStore,
+      pipCache: cacheDirs.pipCache,
+      xdgCache: cacheDirs.xdgCache,
+    })
+    expect(existsSync(join(outsideDir, 'escape.txt'))).toBe(false)
+
+    // Tainted turn: denies outbound network AND shrinks writable roots to ws1 (ws2 write fails EPERM).
+    const taintedScript = [
+      'const fs = require("node:fs");',
+      'const net = require("node:net");',
+      'const out = {};',
+      `try { fs.writeFileSync(${JSON.stringify(join(ws2, 'pwn.txt'))}, "x"); out.ws2Write = true; } catch (e) { out.ws2Err = e.code; }`,
+      'const s = net.connect({ host: "127.0.0.1", port: 9 });',
+      's.on("error", e => { out.netErr = e.code; console.log(JSON.stringify(out)); });',
+      's.on("connect", () => { out.netConnected = true; s.destroy(); console.log(JSON.stringify(out)); });',
+    ].join(' ')
+    const taintedWrapped = wrapHostArgvWithOsIsolation({
+      argv: [process.execPath, '-e', taintedScript],
+      cwd: ws1,
+      denyPaths: denyResult.denyPaths,
+      writableRoots: [ws1, cacheDirs.cacheRoot, cacheDirs.tmpDir],
+      sandboxCacheDirs: cacheDirs,
+      allowNetwork: false,
+      options: { backend: 'macos-seatbelt', platform: 'darwin', dshHome, homeDir, rayHome },
+    })
+    let taintedOut = ''
+    try {
+      taintedOut = execFileSync(taintedWrapped.argv[0]!, taintedWrapped.argv.slice(1), {
+        cwd: ws1,
+        env: taintedWrapped.env,
+        encoding: 'utf8',
+        timeout: 15_000,
+      })
+    } finally {
+      taintedWrapped.cleanup()
+    }
+    const taintedParsed = JSON.parse(taintedOut) as Record<string, unknown>
+    expect(taintedParsed['ws2Write']).toBeUndefined()
+    expect(taintedParsed['ws2Err']).toBe('EPERM')
+    expect(taintedParsed['netConnected']).toBeUndefined()
+    expect(['EPERM', 'EACCES', 'ECONNREFUSED']).toContain(taintedParsed['netErr'])
+
+    // Empty denyPaths fails closed without spawning sandbox-exec.
+    expect(() => wrapHostArgvWithOsIsolation({
+      argv: [process.execPath, '-e', 'console.log("ok")'],
+      cwd: ws1,
+      denyPaths: [],
+      options: { backend: 'macos-seatbelt', platform: 'darwin', dshHome, homeDir, rayHome },
+    })).toThrow(/non-empty.*denyPaths/iu)
+  })
 })
 
 describe('macOS Seatbelt denyPaths & host access rules', () => {
@@ -539,5 +712,133 @@ describe('macOS Seatbelt denyPaths & host access rules', () => {
       signal: new AbortController().signal,
     }, { platform: 'darwin', uid: 501, verifySandboxExec: async () => true })
     expect(res).toMatchObject({ status: 'failed', reason: 'denied-path-conflict' })
+  })
+
+  test('SM1a hostCommandProfile enforces strict writable-roots without allow default, expands /private firmlinks, and masks symlink targets', async () => {
+    const root = await makeTempDir('mac-host-cmd-')
+    const targetDir = join(root, 'secret-target')
+    const linkPath = join(root, 'secret-link')
+    await mkdir(targetDir, { mode: 0o700 })
+    await writeFile(join(targetDir, 'key.pem'), 'PRIVATE', { mode: 0o600 })
+    await symlink(targetDir, linkPath)
+
+    const profile = buildMacosSeatbeltCommandProfile({
+      workspacePath: '/var/tmp/mac-ws',
+      tmpPath: '/tmp/mac-tmp',
+      writablePaths: ['/var/tmp/mac-ws', '/tmp/mac-tmp'],
+      denyPaths: [linkPath, '/Users/ray/.ssh'],
+      allowDefaultHostAccess: false,
+      hostCommandProfile: true,
+      allowNetwork: true,
+    })
+    expect(profile).toMatch(/^\(version 1\) \(deny default\)/u)
+    expect(profile).toContain('(allow file-read* (subpath "/"))')
+    expect(profile).toContain('(allow process-exec)')
+    expect(profile).toContain('(allow network-outbound)')
+    // Must allow /private/var and /private/tmp firmlink equivalents of writablePaths
+    expect(profile).toContain('(subpath "/private/var/tmp/mac-ws")')
+    expect(profile).toContain('(subpath "/private/tmp/mac-tmp")')
+    // Must deny BOTH symlink path and its resolved target
+    expect(profile).toContain(`(subpath "${linkPath}")`)
+    expect(profile).toContain(`(subpath "${targetDir}")`)
+    expect(profile).toContain('(subpath "/Users/ray/.ssh")')
+  })
+
+  test('rejects /private/tmp, /private/var, /private/etc as overbroad macOS writable roots and blocks tainted/rayHome cwd bypass', async () => {
+    const root = await makeTempDir('mac-overbroad-')
+    const wsReal = join(root, 'ws')
+    const tmpReal = join(root, 'tmp')
+    await mkdir(wsReal, { mode: 0o700 })
+    await mkdir(tmpReal, { mode: 0o700 })
+
+    for (const overbroad of ['/private/tmp', '/private/var', '/private/etc']) {
+      expect(() => buildMacosSeatbeltCommandProfile({
+        workspacePath: '/private/tmp/ws-1',
+        tmpPath: '/private/tmp/tmp-1',
+        writablePaths: [overbroad],
+        hostCommandProfile: true,
+      })).toThrow(/overbroad macOS writable path/i)
+
+      const res = await runMacosSeatbeltCommand({
+        workspacePath: wsReal,
+        tmpPath: tmpReal,
+        command: 'echo ok',
+        writablePaths: [overbroad],
+        deadline: Date.now() + 10_000,
+        maxOutputBytes: 4096,
+        signal: new AbortController().signal,
+      }, { platform: 'darwin', uid: 501, verifySandboxExec: async () => true })
+      expect(res).toMatchObject({ status: 'failed', reason: 'overbroad-writable-path' })
+    }
+
+    const ws1 = '/private/tmp/mac-ws1'
+    const ws2 = '/private/tmp/mac-ws2'
+    const rayHome = '/Users/ray/.ray'
+    const dshHome = '/Users/ray/.dsh'
+    const taintedWrapped = wrapHostArgvWithOsIsolation({
+      argv: ['/bin/sh', '-c', 'pwd'],
+      cwd: ws2,
+      writableRoots: [ws1],
+      denyPaths: [`${rayHome}/kernel`, `${dshHome}/.credentials.yaml`],
+      allowNetwork: false,
+      options: {
+        backend: 'macos-seatbelt',
+        platform: 'darwin',
+        verifyExecutable: () => true,
+        homeDir: '/Users/ray',
+        dshHome,
+        rayHome,
+      },
+    })
+    const taintedProfile = taintedWrapped.argv[2]!
+    expect(taintedProfile).toContain(`(subpath ${JSON.stringify(ws1)})`)
+    expect(taintedProfile).not.toContain(`(subpath ${JSON.stringify(ws2)})`)
+    expect(taintedProfile).not.toContain('(allow network-outbound)')
+
+    const rayMemCwdWrapped = wrapHostArgvWithOsIsolation({
+      argv: ['/bin/sh', '-c', 'pwd'],
+      cwd: `${rayHome}/state/personal-memory`,
+      denyPaths: [`${rayHome}/kernel`, `${dshHome}/.credentials.yaml`],
+      options: {
+        backend: 'macos-seatbelt',
+        platform: 'darwin',
+        verifyExecutable: () => true,
+        homeDir: '/Users/ray',
+        dshHome,
+        rayHome,
+      },
+    })
+    const rayMemProfile = rayMemCwdWrapped.argv[2]!
+    expect(rayMemProfile).not.toContain(`(subpath ${JSON.stringify(`${rayHome}/state/personal-memory`)})`)
+    expect(rayMemProfile).not.toContain(`(subpath ${JSON.stringify(rayHome)})`)
+
+    expect(() => buildMacosSeatbeltCommandProfile({
+      workspacePath: '/private/tmp/mac-ws',
+      tmpPath: '/private/tmp/mac-tmp',
+      denyPaths: [],
+      requireDenyPaths: true,
+    })).toThrow(/non-empty denyPaths required/iu)
+
+    let macSpawnCalled = false
+    const macEmptyDeny = await runMacosSeatbeltCommand({
+      workspacePath: wsReal,
+      tmpPath: tmpReal,
+      command: 'echo blocked',
+      denyPaths: [],
+      requireDenyPaths: true,
+      deadline: Date.now() + 10_000,
+      maxOutputBytes: 4096,
+      signal: new AbortController().signal,
+    }, {
+      platform: 'darwin',
+      uid: 501,
+      verifySandboxExec: async () => true,
+      spawn: (() => {
+        macSpawnCalled = true
+        throw new Error('must not spawn with empty denyPaths')
+      }) as never,
+    })
+    expect(macSpawnCalled).toBe(false)
+    expect(macEmptyDeny).toMatchObject({ status: 'failed', quiescent: true, reason: 'empty-deny-paths' })
   })
 })

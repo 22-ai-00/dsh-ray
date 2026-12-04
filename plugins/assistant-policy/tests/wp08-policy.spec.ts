@@ -1253,10 +1253,10 @@ describe('WP08 AssistantPolicyService & SQLite v7 durability', () => {
     expect(s1.queryAudit({ limit: 50 }).some(e => e.action === 'policy.pre-dispatch.rollback' && e.outcome === 'rolled-back')).toBe(true)
     await ctx1.fiber.restart()
 
-    // Restart clears pending rollback window and preserves user_version = 7
+    // Restart clears pending rollback window and preserves user_version = 8
     const db = new DatabaseSync(dbPath, { readOnly: true })
     try {
-      expect(db.prepare('PRAGMA user_version').get()).toEqual({ user_version: 7 })
+      expect(db.prepare('PRAGMA user_version').get()).toEqual({ user_version: 8 })
     } finally {
       db.close()
     }

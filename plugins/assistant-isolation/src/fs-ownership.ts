@@ -1,4 +1,4 @@
-import { constants, lstatSync, realpathSync, type BigIntStats, type Stats } from 'node:fs'
+import { constants, lstatSync, readdirSync, realpathSync, type BigIntStats, type Stats } from 'node:fs'
 import { lstat, open, readdir, realpath } from 'node:fs/promises'
 import { join, posix, win32 } from 'node:path'
 import type { IsolationFile } from './types.js'
@@ -121,6 +121,21 @@ export async function safeWorkspaceTree(path: string, maxEntries = 4096): Promis
     return true
   }
   try { return await visit(path) } catch { return false }
+}
+
+export function safeWorkspaceTreeSync(path: string, maxEntries = 4096): boolean {
+  let seen = 0
+  const visit = (directory: string): boolean => {
+    for (const name of readdirSync(directory)) {
+      if (++seen > maxEntries) return false
+      const entry = join(directory, name)
+      const info = lstatSync(entry)
+      if (info.isSymbolicLink() || (info.isFile() && info.nlink !== 1) || (!info.isDirectory() && !info.isFile())) return false
+      if (info.isDirectory() && !visit(entry)) return false
+    }
+    return true
+  }
+  try { return visit(path) } catch { return false }
 }
 
 export function isCanonicalRelativeArtifactPath(value: unknown): value is string {

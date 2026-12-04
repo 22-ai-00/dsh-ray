@@ -2816,11 +2816,32 @@ export class AssistantSkillsService extends Service {
       try {
         const wsStat = await lstat(scope.workspace)
         if (wsStat.isDirectory() && !wsStat.isSymbolicLink()) {
-          const { stdout } = await execFileAsync('git', ['status', '--porcelain'], {
-            cwd: scope.workspace,
-            shell: false,
-            timeout: 5000,
-          })
+          const { stdout } = await execFileAsync(
+            'git',
+            [
+              '--no-optional-locks',
+              '-c', 'core.hooksPath=/dev/null',
+              '-c', 'core.fsmonitor=false',
+              '-c', 'core.attributesFile=/dev/null',
+              '-c', 'protocol.file.allow=user',
+              'status',
+              '--porcelain',
+            ],
+            {
+              cwd: scope.workspace,
+              env: {
+                PATH: process.env['PATH'] ?? '/usr/bin:/bin',
+                LANG: 'C',
+                LC_ALL: 'C',
+                HOME: '/nonexistent',
+                GIT_CONFIG_NOSYSTEM: '1',
+                GIT_CONFIG_GLOBAL: '/dev/null',
+                GIT_TERMINAL_PROMPT: '0',
+              },
+              shell: false,
+              timeout: 5000,
+            },
+          )
           cleanGitWorktree = stdout.trim() === ''
         }
       } catch {

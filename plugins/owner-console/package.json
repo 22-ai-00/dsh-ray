@@ -100,6 +100,7 @@
   },
   "dependencies": {
     "@deepseek-ai/schemastery": "catalog:",
+    "@dsh-ray/assistant-growth-contract": "workspace:*",
     "qrcode": "1.5.4",
     "yaml": "2.9.0",
     "zod": "catalog:"

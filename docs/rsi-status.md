@@ -1,6 +1,6 @@
 # RSI 当前状态
 
-更新：2026-12-03（**`v0.3.4`** 已完成正式发布与账本记录；`dev` 已合入 Issue #10 自动更新/Linux 安装器防护、Issue #11 verifier 默认配置/错误回执/Linux 日志可观测性修复、Ray 头像更新及 `release:prepare` `dev` 分支门禁，待全仓 `pnpm check` 通过后按[发布协议](releasing.md)发布 **`v0.3.5`**）。完整合同见[验收合同](rsi-acceptance.md)，架构设计见[Ray 自主成长设计](ray-autonomous-self.md)，工具链与 Host 范围见[兼容说明](compatibility.md)。原始日志留存 ignored `docs/evidence/` 或 CI artifacts，变更历史查 Git。
+更新：2026-12-04（**`v0.3.5`** 已记录于 [release-manifest.json](../release-manifest.json)；**FH1 完整工具安全边界、真实降权沙箱与四级信任架构** 已合入并在 `dev` 完成渗透回归、升级兼容、文档一致性与隔离临时 Home 安装/运行验证，待按[发布协议](releasing.md)发布 **`v0.3.6`**）。完整合同见[验收合同](rsi-acceptance.md)，架构设计见[Ray 自主成长设计](ray-autonomous-self.md)，工具链与 Host 范围见[兼容说明](compatibility.md)。原始日志留存 ignored `docs/evidence/` 或 CI artifacts，变更历史查 Git。
 
 ## 目标
 
@@ -8,28 +8,27 @@
 
 ## 能力边界
 
-- **发布、包身份与 Host 基线**：[release-manifest](../release-manifest.json) 已记录 `0.3.4`（`pending: null`），正准备发布 `0.3.5`（40 个 `@dsh-ray/*` 包：36 个插件 + 4 个共享库），`pinnedHostVersion: 0.2.2-rc.5`、`verifiedHostRange: >=0.2.2-rc.5 <0.3.0`，Node `>=24.9.0`（`.node-version` `24.9.0`）、`pnpm@11.7.0`，Cordis/Loader/Include/Group 锁定 `4.1.0`/`1.1.0`/`1.1.0`/`1.1.0`；`scripts/release-version.mjs` 强制 `prepare`/`supersede` 仅在 `dev` 分支执行。
-- **R1 脱离仓库的 Ray Home 与独立热插拔**：默认自动初始化并启用 `~/.ray`（`RAY_HOME` 可覆盖，无需显式配置），`migrateDshHomeToRayHome`、安装器与 Web 向导/体检放行 `<rayHome>` 并默认解耦 `$DSH_HOME/rsi-sources`；支持脱离 monorepo 编译 `<rayHome>/plugins` TypeScript 自创插件并解析 Host peer 与 `pnpm` 隔离依赖，宿主冷重启自动校验摘要与 `[iff]` 后从 `hotplug.sqlite` 恢复 `active`/`observing` 插件；`importClone` 支持重开 SQLite 句柄与热重载，`importTeachingPack`（`ray-teaching-pack/v1`）支持保留接收方身份与内核并活载技能、插件、记忆与反思。
-- **R2 不可绕过身体内核、独立验收与唯一 Owner 隔离**：`assistant-isolation` 与 `assistant-actions` 在 OS/进程边界隔离 `kernel/kernel.json`、`energy/energy.sqlite*` 与凭据，阻断插件、Shell 拼接及 `danger-full-access` subagent 直接读写篡改；废除候选自证 `verifyTrial`/`verifyLive`，`assistant-verifier` 代码配置默认保持 fail-closed `requireAcceptance: true`（空 `profiles` 部署补丁与档案编译器在未配置验收 profile 时使用安全默认 `requireAcceptance: false`，配置非空 `profiles` 或显式 review/goal 验收时强制独立留出验收）；`ownsSession`/`isRayOwnedSession` 严格要求 `role === 'owner'`，将非 owner `linked`、`subagent` 与 `memory-extract-*`/`memory-review-*` 隔离在成长工具及 `turns.jsonl`/`episodes.sqlite` 之外。
-- **R3 开放式自主演化、点子池汇流与全量遥测**：`assistant-growth-driver`、`assistant-skills`（取消 `WORKFLOW_FAMILY_IDS` 硬编码限制）与 `assistant-evolution`（取消事前审批阻塞）直接在 `<rayHome>/plugins` 与 `<rayHome>/state/skills` 自主演化，记录 `autobiography.jsonl` 并支持 Owner 1 轮 `/veto` 完整回退磁盘、SQLite 与运行态；四级反思调度（`aftertaste`/`daily-diary`/`weekly-review`/`stage-review`）与真实 `silent_explore` 消耗自由精力执行；4 路信号（实时对话联想、`event-triggers`、`assistant-association` S4 网学、默认 6 前提自动门控的 `assistant-dreaming`）汇入 `ideas.sqlite` 并接入全量 11 类 `RayGrowthEventCategory` 内核成长遥测。
-- **R4 跨端单活生命流与受控持久 Worker**：飞书（`lark-channel`、含 Card 2.0 交互卡片与斜杠命令渲染）、Web（`assistant-web-owner`）与桌面端（`owner-console`）收敛为单一规范 Owner `SessionId` 实时同步并迁移历史分端会话；Owner 直连消息绕过 `claimInbox` 串行、`DeliverySessionLeases` 取消与 Web `busy` 阻塞；统一 `RayWorkerTicketRuntime`/`assistant-work-items`/`assistant-goals` 在 `dispatchTicket` 强制执行 `maxConcurrentWorkers` 与 `RayEnergyRuntime` 预算（含 subagent 记账），`ticket_handback` 唤醒前台重路由。
-- **R5 无损情景记忆与语义原文召回**：启用 `RayEpisodicRuntime` 时抑制 `@deepseek-ai/dsh-compaction-basic` 有损 LLM 摘要（仅保留零 LLM `compaction/prune` + `replace` 指针）；`ray:episodic-recall` 按当前对话语义与 FTS5/CJK 自动检索并注入 `episodes.sqlite`、`taught-memories.jsonl` 与 `reflections/taught.jsonl` 原文片段。
-- **M5B 热重载排空、级联最小化与分类错误/ACP 通知**：非用户取消的 Cordis 重载/停止提供有界在途优雅排空，必须中断时立即结算为 `service-reload-interrupted`/`config-reload-interrupted` 并附脱敏已执行变更摘要（`DeliveryStore.recoverProgress` 保留分类码，不退化为 `lease-expired`/`dispatch-ambiguous`）；经 `requiresAssistantPolicyRestart` 最小化 `assistantPolicy`→`assistant-delivery`/`lark-channel` 级联卸载半径（严格守住 M2 内核边界，修复 `Loader` `Entry.ctx` 隔离与 `NativeWebOwner` 协同撤销竞态）；`interrupted-notices.ts` 与 `lark-channel` 进度卡片准确分类重载中断及 `ACP_PROTOCOL_ERROR`/`"TraeX ACP execution was aborted"`（`agent-turn-provider-aborted`）并脱敏路径/凭据。
-- **WP04–WP22 / F26 工程基线**：策略租约与外部补偿、AEAD 持久化主动准入与参数调优、独立沙箱仓库端到端闭环（`repo-autonomy-real`/`sandbox`）及 `dsh-ray/version/v1` 多端只读版本与自迭代统计保持完整可用（详见[验收合同](rsi-acceptance.md)）。
-- **跨端交互、控制面与运维可靠性（`v0.3.1`–`v0.3.5`）**：规范命令目录（`command-catalog.ts`）统一驱动 `/help` 卡片与飞书 `app_slash_commands`；飞书 `/config` 提供移动端友好的 Card JSON 2.0 交互面板与私聊密钥管理；桌面端 `owner-console` 保持单一连续入口、可折叠 `ProcessTraceCard` 与向上分页历史；自动更新修复延迟计时器进程退出、`npm install` `umask 0077` 及 `pending`/`running` worker 失联快速检测，Linux `lifecycle-profile.mjs` 仅对严格验真的 `systemd --user` 放行 `EACCES`；恢复 `assistant-verifier` 空 `profiles` 安全默认与 `doctor-repair` 一键修复、`acceptance-profile-missing` 静态脱敏回复、Cordis `stderr` warn/error 导出与 Linux `dsh-ray logs`（`journalctl --user`）。
+- **发布、包身份与 Host 基线**：[release-manifest.json](../release-manifest.json) 记录 `0.3.5`（40 个 `@dsh-ray/*` 包：36 个插件 + 4 个共享库），正准备 **`v0.3.6`**（FH1）；`pinnedHostVersion: 0.2.2-rc.5`、`verifiedHostRange: >=0.2.2-rc.5 <0.3.0`，Node `>=24.9.0`（`.node-version` `24.9.0`）、`pnpm@11.7.0`，Cordis/Loader/Include/Group 锁定 `4.1.0`/`1.1.0`/`1.1.0`/`1.1.0`；`scripts/release-version.mjs` 强制 `prepare`/`supersede` 仅在 `dev` 分支执行。
+- **FH1 真实降权沙箱与统一屏蔽掩码**：OS 沙箱全时默认开启（无全局一键关闭开关）；Linux `bwrap` 以 `--ro-bind / /` 挂只读系统根并移除 `--unshare-user-try`（userns 探测失败即 fail-closed），macOS `seatbelt` 以 `hostCommandProfile` 强制路径 deny；统一屏蔽掩码（`resolveUnifiedDenyPaths`）与 `--clearenv` 环境变量白名单同时阻断凭据/Keychain、Codex 认证、Ed25519/broker 密钥、systemd user bus/runtime socket、Ray 内核/自我/精力/SQLite（含 `-wal`/`-shm` 及可写根内缺失占位挂载且不误锁父目录只读）与符号链接目标（文件/目录/中间 symlink/悬空链接），空 `denyPaths` fail-closed；提供 `<rayHome>/tmp/sandbox-cache` 隔离缓存使沙箱内 `pnpm`/`npm`/`pip`/`git` 正常执行且不写宿主共享缓存；`dsh-ray doctor` 实时展示激活 `writableRoots` 与 `denyMaskSummary`。
+- **FH1 四级信任边界、动态污染与跨端确认**：Owner 指令（含附件/引用 `<data>`）保持 untainted，`<data>` 内恶意文本绝不授信或提权；外部来源（`linked`、跨端群/外部转发卡片、web 抓取、`event-triggers`）触发单调回合内 taint（动态注入 `--unshare-net` / `(deny network-outbound)` 并收缩至单 `boundWorkspace`，`RayWorkerTicketRuntime.dispatchTicket` 冻结 `frozenWritableRoots`），跨轮对话保留至上下文彻底清理（`/new` 或 `RayEpisodicRuntime.pruneSessionSurface`）；通过 `tool.execute` 钩子与 Web/Lark 双向同步实现不依赖 `dsh-user-approval` 的单次确认审批（绑定 action/target/params/过期时间并复用 Policy 复核，无可用通道或超时 fail-closed）；`/permission` `danger-full-access` 对齐语义为「完全自主（沙箱保护）」（不逐条审批，可写范围见 `doctor`）。
+- **既有能力基线（R1–R5 / M5B / WP04–WP22 / `7c170518`）**：脱离仓库独立 `~/.ray` 与热插拔、独立留出验收与 `owner` 唯一身份隔离、开放成长与 1 轮 `/veto` 回滚、无损情景记忆（`Pair 19`）与跨端单活生命流、热重载排空与 `requiresAssistantPolicyRestart` 最小化、Desktop 会话租约语义及 TraeX ACP `184_320`-byte 结构压缩均完整保留（详见[验收合同](rsi-acceptance.md)与[兼容说明](compatibility.md)）。
 
 ## 阻塞项与验证边界
 
-- **平台验证边界**：当前物理宿主为 Linux，Linux 原生 `bwrap`/namespaces 隔离、`SO_PEERCRED` broker 防绕过与全部服务端/E2E 链路已在本地实测通过；macOS（`macos-seatbelt`、`LOCAL_PEERCRED`、`launchd`）与 Windows（`windows-job`、Named Pipe/ACL；无 Win32 句柄/FFI 时 `inspectWindowsPeerCredentials` 默认 fail-closed 返回 `undefined`）由跨平台契约单测及 CI（`macos-verify`、`windows-acp-smoke`）门禁覆盖。
-- **外部服务范围**：真实在线飞书 WebSocket 服务端、外部在线大模型 API 与真实 `traex` CLI 二进制不纳入仓库自动化 `pnpm check` 门禁。
-- **D 类纵向验证边界**：真实普通使用中的长期质量、成本、延迟、打扰分布与因果改善属于发布后（post-release）纵向观测，依[发布协议](releasing.md)不阻断实验性发行。
+- **当前阻塞项**：无（`none`）。
+- **明确架构与平台边界（诚实披露）**：
+  - `<rayHome>/plugins` 自创插件在当前版本仍于宿主同进程内加载执行，插件级隔离沙箱留待 **FH5** 交付。
+  - Windows `windows-job` 后端执行 Job Objects 进程限额、环境白名单清洗与 taint 收缩契约，但**不具备** Linux `bwrap` / macOS `seatbelt` 同等的 OS 文件系统路径屏蔽能力。
+  - 非污染（untainted）Shell 出站网络作为 Tier 1 主人授权本地执行保留，不经 `dsh-actions-broker` 代理。
+  - 当前验证机为 Linux，Linux `bwrap` 渗透 suite 已在实机跑通；macOS `sandbox-exec` 实跑由 `macos-verify` CI 覆盖，Windows 契约测试由 `windows-acp-smoke` CI 覆盖；真实在线飞书 WS、外部在线 LLM 与已登录外部 CLI 不纳入 `pnpm check`。
 
 ## 下一步验收
 
-- **实验性发布与实机冒烟**：在 `dev` 完成 `v0.3.5` 版本准备与全仓 `pnpm check` 后，按[发布协议](releasing.md)合入 `main` 并触发全平台 CI 与 **`v0.3.5`** npm Trusted Publishing 正式发版；发布后在隔离临时 Home 复核 `install-npm.sh`、自动更新、`dsh-ray logs` 及多端就绪冒烟。
-- **发版后 D 类纵向实测**：在日常普通使用与实机跨端环境下持续观测长期自迭代质量、成本、延迟、无损召回与热重载稳定性。
+- **FH1 实验发行（`v0.3.6`）**：由 release 门禁（SM3b）按[发布协议](releasing.md)在 `dev` 完成版本准备、合入 `main` 并触发全平台 CI（含 `macos-verify` / `windows-acp-smoke` 的 `fh1-penetration.spec.ts` 与 `fh1-upgrade-compat.spec.ts`）与 **`v0.3.6`** npm Trusted Publishing 发布。
+- **下一里程碑**：进入 **FH2**（及后续 FH3–FH5）能力交付与发版后普通使用纵向观测。
 
 ## 最新验证
 
-- **`v0.3.4` 正式基线**：`c6aaf107` 已完成全平台 CI、40 包 npm Trusted Publishing 发布、tarball 读回验证与账本记账。
-- **`v0.3.5` 预发布集成检查（`dev`，`TMPDIR=/data00/home/jiataorui/t`）**：Issue #10（`auto-update`/`update`/`installers-linux-lifecycle`/`lifecycle-snapshot-links`）、Issue #11（6 受影响包构建/类型检查/单测及 `e2e-ray` `T2-F9`/`Pair 5`）与 `tests/release-version.spec.ts` 均独立复测通过，`oxlint --deny-warnings` 与 `pnpm run validate` 全量 0 警告/0 错误；待版本准备时执行全仓 `pnpm check`。
+- **FH1 渗透回归与升级兼容（`TMPDIR=/data00/home/jiataorui/t`）**：`tests/fh1-penetration.spec.ts`（6/6，含 Linux `bwrap` 实机 4 组全套屏蔽/缓存/边界/规则验证 + 2 组跨平台信任/taint/审批验证）、`tests/fh1-upgrade-compat.spec.ts`（`v0.3.5` 无 `-wal`/`-shm` 存量库平滑升级与零数据丢失）、`plugins/assistant-isolation/tests/{macos-seatbelt,windows-job}-backend.spec.ts`、`tests/dsh-compatibility.spec.ts`（9/9）与 `tests/ci-workflows.spec.ts`（2/2）全部通过。
+- **隔离临时 Home 实装升级与运行态诊断**：在 `/data00/home/jiataorui/t` 隔离环境打包全部 40 个包、安装 CLI（`0.3.5`）、执行 `install-local.sh`（`web` + `danger-full-access`，使用高临时端口未触及宿主 `3080` 与 `~/.ray`/`~/.dsh`）、注入无 `-wal`/`-shm` 的 `v0.3.5` 存量库并用 `dsh --profile web --host 127.0.0.1 --no-open --port 0` 实机拉起就绪，`dsh-ray doctor --json` 返回 `ok=true`（`ok=8 warn=1 fail=0 skip=0`，`linux-native` `userns=ok`，5 个可写根目录，186 条统一屏蔽掩码），`self-model.json`/`policy.sqlite`/`episodes.sqlite`/`tickets.sqlite` 全量保留。
+- **全仓门禁**：紧随本状态文档更新后在仓库根目录执行完整 `TMPDIR=/data00/home/jiataorui/t pnpm check`（覆盖 `validate`、`oxlint --deny-warnings` 0 警告、40 包 `build`、`typecheck:built`、全部单测/集成测试与 `pack:check`）。

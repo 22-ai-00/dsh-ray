@@ -1723,7 +1723,7 @@ describe('Lark delivery adapter', () => {
       permissionPicker: import('../src/types.ts').LarkPermissionPickerCard
     }
     expect(sent.permissionPicker).toMatchObject({
-      title: '选择权限模式', body: '当前：完全访问权限（full）。请选择新档位。', current: 'full',
+      title: '选择权限模式', body: '当前：完全自主（沙箱保护）（full）。请选择新档位。', current: 'full',
     })
     const callbacks = sent.permissionPicker.callbackValues
     expect(Object.keys(callbacks).sort()).toEqual(['ask', 'auto', 'full'])

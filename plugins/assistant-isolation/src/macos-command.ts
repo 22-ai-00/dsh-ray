@@ -1,8 +1,9 @@
 import { spawn } from 'node:child_process'
-import { constants, realpathSync } from 'node:fs'
+import { constants, lstatSync, readlinkSync, realpathSync } from 'node:fs'
 import { access, lstat, realpath } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { posix, sep } from 'node:path'
+import { buildSandboxEnvAllowlist, type SandboxCacheDirs } from './env-allowlist.js'
 import {
   canonicalAbsolutePath,
   collectSafeArtifacts,
@@ -19,10 +20,13 @@ export interface MacosSeatbeltCommandProfileInput {
   writablePaths?: readonly string[]
   executablePaths?: readonly string[]
   denyPaths?: readonly string[]
+  requireDenyPaths?: boolean
   workspaceWritable?: boolean
   allowNetwork?: boolean
   allowDefaultHostAccess?: boolean
   allowOwnedSharedCwd?: boolean
+  hostCommandProfile?: boolean
+  isTerminal?: boolean
 }
 
 export interface MacosSeatbeltCommandInput {
@@ -34,11 +38,13 @@ export interface MacosSeatbeltCommandInput {
   writablePaths?: readonly string[]
   executablePaths?: readonly string[]
   denyPaths?: readonly string[]
+  requireDenyPaths?: boolean
   workspaceWritable?: boolean
   allowNetwork?: boolean
   allowDefaultHostAccess?: boolean
   allowOwnedSharedCwd?: boolean
   env?: Readonly<Record<string, string>>
+  extraAllowedEnvKeys?: readonly string[]
   stdin?: string
   maxStdinBytes?: number
   deadline: number
@@ -75,18 +81,6 @@ const MAX_STDIN = 1_048_576
 const MAX_OUTPUT = 4 * 1024 * 1024
 const MAX_DURATION = 300_000
 const CLOSE_GRACE_MS = 3_000
-const FORBIDDEN_ENV_KEYS = new Set([
-  'PATH',
-  'HOME',
-  'TMPDIR',
-  'NODE_OPTIONS',
-  'LD_PRELOAD',
-  'LD_LIBRARY_PATH',
-  'DYLD_INSERT_LIBRARIES',
-  'DYLD_LIBRARY_PATH',
-  'DYLD_FRAMEWORK_PATH',
-])
-const PROXY_ENV_KEYS = new Set(['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY', 'FTP_PROXY'])
 
 function hasAsciiControlChar(value: string): boolean {
   for (let i = 0; i < value.length; i += 1) {
@@ -128,6 +122,9 @@ function isOverbroadMacosWritablePath(target: string, home: string): boolean {
     || target === '/tmp'
     || target === '/var'
     || target === '/etc'
+    || target === '/private/tmp'
+    || target === '/private/var'
+    || target === '/private/etc'
     || isPathWithinOrEqual(target, '/System', 'darwin')
     || isPathWithinOrEqual('/System', target, 'darwin')
     || isPathWithinOrEqual(target, '/usr', 'darwin')
@@ -140,12 +137,48 @@ function isOverbroadMacosWritablePath(target: string, home: string): boolean {
   )
 }
 
+function resolveDarwinSymlinkAllowMissing(target: string, depth = 0): string {
+  if (depth > 16) return target
+  try {
+    return realpathSync(target)
+  } catch {
+    try {
+      const info = lstatSync(target)
+      if (info.isSymbolicLink()) {
+        const linkTarget = readlinkSync(target)
+        const resolved = linkTarget.startsWith('/') ? linkTarget : posix.resolve(posix.dirname(target), linkTarget)
+        return resolveDarwinSymlinkAllowMissing(resolved, depth + 1)
+      }
+    } catch {
+      // Ignore missing target
+    }
+    return target
+  }
+}
+
+function expandDarwinFirmlinkVariants(target: string): string[] {
+  const out = new Set<string>([target])
+  for (const [logicalPrefix, privatePrefix] of [
+    ['/tmp', '/private/tmp'],
+    ['/var', '/private/var'],
+    ['/etc', '/private/etc'],
+  ] as const) {
+    if (target === logicalPrefix || target.startsWith(`${logicalPrefix}/`)) {
+      out.add(`${privatePrefix}${target.slice(logicalPrefix.length)}`)
+    } else if (target === privatePrefix || target.startsWith(`${privatePrefix}/`)) {
+      out.add(`${logicalPrefix}${target.slice(privatePrefix.length)}`)
+    }
+  }
+  return [...out]
+}
+
 function expandMacosDenyPaths(rawPaths: readonly string[] | undefined): string[] {
   if (!rawPaths || rawPaths.length === 0) return []
   const set = new Set<string>()
   const addWithSidecars = (p: string): void => {
     set.add(p)
-    if (p.endsWith('.sqlite')) {
+    const lower = p.toLowerCase()
+    if (lower.endsWith('.sqlite') || lower.endsWith('.sqlite3') || lower.endsWith('.db')) {
       set.add(`${p}-wal`)
       set.add(`${p}-shm`)
       set.add(`${p}-journal`)
@@ -153,15 +186,15 @@ function expandMacosDenyPaths(rawPaths: readonly string[] | undefined): string[]
   }
   for (const entry of rawPaths) {
     const validated = assertDarwinCanonicalPath(entry, 'denyPath')
-    addWithSidecars(validated)
-    if (process.platform === 'darwin') {
-      try {
-        const real = realpathSync(validated)
-        if (canonicalAbsolutePath(real, 'darwin') && !hasAsciiControlChar(real)) {
-          addWithSidecars(real)
+    for (const variant of expandDarwinFirmlinkVariants(validated)) {
+      addWithSidecars(variant)
+    }
+    if (process.platform !== 'win32') {
+      const resolved = resolveDarwinSymlinkAllowMissing(validated)
+      if (canonicalAbsolutePath(resolved, 'darwin') && !hasAsciiControlChar(resolved)) {
+        for (const variant of expandDarwinFirmlinkVariants(resolved)) {
+          addWithSidecars(variant)
         }
-      } catch {
-        // Ignore missing path; unresolved canonical path remains denied.
       }
     }
   }
@@ -183,6 +216,9 @@ export function buildMacosSeatbeltCommandProfile(input: MacosSeatbeltCommandProf
   const workspacePath = assertDarwinCanonicalPath(input.workspacePath, 'workspace')
   const tmpPath = assertDarwinCanonicalPath(input.tmpPath, 'tmp')
   const denyPaths = expandMacosDenyPaths(input.denyPaths)
+  if ((input.requireDenyPaths || input.allowDefaultHostAccess) && denyPaths.length === 0) {
+    throw new Error('assistant-isolation: non-empty denyPaths required for macOS isolation')
+  }
   for (const denied of denyPaths) {
     if (isPathWithinOrEqual(workspacePath, denied, 'darwin') || isPathWithinOrEqual(tmpPath, denied, 'darwin')) {
       throw new Error(`assistant-isolation: workspace or tmp overlaps macOS denyPath: ${denied}`)
@@ -202,6 +238,41 @@ export function buildMacosSeatbeltCommandProfile(input: MacosSeatbeltCommandProf
     }
     return validated
   }))].sort()
+
+  if (input.hostCommandProfile) {
+    const expandedWritables = new Set<string>()
+    for (const target of [
+      tmpPath,
+      ...(input.workspaceWritable !== false ? [workspacePath] : []),
+      ...writablePaths,
+    ]) {
+      for (const variant of expandDarwinFirmlinkVariants(target)) {
+        expandedWritables.add(variant)
+      }
+      if (process.platform !== 'win32') {
+        const real = resolveDarwinSymlinkAllowMissing(target)
+        if (canonicalAbsolutePath(real, 'darwin') && !hasAsciiControlChar(real) && !isOverbroadMacosWritablePath(real, home)) {
+          for (const variant of expandDarwinFirmlinkVariants(real)) {
+            expandedWritables.add(variant)
+          }
+        }
+      }
+    }
+    const writeTargets = [
+      '(literal "/dev/null")',
+      '(literal "/dev/zero")',
+      '(literal "/dev/dtracehelper")',
+      '(literal "/dev/tty")',
+      '(regex #"^/dev/ttys[0-9]+$")',
+      ...[...expandedWritables].sort().map(w => `(subpath ${quote(w)})`),
+    ]
+    const networkRules = input.allowNetwork
+      ? ' (allow system-socket) (allow network-outbound)'
+      : ''
+    const denySuffix = denyRules ? ` ${denyRules}` : ''
+    return `(version 1) (deny default) (allow process-fork) (allow process-exec) (allow signal (target same-sandbox)) (allow process-info* (target same-sandbox)) (allow sysctl-read) (allow mach-lookup) (allow ipc-posix-shm*) (allow file-read-metadata) (allow file-read* (subpath "/")) (allow file-write* ${writeTargets.join(' ')})${networkRules}${denySuffix}`
+  }
+
   const executablePaths = [...new Set((input.executablePaths ?? []).map(file => assertDarwinCanonicalPath(file, 'executable')))].sort()
   const ancestors = new Set<string>()
   for (const path of [
@@ -279,31 +350,25 @@ export function buildScrubbedMacosEnv(input: {
   workspacePath: string
   tmpPath: string
   allowNetwork?: boolean
+  isTerminal?: boolean
+  fullHostAccess?: boolean
   env?: Readonly<Record<string, string>>
   readOnlyRoots?: readonly string[]
+  sandboxCacheDirs?: SandboxCacheDirs
+  extraAllowedEnvKeys?: readonly string[]
 }): Record<string, string> {
-  const defaultPathParts = ['/usr/bin', '/bin']
-  for (const root of input.readOnlyRoots ?? []) {
-    if (root.endsWith('/bin') && !defaultPathParts.includes(root)) defaultPathParts.unshift(root)
-  }
-  const result: Record<string, string> = {
-    PATH: defaultPathParts.join(':'),
-    LANG: 'C',
-    LC_ALL: 'C',
-    HOME: input.workspacePath,
-    TMPDIR: input.tmpPath,
-  }
-  if (input.env) {
-    for (const [key, value] of Object.entries(input.env)) {
-      if (key.length === 0 || key.includes('=') || key.includes('\0')) continue
-      if (typeof value !== 'string' || value.includes('\0')) continue
-      const upper = key.toUpperCase()
-      if (FORBIDDEN_ENV_KEYS.has(upper) || upper.startsWith('DYLD_') || upper.startsWith('LD_')) continue
-      if (!input.allowNetwork && PROXY_ENV_KEYS.has(upper)) continue
-      result[key] = value
-    }
-  }
-  return result
+  return buildSandboxEnvAllowlist({
+    platform: 'darwin',
+    homeDir: input.workspacePath,
+    tmpDir: input.tmpPath,
+    ...(input.fullHostAccess ? { pathMode: 'host-runtime' } : {}),
+    allowNetwork: input.allowNetwork === true,
+    isTerminal: input.isTerminal === true,
+    ...(input.env !== undefined ? { env: input.env } : {}),
+    ...(input.readOnlyRoots !== undefined ? { extraPathEntries: input.readOnlyRoots } : {}),
+    ...(input.sandboxCacheDirs !== undefined ? { sandboxCacheDirs: input.sandboxCacheDirs } : {}),
+    ...(input.extraAllowedEnvKeys !== undefined ? { extraAllowedEnvKeys: input.extraAllowedEnvKeys } : {}),
+  })
 }
 
 async function privateDirOk(path: string, platform: NodeJS.Platform, uid: number): Promise<boolean> {
@@ -366,7 +431,7 @@ export async function runMacosSeatbeltCommand(
     }
   }
   const writablePaths = input.writablePaths ?? []
-  if (!Array.isArray(writablePaths) || writablePaths.length > 32) return failure('invalid-writable-paths')
+  if (!Array.isArray(writablePaths) || writablePaths.length > 256) return failure('invalid-writable-paths')
   for (const target of writablePaths) {
     if (!canonicalAbsolutePath(target, 'darwin') || hasAsciiControlChar(target)) return failure('invalid-writable-paths')
     if (isOverbroadMacosWritablePath(target, home)) {
@@ -378,8 +443,11 @@ export async function runMacosSeatbeltCommand(
     return failure('invalid-executable-paths')
   }
   const denyPaths = input.denyPaths ?? []
-  if (!Array.isArray(denyPaths) || denyPaths.length > 64) {
+  if (!Array.isArray(denyPaths) || denyPaths.length > 1024) {
     return failure('invalid-deny-paths')
+  }
+  if ((input.requireDenyPaths || input.allowDefaultHostAccess) && denyPaths.length === 0) {
+    return failure('empty-deny-paths')
   }
   for (const denied of denyPaths) {
     if (!canonicalAbsolutePath(denied, 'darwin') || hasAsciiControlChar(denied)) {
@@ -410,6 +478,7 @@ export async function runMacosSeatbeltCommand(
     writablePaths,
     executablePaths,
     denyPaths,
+    ...(input.requireDenyPaths ? { requireDenyPaths: true } : {}),
     workspaceWritable: input.workspaceWritable ?? false,
     allowNetwork: input.allowNetwork === true,
     allowDefaultHostAccess: input.allowDefaultHostAccess === true,
@@ -418,7 +487,9 @@ export async function runMacosSeatbeltCommand(
     workspacePath: input.workspacePath,
     tmpPath: input.tmpPath,
     allowNetwork: input.allowNetwork === true,
+    ...(input.allowDefaultHostAccess ? { fullHostAccess: true } : {}),
     ...(input.env !== undefined ? { env: input.env } : {}),
+    ...(input.extraAllowedEnvKeys !== undefined ? { extraAllowedEnvKeys: input.extraAllowedEnvKeys } : {}),
     readOnlyRoots,
   })
   const argv = hasArgv ? [...input.argv!] : ['/bin/sh', '-c', input.command!]

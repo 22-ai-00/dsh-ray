@@ -281,6 +281,7 @@ describe('Feishu official QR onboarding (RFC 8628)', () => {
       'lark-owner-capability-*-primary',
       'lark-owner-tool-*-primary',
       'lark-owner-approval-dsh-ray-personal-memory-primary',
+      'lark-owner-approval-assistant-policy-primary',
       'lark-owner-preference-signal-primary',
       'lark-owner-preference-snapshot-primary',
     ]))

@@ -94,3 +94,25 @@ test('abort while awaiting ready stops startup instead of hanging for a handshak
   const rejected = expect(startup).rejects.toThrow(/cancelled/)
   await delay(20); abort.abort(); await rejected
 })
+
+test('openHoldoutProcess scrubs inherited host environment secrets by default', async () => {
+  const prevSecret = process.env.OPENAI_API_KEY
+  const prevDsh = process.env.DSH_HOME
+  const prevNodeOpts = process.env.NODE_OPTIONS
+  process.env.OPENAI_API_KEY = 'sk-holdout-secret-leak'
+  process.env.DSH_HOME = '/tmp/secret-dsh-home'
+  process.env.NODE_OPTIONS = '--inspect'
+  try {
+    const processCode = `${ready}process.stdin.once('data',line=>{const {id}=JSON.parse(line);process.stdout.write(JSON.stringify({id,ok:true,value:{openai:process.env.OPENAI_API_KEY??null,dsh:process.env.DSH_HOME??null,nodeOpts:process.env.NODE_OPTIONS??null}})+'\\n')});process.stdin.on('end',()=>process.exit(0))`
+    const client = await openHoldoutProcess(authority(processCode), new AbortController().signal)
+    try {
+      expect(await client.transport.request('finish')).toEqual({ openai: null, dsh: null, nodeOpts: null })
+    } finally {
+      await client.close()
+    }
+  } finally {
+    if (prevSecret === undefined) delete process.env.OPENAI_API_KEY; else process.env.OPENAI_API_KEY = prevSecret
+    if (prevDsh === undefined) delete process.env.DSH_HOME; else process.env.DSH_HOME = prevDsh
+    if (prevNodeOpts === undefined) delete process.env.NODE_OPTIONS; else process.env.NODE_OPTIONS = prevNodeOpts
+  }
+})

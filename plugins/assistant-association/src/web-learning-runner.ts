@@ -1,3 +1,4 @@
+import type { Context } from '@deepseek-ai/cordis'
 import { realpathSync } from 'node:fs'
 import { chmod, mkdtemp, realpath, rm } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
@@ -7,6 +8,7 @@ import {
   buildIsolatedSubprocessPlan,
   createIsolatedSubprocessRunner,
   resolveIsolationBackend,
+  resolveUnifiedDenyPaths,
   type IsolatedSubprocessAdapter,
   type IsolatedSubprocessLimits,
   type IsolatedSubprocessNetworkMode,
@@ -58,6 +60,10 @@ export interface SubprocessWebLearningRunnerOptions {
   readonly network?: IsolatedSubprocessNetworkMode
   readonly limits?: IsolatedSubprocessLimits
   readonly readOnlyPaths?: readonly string[]
+  readonly rayHome?: string
+  readonly dshHome?: string
+  readonly denyPaths?: readonly string[]
+  readonly ctx?: Context
 }
 
 export interface BuildWebLearningSubprocessRequestOptions
@@ -307,6 +313,15 @@ export function buildWebLearningSubprocessRequest(
     ...(options.resolvedHomeDir !== undefined ? { resolvedHomeDir: options.resolvedHomeDir } : {}),
   })
 
+  const denyPaths = options.denyPaths ?? resolveUnifiedDenyPaths({
+    ...(options.rayHome !== undefined ? { rayHome: options.rayHome } : {}),
+    ...(options.dshHome !== undefined ? { dshHome: options.dshHome } : {}),
+    ...(options.homeDir !== undefined ? { homeDir: options.homeDir } : {}),
+    ...(options.ctx !== undefined ? { ctx: options.ctx } : {}),
+    platform: pathPlatform,
+    env: options.sourceEnv ?? process.env,
+  }).denyPaths
+
   return {
     command,
     args,
@@ -321,6 +336,8 @@ export function buildWebLearningSubprocessRequest(
     network,
     readOnlyPaths,
     writablePaths: [options.cwd],
+    denyPaths,
+    requireDenyPaths: true,
     limits,
     ...(signal !== undefined ? { signal } : {}),
   }

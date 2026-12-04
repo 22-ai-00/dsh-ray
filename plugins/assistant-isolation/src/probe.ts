@@ -1,4 +1,12 @@
 import { randomBytes, randomUUID } from 'node:crypto'
+export {
+  clearLinuxBwrapUsernsProbeCacheForTests,
+  DEFAULT_LINUX_BWRAP_PATH,
+  LINUX_USERNS_REMEDIATION,
+  probeLinuxBwrapUserns,
+  probeLinuxBwrapUsernsSync,
+  type LinuxBwrapUsernsProbeResult,
+} from '@dsh-ray/assistant-growth-contract'
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'

@@ -1,10 +1,11 @@
+import { probeLinuxBwrapUsernsSync } from '@dsh-ray/assistant-growth-contract'
 import { execFile as nodeExecFile, spawn as nodeSpawn, type ChildProcess } from 'node:child_process'
 import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import {
-  chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync,
+  chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, realpathSync, renameSync, unlinkSync, writeFileSync,
 } from 'node:fs'
-import { homedir } from 'node:os'
-import { dirname, isAbsolute, join } from 'node:path'
+import { homedir, userInfo } from 'node:os'
+import { dirname, isAbsolute, join, posix, resolve, win32 } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { Document, isMap, isScalar, isSeq, YAMLMap, YAMLSeq } from 'yaml'
 import {
@@ -59,6 +60,7 @@ const PROTECTED_CORE_BUNDLES = new Set([
   '@dsh-ray/credentials-keychain',
   '@dsh-ray/lark-channel',
   '@dsh-ray/assistant-verifier',
+  '@dsh-ray/assistant-isolation',
 ])
 
 const SCOPED_STATE_BUNDLES = [
@@ -182,6 +184,7 @@ const LARK_APPROVAL_SOURCES = [
   'dsh-ray-personal-wiki',
   'dsh-ray-assistant-automations',
   'dsh-ray-assistant-evolution',
+  'assistant-policy',
 ] as const
 
 function isAliasMangledObject(value: unknown): boolean {
@@ -661,6 +664,59 @@ function detectLinkedLarkIngressAccount(
   }
 }
 
+interface MissingLarkApprovalRuleInfo {
+  readonly account: string
+  readonly principalId: string
+  readonly workspace: string
+  readonly missingSources: readonly (typeof LARK_APPROVAL_SOURCES)[number][]
+}
+
+function detectMissingLarkPolicyApprovalRules(
+  canonicalHome: string | null,
+  seq: YAMLSeq,
+  descriptors: readonly SettingsDescriptor[],
+): MissingLarkApprovalRuleInfo | null {
+  const larkCfg = mergeDescriptorConfig(
+    descriptors,
+    'dsh-ray-lark-channel',
+    getPatchRowConfig(seq, 'dsh-ray-lark-channel'),
+  )
+  const rawAccount = strOrNull(larkCfg['account']) ?? 'primary'
+  const account = SETUP_KEY_TOKEN.test(rawAccount) && !rawAccount.includes('-legacy-') ? rawAccount : 'primary'
+  const policyLayout = getPersonalAndPolicyConfigs(seq, descriptors)
+  const rawRules = Array.isArray(policyLayout.policyCfg['rules']) ? policyLayout.policyCfg['rules'] : []
+  const rules = rawRules.map(asPlainRecord)
+  const ingressRule = rules.find(rule => rule['id'] === `lark-owner-ingress-${account}` && rule['effect'] === 'allow')
+  if (ingressRule === undefined) return null
+  const principalId = strOrNull(asPlainRecord(ingressRule['subject'])['id'])
+  if (principalId === null) return null
+
+  const missingSources = LARK_APPROVAL_SOURCES.filter(sourceId => {
+    const ruleId = `lark-owner-approval-${sourceId}-${account}`
+    const existing = rules.find(rule => rule['id'] === ruleId)
+    if (existing === undefined || existing['effect'] !== 'allow') return true
+    const subject = asPlainRecord(existing['subject'])
+    const actions = Array.isArray(existing['actions']) ? existing['actions'] : []
+    return subject['kind'] !== 'background'
+      || subject['id'] !== sourceId
+      || !actions.includes('approval.send')
+  })
+  if (missingSources.length === 0) return null
+
+  const replyRule = rules.find(rule => rule['id'] === `lark-owner-reply-${account}`)
+  const replyWorkspace = replyRule ? strOrNull(asPlainRecord(replyRule['subject'])['workspace']) : null
+  const deliveryDesc = findEntry(descriptors, ns => ns === 'dsh-ray-assistant-delivery')
+  const runtimeDelivery = asPlainRecord(deliveryDesc?.value)
+  const deliveryPatchCfg = findPatchRow(seq, 'dsh-ray-assistant-delivery')
+  const deliveryCfgNode = deliveryPatchCfg ? readConfigMap(deliveryPatchCfg, 'config') : undefined
+  const workspace = replyWorkspace
+    ?? (canonicalHome !== null
+      ? resolveDeliveryWorkspacePath(deliveryCfgNode?.get('defaultWorkspace', true), runtimeDelivery['defaultWorkspace'], canonicalHome)
+      : strOrNull(runtimeDelivery['defaultWorkspace']) ?? '/tmp')
+
+  return { account, principalId, workspace, missingSources }
+}
+
 function resolveDeliveryDbPathForProfile(
   canonicalHome: string | null,
   seq: YAMLSeq | undefined,
@@ -743,6 +799,35 @@ function severityRank(severity: SetupDoctorIssue['severity']): number {
   return severity === 'error' ? 0 : severity === 'warn' ? 1 : 2
 }
 
+export interface LinuxBwrapUsernsDiagnostic {
+  readonly available: boolean
+  readonly usernsSupported: boolean
+  readonly bwrapPath: string
+  readonly reason?: string
+  readonly remediation?: string
+}
+
+const DOCTOR_LINUX_USERNS_REMEDIATION =
+  'Linux bubblewrap user namespaces unavailable. Check `sysctl kernel.unprivileged_userns_clone=1` or AppArmor unprivileged userns profile for bwrap.'
+
+function probeLinuxBwrapUsernsForDoctor(bwrapPath = '/usr/bin/bwrap'): LinuxBwrapUsernsDiagnostic {
+  const probe = probeLinuxBwrapUsernsSync(bwrapPath, { noCache: true, timeoutMs: 3_000 })
+  if (probe.available) {
+    return {
+      available: true,
+      usernsSupported: true,
+      bwrapPath: probe.bwrapPath,
+    }
+  }
+  return {
+    available: false,
+    usernsSupported: false,
+    bwrapPath: probe.bwrapPath,
+    ...(probe.reason !== undefined ? { reason: probe.reason } : {}),
+    remediation: probe.remediation ?? DOCTOR_LINUX_USERNS_REMEDIATION,
+  }
+}
+
 export interface InspectSetupDoctorInput {
   readonly host: AutonomyHostContext
   readonly status: OwnerConsoleStatus
@@ -751,6 +836,173 @@ export interface InspectSetupDoctorInput {
   readonly platform?: NodeJS.Platform
   readonly env?: NodeJS.ProcessEnv
   readonly now?: number
+  readonly probeLinuxUserns?: (bwrapPath?: string) => LinuxBwrapUsernsDiagnostic
+}
+
+const REPAIR_OVERBROAD_ROOTS = new Set([
+  '/', '/bin', '/boot', '/data00', '/dev', '/etc', '/home', '/lib', '/lib64',
+  '/opt', '/private', '/private/etc', '/private/tmp', '/private/var', '/proc',
+  '/root', '/run', '/sbin', '/sys', '/System', '/tmp', '/Users', '/usr', '/var',
+])
+
+const REPAIR_RAY_WRITABLE_SUBTREE_RELPATHS = [
+  'plugins/sources',
+  'tmp',
+  'tmp/sandbox-cache',
+  'state/assistant-work-items/work',
+] as const
+
+function isRepairWin32StylePath(candidate: string, platform: NodeJS.Platform): boolean {
+  return platform === 'win32' && (process.platform === 'win32' || /^[A-Za-z]:/u.test(candidate))
+}
+
+function resolveRepairPathAllowMissingLeaf(target: string, platform: NodeJS.Platform, depth = 0): string {
+  if (platform !== process.platform || platform === 'win32' || depth > 16) return target
+  try {
+    return realpathSync(target)
+  } catch {
+    try {
+      const info = lstatSync(target)
+      if (info.isSymbolicLink()) {
+        const linkTarget = readlinkSync(target)
+        const resolvedTarget = linkTarget.startsWith('/') ? linkTarget : posix.resolve(posix.dirname(target), linkTarget)
+        return resolveRepairPathAllowMissingLeaf(resolvedTarget, platform, depth + 1)
+      }
+    } catch {
+      // Fall through to ancestor walk.
+    }
+    let cur = target
+    const tail: string[] = []
+    while (cur !== '/' && cur !== '.' && !existsSync(cur)) {
+      const parent = posix.dirname(cur)
+      if (parent === cur) break
+      tail.unshift(posix.basename(cur))
+      cur = parent
+    }
+    try {
+      const base = realpathSync(cur)
+      return tail.length > 0 ? posix.join(base, ...tail) : base
+    } catch {
+      return target
+    }
+  }
+}
+
+function isRepairPathWithinOrEqual(candidate: string, root: string, platform: NodeJS.Platform): boolean {
+  const api = isRepairWin32StylePath(candidate, platform) || isRepairWin32StylePath(root, platform) ? win32 : posix
+  const rel = api.relative(root, candidate)
+  return rel === '' || (!rel.startsWith('..') && !api.isAbsolute(rel))
+}
+
+// Kept aligned with packages/assistant-growth-contract/src/ray-home.ts
+function isRepairDisallowedHomeSubpath(
+  candidate: string,
+  resolved: string,
+  rayHome: string | undefined,
+  dshHome: string,
+  platform: NodeJS.Platform,
+): boolean {
+  const pathApi = isRepairWin32StylePath(dshHome, platform) || isRepairWin32StylePath(candidate, platform) ? win32 : posix
+  const allowedRaySubtrees: string[] = []
+  if (rayHome) {
+    const realRay = resolveRepairPathAllowMissingLeaf(rayHome, platform)
+    for (const r of [rayHome, realRay]) {
+      for (const rel of REPAIR_RAY_WRITABLE_SUBTREE_RELPATHS) {
+        allowedRaySubtrees.push(pathApi.join(r, ...rel.split('/')))
+      }
+    }
+    const insideRay = isRepairPathWithinOrEqual(candidate, rayHome, platform)
+      || isRepairPathWithinOrEqual(resolved, rayHome, platform)
+      || isRepairPathWithinOrEqual(candidate, realRay, platform)
+      || isRepairPathWithinOrEqual(resolved, realRay, platform)
+    if (insideRay) {
+      const inAllowedRaySubtree = allowedRaySubtrees.some(sub =>
+        isRepairPathWithinOrEqual(candidate, sub, platform) || isRepairPathWithinOrEqual(resolved, sub, platform),
+      )
+      if (!inAllowedRaySubtree) return true
+    }
+  }
+
+  const realDsh = resolveRepairPathAllowMissingLeaf(dshHome, platform)
+  const allowedDshSubtrees: string[] = [...allowedRaySubtrees]
+  for (const dh of [dshHome, realDsh]) {
+    allowedDshSubtrees.push(
+      pathApi.join(dh, 'assistant-workspace'),
+      pathApi.join(dh, 'tmp', 'sandbox-tmp'),
+      pathApi.join(dh, 'tmp', 'sandbox-cache'),
+    )
+  }
+  const insideDsh = isRepairPathWithinOrEqual(candidate, dshHome, platform)
+    || isRepairPathWithinOrEqual(resolved, dshHome, platform)
+    || isRepairPathWithinOrEqual(candidate, realDsh, platform)
+    || isRepairPathWithinOrEqual(resolved, realDsh, platform)
+  if (insideDsh) {
+    const inAllowedDshSubtree = allowedDshSubtrees.some(sub =>
+      isRepairPathWithinOrEqual(candidate, sub, platform) || isRepairPathWithinOrEqual(resolved, sub, platform),
+    )
+    if (!inAllowedDshSubtree) return true
+  }
+  return false
+}
+
+// Kept aligned with packages/assistant-growth-contract/src/ray-home.ts
+function isRepairOverbroadWritableRoot(
+  candidate: string,
+  homeDir: string,
+  rayHome: string | undefined,
+  dshHome: string,
+  platform: NodeJS.Platform,
+): boolean {
+  const resolved = resolveRepairPathAllowMissingLeaf(candidate, platform)
+  if (isRepairWin32StylePath(candidate, platform)) {
+    if (/^[A-Za-z]:\\?$/u.test(candidate)) return true
+    if (candidate === homeDir) return true
+    if (rayHome && candidate === rayHome) return true
+    if (candidate === dshHome) return true
+    return isRepairDisallowedHomeSubpath(candidate, resolved, rayHome, dshHome, platform)
+  }
+  if (REPAIR_OVERBROAD_ROOTS.has(candidate) || REPAIR_OVERBROAD_ROOTS.has(resolved)) return true
+  const realHome = resolveRepairPathAllowMissingLeaf(homeDir, platform)
+  if (candidate === homeDir || resolved === homeDir || candidate === realHome || resolved === realHome) return true
+  try {
+    const osHome = userInfo().homedir
+    if (osHome && isAbsolute(osHome)) {
+      const resolvedOsHome = resolve(osHome)
+      const realOsHome = resolveRepairPathAllowMissingLeaf(resolvedOsHome, platform)
+      if (candidate === resolvedOsHome || resolved === resolvedOsHome || candidate === realOsHome || resolved === realOsHome) {
+        return true
+      }
+    }
+  } catch {
+    // Ignore unavailable userInfo.
+  }
+  return isRepairDisallowedHomeSubpath(candidate, resolved, rayHome, dshHome, platform)
+}
+
+function filterRepairKernelExtraWritableRoots(
+  rawList: unknown,
+  homeDir: string,
+  rayHome: string | undefined,
+  dshHome: string,
+  platform: NodeJS.Platform,
+): string[] {
+  if (!Array.isArray(rawList)) return []
+  const out = new Set<string>()
+  for (const raw of rawList) {
+    if (typeof raw !== 'string') continue
+    const trimmed = raw.trim()
+    if (!trimmed || trimmed.includes('\0')) continue
+    const useWin = isRepairWin32StylePath(trimmed, platform)
+    if (!useWin && trimmed.includes('\\')) continue
+    const api = useWin ? win32 : posix
+    if (!api.isAbsolute(trimmed)) continue
+    const resolved = api.resolve(trimmed)
+    if (isRepairOverbroadWritableRoot(resolved, homeDir, rayHome, dshHome, platform)) continue
+    const real = resolveRepairPathAllowMissingLeaf(resolved, platform)
+    if (real !== resolved && isRepairOverbroadWritableRoot(real, homeDir, rayHome, dshHome, platform)) continue
+    out.add(resolved)
+  }
+  return [...out].sort((a, b) => a.length - b.length || a.localeCompare(b))
 }
 
 /** Inspect plugins, config collisions, DB scoping, owner routes, and ACP CLIs for self-healing setup. */
@@ -838,14 +1090,17 @@ export async function inspectSetupDoctor(input: InspectSetupDoctorInput): Promis
   )
   if (isolationPlatformUnsupported) {
     coveredPackages.add('@dsh-ray/assistant-isolation')
+    const canRepairToAuto = autoSupportedPlatforms.has(platform)
     issues.push({
       id: 'unsupported-platform-isolation',
       severity: 'error',
       category: 'plugins',
-      title: '@dsh-ray/assistant-isolation 后端与当前系统不兼容',
-      detail: `当前系统为 ${platform}，配置的隔离后端为 \`${isolationBackend}\`（支持平台：auto 支持 linux/darwin/win32，linux-native 仅支持 linux，macos-seatbelt 仅支持 darwin，windows-job 仅支持 win32）；停用该插件或调整 backend 配置即可消除异常。`,
+      title: '@dsh-ray/assistant-isolation 后端配置与当前系统不匹配',
+      detail: canRepairToAuto
+        ? `当前系统为 ${platform}，配置的隔离后端为 \`${isolationBackend}\`；为保持默认沙箱防护启用，将把 \`backend\` 修正为 \`auto\`（支持 linux-native / macos-seatbelt / windows-job），不会停用隔离插件。`
+        : `当前系统 ${platform} 暂不受 auto 后端支持（支持平台：linux/darwin/win32），配置为 \`${isolationBackend}\`。`,
       autoFixable: mutatable,
-      fixLabel: '停用不兼容的隔离插件',
+      fixLabel: canRepairToAuto ? '修正隔离后端配置为 auto' : '停用不支持平台的隔离插件',
     })
   }
 
@@ -1141,6 +1396,18 @@ export async function inspectSetupDoctor(input: InspectSetupDoctorInput): Promis
           fixLabel: '需确认设为飞书主主人',
         })
       }
+      const missingApproval = detectMissingLarkPolicyApprovalRules(paths.canonicalHome, seq, input.descriptors)
+      if (missingApproval !== null) {
+        issues.push({
+          id: 'missing-lark-policy-approval-rule',
+          severity: 'warn',
+          category: 'autonomy',
+          title: '飞书高风险工具审批卡片缺少策略发送权限（approval.send）',
+          detail: `已绑定飞书账号（${missingApproval.account}），但缺少 ${missingApproval.missingSources.join('、')} 的 \`approval.send\` 规则，导致污染回合受控工具的审批卡片无法在飞书下发。自动修复会补齐标准审批发送规则。`,
+          autoFixable: mutatable,
+          fixLabel: '一键补齐飞书审批发送规则',
+        })
+      }
     }
   }
 
@@ -1243,6 +1510,174 @@ export async function inspectSetupDoctor(input: InspectSetupDoctorInput): Promis
     })
   }
 
+  const activeIsolationBackend = platform === 'linux'
+    ? 'linux-native'
+    : platform === 'darwin'
+      ? 'macos-seatbelt'
+      : platform === 'win32'
+        ? 'windows-job'
+        : 'unsupported'
+
+  const usernsProbe = platform === 'linux'
+    ? (input.probeLinuxUserns ?? probeLinuxBwrapUsernsForDoctor)('/usr/bin/bwrap')
+    : undefined
+
+  if (isolationEnabled && platform === 'linux' && usernsProbe !== undefined && !usernsProbe.available) {
+    issues.push({
+      id: 'linux-bwrap-userns-unavailable',
+      severity: 'error',
+      category: 'plugins',
+      title: 'Linux bubblewrap (bwrap) user namespace 不可用',
+      detail: usernsProbe.remediation ?? DOCTOR_LINUX_USERNS_REMEDIATION,
+      autoFixable: false,
+      fixLabel: '需系统管理员修复 userns / bwrap 权限',
+      copyCommand: `${usernsProbe.bwrapPath} --unshare-user --ro-bind / / /bin/true`,
+    })
+  }
+
+  const doctorRayHome = resolveConfiguredRayHome(input.host, seq, input.descriptors, env) ?? undefined
+  const doctorDshHome = paths.dshHome ?? paths.canonicalHome ?? join(homedir(), '.dsh')
+  const homeBase = env['HOME'] || homedir()
+  const writableSet = new Set<string>()
+  const addWritable = (candidate: unknown): void => {
+    if (typeof candidate === 'string' && candidate.length > 0) writableSet.add(candidate)
+  }
+  try {
+    const registry = input.host.get('workspaceRegistry' as never) as { list?: () => ReadonlyArray<{ path?: unknown }> } | undefined
+    for (const entry of registry?.list?.() ?? []) addWritable(entry?.path)
+  } catch {}
+  let hasDeliveryDefaultWorkspace = false
+  try {
+    const delivery = input.host.get('assistantDelivery' as never) as { defaultWorkspaceDir?: () => string | undefined } | undefined
+    const deliveryDefault = delivery?.defaultWorkspaceDir?.()
+    if (typeof deliveryDefault === 'string' && deliveryDefault.length > 0) {
+      addWritable(deliveryDefault)
+      hasDeliveryDefaultWorkspace = true
+    }
+  } catch {}
+  if (!hasDeliveryDefaultWorkspace) addWritable(join(doctorDshHome, 'assistant-workspace'))
+  try {
+    const policy = input.host.get('assistantPolicy' as never) as { getExtraWritableRoots?: () => readonly string[] } | undefined
+    for (const extra of filterRepairKernelExtraWritableRoots(policy?.getExtraWritableRoots?.(), homeBase, doctorRayHome, doctorDshHome, platform)) {
+      addWritable(extra)
+    }
+  } catch {}
+  if (doctorRayHome) {
+    try {
+      const kernelJsonPath = join(doctorRayHome, 'kernel', 'kernel.json')
+      if (existsSync(kernelJsonPath)) {
+        const parsed = JSON.parse(readFileSync(kernelJsonPath, 'utf8')) as { extraWritableRoots?: unknown }
+        for (const extra of filterRepairKernelExtraWritableRoots(parsed?.extraWritableRoots, homeBase, doctorRayHome, doctorDshHome, platform)) {
+          addWritable(extra)
+        }
+      }
+    } catch {}
+    addWritable(join(doctorRayHome, 'plugins', 'sources'))
+    addWritable(join(doctorRayHome, 'tmp'))
+    addWritable(join(doctorRayHome, 'tmp', 'sandbox-cache'))
+    addWritable(join(doctorRayHome, 'state', 'assistant-work-items', 'work'))
+  }
+
+  const denySet = new Set<string>()
+  const prioritySamples: string[] = []
+  const addDeny = (p: string, sample = false): void => {
+    denySet.add(p)
+    if (sample && !prioritySamples.includes(p)) prioritySamples.push(p)
+    const lower = p.toLowerCase()
+    if (lower.endsWith('.sqlite') || lower.endsWith('.sqlite3') || lower.endsWith('.db')) {
+      denySet.add(`${p}-wal`)
+      denySet.add(`${p}-shm`)
+      denySet.add(`${p}-journal`)
+    }
+  }
+  addDeny(join(doctorDshHome, '.credentials.yaml'), true)
+  addDeny(join(doctorDshHome, 'credentials-keychain'), true)
+  for (const rel of [
+    '.dsh-ray-host.json',
+    'credentials-keychain/ledger.sqlite',
+    'rsi-authorities',
+    'assistant-policy/policy.sqlite',
+    'assistant-verifier/verification.sqlite',
+    'assistant-verifier/creation-reviews.sqlite',
+    'assistant-verifier/source-reviews.sqlite',
+    'personal-memory/memory.sqlite',
+    'personal-wiki/state.sqlite',
+    'assistant-delivery/state.sqlite',
+    'state/control-plane/control.sqlite',
+    'state/control-plane/creation-adoptions.sqlite',
+    'state/control-plane/revision-adoptions.sqlite',
+  ]) {
+    addDeny(join(doctorDshHome, ...rel.split('/')))
+  }
+  if (doctorRayHome) {
+    for (const sub of ['kernel', 'energy', 'credentials', 'credentials-keychain']) {
+      addDeny(join(doctorRayHome, sub), sub === 'kernel' || sub === 'energy')
+    }
+    for (const rel of [
+      'self',
+      'self/autobiography.jsonl',
+      'self/self-model.json',
+      'life-stream',
+      'episodes',
+      'episodes/episodes.sqlite',
+      'ideas',
+      'ideas/ideas.sqlite',
+      'reflections',
+      'manifest.json',
+      'plugins/hotplug.sqlite',
+      'plugins/artifacts',
+      'state/tickets.sqlite',
+      'state/assistant-verifier/verification.sqlite',
+      'state/assistant-policy/policy.sqlite',
+      'state/personal-memory/memory.sqlite',
+      'state/personal-wiki/state.sqlite',
+      'state/assistant-delivery/state.sqlite',
+      'state/assistant-work-items/state.sqlite',
+      'state/assistant-work-items/state.sqlite.intake-seal.key',
+      'state/assistant-actions/state.sqlite',
+      'state/assistant-actions/ledger.sqlite',
+      'state/assistant-isolation/ledger.sqlite',
+      'state/credentials-keychain/ledger.sqlite',
+      'state/assistant-automations/state.sqlite',
+      'state/assistant-association/state.sqlite',
+      'state/assistant-evaluation/evaluation.sqlite',
+      'state/assistant-evolution/evolution.sqlite',
+      'state/assistant-goals/goals.sqlite',
+      'state/assistant-growth-driver/usage.sqlite',
+      'state/assistant-growth-experiments/growth.sqlite',
+      'state/assistant-memory-learning/learning.sqlite',
+      'state/assistant-proactive/state.sqlite',
+      'state/assistant-recovery/recovery.sqlite',
+      'state/assistant-skills/skills.sqlite',
+      'state/assistant-dreaming/state.sqlite',
+      'state/event-triggers/state.sqlite',
+      'state/preference-learning/preferences.sqlite',
+      'state/plugin-control-plane/control.sqlite',
+    ]) {
+      const sample = rel === 'self/autobiography.jsonl'
+        || rel === 'plugins/hotplug.sqlite'
+        || rel === 'episodes/episodes.sqlite'
+        || rel === 'ideas/ideas.sqlite'
+        || rel === 'state/assistant-verifier/verification.sqlite'
+        || rel === 'state/assistant-policy/policy.sqlite'
+        || rel === 'state/personal-memory/memory.sqlite'
+        || rel === 'state/personal-wiki/state.sqlite'
+      addDeny(join(doctorRayHome, ...rel.split('/')), sample)
+    }
+  }
+  addDeny(join(homeBase, '.codex', 'auth.json'), true)
+  addDeny(join(homeBase, '.ssh'), true)
+  if (platform === 'linux') {
+    addDeny(join(homeBase, '.config', 'systemd', 'user'), true)
+    const uid = process.getuid?.()
+    if (typeof uid === 'number' && Number.isSafeInteger(uid) && uid >= 0) {
+      addDeny(`/run/user/${uid}/bus`)
+      addDeny(`/run/user/${uid}/systemd`)
+    }
+  }
+  const remainingSamples = [...denySet].filter(p => !prioritySamples.includes(p)).sort()
+  const denySamples = [...prioritySamples, ...remainingSamples].slice(0, 64)
+
   issues.sort((a, b) => severityRank(a.severity) - severityRank(b.severity))
   const bounded = issues.slice(0, 64)
   const autoFixableCount = bounded.filter(item => item.autoFixable).length
@@ -1260,6 +1695,21 @@ export async function inspectSetupDoctor(input: InspectSetupDoctorInput): Promis
     autoFixableCount,
     restartRequiredHint,
     issues: Object.freeze(bounded),
+    isolation: Object.freeze({
+      backend: activeIsolationBackend,
+      defaultOn: true,
+      ...(usernsProbe !== undefined ? { usernsProbe: Object.freeze(usernsProbe) } : {}),
+      writableRoots: Object.freeze([...writableSet].slice(0, 256)),
+      denyMaskSummary: Object.freeze({
+        totalDenyPaths: denySet.size,
+        ...(doctorRayHome !== undefined ? { rayHome: doctorRayHome } : {}),
+        dshHome: doctorDshHome,
+        samplePaths: Object.freeze(denySamples),
+      }),
+      ...(platform === 'win32'
+        ? { windowsBoundaryNote: 'Windows 仅提供 Job Object 限制与环境变量白名单清理，不具备 Linux/macOS OS 文件系统路径掩码对等能力。' }
+        : {}),
+    }),
   })
 }
 
@@ -1374,7 +1824,17 @@ export async function applyDoctorRepair(input: ApplyDoctorRepairInput): Promise<
       continue
     }
     if (issue.id === 'unsupported-platform-isolation') {
-      await disableBundle('@dsh-ray/assistant-isolation', 'dsh-ray-assistant-isolation', '@dsh-ray/assistant-isolation')
+      if (platform === 'linux' || platform === 'darwin' || platform === 'win32') {
+        const isolationRow = ensurePatchRow(doc, seq, 'dsh-ray-assistant-isolation', '@dsh-ray/assistant-isolation')
+        isolationRow.delete('disabled')
+        const isolationCfg = ensureConfigMap(doc, isolationRow, 'config')
+        isolationCfg.set('backend', createPlainNode(doc, 'auto'))
+        patchDirty = true
+        notes.push('已将 @dsh-ray/assistant-isolation 的 backend 修正为 auto（保持沙箱保护启用）')
+        needsRestart = true
+      } else {
+        await disableBundle('@dsh-ray/assistant-isolation', 'dsh-ray-assistant-isolation', '@dsh-ray/assistant-isolation')
+      }
       continue
     }
     if (issue.id === 'missing-verifier-database-path') {
@@ -1400,6 +1860,40 @@ export async function applyDoctorRepair(input: ApplyDoctorRepairInput): Promise<
       patchDirty = true
       notes.push('已将空 profiles 下阻塞日常对话的 assistant-verifier requireAcceptance 设为 false 并保留完整配置')
       needsRestart = true
+      continue
+    }
+    if (issue.id === 'missing-lark-policy-approval-rule') {
+      const missingApproval = detectMissingLarkPolicyApprovalRules(paths.canonicalHome, seq, input.descriptors)
+      if (missingApproval !== null) {
+        const manifestBundles = readProfileManifestBundles(paths.profileDir)
+        const { effectivePolicyCfg, policyConfigNode, existingRulesBeforeDefaults } = ensurePolicyConfigTarget(
+          doc,
+          seq,
+          input.descriptors,
+          manifestBundles,
+          input.status.bundles,
+          resolveConfiguredRayHome(input.host, seq, input.descriptors, env),
+        )
+        const existingRules = existingRulesBeforeDefaults
+          ?? (isSeq(policyConfigNode.get('rules', true)) ? yamlNodeToJs(policyConfigNode.get('rules', true), doc) : effectivePolicyCfg['rules'])
+        const rulesToUpsert = missingApproval.missingSources.map(sourceId => ({
+          id: `lark-owner-approval-${sourceId}-${missingApproval.account}`,
+          effect: 'allow',
+          subject: {
+            kind: 'background',
+            id: sourceId,
+            workspace: missingApproval.workspace,
+            principal: missingApproval.principalId,
+          },
+          actions: ['approval.send'],
+          resource: { kind: 'message', id: '*' },
+          context: { initiators: ['background'] },
+        }))
+        policyConfigNode.set('rules', createPlainNode(doc, upsertById(existingRules, rulesToUpsert)))
+        patchDirty = true
+        notes.push(`已为飞书账号 ${missingApproval.account} 补齐 ${missingApproval.missingSources.join('、')} 的 approval.send 策略规则`)
+        needsRestart = true
+      }
       continue
     }
     if (issue.id === 'corrupted-policy-alias-rules') {

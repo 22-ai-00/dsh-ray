@@ -265,13 +265,13 @@ describe('setup doctor, self-healing repair, binary discovery and easy feishu se
     expect(repairRes.applied).toBe(true)
     expect(toggledOff).toEqual(expect.arrayContaining([
       '@dsh-ray/acp',
-      '@dsh-ray/assistant-isolation',
       '@dsh-ray/assistant-memory-learning',
       '@dsh-ray/assistant-policy',
       '@dsh-ray/assistant-automations',
       '@dsh-ray/personal-memory',
       '@dsh-ray/personal-wiki',
     ]))
+    expect(toggledOff).not.toContain('@dsh-ray/assistant-isolation')
     expect(mutateMock).toHaveBeenCalledWith('dsh-ray-traex-acp-provider', [
       { op: 'set', path: ['enabled'], value: true },
       { op: 'set', path: ['command'], value: fakeTraex },
@@ -283,6 +283,9 @@ describe('setup doctor, self-healing repair, binary discovery and easy feishu se
     expect(updatedPkg.bundles['@dsh-ray/personal-assistant']).toBe(true)
 
     const patchDoc = parseDocument(readFileSync(patchPath, 'utf8'), JS_PARSE_TAG).toJSON() as Array<{ id: string; disabled?: boolean; config?: Record<string, unknown> }>
+    const isolationRow = patchDoc.find(r => r.id === 'dsh-ray-assistant-isolation')!
+    expect(isolationRow.disabled).toBeUndefined()
+    expect(isolationRow.config?.['backend']).toBe('auto')
     const pa = patchDoc.find(r => r.id === 'dsh-ray-personal-assistant')!
     expect(pa.config!['assistantPolicy']).toMatchObject({ toolDefaultEffect: 'allow', autoReview: { enabled: true } })
     const paRules = (pa.config!['assistantPolicy'] as { rules: Array<{ id: string }> }).rules
@@ -2419,6 +2422,12 @@ describe('setup doctor, self-healing repair, binary discovery and easy feishu se
     ] as const) {
       const { host, status, report } = await runCase(platform, backend)
       expect(report.issues.some(i => i.id === 'unsupported-platform-isolation')).toBe(true)
+      expect(report.isolation?.defaultOn).toBe(true)
+      expect(report.isolation?.denyMaskSummary.totalDenyPaths).toBeGreaterThan(0)
+      if (platform === 'linux') {
+        expect(report.isolation?.backend).toBe('linux-native')
+        expect(report.isolation?.usernsProbe).toBeDefined()
+      }
 
       const toggledOff: string[] = []
       const manager = {
@@ -2432,8 +2441,33 @@ describe('setup doctor, self-healing repair, binary discovery and easy feishu se
         issueIds: ['unsupported-platform-isolation'], platform, env: { RAY_HOME: 'false' }, now: 12345,
       })
       expect(repair.applied).toBe(true)
-      expect(toggledOff).toContain('@dsh-ray/assistant-isolation')
+      if (platform === 'freebsd') {
+        expect(toggledOff).toContain('@dsh-ray/assistant-isolation')
+      } else {
+        // SM1a: NEVER disable assistant-isolation on Linux/macOS/Windows; repair backend to 'auto' instead.
+        expect(toggledOff).not.toContain('@dsh-ray/assistant-isolation')
+      }
     }
+
+    // Also verifies Linux userns probe failure surfaces as a diagnostic error without disabling isolation
+    const { host, status } = await runCase('linux', 'auto')
+    const failedProbeReport = await inspectSetupDoctor({
+      host,
+      status,
+      descriptors: [],
+      prober,
+      platform: 'linux',
+      env: { RAY_HOME: 'false' },
+      probeLinuxUserns: () => ({
+        available: false,
+        usernsSupported: false,
+        bwrapPath: '/usr/bin/bwrap',
+        reason: 'userns-denied',
+        remediation: 'Enable unprivileged userns',
+      }),
+    })
+    expect(failedProbeReport.isolation?.usernsProbe?.available).toBe(false)
+    expect(failedProbeReport.issues.some(i => i.id === 'linux-bwrap-userns-unavailable')).toBe(true)
   })
 
   it('detects and repairs verifier requireAcceptance: true with empty profiles while preserving wholesale fields and ignoring non-empty profiles', async () => {
@@ -3065,5 +3099,181 @@ describe('setup doctor, self-healing repair, binary discovery and easy feishu se
       expect(written).toContain("dshHomePath('assistant-delivery/state.sqlite')")
       expect(written).toContain("dshHomePath('assistant-policy/policy.sqlite')")
     }
+  })
+
+  it('reports windowsBoundaryNote on win32, filters kernel.json extraWritableRoots, includes defaultWorkspace alongside registered workspaces, and counts unified deny paths', async () => {
+    const { dshHome, profileDir, patchPath } = makeTempHome()
+    const root = join(dshHome, '..')
+    const rayHome = join(root, 'ray-home')
+    const extraRoot = join(root, 'extra-writable')
+    const registeredWs = join(root, 'registered-ws')
+    mkdirSync(join(rayHome, 'kernel'), { recursive: true })
+    mkdirSync(join(rayHome, 'self'), { recursive: true })
+    mkdirSync(join(dshHome, 'credentials-keychain'), { recursive: true })
+    mkdirSync(extraRoot, { recursive: true })
+    mkdirSync(registeredWs, { recursive: true })
+    writeFileSync(join(rayHome, 'kernel', 'kernel.json'), JSON.stringify({
+      extraWritableRoots: [
+        extraRoot,
+        '/',
+        rayHome,
+        join(rayHome, 'self'),
+        dshHome,
+        join(dshHome, 'credentials-keychain'),
+      ],
+    }))
+    writeFileSync(patchPath, '[]\n')
+    const prober = new CodingToolProber(
+      async () => ({ stdout: '', stderr: 'ENOENT', exitCode: 1, errorCode: 'ENOENT' }),
+      () => 1_700_000_000_000,
+      () => undefined,
+    )
+    const host = makeHost(dshHome, profileDir, 'desktop')
+    const origGet = host.get.bind(host)
+    host.get = ((name: string) => {
+      if (name === 'workspaceRegistry') return { list: () => [{ path: registeredWs }] }
+      return origGet(name)
+    }) as typeof host.get
+
+    const winReport = await inspectSetupDoctor({
+      host,
+      status: baseStatus(),
+      descriptors: [],
+      prober,
+      platform: 'win32',
+      env: { HOME: root, RAY_HOME: rayHome },
+    })
+    expect(winReport.isolation?.backend).toBe('windows-job')
+    expect(winReport.isolation?.windowsBoundaryNote).toContain('Job Object')
+    expect(winReport.isolation?.writableRoots).toContain(extraRoot)
+    expect(winReport.isolation?.writableRoots).toContain(registeredWs)
+    expect(winReport.isolation?.writableRoots).toContain(join(dshHome, 'assistant-workspace'))
+    expect(winReport.isolation?.writableRoots).not.toContain('/')
+    expect(winReport.isolation?.writableRoots).not.toContain(rayHome)
+    expect(winReport.isolation?.writableRoots).not.toContain(join(rayHome, 'self'))
+    expect(winReport.isolation?.writableRoots).not.toContain(dshHome)
+    expect(winReport.isolation?.writableRoots).not.toContain(join(dshHome, 'credentials-keychain'))
+    expect(winReport.isolation?.denyMaskSummary.totalDenyPaths).toBeGreaterThan(30)
+
+    const linuxReport = await inspectSetupDoctor({
+      host,
+      status: baseStatus(),
+      descriptors: [],
+      prober,
+      platform: 'linux',
+      env: { HOME: root, RAY_HOME: rayHome },
+      probeLinuxUserns: () => ({ available: true, usernsSupported: true, bwrapPath: '/usr/bin/bwrap' }),
+    })
+    expect(linuxReport.isolation?.writableRoots).toContain(extraRoot)
+    expect(linuxReport.isolation?.writableRoots).toContain(registeredWs)
+    expect(linuxReport.isolation?.writableRoots).toContain(join(dshHome, 'assistant-workspace'))
+    expect(linuxReport.isolation?.writableRoots).not.toContain('/')
+    expect(linuxReport.isolation?.writableRoots).not.toContain(rayHome)
+    expect(linuxReport.isolation?.writableRoots).not.toContain(join(rayHome, 'self'))
+    expect(linuxReport.isolation?.writableRoots).not.toContain(join(dshHome, 'credentials-keychain'))
+  })
+
+  it('detects and repairs missing lark-owner-approval-assistant-policy rule on existing Lark profiles', async () => {
+    const { dshHome, profileDir, patchPath } = makeTempHome()
+    const canonicalHome = realpathSync(dshHome)
+    const ownerPrincipalId = 'lark/primary/personal/ou_existing_owner'
+    writeFileSync(join(profileDir, 'package.json'), JSON.stringify({
+      name: 'profile-desktop',
+      bundles: {
+        '@dsh-ray/personal-assistant': true,
+        '@dsh-ray/assistant-delivery': true,
+        '@dsh-ray/lark-channel': true,
+      },
+    }, null, 2))
+    writeFileSync(patchPath, [
+      '- id: dsh-ray-personal-assistant',
+      '  name: "@dsh-ray/personal-assistant"',
+      '  config:',
+      '    assistantPolicy:',
+      `      databasePath: ${join(canonicalHome, 'assistant-policy', 'policy.sqlite')}`,
+      '      rules:',
+      '        - id: lark-owner-ingress-primary',
+      '          effect: allow',
+      '          subject: { kind: external, id: ' + ownerPrincipalId + ' }',
+      '          actions: [approval.decide, ingest]',
+      '          resource: { kind: message, id: "*" }',
+      '          context: { initiators: [external] }',
+      '        - id: lark-owner-reply-primary',
+      '          effect: allow',
+      `          subject: { kind: agent, id: standard, workspace: ${join(canonicalHome, 'assistant-workspace')}, principal: ${ownerPrincipalId} }`,
+      '          actions: [reply]',
+      '          resource: { kind: message, id: "*" }',
+      '          context: { initiators: [external] }',
+      '        - id: lark-owner-approval-dsh-ray-personal-memory-primary',
+      '          effect: allow',
+      `          subject: { kind: background, id: dsh-ray-personal-memory, workspace: ${join(canonicalHome, 'assistant-workspace')}, principal: ${ownerPrincipalId} }`,
+      '          actions: [approval.send]',
+      '          resource: { kind: message, id: "*" }',
+      '          context: { initiators: [background] }',
+      '      budgets: []',
+      '- id: dsh-ray-assistant-delivery',
+      '  name: "@dsh-ray/assistant-delivery"',
+      '  config:',
+      `    databasePath: ${join(canonicalHome, 'assistant-delivery', 'state.sqlite')}`,
+      `    spoolPath: ${join(canonicalHome, 'assistant-delivery', 'spool')}`,
+      `    defaultWorkspace: ${join(canonicalHome, 'assistant-workspace')}`,
+      '    defaultAgentPreset: standard',
+      '- id: dsh-ray-lark-channel',
+      '  name: "@dsh-ray/lark-channel"',
+      '  config:',
+      '    enabled: true',
+      '    account: primary',
+      '    tenant: personal',
+      '',
+    ].join('\n'), 'utf8')
+
+    const host = makeHost(canonicalHome, profileDir, 'desktop')
+    const prober = new CodingToolProber(async () => ({ stdout: '', stderr: '', exitCode: 1, errorCode: 'ENOENT' }))
+    const status = baseStatus({
+      bundles: [
+        { name: '@dsh-ray/personal-assistant', installed: true, enabled: true, removable: true, rows: [{ rowId: 'dsh-ray-personal-assistant', moduleName: '@dsh-ray/personal-assistant' }] },
+        { name: '@dsh-ray/assistant-delivery', installed: true, enabled: true, removable: true, rows: [{ rowId: 'dsh-ray-assistant-delivery', moduleName: '@dsh-ray/assistant-delivery' }] },
+        { name: '@dsh-ray/lark-channel', installed: true, enabled: true, removable: true, rows: [{ rowId: 'dsh-ray-lark-channel', moduleName: '@dsh-ray/lark-channel' }] },
+      ],
+    })
+
+    const before = await inspectSetupDoctor({ host, status, descriptors: [], prober, platform: 'darwin', env: { RAY_HOME: 'false' }, now: 4000 })
+    const missingIssue = before.issues.find(i => i.id === 'missing-lark-policy-approval-rule')
+    expect(missingIssue).toBeDefined()
+    expect(missingIssue!.autoFixable).toBe(true)
+    expect(missingIssue!.detail).toContain('assistant-policy')
+
+    const repaired = await applyDoctorRepair({
+      host,
+      status,
+      descriptors: [],
+      settings: undefined,
+      manager: undefined,
+      prober,
+      issueIds: ['missing-lark-policy-approval-rule'],
+      platform: 'darwin',
+      env: { RAY_HOME: 'false' },
+      now: 4001,
+    })
+    expect(repaired.applied).toBe(true)
+
+    const updatedRows = parseDocument(readFileSync(patchPath, 'utf8'), JS_PARSE_TAG).toJS() as Array<{ id: string; config?: Record<string, any> }>
+    const policyRules = (updatedRows.find(r => r.id === 'dsh-ray-personal-assistant')!.config!['assistantPolicy']['rules'] as Array<Record<string, any>>)
+    const assistantPolicyRule = policyRules.find(r => r['id'] === 'lark-owner-approval-assistant-policy-primary')
+    expect(assistantPolicyRule).toMatchObject({
+      effect: 'allow',
+      subject: {
+        kind: 'background',
+        id: 'assistant-policy',
+        workspace: join(canonicalHome, 'assistant-workspace'),
+        principal: ownerPrincipalId,
+      },
+      actions: ['approval.send'],
+      resource: { kind: 'message', id: '*' },
+      context: { initiators: ['background'] },
+    })
+
+    const after = await inspectSetupDoctor({ host, status, descriptors: [], prober, platform: 'darwin', env: { RAY_HOME: 'false' }, now: 4002 })
+    expect(after.issues.some(i => i.id === 'missing-lark-policy-approval-rule')).toBe(false)
   })
 })

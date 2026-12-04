@@ -323,12 +323,14 @@ export async function runBwrapCommand(
     roSet.add(dirname(process.execPath))
   }
 
+  const extraEnvKeys = Object.keys(options.env ?? {})
   return isolation.runIsolatedSubprocess(
     {
       command: options.command,
       args: options.args,
       cwd: options.cwd,
       env: options.env ?? {},
+      ...(extraEnvKeys.length > 0 ? { extraAllowedEnvKeys: extraEnvKeys } : {}),
       ...(options.stdin === undefined ? {} : { stdin: options.stdin }),
       readOnlyPaths: [...roSet],
       writablePaths: options.writablePaths ?? [options.cwd],

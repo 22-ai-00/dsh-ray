@@ -2,7 +2,7 @@ import { chmodSync, mkdirSync } from 'node:fs'
 import { dirname, isAbsolute } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 
-export const policySchemaVersion = 7
+export const policySchemaVersion = 8
 
 export const legacyApprovalIntentHash = 'legacy-v4-unbound'
 
@@ -204,9 +204,24 @@ function migrate(database: DatabaseSync): void {
           created_at INTEGER NOT NULL
         ) STRICT;
 
-        INSERT INTO schema_meta(key, value) VALUES ('schema-version', '7');
+        CREATE TABLE tool_approval_consumptions (
+          proposal_id TEXT PRIMARY KEY,
+          tool_name TEXT NOT NULL,
+          target TEXT NOT NULL,
+          params_hash TEXT NOT NULL CHECK (
+            length(params_hash) = 64 AND params_hash NOT GLOB '*[^0-9a-f]*'
+          ),
+          principal TEXT NOT NULL,
+          workspace TEXT NOT NULL,
+          session_id TEXT NOT NULL,
+          call_id TEXT NOT NULL,
+          consumed_at INTEGER NOT NULL,
+          FOREIGN KEY (proposal_id) REFERENCES approval_proposals(id) ON DELETE CASCADE
+        ) STRICT;
+
+        INSERT INTO schema_meta(key, value) VALUES ('schema-version', '8');
       `)
-      version = 7
+      version = 8
     }
 
     if (version === 1) {
@@ -443,6 +458,26 @@ function migrate(database: DatabaseSync): void {
         ) STRICT;
       `)
       version = 7
+    }
+
+    if (version === 7) {
+      database.exec(`
+        CREATE TABLE IF NOT EXISTS tool_approval_consumptions (
+          proposal_id TEXT PRIMARY KEY,
+          tool_name TEXT NOT NULL,
+          target TEXT NOT NULL,
+          params_hash TEXT NOT NULL CHECK (
+            length(params_hash) = 64 AND params_hash NOT GLOB '*[^0-9a-f]*'
+          ),
+          principal TEXT NOT NULL,
+          workspace TEXT NOT NULL,
+          session_id TEXT NOT NULL,
+          call_id TEXT NOT NULL,
+          consumed_at INTEGER NOT NULL,
+          FOREIGN KEY (proposal_id) REFERENCES approval_proposals(id) ON DELETE CASCADE
+        ) STRICT;
+      `)
+      version = 8
     }
 
     if (version !== policySchemaVersion) {

@@ -1,7 +1,10 @@
+import { isForbiddenSandboxEnvKey } from '@dsh-ray/assistant-isolation'
 import { spawn as nodeSpawn } from 'node:child_process'
 import { isUtf8 } from 'node:buffer'
 import { isAbsolute } from 'node:path'
 import { Readable, Transform, Writable } from 'node:stream'
+import type { TurnIsolationScope } from '@dsh-ray/assistant-isolation'
+import { wrapTraexWithOsIsolation } from './isolation.js'
 import {
   ClientSideConnection,
   PROTOCOL_VERSION,
@@ -112,6 +115,8 @@ export interface RunTraexAcpOptions {
   /** Adapter-measured login-probe duration, forwarded so settled metrics stay in one place. */
   readonly authProbeDurationMs?: number
   readonly spawn?: SpawnProcess
+  readonly sessionId?: string
+  readonly turnIsolationScope?: TurnIsolationScope
 }
 
 /** Whether the prompt was handed to the ACP stream; the only safe basis for reasoning about replay. */
@@ -368,8 +373,8 @@ interface ValidatedLimits {
 
 const inheritedEnvNames = new Set([
   'PATH', 'HOME', 'USER', 'LOGNAME', 'SHELL', 'USERPROFILE',
-  'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_CACHE_HOME', 'XDG_RUNTIME_DIR',
-  'TMPDIR', 'TMP', 'TEMP', 'LANG', 'LC_ALL', 'DBUS_SESSION_BUS_ADDRESS',
+  'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_CACHE_HOME',
+  'TMPDIR', 'TMP', 'TEMP', 'LANG', 'LC_ALL',
   'SystemRoot', 'WINDIR', 'ComSpec', 'PATHEXT', 'APPDATA', 'LOCALAPPDATA',
   'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY', 'http_proxy', 'https_proxy', 'all_proxy', 'no_proxy',
   'NODE_EXTRA_CA_CERTS', 'SSL_CERT_FILE', 'SSL_CERT_DIR', 'REQUESTS_CA_BUNDLE',
@@ -420,15 +425,38 @@ export async function* runTraexAcpText(
   }
 
   let child: SpawnedProcess
+  let cleanupIsolation: (() => void) | undefined
   try {
-    child = (options.spawn ?? defaultSpawn)(invocation.command, invocation.args, {
-      cwd: invocation.cwd,
-      shell: false,
-      detached: process.platform !== 'win32',
-      stdio: ['pipe', 'pipe', 'pipe'],
-      env: buildTraexEnv(options.extraEnvNames),
-    })
+    const baseEnv = buildTraexEnv(options.extraEnvNames)
+    if (options.spawn !== undefined) {
+      child = options.spawn(invocation.command, invocation.args, {
+        cwd: invocation.cwd,
+        shell: false,
+        detached: process.platform !== 'win32',
+        stdio: ['pipe', 'pipe', 'pipe'],
+        env: baseEnv,
+      })
+    } else {
+      const isolated = wrapTraexWithOsIsolation({
+        backend,
+        command: invocation.command,
+        args: invocation.args,
+        cwd: invocation.cwd,
+        env: baseEnv,
+        ...(options.sessionId !== undefined ? { sessionId: options.sessionId } : {}),
+        ...(options.turnIsolationScope !== undefined ? { turnIsolationScope: options.turnIsolationScope } : {}),
+      })
+      cleanupIsolation = isolated.cleanup
+      child = defaultSpawn(isolated.command, isolated.args, {
+        cwd: invocation.cwd,
+        shell: false,
+        detached: process.platform !== 'win32',
+        stdio: ['pipe', 'pipe', 'pipe'],
+        env: isolated.env,
+      })
+    }
   } catch (error) {
+    try { cleanupIsolation?.() } catch {}
     reportPreSpawn('initialize')
     throw processFailure(error, backend)
   }
@@ -613,6 +641,7 @@ export async function* runTraexAcpText(
   child.once('error', error => stop(processFailure(error, backend)))
   child.once('spawn', () => { childSpawnedAt ??= performance.now() })
   child.once('close', (code, signal) => {
+    try { cleanupIsolation?.() } catch {}
     closeResult = { code, signal }
     resolveClosed?.()
     if (!terminating) {
@@ -985,11 +1014,19 @@ export async function discoverTraexAcpModels(
   return observation
 }
 
+const blockedHostRuntimeEnvNames = new Set(['DBUS_SESSION_BUS_ADDRESS', 'XDG_RUNTIME_DIR'])
+
 /** Environment allowlist for the local Trae tool-account executable. */
 export function buildTraexEnv(extraEnvNames: readonly string[] = []): NodeJS.ProcessEnv {
   const result: NodeJS.ProcessEnv = {}
   for (const name of new Set([...inheritedEnvNames, ...extraEnvNames])) {
-    if (!envName.test(name) || secretEnvName.test(name) || providerEndpointEnvName.test(name)) continue
+    if (
+      !envName.test(name) ||
+      blockedHostRuntimeEnvNames.has(name.toUpperCase()) ||
+      isForbiddenSandboxEnvKey(name) ||
+      secretEnvName.test(name) ||
+      providerEndpointEnvName.test(name)
+    ) continue
     const value = process.env[name]
     if (value === undefined) continue
     const sanitized = sanitizeEnvValue(name, value)

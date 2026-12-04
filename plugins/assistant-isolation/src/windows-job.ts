@@ -4,6 +4,7 @@ import { access, chmod, lstat, mkdtemp, open, realpath, rm } from 'node:fs/promi
 import { cpus as osCpus, tmpdir } from 'node:os'
 import { join, win32 } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { buildSandboxEnvAllowlist, type SandboxCacheDirs } from './env-allowlist.js'
 import {
   canonicalAbsolutePath,
   collectSafeArtifacts,
@@ -42,28 +43,6 @@ const MAX_STDIN = 1_048_576
 const MAX_OUTPUT = 4 * 1024 * 1024
 const MAX_DURATION = 300_000
 const CLOSE_GRACE_MS = 3_000
-
-const FORBIDDEN_ENV_KEYS = new Set([
-  'NODE_OPTIONS',
-  'PSMODULEPATH',
-  'COMSPEC',
-  'SYSTEMROOT',
-  'WINDIR',
-  'PATH',
-  'PATHEXT',
-  'TEMP',
-  'TMP',
-  'USERPROFILE',
-  'HOME',
-])
-
-const PROXY_ENV_KEYS = new Set([
-  'HTTP_PROXY',
-  'HTTPS_PROXY',
-  'ALL_PROXY',
-  'NO_PROXY',
-  'FTP_PROXY',
-])
 
 const WINDOWS_HOST_RUNNER_ENV_KEYS = [
   'ProgramData',
@@ -152,11 +131,13 @@ export interface WindowsJobProcessInput {
   powershellPath?: string
   networkMode?: 'none' | 'outbound-https'
   denyPaths?: readonly string[]
+  requireDenyPaths?: boolean
   readOnlyPaths?: readonly string[]
   writablePaths?: readonly string[]
   isolationTokenMode?: WindowsIsolationTokenMode
   allowOwnedSharedCwd?: boolean
   env?: Readonly<Record<string, string>>
+  extraAllowedEnvKeys?: readonly string[]
   stdin?: string
   maxStdinBytes?: number
   deadline: number
@@ -246,41 +227,19 @@ export function buildScrubbedWindowsEnv(input: {
   networkMode: 'none' | 'outbound-https'
   env?: Readonly<Record<string, string>>
   systemRoot?: string
+  sandboxCacheDirs?: SandboxCacheDirs
+  extraAllowedEnvKeys?: readonly string[]
 }): Record<string, string> {
-  const systemRoot = input.systemRoot ?? 'C:\\Windows'
-  const result: Record<string, string> = {
-    SystemRoot: systemRoot,
-    WINDIR: systemRoot,
-    COMSPEC: win32.join(systemRoot, 'System32', 'cmd.exe'),
-    PATHEXT: '.COM;.EXE;.BAT;.CMD',
-    PATH: `${win32.join(systemRoot, 'System32')};${systemRoot};${win32.join(systemRoot, 'System32', 'WindowsPowerShell', 'v1.0')}`,
-    TEMP: input.tmpPath,
-    TMP: input.tmpPath,
-    USERPROFILE: input.workspacePath,
-    HOME: input.workspacePath,
-    LANG: 'C',
-    LC_ALL: 'C',
-  }
-  const seenKeys = new Map<string, string>()
-  for (const existingKey of Object.keys(result)) {
-    seenKeys.set(existingKey.toUpperCase(), existingKey)
-  }
-  if (input.env) {
-    for (const [key, value] of Object.entries(input.env)) {
-      if (key.length === 0 || key.includes('=') || key.includes('\0')) continue
-      if (typeof value !== 'string' || value.includes('\0')) continue
-      const upper = key.toUpperCase()
-      if (FORBIDDEN_ENV_KEYS.has(upper)) continue
-      if (input.networkMode === 'none' && PROXY_ENV_KEYS.has(upper)) continue
-      const previousKey = seenKeys.get(upper)
-      if (previousKey !== undefined && previousKey !== key) {
-        delete result[previousKey]
-      }
-      result[key] = value
-      seenKeys.set(upper, key)
-    }
-  }
-  return result
+  return buildSandboxEnvAllowlist({
+    platform: 'win32',
+    homeDir: input.workspacePath,
+    tmpDir: input.tmpPath,
+    allowNetwork: input.networkMode === 'outbound-https',
+    ...(input.env !== undefined ? { env: input.env } : {}),
+    ...(input.systemRoot !== undefined ? { systemRoot: input.systemRoot } : {}),
+    ...(input.sandboxCacheDirs !== undefined ? { sandboxCacheDirs: input.sandboxCacheDirs } : {}),
+    ...(input.extraAllowedEnvKeys !== undefined ? { extraAllowedEnvKeys: input.extraAllowedEnvKeys } : {}),
+  })
 }
 
 /**
@@ -381,7 +340,7 @@ function normalizeWindowsDenyPaths(
   const set = new Set<string>()
   const addWithSidecars = (p: string): void => {
     set.add(p)
-    if (p.toLowerCase().endsWith('.sqlite')) {
+    if (/\.(?:sqlite|sqlite3|db)$/iu.test(p)) {
       set.add(`${p}-wal`)
       set.add(`${p}-shm`)
       set.add(`${p}-journal`)
@@ -408,6 +367,9 @@ export function buildWindowsJobSpec(
   const powershellPath = input.powershellPath ?? DEFAULT_WINDOWS_POWERSHELL
   const shellPath = input.shellPath ?? (shell === 'powershell' ? powershellPath : DEFAULT_WINDOWS_CMD)
   const denyPaths = normalizeWindowsDenyPaths(input.denyPaths, input.workspacePath, input.tmpPath)
+  if (input.requireDenyPaths && denyPaths.length === 0) {
+    throw new Error('assistant-isolation: non-empty denyPaths required for Windows isolation')
+  }
   const readOnlyPaths = [...new Set(input.readOnlyPaths ?? [])].sort()
   const writablePaths = [...new Set(input.writablePaths && input.writablePaths.length > 0 ? input.writablePaths : [input.workspacePath, input.tmpPath])].sort()
   const isolationTokenMode: WindowsIsolationTokenMode = input.isolationTokenMode
@@ -439,6 +401,7 @@ export function buildWindowsJobSpec(
       tmpPath: input.tmpPath,
       networkMode,
       ...(input.env !== undefined ? { env: input.env } : {}),
+      ...(input.extraAllowedEnvKeys !== undefined ? { extraAllowedEnvKeys: input.extraAllowedEnvKeys } : {}),
     }),
     stdinBase64: Buffer.from(input.stdin ?? '', 'utf8').toString('base64'),
     timeoutMs,
@@ -566,7 +529,13 @@ export async function runWindowsJobProcess(
     })
   } catch (error) {
     const msg = error instanceof Error ? error.message : String(error)
-    return failure(msg.includes('overlaps Windows denyPath') ? 'denied-path-conflict' : 'invalid-deny-paths')
+    return failure(
+      msg.includes('overlaps Windows denyPath')
+        ? 'denied-path-conflict'
+        : msg.includes('non-empty denyPaths required')
+          ? 'empty-deny-paths'
+          : 'invalid-deny-paths',
+    )
   }
 
   let rawResult: WindowsJobProcessResult

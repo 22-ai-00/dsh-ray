@@ -125,7 +125,7 @@ pnpm --filter @dsh-ray/lark-channel run onboard --profile web --create-app
 
 首次用户授权会展示链接与二维码。授权完成后同时检查 CLI 授权结果、已验证状态，以及只读 `user_info` 的服务端 `open_id`；只接受绑定的 owner。CLI 明确报告登录完成但部分 scope 未获批时，向导保存申请、已授予和缺失清单，展示缺失权限并接入实际已授权的业务工具；非零退出码本身不等于登录失败，也不能单独证明登录成功。若身份读回或技能发布中断，只有已持久化完整授权结果的 pending 记录可在重跑时复查身份并续接，不再次请求扫码。已有有效授权在重装时更新应用凭据并重新核对身份；旧记录缺少权限清单时明确标为未知，不推断全部获批。认证未完成、CLI 返回不明错误或范围证据丢失时不启用新的业务技能，已经提交的消息通道配置会保留。同一 owner/app 的授权更新失败保留原有技能；更换 owner、app 或 account，以及显式关闭业务工具时，会在通道 owner 交接前撤下旧受管技能入口。撤下入口不代表撤销平台 token，原凭据配置仍保留。若后续通道配置事务失败并回滚，旧技能不会自动重新发布；按原绑定重跑向导并核对身份后可恢复入口。
 
-生成的 `$DSH_HOME/skills/lark-business-*/SKILL.md` 由 DSH 原生文件系统技能提供者发现，按需读取当前 CLI 的 `skills list/read` 与 `schema`，无需复制一份易过期的 API 指南。技能明确记录适用的 profile/account/app/owner，不携带凭据，也不新增 Agent 循环。DSH 的用户技能目录对同一 DSH_HOME 的 profile 可见；这属于同一操作系统用户的 Full access 信任范围，不提供跨 profile 的凭据隔离。官方业务能力与权限机制参考 [larksuite/cli](https://github.com/larksuite/cli)。
+生成的 `$DSH_HOME/skills/lark-business-*/SKILL.md` 由 DSH 原生文件系统技能提供者发现，按需读取当前 CLI 的 `skills list/read` 与 `schema`，无需复制一份易过期的 API 指南。技能明确记录适用的 profile/account/app/owner，不携带凭据，也不新增 Agent 循环。DSH 的用户技能目录对同一 DSH_HOME 的 profile 可见；这属于同一操作系统用户下各 profile 的共享目录范围，不提供跨 profile 的凭据隔离（默认 `danger-full-access` 已更名为「完全自主（沙箱保护）」，可写范围见 `doctor`）。官方业务能力与权限机制参考 [larksuite/cli](https://github.com/larksuite/cli)。
 
 事件与回调由官方流程预置为 WebSocket 长连接，不需要公网 callback URL。实现依据见飞书的[一键创建智能体应用](https://open.larkoffice.com/document/mcp_open_tools/integrating-agents-with-feishu/overview)和 Node SDK 的 [`registerApp` 文档](https://github.com/larksuite/node-sdk/blob/main/README.zh.md#%E4%B8%80%E9%94%AE%E5%88%9B%E5%BB%BA%E5%BA%94%E7%94%A8)。
 

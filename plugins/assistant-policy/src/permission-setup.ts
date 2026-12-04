@@ -59,7 +59,7 @@ export function permissionSetupUsage(): string {
   return [
     'Usage: dsh-permission-setup [--dsh-home <absolute-path>] [--profile <name>] [--preset <workspace-write|danger-full-access>]',
     '',
-    'Default preset: danger-full-access (full file/network access, no approval prompts).',
+    'Default preset: danger-full-access (display label: "完全自主（沙箱保护）" — OS-confined writable roots with unified deny masks and network enabled, no per-tool approval prompts; see doctor for active writable roots and deny list).',
     'An explicit --preset workspace-write selects a more restrictive default.',
     'Select native Auto in the current Harness session, or use /permission auto in an authenticated assistant session.',
     'With --profile, writes permission.defaultPreset into that profile\'s cordis.patch.yml.',

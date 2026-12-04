@@ -473,6 +473,9 @@ importers:
 
   packages/cli:
     dependencies:
+      '@dsh-ray/assistant-growth-contract':
+        specifier: workspace:*
+        version: link:../assistant-growth-contract
       yaml:
         specifier: 2.9.0
         version: 2.9.0
@@ -2132,6 +2135,9 @@ importers:
       '@deepseek-ai/schemastery':
         specifier: 'catalog:'
         version: 3.19.0
+      '@dsh-ray/assistant-isolation':
+        specifier: workspace:*
+        version: link:../assistant-isolation
       '@dsh-ray/llm-route-capabilities':
         specifier: workspace:*
         version: link:../../packages/llm-route-capabilities
@@ -2368,6 +2374,9 @@ importers:
       '@deepseek-ai/schemastery':
         specifier: 'catalog:'
         version: 3.19.0
+      '@dsh-ray/assistant-growth-contract':
+        specifier: workspace:*
+        version: link:../../packages/assistant-growth-contract
       qrcode:
         specifier: 1.5.4
         version: 1.5.4
@@ -2686,6 +2695,9 @@ importers:
       '@deepseek-ai/schemastery':
         specifier: 'catalog:'
         version: 3.19.0
+      '@dsh-ray/assistant-isolation':
+        specifier: workspace:*
+        version: link:../assistant-isolation
       '@dsh-ray/llm-route-capabilities':
         specifier: workspace:*
         version: link:../../packages/llm-route-capabilities

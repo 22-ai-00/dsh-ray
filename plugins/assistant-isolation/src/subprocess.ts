@@ -1,9 +1,11 @@
-import { spawn } from 'node:child_process'
-import { accessSync, chmodSync, constants, existsSync, lstatSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { spawn, spawnSync } from 'node:child_process'
+import { accessSync, chmodSync, closeSync, constants, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, realpathSync, rmSync, rmdirSync, unlinkSync, writeFileSync } from 'node:fs'
 import { lstat, realpath } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
 import { dirname, join, posix, win32 } from 'node:path'
-import { canonicalAbsolutePath, isPathWithinOrEqual, isPrivateDirectoryStats, matchesOwnerUid, safeWorkspaceTree } from './fs-ownership.js'
+import { resolvePathAllowMissingLeaf as resolveDenyPathAllowMissingLeaf } from './deny-paths.js'
+import { buildSandboxEnvAllowlist } from './env-allowlist.js'
+import { canonicalAbsolutePath, isPathWithinOrEqual, isPrivateDirectoryStats, matchesOwnerUid, safeWorkspaceTree, safeWorkspaceTreeSync } from './fs-ownership.js'
 import {
   buildMacosSeatbeltCommandProfile,
   buildScrubbedMacosEnv,
@@ -12,8 +14,10 @@ import {
   type MacosSeatbeltAdapter,
 } from './macos-command.js'
 import { resolveIsolationBackend, type IsolationBackend, type IsolationBackendConfig } from './platform.js'
+import { probeLinuxBwrapUsernsSync, type LinuxBwrapUsernsProbeResult } from './probe.js'
 import {
   buildScrubbedWindowsEnv,
+  buildWindowsHostRunnerEnv,
   buildWindowsJobRunnerInvocation,
   buildWindowsJobSpec,
   DEFAULT_WINDOWS_POWERSHELL,
@@ -46,6 +50,8 @@ export interface IsolatedSubprocessRequest {
   readonly readOnlyPaths?: readonly string[]
   readonly writablePaths?: readonly string[]
   readonly denyPaths?: readonly string[]
+  readonly requireDenyPaths?: boolean
+  readonly extraAllowedEnvKeys?: readonly string[]
   readonly fullHostAccess?: boolean
   readonly allowOwnedSharedCwd?: boolean
   readonly limits?: IsolatedSubprocessLimits
@@ -84,16 +90,19 @@ export interface IsolatedSubprocessPlan {
   readonly seatbeltProfile?: string
   readonly windowsJobLimits?: WindowsJobObjectLimits
   readonly limitsEnforced?: IsolatedSubprocessLimitsEnforced
+  readonly cleanup?: () => void
 }
 
 export interface IsolatedSubprocessAdapter {
   readonly platform?: NodeJS.Platform
   readonly uid?: number
   readonly spawn?: typeof spawn
+  readonly spawnSync?: typeof spawnSync
   readonly bwrapPath?: string
   readonly sandboxExecPath?: string
   readonly powershellPath?: string
   readonly verifyExecutable?: (path: string) => boolean
+  readonly probeUserns?: (bwrapPath: string) => LinuxBwrapUsernsProbeResult
   readonly killProcessGroup?: (pid: number, signal: NodeJS.Signals) => void
   readonly macos?: MacosSeatbeltAdapter
   readonly windows?: WindowsJobAdapter
@@ -117,6 +126,9 @@ const DEFAULT_MAX_STDERR_BYTES = 64 * 1024
 const DEFAULT_KILL_GRACE_MS = 2_000
 const LINUX_BASE_RO_BINDS = ['/usr', '/bin', '/lib', '/lib64']
 const LINUX_NETWORK_RO_BINDS = ['/etc/resolv.conf', '/etc/hosts', '/etc/nsswitch.conf', '/etc/ssl', '/etc/ca-certificates']
+
+const SQLITE_PATH_RE = /\.(?:sqlite|sqlite3|db)$/iu
+const SQLITE_PATH_OR_SIDECAR_RE = /\.(?:sqlite|sqlite3|db)(?:-(?:wal|shm|journal))?$/iu
 
 function decodeUtf8Strict(bytes: Buffer): string | undefined {
   try { return new TextDecoder('utf-8', { fatal: true }).decode(bytes) }
@@ -184,56 +196,37 @@ function sanitizeSubprocessEnv(
   platform: NodeJS.Platform,
   readOnlyRoots?: readonly string[],
   fullHostAccess = false,
+  extraAllowedEnvKeys?: readonly string[],
 ): Record<string, string> {
-  if (fullHostAccess && platform === 'linux') {
-    const hostEnv: Record<string, string> = {}
-    for (const [key, value] of Object.entries(env)) {
-      if (key.length === 0 || key.includes('=') || key.includes('\0')) continue
-      if (typeof value !== 'string' || value.includes('\0')) continue
-      const upper = key.toUpperCase()
-      if (upper === 'NODE_OPTIONS' || upper.startsWith('LD_') || upper.startsWith('DYLD_')) continue
-      if (network === 'none' && ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY', 'FTP_PROXY'].includes(upper)) continue
-      hostEnv[key] = value
-    }
-    return hostEnv
-  }
   if (platform === 'win32') {
-    return buildScrubbedWindowsEnv({ workspacePath: cwd, tmpPath: cwd, networkMode: network, env })
+    return buildScrubbedWindowsEnv({
+      workspacePath: cwd,
+      tmpPath: cwd,
+      networkMode: network,
+      env,
+      ...(extraAllowedEnvKeys !== undefined ? { extraAllowedEnvKeys } : {}),
+    })
   }
   if (platform === 'darwin') {
     return buildScrubbedMacosEnv({
       workspacePath: cwd,
       tmpPath: cwd,
       allowNetwork: network === 'outbound-https',
+      ...(fullHostAccess ? { fullHostAccess: true } : {}),
       env,
       ...(readOnlyRoots !== undefined ? { readOnlyRoots } : {}),
+      ...(extraAllowedEnvKeys !== undefined ? { extraAllowedEnvKeys } : {}),
     })
   }
-  const clean: Record<string, string> = {
-    PATH: '/usr/local/bin:/usr/bin:/bin',
-    LANG: 'C',
-    LC_ALL: 'C',
-    HOME: cwd,
-    TMPDIR: cwd,
-  }
-  for (const [key, value] of Object.entries(env)) {
-    if (key.length === 0 || key.includes('=') || key.includes('\0')) continue
-    if (typeof value !== 'string' || value.includes('\0')) continue
-    const upper = key.toUpperCase()
-    if (
-      upper === 'PATH'
-      || upper === 'HOME'
-      || upper === 'TMPDIR'
-      || upper === 'NODE_OPTIONS'
-      || upper.startsWith('LD_')
-      || upper.startsWith('DYLD_')
-    ) {
-      continue
-    }
-    if (network === 'none' && ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY', 'FTP_PROXY'].includes(upper)) continue
-    clean[key] = value
-  }
-  return clean
+  return buildSandboxEnvAllowlist({
+    platform: 'linux',
+    homeDir: cwd,
+    tmpDir: cwd,
+    pathMode: fullHostAccess ? 'host-runtime' : 'locked-minimal',
+    allowNetwork: network === 'outbound-https',
+    env,
+    ...(extraAllowedEnvKeys !== undefined ? { extraAllowedEnvKeys } : {}),
+  })
 }
 
 async function linuxPrivateDirOk(path: string, uid: number | undefined): Promise<boolean> {
@@ -260,26 +253,7 @@ async function linuxOwnedSharedDirOk(path: string, uid: number | undefined, allo
 }
 
 function resolvePathAllowMissingLeaf(target: string, platform: NodeJS.Platform): string {
-  if (platform !== process.platform || platform === 'win32') return target
-  try {
-    return realpathSync(target)
-  } catch {
-    const api = posix
-    let cur = target
-    const tail: string[] = []
-    while (cur !== '/' && cur !== '.' && !existsSync(cur)) {
-      const parent = api.dirname(cur)
-      if (parent === cur) break
-      tail.unshift(api.basename(cur))
-      cur = parent
-    }
-    try {
-      const resolvedBase = realpathSync(cur)
-      return tail.length > 0 ? api.join(resolvedBase, ...tail) : resolvedBase
-    } catch {
-      return target
-    }
-  }
+  return resolveDenyPathAllowMissingLeaf(target, platform)
 }
 
 function expandSubprocessDenyPaths(
@@ -292,7 +266,7 @@ function expandSubprocessDenyPaths(
   const set = new Set<string>()
   const addWithSidecars = (p: string): void => {
     set.add(p)
-    if (p.endsWith('.sqlite')) {
+    if (SQLITE_PATH_RE.test(p)) {
       set.add(`${p}-wal`)
       set.add(`${p}-shm`)
       set.add(`${p}-journal`)
@@ -391,6 +365,24 @@ function findReadOnlyFallbackAncestor(
   return undefined
 }
 
+function looksLikeSubprocessProtectedDir(targetPath: string): boolean {
+  const base = posix.basename(targetPath)
+  return base === 'kernel'
+    || base === 'energy'
+    || base === 'credentials'
+    || base === 'credentials-keychain'
+    || base === 'self'
+    || base === 'life-stream'
+    || base === 'episodes'
+    || base === 'ideas'
+    || base === 'reflections'
+    || base === 'artifacts'
+    || base === 'rsi-authorities'
+    || base === '.ssh'
+    || base === 'systemd'
+    || base.startsWith('.rsi-')
+}
+
 function normalizeExtraPaths(
   paths: readonly string[] | undefined,
   platform: NodeJS.Platform,
@@ -435,12 +427,15 @@ export function buildIsolatedSubprocessPlan(
     'writable',
   )
   const denyInfo = expandSubprocessDenyPaths(request.denyPaths, expectedPlatform, resolveHostPaths)
+  if ((request.requireDenyPaths || fullHostAccess) && denyInfo.expanded.length === 0) {
+    throw new Error('assistant-isolation: non-empty denyPaths required for isolated subprocess')
+  }
   if (hasDenyPathConflict(request.cwd, request.command, writablePaths, fullHostAccess, denyInfo.expanded, expectedPlatform, resolveHostPaths)) {
     throw new Error('assistant-isolation: denied path conflicts with cwd, command, or writable paths')
   }
 
   if (backend === 'linux-native') {
-    const env = sanitizeSubprocessEnv(request.env, request.cwd, network, expectedPlatform, undefined, fullHostAccess)
+    const env = sanitizeSubprocessEnv(request.env, request.cwd, network, expectedPlatform, undefined, fullHostAccess, request.extraAllowedEnvKeys)
     const bwrap = options.bwrapPath ?? DEFAULT_BWRAP_PATH
     const checkLocalFs = process.platform === 'linux'
     const baseBinds = fullHostAccess ? [] : LINUX_BASE_RO_BINDS.filter(dir => !checkLocalFs || existsSync(dir))
@@ -453,7 +448,7 @@ export function buildIsolatedSubprocessPlan(
         !baseBinds.some(base => isPathWithinOrEqual(entry, base, 'linux'))
         && !writablePaths.some(writable => isPathWithinOrEqual(entry, writable, 'linux')))
     const args: string[] = [
-      '--unshare-user-try',
+      '--unshare-user',
       '--unshare-ipc',
       '--unshare-pid',
       ...(network === 'none' ? ['--unshare-net'] : []),
@@ -464,12 +459,15 @@ export function buildIsolatedSubprocessPlan(
       '--clearenv',
     ]
     if (fullHostAccess) {
-      args.push('--bind', '/', '/', '--proc', '/proc', '--dev', '/dev')
+      args.push('--ro-bind', '/', '/', '--proc', '/proc', '--dev', '/dev', '--tmpfs', '/dev/shm', '--tmpfs', '/tmp')
+      for (const entry of writablePaths) {
+        args.push('--dir', entry, '--bind', entry, entry)
+      }
     } else {
       for (const dir of baseBinds) args.push('--ro-bind', dir, dir)
       if (checkLocalFs && existsSync('/etc/ld.so.cache')) args.push('--ro-bind', '/etc/ld.so.cache', '/etc/ld.so.cache')
       for (const entry of netBinds) args.push('--ro-bind', entry, entry)
-      args.push('--proc', '/proc', '--dev', '/dev', '--tmpfs', '/tmp')
+      args.push('--proc', '/proc', '--dev', '/dev', '--tmpfs', '/dev/shm', '--tmpfs', '/tmp')
       for (const entry of extraRoBinds) args.push('--ro-bind', entry, entry)
       for (const entry of writablePaths) {
         args.push('--dir', entry, '--bind', entry, entry)
@@ -478,15 +476,195 @@ export function buildIsolatedSubprocessPlan(
     const chdirTarget = checkLocalFs && (fullHostAccess || request.allowOwnedSharedCwd)
       ? resolvePathAllowMissingLeaf(request.cwd, 'linux')
       : request.cwd
+    const createdPlaceholders: Array<{ path: string; kind: 'file' | 'dir' }> = []
     if (denyInfo.expanded.length > 0) {
+      const hasExplicitMaskDir = options.maskDirPath !== undefined
+      const useTmpfsForDirMask = !hasExplicitMaskDir && (!checkLocalFs || !existsSync('/var/empty'))
       const maskDir = options.maskDirPath ?? '/var/empty'
       const maskFile = options.maskFilePath ?? '/dev/null'
       const maskedDirs: string[] = []
-      const hostWritableRoots = fullHostAccess
-        ? [...new Set([chdirTarget, ...(request.writablePaths ?? []).map(w => (checkLocalFs ? resolvePathAllowMissingLeaf(w, 'linux') : w))])]
-        : writablePaths.map(w => (checkLocalFs ? resolvePathAllowMissingLeaf(w, 'linux') : w))
+      const hostWritableRoots = [...new Set([
+        ...writablePaths.map(w => (checkLocalFs ? resolvePathAllowMissingLeaf(w, 'linux') : w)),
+        ...writablePaths,
+      ])]
+      const mountRoots = fullHostAccess
+        ? ['/']
+        : [...baseBinds, ...netBinds, ...extraRoBinds, ...writablePaths]
+      const hasSymlinkBelowMountRoot = (targetPath: string): boolean => {
+        const parent = posix.dirname(targetPath)
+        const matchingRoot = mountRoots
+          .filter(r => isPathWithinOrEqual(parent, r, 'linux'))
+          .sort((a, b) => b.length - a.length)[0]
+        let cursor = parent
+        while (cursor && cursor !== '/' && cursor !== '.' && cursor !== matchingRoot) {
+          try {
+            if (lstatSync(cursor).isSymbolicLink()) return true
+          } catch {
+            // Ignore missing component.
+          }
+          const next = posix.dirname(cursor)
+          if (next === cursor) break
+          cursor = next
+        }
+        return false
+      }
       const missingAncestors = new Set<string>()
-      const pendingMasks: Array<{ src: string; dst: string; isDir: boolean }> = []
+      const pendingMasks: Array<{ src: string; dst: string; isDir: boolean; useTmpfs?: boolean }> = []
+      const visitedLocal = new Set<string>()
+
+      const scheduleLocalMask = (target: string, depth = 0): void => {
+        if (depth > 8 || visitedLocal.has(target)) return
+        visitedLocal.add(target)
+        const realTarget = checkLocalFs ? resolvePathAllowMissingLeaf(target, 'linux') : target
+        if (maskedDirs.some(dir => isPathWithinOrEqual(target, dir, 'linux') || isPathWithinOrEqual(realTarget, dir, 'linux'))) {
+          return
+        }
+        if (checkLocalFs && realTarget !== target) {
+          if (fullHostAccess) {
+            scheduleLocalMask(realTarget, depth + 1)
+            return
+          }
+          if (hasSymlinkBelowMountRoot(target)) {
+            scheduleLocalMask(realTarget, depth + 1)
+            return
+          }
+          const targetInMount = mountRoots.some(r => isPathWithinOrEqual(target, r, 'linux'))
+          const realInMount = mountRoots.some(r => isPathWithinOrEqual(realTarget, r, 'linux'))
+          if (!targetInMount && realInMount) {
+            scheduleLocalMask(realTarget, depth + 1)
+            return
+          }
+        }
+        let info: ReturnType<typeof lstatSync> | undefined
+        try {
+          info = lstatSync(target)
+        } catch {
+          info = undefined
+        }
+        if (!info) {
+          const enclosingWritable = checkLocalFs
+            ? hostWritableRoots.find(w =>
+                (realTarget !== w && isPathWithinOrEqual(realTarget, w, 'linux'))
+                || (target !== w && isPathWithinOrEqual(target, w, 'linux')),
+              )
+            : undefined
+          if (!checkLocalFs) {
+            if (options.skipMissingHostDenyPaths || !denyInfo.explicitSet.has(target)) {
+              return
+            }
+            const looksLikeFile = !looksLikeSubprocessProtectedDir(target) && (
+              SQLITE_PATH_OR_SIDECAR_RE.test(target)
+              || /\.[A-Za-z0-9]{1,8}$/u.test(posix.basename(target))
+            )
+            pendingMasks.push({
+              src: looksLikeFile ? maskFile : maskDir,
+              dst: target,
+              isDir: !looksLikeFile,
+              useTmpfs: !looksLikeFile && useTmpfsForDirMask,
+            })
+            if (!looksLikeFile) maskedDirs.push(target)
+            return
+          }
+          if (!enclosingWritable) {
+            // Missing paths outside all writableRoots are already read-only / unmounted in bwrap.
+            return
+          }
+          if (options.skipMissingHostDenyPaths) {
+            const anc = findReadOnlyFallbackAncestor(realTarget, hostWritableRoots, denyInfo.expanded, maskedDirs)
+            if (anc) missingAncestors.add(anc)
+            return
+          }
+          const placeholderTarget = realTarget
+          const parentDir = posix.dirname(placeholderTarget)
+          let parentIsDir = false
+          try {
+            parentIsDir = lstatSync(parentDir).isDirectory()
+          } catch {
+            parentIsDir = false
+          }
+          if (parentIsDir) {
+            const looksLikeFile = !looksLikeSubprocessProtectedDir(placeholderTarget) && (
+              SQLITE_PATH_OR_SIDECAR_RE.test(placeholderTarget)
+              || /\.[A-Za-z0-9]{1,8}$/u.test(posix.basename(placeholderTarget))
+            )
+            if (looksLikeFile) {
+              try {
+                const fd = openSync(placeholderTarget, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, 0o000)
+                closeSync(fd)
+                createdPlaceholders.push({ path: placeholderTarget, kind: 'file' })
+              } catch {
+                // Ignore EEXIST; still mask with maskFile.
+              }
+              pendingMasks.push({ src: maskFile, dst: placeholderTarget, isDir: false })
+            } else {
+              try {
+                mkdirSync(placeholderTarget, { mode: 0o000 })
+                createdPlaceholders.push({ path: placeholderTarget, kind: 'dir' })
+              } catch {
+                // Ignore EEXIST; still mask with maskDir/tmpfs.
+              }
+              pendingMasks.push({
+                src: maskDir,
+                dst: placeholderTarget,
+                isDir: true,
+                useTmpfs: useTmpfsForDirMask,
+              })
+              maskedDirs.push(placeholderTarget)
+            }
+            return
+          }
+
+          let cursor = parentDir
+          let topMissing: string | undefined
+          while (
+            cursor
+            && cursor !== '/'
+            && cursor !== '.'
+            && cursor !== enclosingWritable
+            && isPathWithinOrEqual(cursor, enclosingWritable, 'linux')
+          ) {
+            if (!existsSync(cursor)) {
+              topMissing = cursor
+            } else {
+              break
+            }
+            const nextParent = posix.dirname(cursor)
+            if (nextParent === cursor) break
+            cursor = nextParent
+          }
+          if (topMissing && existsSync(posix.dirname(topMissing))) {
+            try {
+              mkdirSync(topMissing, { mode: 0o000 })
+              createdPlaceholders.push({ path: topMissing, kind: 'dir' })
+            } catch {
+              // Ignore EEXIST.
+            }
+            pendingMasks.push({
+              src: maskDir,
+              dst: topMissing,
+              isDir: true,
+              useTmpfs: useTmpfsForDirMask,
+            })
+            maskedDirs.push(topMissing)
+            return
+          }
+          const anc = findReadOnlyFallbackAncestor(realTarget, hostWritableRoots, denyInfo.expanded, maskedDirs)
+          if (anc) missingAncestors.add(anc)
+          return
+        }
+        if (info.isSymbolicLink()) {
+          if (realTarget !== target) {
+            scheduleLocalMask(realTarget, depth + 1)
+          }
+          return
+        }
+        if (info.isDirectory()) {
+          pendingMasks.push({ src: maskDir, dst: target, isDir: true, useTmpfs: useTmpfsForDirMask })
+          maskedDirs.push(target)
+        } else {
+          pendingMasks.push({ src: maskFile, dst: target, isDir: false })
+        }
+      }
 
       for (const denied of denyInfo.expanded) {
         const realDenied = checkLocalFs ? resolvePathAllowMissingLeaf(denied, 'linux') : denied
@@ -494,45 +672,18 @@ export function buildIsolatedSubprocessPlan(
           continue
         }
         if (checkLocalFs) {
-          let info: ReturnType<typeof lstatSync> | undefined
-          try {
-            info = lstatSync(denied)
-          } catch {
-            info = undefined
-          }
-          if (!info) {
-            if (options.skipMissingHostDenyPaths || !denyInfo.explicitSet.has(denied)) {
-              if (fullHostAccess || hostWritableRoots.some(w => isPathWithinOrEqual(realDenied, w, 'linux'))) {
-                const anc = findReadOnlyFallbackAncestor(realDenied, hostWritableRoots, denyInfo.expanded, maskedDirs)
-                if (anc) missingAncestors.add(anc)
-              }
-              continue
-            }
-            const looksLikeFile = denied.endsWith('.sqlite')
-              || denied.endsWith('.sqlite-wal')
-              || denied.endsWith('.sqlite-shm')
-              || denied.endsWith('.sqlite-journal')
-              || /\.[A-Za-z0-9]{1,8}$/u.test(posix.basename(denied))
-            pendingMasks.push({ src: looksLikeFile ? maskFile : maskDir, dst: denied, isDir: !looksLikeFile })
-            if (!looksLikeFile) maskedDirs.push(denied)
-            continue
-          }
-          if (info.isSymbolicLink()) {
-            continue
-          }
-          if (info.isDirectory()) {
-            pendingMasks.push({ src: maskDir, dst: denied, isDir: true })
-            maskedDirs.push(denied)
-          } else {
-            pendingMasks.push({ src: maskFile, dst: denied, isDir: false })
-          }
+          scheduleLocalMask(denied)
         } else {
-          const looksLikeFile = denied.endsWith('.sqlite')
-            || denied.endsWith('.sqlite-wal')
-            || denied.endsWith('.sqlite-shm')
-            || denied.endsWith('.sqlite-journal')
+          const looksLikeFile = !looksLikeSubprocessProtectedDir(denied) && (
+            SQLITE_PATH_OR_SIDECAR_RE.test(denied)
             || /\.[A-Za-z0-9]{1,8}$/u.test(posix.basename(denied))
-          pendingMasks.push({ src: looksLikeFile ? maskFile : maskDir, dst: denied, isDir: !looksLikeFile })
+          )
+          pendingMasks.push({
+            src: looksLikeFile ? maskFile : maskDir,
+            dst: denied,
+            isDir: !looksLikeFile,
+            useTmpfs: !looksLikeFile && useTmpfsForDirMask,
+          })
           if (!looksLikeFile) maskedDirs.push(denied)
         }
       }
@@ -551,7 +702,11 @@ export function buildIsolatedSubprocessPlan(
         args.push(m.op === 'ro' ? '--ro-bind' : '--bind', m.path, m.path)
       }
       for (const m of pendingMasks) {
-        args.push('--ro-bind', m.src, m.dst)
+        if (m.useTmpfs) {
+          args.push('--perms', '0000', '--tmpfs', m.dst)
+        } else {
+          args.push('--ro-bind', m.src, m.dst)
+        }
       }
     }
     args.push('--chdir', chdirTarget)
@@ -566,6 +721,20 @@ export function buildIsolatedSubprocessPlan(
       args.push('--', request.command, ...request.args)
     }
 
+    let cleaned = false
+    const cleanup = (): void => {
+      if (cleaned) return
+      cleaned = true
+      for (const placeholder of createdPlaceholders.reverse()) {
+        try {
+          if (placeholder.kind === 'file') unlinkSync(placeholder.path)
+          else rmdirSync(placeholder.path)
+        } catch {
+          // Best-effort placeholder removal.
+        }
+      }
+    }
+
     return {
       backend,
       platform: expectedPlatform,
@@ -575,13 +744,14 @@ export function buildIsolatedSubprocessPlan(
       cwd: chdirTarget,
       env,
       readOnlyPaths: fullHostAccess ? [] : [...baseBinds, ...netBinds, ...extraRoBinds],
-      writablePaths: fullHostAccess ? ['/'] : writablePaths,
+      writablePaths,
       ...(denyInfo.expanded.length > 0 ? { denyPaths: denyInfo.expanded } : {}),
       limitsEnforced: {
         memoryMiB: false,
         pidsLimit: false,
         cpus: usePrlimitCpu,
       },
+      cleanup,
     }
   }
 
@@ -590,7 +760,7 @@ export function buildIsolatedSubprocessPlan(
     const filteredRo = readOnlyPaths.filter(entry =>
       entry !== '/' && entry !== '/Users' && entry !== '/private' && entry !== '/System' && entry !== '/usr'
       && !writablePaths.some(w => isPathWithinOrEqual(entry, w, 'darwin')))
-    const env = sanitizeSubprocessEnv(request.env, request.cwd, network, expectedPlatform, filteredRo)
+    const env = sanitizeSubprocessEnv(request.env, request.cwd, network, expectedPlatform, filteredRo, fullHostAccess, request.extraAllowedEnvKeys)
     const seatbeltProfile = buildMacosSeatbeltCommandProfile({
       workspacePath: request.cwd,
       tmpPath: request.cwd,
@@ -619,10 +789,11 @@ export function buildIsolatedSubprocessPlan(
         pidsLimit: false,
         cpus: false,
       },
+      cleanup: () => {},
     }
   }
 
-  const env = sanitizeSubprocessEnv(request.env, request.cwd, network, expectedPlatform)
+  const env = sanitizeSubprocessEnv(request.env, request.cwd, network, expectedPlatform, undefined, false, request.extraAllowedEnvKeys)
   const powershellPath = options.powershellPath ?? DEFAULT_WINDOWS_POWERSHELL
   const spec = buildWindowsJobSpec({
     workspacePath: request.cwd,
@@ -631,6 +802,7 @@ export function buildIsolatedSubprocessPlan(
     powershellPath,
     networkMode: network,
     ...(denyInfo.expanded.length > 0 ? { denyPaths: denyInfo.expanded } : {}),
+    ...(request.requireDenyPaths ? { requireDenyPaths: true } : {}),
     readOnlyPaths,
     writablePaths,
     env,
@@ -659,6 +831,7 @@ export function buildIsolatedSubprocessPlan(
       pidsLimit: spec.limits.activeProcessLimit > 0,
       cpus: true,
     },
+    cleanup: () => {},
   }
 }
 
@@ -740,11 +913,13 @@ export async function runIsolatedSubprocess(
       writablePaths,
       executablePaths: [request.command],
       ...(request.denyPaths !== undefined ? { denyPaths: request.denyPaths } : {}),
+      ...(request.requireDenyPaths || request.fullHostAccess ? { requireDenyPaths: true } : {}),
       workspaceWritable: true,
       allowNetwork: network === 'outbound-https',
       ...(request.fullHostAccess ? { allowDefaultHostAccess: true } : {}),
       ...(request.allowOwnedSharedCwd || request.fullHostAccess ? { allowOwnedSharedCwd: true } : {}),
       env: request.env,
+      ...(request.extraAllowedEnvKeys !== undefined ? { extraAllowedEnvKeys: request.extraAllowedEnvKeys } : {}),
       ...(request.stdin !== undefined ? { stdin: request.stdin } : {}),
       ...(request.maxStdinBytes !== undefined ? { maxStdinBytes: request.maxStdinBytes } : {}),
       deadline: Date.now() + request.timeoutMs,
@@ -768,6 +943,7 @@ export async function runIsolatedSubprocess(
       'overbroad-writable-path',
       'invalid-executable-paths',
       'invalid-deny-paths',
+      'empty-deny-paths',
       'denied-path-conflict',
       'invalid-stdin',
       'invalid-deadline',
@@ -817,10 +993,12 @@ export async function runIsolatedSubprocess(
       ...(winPowershellPath !== undefined ? { powershellPath: winPowershellPath } : {}),
       networkMode: network,
       ...(request.denyPaths !== undefined ? { denyPaths: request.denyPaths } : {}),
+      ...(request.requireDenyPaths || request.fullHostAccess ? { requireDenyPaths: true } : {}),
       readOnlyPaths: winReadOnlyPaths,
       writablePaths: winWritablePaths,
       ...(request.allowOwnedSharedCwd || request.fullHostAccess ? { allowOwnedSharedCwd: true } : {}),
       env: request.env,
+      ...(request.extraAllowedEnvKeys !== undefined ? { extraAllowedEnvKeys: request.extraAllowedEnvKeys } : {}),
       ...(request.stdin !== undefined ? { stdin: request.stdin } : {}),
       ...(request.maxStdinBytes !== undefined ? { maxStdinBytes: request.maxStdinBytes } : {}),
       deadline: Date.now() + request.timeoutMs,
@@ -836,6 +1014,7 @@ export async function runIsolatedSubprocess(
       'invalid-private-workspace',
       'invalid-private-tmp',
       'invalid-deny-paths',
+      'empty-deny-paths',
       'denied-path-conflict',
       'invalid-stdin',
       'invalid-deadline',
@@ -875,6 +1054,35 @@ export async function runIsolatedSubprocess(
       reason: 'sandbox-unavailable:bwrap',
     }
   }
+  if (!adapter?.spawn && process.platform === 'linux') {
+    const usernsProbe = adapter?.probeUserns?.(bwrap) ?? probeLinuxBwrapUsernsSync(bwrap)
+    if (!usernsProbe.available) {
+      return {
+        backend,
+        sandboxed: false,
+        status: 'failed',
+        exitCode: null,
+        processSignal: null,
+        stdout: '',
+        stderr: '',
+        reason: `userns-unavailable:${usernsProbe.reason ?? 'failed'}`,
+      }
+    }
+  } else if (adapter?.probeUserns) {
+    const usernsProbe = adapter.probeUserns(bwrap)
+    if (!usernsProbe.available) {
+      return {
+        backend,
+        sandboxed: false,
+        status: 'failed',
+        exitCode: null,
+        processSignal: null,
+        stdout: '',
+        stderr: '',
+        reason: `userns-unavailable:${usernsProbe.reason ?? 'failed'}`,
+      }
+    }
+  }
 
   const linuxUid = adapter?.uid ?? process.getuid?.()
   const allowSharedCwd = request.allowOwnedSharedCwd === true || request.fullHostAccess === true
@@ -895,6 +1103,18 @@ export async function runIsolatedSubprocess(
   }
 
   const denyCheck = expandSubprocessDenyPaths(request.denyPaths, 'linux', true)
+  if ((request.requireDenyPaths || request.fullHostAccess) && denyCheck.expanded.length === 0) {
+    return {
+      backend,
+      sandboxed: false,
+      status: 'failed',
+      exitCode: null,
+      processSignal: null,
+      stdout: '',
+      stderr: '',
+      reason: 'empty-deny-paths',
+    }
+  }
   const linuxWritables = normalizeExtraPaths(
     request.writablePaths && request.writablePaths.length > 0 ? request.writablePaths : [request.cwd],
     'linux',
@@ -916,6 +1136,7 @@ export async function runIsolatedSubprocess(
   let maskRoot: string | undefined
   let maskDirPath: string | undefined
   let maskFilePath: string | undefined
+  const createdPlaceholders: Array<{ path: string; kind: 'file' | 'dir' }> = []
   if (denyCheck.expanded.length > 0) {
     maskRoot = mkdtempSync(join(tmpdir(), 'ray-iso-mask-'))
     chmodSync(maskRoot, 0o700)
@@ -925,8 +1146,103 @@ export async function runIsolatedSubprocess(
     chmodSync(maskDirPath, 0o555)
     writeFileSync(maskFilePath, '', { mode: 0o000 })
     chmodSync(maskFilePath, 0o000)
+
+    if (!adapter?.spawn && process.platform === 'linux') {
+      const resolvedWritables = linuxWritables.map(w => resolvePathAllowMissingLeaf(w, 'linux'))
+      const allWritableRoots = [...new Set([...linuxWritables, ...resolvedWritables])]
+      const placeholderDirs: string[] = []
+      for (const denied of denyCheck.expanded) {
+        const target = resolvePathAllowMissingLeaf(denied, 'linux')
+        if (placeholderDirs.some(dir => isPathWithinOrEqual(target, dir, 'linux'))) {
+          continue
+        }
+        let targetExists = existsSync(target)
+        if (!targetExists) {
+          try {
+            lstatSync(target)
+            targetExists = true
+          } catch {
+            targetExists = false
+          }
+        }
+        if (targetExists) continue
+        const enclosingWritable = allWritableRoots.find(w =>
+          target !== w && isPathWithinOrEqual(target, w, 'linux'),
+        )
+        if (!enclosingWritable) continue
+        const parent = posix.dirname(target)
+        let parentIsDir = false
+        try {
+          parentIsDir = lstatSync(parent).isDirectory()
+        } catch {
+          parentIsDir = false
+        }
+        if (parentIsDir) {
+          const isFileLeaf = !looksLikeSubprocessProtectedDir(target) && (
+            SQLITE_PATH_OR_SIDECAR_RE.test(target)
+            || /\.[A-Za-z0-9]{1,8}$/u.test(posix.basename(target))
+          )
+          if (isFileLeaf) {
+            try {
+              const fd = openSync(target, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, 0o000)
+              closeSync(fd)
+              createdPlaceholders.push({ path: target, kind: 'file' })
+            } catch {
+              // Ignore concurrent creation.
+            }
+          } else {
+            try {
+              mkdirSync(target, { mode: 0o000 })
+              createdPlaceholders.push({ path: target, kind: 'dir' })
+            } catch {
+              // Ignore concurrent creation.
+            }
+            placeholderDirs.push(target)
+          }
+          continue
+        }
+
+        // Intermediate parent directories don't exist inside enclosingWritable:
+        // create top-most missing directory placeholder strictly inside enclosingWritable.
+        let cursor = parent
+        let topMissing: string | undefined
+        while (cursor && cursor !== '/' && cursor !== '.' && cursor !== enclosingWritable && isPathWithinOrEqual(cursor, enclosingWritable, 'linux')) {
+          if (!existsSync(cursor)) {
+            topMissing = cursor
+          } else {
+            break
+          }
+          const nextParent = posix.dirname(cursor)
+          if (nextParent === cursor) break
+          cursor = nextParent
+        }
+        if (topMissing && existsSync(posix.dirname(topMissing))) {
+          try {
+            mkdirSync(topMissing, { mode: 0o000 })
+            createdPlaceholders.push({ path: topMissing, kind: 'dir' })
+          } catch {
+            // Ignore concurrent creation.
+          }
+          placeholderDirs.push(topMissing)
+        }
+      }
+    }
   }
+  let planCleanup: (() => void) | undefined
   const cleanupMask = (): void => {
+    try {
+      planCleanup?.()
+    } catch {
+      // Best-effort plan placeholder removal.
+    }
+    for (const placeholder of createdPlaceholders.reverse()) {
+      try {
+        if (placeholder.kind === 'file') unlinkSync(placeholder.path)
+        else rmdirSync(placeholder.path)
+      } catch {
+        // Ignore cleanup errors on temp placeholder.
+      }
+    }
     if (!maskRoot) return
     try {
       rmSync(maskRoot, { recursive: true, force: true })
@@ -944,6 +1260,7 @@ export async function runIsolatedSubprocess(
     ...(maskFilePath !== undefined ? { maskFilePath } : {}),
     skipMissingHostDenyPaths: adapter?.spawn === undefined && process.platform === 'linux',
   })
+  planCleanup = plan.cleanup
   const spawnImpl = adapter?.spawn ?? spawn
   const killGroup = adapter?.killProcessGroup ?? ((pid: number, sig: NodeJS.Signals) => {
     try { process.kill(-pid, sig) } catch { try { process.kill(pid, sig) } catch {} }
@@ -1054,6 +1371,504 @@ export async function runIsolatedSubprocess(
     child.stdin?.on('error', () => {})
     child.stdin?.end(request.stdin ?? '')
   })
+}
+
+function linuxPrivateDirOkSync(path: string, uid: number | undefined): boolean {
+  if (!canonicalAbsolutePath(path, 'linux')) return false
+  try {
+    if (realpathSync(path) !== path) return false
+    const info = lstatSync(path)
+    return isPrivateDirectoryStats(info, 'linux', uid, 0o700)
+  } catch {
+    return false
+  }
+}
+
+function linuxOwnedSharedDirOkSync(path: string, uid: number | undefined, allowAnyOwner: boolean): boolean {
+  if (!canonicalAbsolutePath(path, 'linux')) return false
+  try {
+    const resolved = realpathSync(path)
+    const info = lstatSync(resolved)
+    if (!info.isDirectory() || info.isSymbolicLink()) return false
+    return allowAnyOwner || matchesOwnerUid(info.uid, 'linux', uid)
+  } catch {
+    return false
+  }
+}
+
+export function runIsolatedSubprocessSync(
+  request: IsolatedSubprocessRequest,
+  options: { backend?: IsolationBackendConfig; adapter?: Pick<IsolatedSubprocessAdapter, 'platform' | 'uid' | 'bwrapPath' | 'sandboxExecPath' | 'powershellPath' | 'verifyExecutable' | 'probeUserns' | 'spawnSync'> } = {},
+): IsolatedSubprocessResult {
+  const adapter = options.adapter
+  const platform = adapter?.platform ?? process.platform
+  const backend = resolveIsolationBackend(options.backend ?? 'auto', platform)
+  const expectedPlatform: NodeJS.Platform = backend === 'linux-native' ? 'linux' : backend === 'macos-seatbelt' ? 'darwin' : 'win32'
+  if (platform !== expectedPlatform) {
+    return {
+      backend,
+      sandboxed: false,
+      status: 'failed',
+      exitCode: null,
+      processSignal: null,
+      stdout: '',
+      stderr: '',
+      reason: `platform-backend-mismatch:${platform}:${backend}`,
+    }
+  }
+
+  validateSubprocessRequest(request, expectedPlatform, false)
+  if (request.signal?.aborted) {
+    return {
+      backend,
+      sandboxed: false,
+      status: 'cancelled',
+      exitCode: null,
+      processSignal: null,
+      stdout: '',
+      stderr: '',
+      reason: 'aborted-before-spawn',
+    }
+  }
+
+  const maxStdoutBytes = request.maxStdoutBytes ?? DEFAULT_MAX_STDOUT_BYTES
+  const maxStderrBytes = request.maxStderrBytes ?? DEFAULT_MAX_STDERR_BYTES
+  const verifyExec = adapter?.verifyExecutable ?? (p => defaultVerifyExecutable(p, expectedPlatform))
+  const syncSpawn = adapter?.spawnSync ?? spawnSync
+
+  if (backend === 'linux-native') {
+    const bwrap = adapter?.bwrapPath ?? DEFAULT_BWRAP_PATH
+    if (!canonicalAbsolutePath(bwrap, 'linux') || !verifyExec(bwrap)) {
+      return {
+        backend,
+        sandboxed: false,
+        status: 'failed',
+        exitCode: null,
+        processSignal: null,
+        stdout: '',
+        stderr: '',
+        reason: 'sandbox-unavailable:bwrap',
+      }
+    }
+    if (process.platform === 'linux' || adapter?.probeUserns) {
+      const usernsProbe = adapter?.probeUserns?.(bwrap) ?? probeLinuxBwrapUsernsSync(bwrap)
+      if (!usernsProbe.available) {
+        return {
+          backend,
+          sandboxed: false,
+          status: 'failed',
+          exitCode: null,
+          processSignal: null,
+          stdout: '',
+          stderr: '',
+          reason: `userns-unavailable:${usernsProbe.reason ?? 'failed'}`,
+        }
+      }
+    }
+    const linuxUid = adapter?.uid ?? process.getuid?.()
+    const allowSharedCwd = request.allowOwnedSharedCwd === true || request.fullHostAccess === true
+    const cwdOk = allowSharedCwd
+      ? linuxOwnedSharedDirOkSync(request.cwd, linuxUid, request.fullHostAccess === true)
+      : linuxPrivateDirOkSync(request.cwd, linuxUid) && safeWorkspaceTreeSync(request.cwd)
+    if (!cwdOk) {
+      return {
+        backend,
+        sandboxed: false,
+        status: 'failed',
+        exitCode: null,
+        processSignal: null,
+        stdout: '',
+        stderr: '',
+        reason: 'invalid-private-workspace',
+      }
+    }
+    const denyCheck = expandSubprocessDenyPaths(request.denyPaths, 'linux', true)
+    if ((request.requireDenyPaths || request.fullHostAccess) && denyCheck.expanded.length === 0) {
+      return {
+        backend,
+        sandboxed: false,
+        status: 'failed',
+        exitCode: null,
+        processSignal: null,
+        stdout: '',
+        stderr: '',
+        reason: 'empty-deny-paths',
+      }
+    }
+    const linuxWritables = normalizeExtraPaths(
+      request.writablePaths && request.writablePaths.length > 0 ? request.writablePaths : [request.cwd],
+      'linux',
+      'writable',
+    )
+    if (hasDenyPathConflict(request.cwd, request.command, linuxWritables, request.fullHostAccess === true, denyCheck.expanded, 'linux', true)) {
+      return {
+        backend,
+        sandboxed: false,
+        status: 'failed',
+        exitCode: null,
+        processSignal: null,
+        stdout: '',
+        stderr: '',
+        reason: 'denied-path-conflict',
+      }
+    }
+
+    let maskRoot: string | undefined
+    let maskDirPath: string | undefined
+    let maskFilePath: string | undefined
+    const createdPlaceholders: Array<{ path: string; kind: 'file' | 'dir' }> = []
+    if (denyCheck.expanded.length > 0) {
+      maskRoot = mkdtempSync(join(tmpdir(), 'ray-iso-mask-'))
+      chmodSync(maskRoot, 0o700)
+      maskDirPath = join(maskRoot, 'd')
+      maskFilePath = join(maskRoot, 'f')
+      mkdirSync(maskDirPath, { mode: 0o555 })
+      chmodSync(maskDirPath, 0o555)
+      writeFileSync(maskFilePath, '', { mode: 0o000 })
+      chmodSync(maskFilePath, 0o000)
+
+      if (process.platform === 'linux') {
+        const resolvedWritables = linuxWritables.map(w => resolvePathAllowMissingLeaf(w, 'linux'))
+        const allWritableRoots = [...new Set([...linuxWritables, ...resolvedWritables])]
+        const placeholderDirs: string[] = []
+        for (const denied of denyCheck.expanded) {
+          const target = resolvePathAllowMissingLeaf(denied, 'linux')
+          if (placeholderDirs.some(dir => isPathWithinOrEqual(target, dir, 'linux'))) continue
+          if (existsSync(target)) continue
+          const enclosingWritable = allWritableRoots.find(w => target !== w && isPathWithinOrEqual(target, w, 'linux'))
+          if (!enclosingWritable) continue
+          const parent = posix.dirname(target)
+          let parentIsDir = false
+          try { parentIsDir = lstatSync(parent).isDirectory() } catch { parentIsDir = false }
+          if (parentIsDir) {
+            const isFileLeaf = !looksLikeSubprocessProtectedDir(target) && (
+              SQLITE_PATH_OR_SIDECAR_RE.test(target)
+              || /\.[A-Za-z0-9]{1,8}$/u.test(posix.basename(target))
+            )
+            if (isFileLeaf) {
+              try {
+                const fd = openSync(target, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, 0o000)
+                closeSync(fd)
+                createdPlaceholders.push({ path: target, kind: 'file' })
+              } catch { /* ignore */ }
+            } else {
+              try {
+                mkdirSync(target, { mode: 0o000 })
+                createdPlaceholders.push({ path: target, kind: 'dir' })
+              } catch { /* ignore */ }
+              placeholderDirs.push(target)
+            }
+            continue
+          }
+          let cursor = parent
+          let topMissing: string | undefined
+          while (cursor && cursor !== '/' && cursor !== '.' && cursor !== enclosingWritable && isPathWithinOrEqual(cursor, enclosingWritable, 'linux')) {
+            if (!existsSync(cursor)) topMissing = cursor
+            else break
+            const nextParent = posix.dirname(cursor)
+            if (nextParent === cursor) break
+            cursor = nextParent
+          }
+          if (topMissing && existsSync(posix.dirname(topMissing))) {
+            try {
+              mkdirSync(topMissing, { mode: 0o000 })
+              createdPlaceholders.push({ path: topMissing, kind: 'dir' })
+            } catch { /* ignore */ }
+            placeholderDirs.push(topMissing)
+          }
+        }
+      }
+    }
+
+    let plan: IsolatedSubprocessPlan | undefined
+    try {
+      plan = buildIsolatedSubprocessPlan(request, {
+        backend: 'linux-native',
+        platform: 'linux',
+        bwrapPath: bwrap,
+        ...(maskDirPath !== undefined ? { maskDirPath } : {}),
+        ...(maskFilePath !== undefined ? { maskFilePath } : {}),
+        skipMissingHostDenyPaths: process.platform === 'linux',
+      })
+      const run = syncSpawn(plan.executable, [...plan.args], {
+        cwd: plan.cwd,
+        env: plan.env,
+        ...(request.stdin !== undefined ? { input: request.stdin } : {}),
+        stdio: ['pipe', 'pipe', 'pipe'],
+        timeout: request.timeoutMs,
+        maxBuffer: Math.max(maxStdoutBytes, maxStderrBytes) * 2,
+        windowsHide: true,
+      })
+      const stdoutBuf = Buffer.isBuffer(run.stdout) ? run.stdout : Buffer.from(run.stdout ?? '', 'utf8')
+      const stderrBuf = Buffer.isBuffer(run.stderr) ? run.stderr : Buffer.from(run.stderr ?? '', 'utf8')
+      if (run.error) {
+        const errCode = (run.error as NodeJS.ErrnoException).code
+        if (errCode === 'ETIMEDOUT') {
+          return {
+            backend,
+            sandboxed: true,
+            status: 'timed-out',
+            exitCode: run.status,
+            processSignal: run.signal,
+            stdout: decodeUtf8Strict(stdoutBuf.subarray(0, maxStdoutBytes)) ?? '',
+            stderr: decodeUtf8Strict(stderrBuf.subarray(0, maxStderrBytes)) ?? '',
+            reason: 'timeout',
+          }
+        }
+        if (errCode === 'ENOBUFS') {
+          return {
+            backend,
+            sandboxed: true,
+            status: 'output-limit',
+            exitCode: run.status,
+            processSignal: run.signal,
+            stdout: decodeUtf8Strict(stdoutBuf.subarray(0, maxStdoutBytes)) ?? '',
+            stderr: decodeUtf8Strict(stderrBuf.subarray(0, maxStderrBytes)) ?? '',
+            reason: 'output-limit',
+          }
+        }
+        return {
+          backend,
+          sandboxed: false,
+          status: 'failed',
+          exitCode: run.status,
+          processSignal: run.signal,
+          stdout: '',
+          stderr: '',
+          reason: `sandbox-spawn-failed:${run.error.message}`,
+        }
+      }
+      if (stdoutBuf.length > maxStdoutBytes || stderrBuf.length > maxStderrBytes) {
+        return {
+          backend,
+          sandboxed: true,
+          status: 'output-limit',
+          exitCode: run.status,
+          processSignal: run.signal,
+          stdout: decodeUtf8Strict(stdoutBuf.subarray(0, maxStdoutBytes)) ?? '',
+          stderr: decodeUtf8Strict(stderrBuf.subarray(0, maxStderrBytes)) ?? '',
+          reason: stdoutBuf.length > maxStdoutBytes ? 'stdout-limit' : 'stderr-limit',
+        }
+      }
+      const outText = decodeUtf8Strict(stdoutBuf)
+      const errText = decodeUtf8Strict(stderrBuf)
+      const invalidUtf8 = outText === undefined || errText === undefined
+      return {
+        backend,
+        sandboxed: true,
+        status: invalidUtf8 || run.status !== 0 ? 'failed' : 'succeeded',
+        exitCode: run.status,
+        processSignal: run.signal,
+        stdout: outText ?? '',
+        stderr: errText ?? '',
+        ...(invalidUtf8 ? { reason: 'invalid-utf8-output' } : {}),
+      }
+    } finally {
+      try { plan?.cleanup?.() } catch {}
+      for (const placeholder of createdPlaceholders.reverse()) {
+        try {
+          if (placeholder.kind === 'file') unlinkSync(placeholder.path)
+          else rmdirSync(placeholder.path)
+        } catch {}
+      }
+      if (maskRoot) {
+        try { rmSync(maskRoot, { recursive: true, force: true }) } catch {}
+      }
+    }
+  }
+
+  let plan: IsolatedSubprocessPlan
+  try {
+    plan = buildIsolatedSubprocessPlan(request, {
+      backend,
+      platform: expectedPlatform,
+      ...(adapter?.sandboxExecPath !== undefined ? { sandboxExecPath: adapter.sandboxExecPath } : {}),
+      ...(adapter?.powershellPath !== undefined ? { powershellPath: adapter.powershellPath } : {}),
+    })
+  } catch (error) {
+    return {
+      backend,
+      sandboxed: false,
+      status: 'failed',
+      exitCode: null,
+      processSignal: null,
+      stdout: '',
+      stderr: '',
+      reason: error instanceof Error ? error.message : 'sandbox-plan-failed',
+    }
+  }
+  if (backend === 'macos-seatbelt') {
+    const uid = adapter?.uid ?? process.getuid?.()
+    if (typeof uid !== 'number' || uid <= 0 || !verifyExec(plan.executable)) {
+      return {
+        backend,
+        sandboxed: false,
+        status: 'failed',
+        exitCode: null,
+        processSignal: null,
+        stdout: '',
+        stderr: '',
+        reason: typeof uid !== 'number' || uid <= 0 ? 'non-root-macos-required' : 'sandbox-exec-unavailable',
+      }
+    }
+    try {
+      const run = syncSpawn(plan.executable, [...plan.args], {
+        cwd: plan.cwd,
+        env: plan.env,
+        ...(request.stdin !== undefined ? { input: request.stdin } : {}),
+        stdio: ['pipe', 'pipe', 'pipe'],
+        timeout: request.timeoutMs,
+        maxBuffer: Math.max(maxStdoutBytes, maxStderrBytes) * 2,
+        windowsHide: true,
+      })
+      const stdoutBuf = Buffer.isBuffer(run.stdout) ? run.stdout : Buffer.from(run.stdout ?? '', 'utf8')
+      const stderrBuf = Buffer.isBuffer(run.stderr) ? run.stderr : Buffer.from(run.stderr ?? '', 'utf8')
+      if (run.error) {
+        const errCode = (run.error as NodeJS.ErrnoException).code
+        return {
+          backend,
+          sandboxed: errCode === 'ETIMEDOUT' || errCode === 'ENOBUFS',
+          status: errCode === 'ETIMEDOUT' ? 'timed-out' : errCode === 'ENOBUFS' ? 'output-limit' : 'failed',
+          exitCode: run.status,
+          processSignal: run.signal,
+          stdout: decodeUtf8Strict(stdoutBuf.subarray(0, maxStdoutBytes)) ?? '',
+          stderr: decodeUtf8Strict(stderrBuf.subarray(0, maxStderrBytes)) ?? '',
+          reason: errCode === 'ETIMEDOUT' ? 'timeout' : errCode === 'ENOBUFS' ? 'output-limit' : `sandbox-spawn-failed:${run.error.message}`,
+        }
+      }
+      const outText = decodeUtf8Strict(stdoutBuf)
+      const errText = decodeUtf8Strict(stderrBuf)
+      const invalidUtf8 = outText === undefined || errText === undefined
+      return {
+        backend,
+        sandboxed: true,
+        status: invalidUtf8 || run.status !== 0 ? 'failed' : 'succeeded',
+        exitCode: run.status,
+        processSignal: run.signal,
+        stdout: outText ?? '',
+        stderr: errText ?? '',
+        ...(invalidUtf8 ? { reason: 'invalid-utf8-output' } : {}),
+      }
+    } finally {
+      try { plan.cleanup?.() } catch {}
+    }
+  }
+
+  // windows-job synchronous execution
+  const powershellPath = adapter?.powershellPath ?? DEFAULT_WINDOWS_POWERSHELL
+  if (!canonicalAbsolutePath(powershellPath, 'win32') || !verifyExec(powershellPath)) {
+    return {
+      backend,
+      sandboxed: false,
+      status: 'failed',
+      exitCode: null,
+      processSignal: null,
+      stdout: '',
+      stderr: '',
+      reason: 'windows-job-runner-unavailable',
+    }
+  }
+  const specDir = mkdtempSync(join(tmpdir(), 'dsh-winjob-sync-'))
+  try {
+    try { chmodSync(specDir, 0o700) } catch {}
+    const specPath = join(specDir, 'spec.json')
+    const network: IsolatedSubprocessNetworkMode = request.network ?? 'none'
+    const spec = buildWindowsJobSpec({
+      workspacePath: request.cwd,
+      tmpPath: request.cwd,
+      argv: [request.command, ...request.args],
+      powershellPath,
+      networkMode: network,
+      ...(plan.denyPaths !== undefined ? { denyPaths: plan.denyPaths } : {}),
+      ...(request.requireDenyPaths || request.fullHostAccess ? { requireDenyPaths: true } : {}),
+      readOnlyPaths: plan.readOnlyPaths,
+      writablePaths: plan.writablePaths,
+      env: request.env,
+      ...(request.extraAllowedEnvKeys !== undefined ? { extraAllowedEnvKeys: request.extraAllowedEnvKeys } : {}),
+      ...(request.stdin !== undefined ? { stdin: request.stdin } : {}),
+      deadline: Date.now() + request.timeoutMs,
+      timeoutMs: request.timeoutMs,
+      maxOutputBytes: maxStdoutBytes + maxStderrBytes,
+      ...(request.limits !== undefined ? { limits: request.limits } : {}),
+    })
+    writeFileSync(specPath, JSON.stringify({ ...spec, controlOnStdin: false }), { encoding: 'utf8', mode: 0o600 })
+    const invocation = buildWindowsJobRunnerInvocation(specPath, powershellPath)
+    const run = syncSpawn(invocation.command, [...invocation.args, '-Passthrough'], {
+      cwd: request.cwd,
+      env: buildWindowsHostRunnerEnv(spec.env, specDir),
+      stdio: ['pipe', 'pipe', 'pipe'],
+      timeout: request.timeoutMs,
+      maxBuffer: Math.max(maxStdoutBytes, maxStderrBytes) * 2,
+      windowsHide: true,
+    })
+    const stdoutBuf = Buffer.isBuffer(run.stdout) ? run.stdout : Buffer.from(run.stdout ?? '', 'utf8')
+    const stderrBuf = Buffer.isBuffer(run.stderr) ? run.stderr : Buffer.from(run.stderr ?? '', 'utf8')
+    if (run.error) {
+      const errCode = (run.error as NodeJS.ErrnoException).code
+      if (errCode === 'ETIMEDOUT') {
+        return {
+          backend,
+          sandboxed: true,
+          status: 'timed-out',
+          exitCode: run.status,
+          processSignal: run.signal,
+          stdout: decodeUtf8Strict(stdoutBuf.subarray(0, maxStdoutBytes)) ?? '',
+          stderr: decodeUtf8Strict(stderrBuf.subarray(0, maxStderrBytes)) ?? '',
+          reason: 'timeout',
+        }
+      }
+      if (errCode === 'ENOBUFS') {
+        return {
+          backend,
+          sandboxed: true,
+          status: 'output-limit',
+          exitCode: run.status,
+          processSignal: run.signal,
+          stdout: decodeUtf8Strict(stdoutBuf.subarray(0, maxStdoutBytes)) ?? '',
+          stderr: decodeUtf8Strict(stderrBuf.subarray(0, maxStderrBytes)) ?? '',
+          reason: 'output-limit',
+        }
+      }
+      return {
+        backend,
+        sandboxed: false,
+        status: 'failed',
+        exitCode: run.status,
+        processSignal: run.signal,
+        stdout: '',
+        stderr: '',
+        reason: `sandbox-spawn-failed:${run.error.message}`,
+      }
+    }
+    if (stdoutBuf.length > maxStdoutBytes || stderrBuf.length > maxStderrBytes) {
+      return {
+        backend,
+        sandboxed: true,
+        status: 'output-limit',
+        exitCode: run.status,
+        processSignal: run.signal,
+        stdout: decodeUtf8Strict(stdoutBuf.subarray(0, maxStdoutBytes)) ?? '',
+        stderr: decodeUtf8Strict(stderrBuf.subarray(0, maxStderrBytes)) ?? '',
+        reason: stdoutBuf.length > maxStdoutBytes ? 'stdout-limit' : 'stderr-limit',
+      }
+    }
+    const outText = decodeUtf8Strict(stdoutBuf)
+    const errText = decodeUtf8Strict(stderrBuf)
+    const invalidUtf8 = outText === undefined || errText === undefined
+    return {
+      backend,
+      sandboxed: true,
+      status: invalidUtf8 || run.status !== 0 ? 'failed' : 'succeeded',
+      exitCode: run.status,
+      processSignal: run.signal,
+      stdout: outText ?? '',
+      stderr: errText ?? '',
+      ...(invalidUtf8 ? { reason: 'invalid-utf8-output' } : {}),
+    }
+  } finally {
+    try { plan.cleanup?.() } catch {}
+    try { rmSync(specDir, { recursive: true, force: true }) } catch {}
+  }
 }
 
 export function createIsolatedSubprocessRunner(

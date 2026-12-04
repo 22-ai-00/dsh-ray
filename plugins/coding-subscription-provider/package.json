@@ -55,6 +55,7 @@
   },
   "dependencies": {
     "@deepseek-ai/schemastery": "catalog:",
+    "@dsh-ray/assistant-isolation": "workspace:*",
     "@dsh-ray/llm-route-capabilities": "workspace:*"
   },
   "peerDependencies": {

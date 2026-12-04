@@ -1,21 +1,26 @@
-import { getRayProtectedPaths } from '@dsh-ray/assistant-growth-contract'
+import { getRayProtectedPaths, probeLinuxBwrapUsernsSync } from '@dsh-ray/assistant-growth-contract'
 import { spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import {
   accessSync,
   chmodSync,
+  closeSync,
   constants,
   existsSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
+  openSync,
+  readlinkSync,
   realpathSync,
+  rmdirSync,
   rmSync,
+  unlinkSync,
   writeFileSync,
 } from 'node:fs'
 import { createRequire } from 'node:module'
-import { tmpdir } from 'node:os'
-import { dirname, join, posix } from 'node:path'
+import { homedir } from 'node:os'
+import { dirname, isAbsolute, join, posix } from 'node:path'
 
 const require = createRequire(import.meta.url)
 
@@ -70,10 +75,21 @@ function findEnclosingPackageRoots(): string[] {
   return [...roots].sort((a, b) => a.length - b.length || a.localeCompare(b))
 }
 
-function resolveAllowMissingLeaf(target: string): string {
+function resolveAllowMissingLeaf(target: string, depth = 0): string {
+  if (depth > 16) return target
   try {
     return realpathSync(target)
   } catch {
+    try {
+      const info = lstatSync(target)
+      if (info.isSymbolicLink()) {
+        const linkTarget = readlinkSync(target)
+        const resolved = linkTarget.startsWith('/') ? linkTarget : posix.resolve(dirname(target), linkTarget)
+        return resolveAllowMissingLeaf(resolved, depth + 1)
+      }
+    } catch {
+      // fall through to ancestor resolution
+    }
     let cur = target
     const tail: string[] = []
     while (cur !== '/' && cur !== '.' && !existsSync(cur)) {
@@ -94,6 +110,67 @@ function resolveAllowMissingLeaf(target: string): string {
 function isWithinOrEqual(candidate: string, root: string): boolean {
   const rel = posix.relative(root, candidate)
   return rel === '' || (!rel.startsWith('..') && !posix.isAbsolute(rel))
+}
+
+function expandTrialDenyPaths(rayHome: string): string[] {
+  const set = new Set<string>()
+  const addWithSidecars = (p: string): void => {
+    if (!p || !isAbsolute(p)) return
+    set.add(p)
+    if (/\.(?:sqlite|sqlite3|db)$/iu.test(p)) {
+      set.add(`${p}-wal`)
+      set.add(`${p}-shm`)
+      set.add(`${p}-journal`)
+    }
+    const resolved = resolveAllowMissingLeaf(p)
+    if (resolved && isAbsolute(resolved)) {
+      set.add(resolved)
+      if (/\.(?:sqlite|sqlite3|db)$/iu.test(resolved)) {
+        set.add(`${resolved}-wal`)
+        set.add(`${resolved}-shm`)
+        set.add(`${resolved}-journal`)
+      }
+    }
+  }
+  for (const p of getRayProtectedPaths(rayHome)) {
+    addWithSidecars(p)
+  }
+  const home = homedir()
+  const dshHome = process.env['DSH_HOME'] && isAbsolute(process.env['DSH_HOME'])
+    ? process.env['DSH_HOME']
+    : join(home, '.dsh')
+  for (const dshDir of new Set([dshHome, join(home, '.dsh')])) {
+    for (const rel of [
+      '.credentials.yaml',
+      '.dsh-ray-host.json',
+      'credentials-keychain',
+      'credentials-keychain/ledger.sqlite',
+      'rsi-authorities',
+      'assistant-policy/policy.sqlite',
+      'assistant-verifier/verification.sqlite',
+      'personal-memory/memory.sqlite',
+      'personal-wiki/state.sqlite',
+    ]) {
+      addWithSidecars(join(dshDir, rel))
+    }
+  }
+  addWithSidecars(join(home, '.ssh'))
+  addWithSidecars(join(home, '.aws'))
+  addWithSidecars(join(home, '.codex', 'auth.json'))
+  if (process.env['CODEX_HOME'] && isAbsolute(process.env['CODEX_HOME'])) {
+    addWithSidecars(join(process.env['CODEX_HOME'], 'auth.json'))
+  }
+  addWithSidecars(join(home, '.config', 'systemd', 'user'))
+  const uid = process.getuid?.()
+  if (typeof uid === 'number' && Number.isSafeInteger(uid) && uid >= 0) {
+    addWithSidecars(`/run/user/${uid}/bus`)
+    addWithSidecars(`/run/user/${uid}/systemd`)
+  }
+  if (process.env['XDG_RUNTIME_DIR'] && isAbsolute(process.env['XDG_RUNTIME_DIR'])) {
+    addWithSidecars(join(process.env['XDG_RUNTIME_DIR'], 'bus'))
+    addWithSidecars(join(process.env['XDG_RUNTIME_DIR'], 'systemd'))
+  }
+  return [...set].sort((a, b) => a.length - b.length || a.localeCompare(b))
 }
 
 function buildMacosTrialProfile(input: {
@@ -277,7 +354,7 @@ export async function runOsIsolatedTeachingPluginTrial(input: {
   const entryPath = join(realTrialDir, input.entryFile)
   const resolvePaths = findEnclosingPackageRoots()
   const markerNonce = randomUUID()
-  const denyPaths = getRayProtectedPaths(input.rayHome)
+  const denyPaths = expandTrialDenyPaths(input.rayHome)
   const stdinPayload = JSON.stringify({
     entryPath,
     trialDir: realTrialDir,
@@ -292,15 +369,21 @@ export async function runOsIsolatedTeachingPluginTrial(input: {
   let executable: string
   let args: string[]
   let maskRoot: string | undefined
+  const createdPlaceholders: Array<{ path: string; kind: 'file' | 'dir' }> = []
 
   if (process.platform === 'linux') {
     const bwrap = '/usr/bin/bwrap'
-    try {
-      accessSync(bwrap, constants.X_OK)
-    } catch {
-      return { ok: false, reason: `OS sandbox unavailable (${bwrap}); failing closed for taught plugin trial ${input.slug}` }
+    const usernsProbe = probeLinuxBwrapUsernsSync(bwrap)
+    if (!usernsProbe.available) {
+      return {
+        ok: false,
+        reason: `OS sandbox unavailable (${bwrap}: ${usernsProbe.reason ?? 'userns-failed'}); failing closed for taught plugin trial ${input.slug}. ${usernsProbe.remediation ?? ''}`.trim(),
+      }
     }
-    maskRoot = mkdtempSync(join(tmpdir(), 'ray-teach-mask-'))
+    const maskBase = process.env['TMPDIR'] && isAbsolute(process.env['TMPDIR'])
+      ? process.env['TMPDIR']
+      : dirname(realTrialDir)
+    maskRoot = mkdtempSync(join(maskBase, 'ray-teach-mask-'))
     chmodSync(maskRoot, 0o700)
     const maskDir = join(maskRoot, 'd')
     const maskFile = join(maskRoot, 'f')
@@ -314,7 +397,7 @@ export async function runOsIsolatedTeachingPluginTrial(input: {
       !baseRo.some(b => isWithinOrEqual(p, b))
       && !isWithinOrEqual(p, realTrialDir))
     args = [
-      '--unshare-user-try',
+      '--unshare-user',
       '--unshare-ipc',
       '--unshare-pid',
       '--unshare-net',
@@ -330,7 +413,7 @@ export async function runOsIsolatedTeachingPluginTrial(input: {
     for (const ro of extraRo) args.push('--ro-bind', ro, ro)
     args.push('--dir', realTrialDir, '--bind', realTrialDir, realTrialDir)
     const maskedDirs: string[] = []
-    for (const denied of [...denyPaths].sort((a, b) => a.length - b.length || a.localeCompare(b))) {
+    for (const denied of denyPaths) {
       const realDenied = resolveAllowMissingLeaf(denied)
       if (maskedDirs.some(dir => isWithinOrEqual(denied, dir) || isWithinOrEqual(realDenied, dir))) continue
       let info: ReturnType<typeof lstatSync> | undefined
@@ -339,12 +422,50 @@ export async function runOsIsolatedTeachingPluginTrial(input: {
       } catch {
         info = undefined
       }
-      if (!info || info.isSymbolicLink()) continue
-      if (info.isDirectory()) {
-        args.push('--ro-bind', maskDir, denied)
-        maskedDirs.push(denied)
+      if (!info) {
+        // If a missing deny target sits inside the writable realTrialDir, mask it with a placeholder;
+        // missing targets outside writable roots are already unmounted/read-only under --ro-bind / /.
+        if (realDenied !== realTrialDir && isWithinOrEqual(realDenied, realTrialDir)) {
+          const parent = posix.dirname(realDenied)
+          let parentIsDir = false
+          try { parentIsDir = lstatSync(parent).isDirectory() } catch { parentIsDir = false }
+          if (parentIsDir) {
+            const isFileLeaf = /\.(?:sqlite|sqlite3|db)(?:-(?:wal|shm|journal))?$/iu.test(realDenied)
+              || /\.[A-Za-z0-9]{1,8}$/u.test(posix.basename(realDenied))
+            if (isFileLeaf) {
+              try {
+                const fd = openSync(realDenied, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, 0o000)
+                closeSync(fd)
+                createdPlaceholders.push({ path: realDenied, kind: 'file' })
+              } catch { /* ignore */ }
+              args.push('--ro-bind', maskFile, realDenied)
+            } else {
+              try {
+                mkdirSync(realDenied, { mode: 0o000 })
+                createdPlaceholders.push({ path: realDenied, kind: 'dir' })
+              } catch { /* ignore */ }
+              args.push('--ro-bind', maskDir, realDenied)
+              maskedDirs.push(realDenied)
+            }
+          }
+        }
+        continue
+      }
+      const targetPath = info.isSymbolicLink() ? realDenied : denied
+      let targetInfo: ReturnType<typeof lstatSync> | undefined = info
+      if (info.isSymbolicLink()) {
+        try {
+          targetInfo = lstatSync(targetPath)
+        } catch {
+          targetInfo = undefined
+        }
+      }
+      if (!targetInfo || targetInfo.isSymbolicLink()) continue
+      if (targetInfo.isDirectory()) {
+        args.push('--ro-bind', maskDir, targetPath)
+        maskedDirs.push(targetPath)
       } else {
-        args.push('--ro-bind', maskFile, denied)
+        args.push('--ro-bind', maskFile, targetPath)
       }
     }
     args.push(
@@ -437,6 +558,12 @@ export async function runOsIsolatedTeachingPluginTrial(input: {
       child.stdin?.end(stdinPayload)
     })
   } finally {
+    for (const placeholder of createdPlaceholders.reverse()) {
+      try {
+        if (placeholder.kind === 'file') unlinkSync(placeholder.path)
+        else rmdirSync(placeholder.path)
+      } catch { /* ignore */ }
+    }
     if (maskRoot) {
       try { rmSync(maskRoot, { recursive: true, force: true }) } catch { /* ignore */ }
     }

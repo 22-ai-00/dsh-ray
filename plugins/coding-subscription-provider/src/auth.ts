@@ -1,4 +1,5 @@
 import { execFile as nodeExecFile } from 'node:child_process'
+import { wrapCodingCliWithOsIsolation } from './isolation.js'
 import { buildSubscriptionEnv } from './process.js'
 import type { ProviderId } from './providers.js'
 
@@ -96,9 +97,21 @@ export async function verifySubscriptionAuth(
 }
 
 export const runAuthCommand: AuthCommandRunner = (command, args, options) => new Promise((resolve, reject) => {
-  nodeExecFile(command, [...args], {
+  let isolated: ReturnType<typeof wrapCodingCliWithOsIsolation>
+  try {
+    isolated = wrapCodingCliWithOsIsolation({
+      command,
+      args,
+      cwd: options.cwd,
+      env: buildSubscriptionEnv(options.extraEnvNames),
+    })
+  } catch (error) {
+    reject(error)
+    return
+  }
+  nodeExecFile(isolated.command, [...isolated.args], {
     cwd: options.cwd,
-    env: buildSubscriptionEnv(options.extraEnvNames),
+    env: isolated.env,
     encoding: 'utf8',
     maxBuffer: options.maxOutputBytes,
     timeout: options.timeoutMs,
@@ -106,6 +119,7 @@ export const runAuthCommand: AuthCommandRunner = (command, args, options) => new
     shell: false,
     windowsHide: true,
   }, (error, stdout, stderr) => {
+    try { isolated.cleanup() } catch {}
     const output = stdout
     const diagnostic = stderr
     if (error === null) {

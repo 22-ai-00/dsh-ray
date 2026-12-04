@@ -63,9 +63,27 @@ export function validateExternalHoldoutProfiles(values: readonly ExternalHoldout
 }
 
 /** One bounded NDJSON pipe per qualification; malformed/uncertain responses poison the channel. */
-export async function openHoldoutProcess(authority: ExternalHoldoutProfile['authority'], signal: AbortSignal): Promise<{ transport: HoldoutQualificationInput['transport']; close(): Promise<void> }> {
+export async function openHoldoutProcess(
+  authority: ExternalHoldoutProfile['authority'],
+  signal: AbortSignal,
+  options?: { readonly environment?: Readonly<Record<string, string>> },
+): Promise<{ transport: HoldoutQualificationInput['transport']; close(): Promise<void> }> {
   validateAuthority(authority); signal.throwIfAborted()
-  const child = spawn(authority.executable, [...authority.args], { stdio: ['pipe', 'pipe', 'pipe'], detached: process.platform !== 'win32', shell: false })
+  const scrubbedEnv: NodeJS.ProcessEnv = options?.environment !== undefined
+    ? { ...options.environment }
+    : {
+        PATH: process.env['PATH'] ?? '/usr/bin:/bin',
+        LANG: 'C',
+        LC_ALL: 'C',
+        ...(process.platform === 'win32'
+          ? {
+              ...(process.env['SystemRoot'] ? { SystemRoot: process.env['SystemRoot'] } : {}),
+              ...(process.env['WINDIR'] ? { WINDIR: process.env['WINDIR'] } : {}),
+              ...(process.env['COMSPEC'] ? { COMSPEC: process.env['COMSPEC'] } : {}),
+            }
+          : {}),
+      }
+  const child = spawn(authority.executable, [...authority.args], { stdio: ['pipe', 'pipe', 'pipe'], env: scrubbedEnv, detached: process.platform !== 'win32', shell: false })
   const decoder = new StringDecoder('utf8')
   let buffer = '', ready = false, ended = false, closing = false, serial = 0, failed: Error | undefined
   let pending: { id: string; resolve(value: unknown): void; reject(error: Error): void } | undefined

@@ -653,22 +653,38 @@ export class AssistantAssociationService extends Service {
   }
 
   contextSnapshot(agent: Agent | undefined): string {
+    const clearWebLearningTaint = (): void => {
+      if (agent !== undefined) {
+        this.policy.setRuntimeContextTaint?.(String(agent.session.id), 'web-learning', false)
+      }
+    }
     if (!this.active || !this.assocConfig.enabled || !this.ready || agent === undefined) {
+      clearWebLearningTaint()
       return ''
     }
     const activeIndex = this.activeIndex
-    if (activeIndex === null) return ''
+    if (activeIndex === null) {
+      clearWebLearningTaint()
+      return ''
+    }
 
     const ownerScope = this.resolveAgentScope(agent)
-    if (ownerScope === undefined) return ''
+    if (ownerScope === undefined) {
+      clearWebLearningTaint()
+      return ''
+    }
 
     try {
       const decision = this.policy.authorizeAgent(agent, 'snapshot', {
         kind: 'tool',
         id: 'assistant-association:context',
       })
-      if (decision.effect !== 'allow') return ''
+      if (decision.effect !== 'allow') {
+        clearWebLearningTaint()
+        return ''
+      }
     } catch {
+      clearWebLearningTaint()
       return ''
     }
 
@@ -696,6 +712,7 @@ export class AssistantAssociationService extends Service {
 
     if (holdout.inHoldout) {
       state.lastStepOutcome = { nonce: state.inputNonce, taskId, outcome: 'holdout' }
+      clearWebLearningTaint()
       return ''
     }
 
@@ -732,6 +749,10 @@ export class AssistantAssociationService extends Service {
 
     const epochKey = `${state.inputNonce}:${state.invalidationNonce}:${ownerScope.ownerScopeKey}:${taskId}:${goalKey}:${activeIndex.buildEpoch}:${this.invalidationGeneration}:${profileVersion}`
     if (state.memo !== undefined && state.memo.epochKey === epochKey) {
+      const hasLowTrustInMemo = [...state.retainedItems.values()].some(
+        entry => entry.item.trust === 'low' || entry.item.id.startsWith('a:web-'),
+      )
+      this.policy.setRuntimeContextTaint?.(String(agent.session.id), 'web-learning', hasLowTrustInMemo)
       return state.memo.renderedBlock
     }
 
@@ -751,6 +772,7 @@ export class AssistantAssociationService extends Service {
     if (cues.length === 0 && sessionActivations.length === 0 && state.retainedItems.size === 0) {
       state.lastStepOutcome = { nonce: state.inputNonce, taskId, outcome: 'injected' }
       state.memo = { epochKey, renderedBlock: '' }
+      this.policy.setRuntimeContextTaint?.(String(agent.session.id), 'web-learning', false)
       return ''
     }
 
@@ -797,6 +819,7 @@ export class AssistantAssociationService extends Service {
         )
       }
       state.memo = { epochKey, renderedBlock: '' }
+      this.policy.setRuntimeContextTaint?.(String(agent.session.id), 'web-learning', false)
       return ''
     }
 
@@ -867,6 +890,10 @@ export class AssistantAssociationService extends Service {
     }
 
     state.memo = { epochKey, renderedBlock: formatted.block }
+    const hasLowTrustInjected = formatted.injectedItems.some(
+      item => item.trust === 'low' || item.id.startsWith('a:web-'),
+    )
+    this.policy.setRuntimeContextTaint?.(String(agent.session.id), 'web-learning', hasLowTrustInjected)
     return formatted.block
   }
 
@@ -1303,6 +1330,10 @@ export class AssistantAssociationService extends Service {
           },
         ],
       })
+    }
+
+    if (row.trust === 'low' || row.id.startsWith('a:web-')) {
+      this.policy.markCallTaint?.(String(agent.session.id), String(exec.callId), 'web-learning')
     }
 
     return Object.freeze({
@@ -1854,6 +1885,12 @@ export class AssistantAssociationService extends Service {
           ? AbortSignal.any([this.effectAbortController.signal, options.signal])
           : this.effectAbortController.signal
 
+      const rayHome = typeof this.policy.rayHomeDir === 'function' ? (this.policy.rayHomeDir() ?? undefined) : undefined
+      const subprocessOptions = {
+        ...(rayHome !== undefined ? { rayHome } : {}),
+        ctx: this.ctx,
+        ...options?.subprocessOptions,
+      }
       const result = await runWebLearningPass({
         store,
         scope,
@@ -1867,9 +1904,7 @@ export class AssistantAssociationService extends Service {
         nowMs,
         ...(options?.runner !== undefined ? { runner: options.runner } : {}),
         ...(options?.workerDeps !== undefined ? { workerDeps: options.workerDeps } : {}),
-        ...(options?.subprocessOptions !== undefined
-          ? { subprocessOptions: options.subprocessOptions }
-          : {}),
+        subprocessOptions,
         signal: effectiveSignal,
         enqueueUpsertNodes: async (batch) => {
           if (!this.active || this.writeQueue === null || effectiveSignal.aborted) return

@@ -9,7 +9,8 @@
       danger-full-access:
         sandbox: danger-full-access
         approval: never
-        name: 完全访问权限
+        name: 完全自主（沙箱保护）
+        description: 不逐条审批，可写范围见 doctor
     # Fresh installations use full access without per-tool approval prompts.
     # Native Settings user overrides take precedence over this composition
     # default. Existing session permission events remain authoritative; a

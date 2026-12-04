@@ -1,6 +1,7 @@
 import { spawn as nodeSpawn } from 'node:child_process'
 import { isAbsolute } from 'node:path'
 import type { Readable, Writable } from 'node:stream'
+import { wrapCodingCliWithOsIsolation } from './isolation.js'
 import { buildSubscriptionEnv } from './process.js'
 import { version } from './version.js'
 
@@ -109,14 +110,39 @@ export async function discoverCodexModels(
   const maxLineBytes = positiveInteger(options.maxLineBytes, defaults.maxLineBytes)
   const maxOutputBytes = positiveInteger(options.maxOutputBytes, defaults.maxOutputBytes)
   const maxStderrBytes = positiveInteger(options.maxStderrBytes, defaults.maxStderrBytes)
-  const spawn = options.spawn ?? defaultSpawn
-  const child = spawn(invocation.command, APP_SERVER_ARGS, {
-    cwd: invocation.cwd,
-    shell: false,
-    detached: process.platform !== 'win32',
-    stdio: ['pipe', 'pipe', 'pipe'],
-    env: buildSubscriptionEnv(options.extraEnvNames),
-  })
+  const baseEnv = buildSubscriptionEnv(options.extraEnvNames)
+  let cleanupIsolation: (() => void) | undefined
+  let child: CodexCatalogProcess
+  if (options.spawn !== undefined) {
+    child = options.spawn(invocation.command, APP_SERVER_ARGS, {
+      cwd: invocation.cwd,
+      shell: false,
+      detached: process.platform !== 'win32',
+      stdio: ['pipe', 'pipe', 'pipe'],
+      env: baseEnv,
+    })
+  } else {
+    const isolated = wrapCodingCliWithOsIsolation({
+      provider: 'codex',
+      command: invocation.command,
+      args: APP_SERVER_ARGS,
+      cwd: invocation.cwd,
+      env: baseEnv,
+    })
+    cleanupIsolation = isolated.cleanup
+    try {
+      child = defaultSpawn(isolated.command, isolated.args, {
+        cwd: invocation.cwd,
+        shell: false,
+        detached: process.platform !== 'win32',
+        stdio: ['pipe', 'pipe', 'pipe'],
+        env: isolated.env,
+      })
+    } catch (error) {
+      try { cleanupIsolation() } catch {}
+      throw error
+    }
+  }
 
   let closed = false
   let closeResult: CloseResult | undefined
@@ -290,6 +316,7 @@ export async function discoverCodexModels(
     }
     throw error
   } finally {
+    try { cleanupIsolation?.() } catch {}
     clearTimeout(operationTimer)
     removeAbort()
     child.stdout.off('data', onStdout)

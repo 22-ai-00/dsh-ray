@@ -590,4 +590,90 @@ describe('WP09 S4 OS-level sandbox & R3 S3/S4 defaults', () => {
     expect(patchRaw).toMatch(/intakeSignal:\s*\n\s*enabled:\s*true\b/u)
     expect(patchRaw).toMatch(/webLearning:\s*\n\s*enabled:\s*true\b/u)
   })
+
+  test('populates requireDenyPaths and unified denyPaths across platforms and masks Ray/DSH secrets in real Linux bwrap', async () => {
+    const req = buildWebLearningSubprocessRequest(makeSampleInput(), {
+      cwd: '/var/lib/dsh/scratch/dsh-web-learn-deny',
+      command: '/opt/node/bin/node',
+      workerEntryPath: '/opt/dsh/plugins/assistant-association/lib/web-learning-worker.js',
+      selfPath: '/opt/dsh/plugins/assistant-association/lib/web-learning-runner.js',
+      homeDir: '/home/alice',
+      dshHome: '/home/alice/.dsh',
+      rayHome: '/home/alice/.ray',
+      platform: 'linux',
+      backend: 'linux-native',
+    })
+    expect(req.requireDenyPaths).toBe(true)
+    expect(req.denyPaths).toEqual(expect.arrayContaining([
+      '/home/alice/.dsh/.credentials.yaml',
+      '/home/alice/.ray/kernel',
+      '/home/alice/.ray/energy',
+      '/home/alice/.ssh',
+      '/home/alice/.codex/auth.json',
+    ]))
+    expect(req.writablePaths).toEqual(['/var/lib/dsh/scratch/dsh-web-learn-deny'])
+
+    // Fails closed if caller explicitly supplies empty denyPaths
+    expect(() =>
+      buildWebLearningSubprocessPlan(makeSampleInput(), {
+        cwd: '/var/lib/dsh/scratch/dsh-web-learn-deny',
+        command: '/opt/node/bin/node',
+        workerEntryPath: '/opt/dsh/plugins/assistant-association/lib/web-learning-worker.js',
+        selfPath: '/opt/dsh/plugins/assistant-association/lib/web-learning-runner.js',
+        platform: 'linux',
+        backend: 'linux-native',
+        denyPaths: [],
+      }),
+    ).toThrow(/non-empty denyPaths required/iu)
+
+    if (!HAS_LINUX_BWRAP) return
+    const root = await makeNonTmpDir('assoc-deny-bwrap-')
+    const rayHome = join(root, 'ray')
+    const dshHome = join(root, 'dsh')
+    const scriptsDir = join(root, 'scripts')
+    const scratchBase = join(root, 'scratch')
+    await mkdir(join(rayHome, 'kernel'), { recursive: true, mode: 0o700 })
+    await mkdir(dshHome, { recursive: true, mode: 0o700 })
+    await mkdir(scriptsDir, { recursive: true, mode: 0o700 })
+    await mkdir(scratchBase, { recursive: true, mode: 0o700 })
+    const rayKernelFile = join(rayHome, 'kernel', 'kernel.json')
+    const dshCredFile = join(dshHome, '.credentials.yaml')
+    await writeFile(rayKernelFile, 'RAY_KERNEL_CANARY', { mode: 0o600 })
+    await writeFile(dshCredFile, 'DSH_CRED_CANARY', { mode: 0o600 })
+
+    const probeWorker = join(scriptsDir, 'deny-probe.mjs')
+    await writeFile(
+      probeWorker,
+      [
+        "import { readFileSync } from 'node:fs'",
+        "let raw = ''",
+        "for await (const chunk of process.stdin) raw += chunk",
+        'const input = JSON.parse(raw)',
+        `let rayRead = 'OK', dshRead = 'OK'`,
+        `try { rayRead = readFileSync(${JSON.stringify(rayKernelFile)}, 'utf8') } catch (e) { rayRead = 'ERR:' + e.code }`,
+        `try { dshRead = readFileSync(${JSON.stringify(dshCredFile)}, 'utf8') } catch (e) { dshRead = 'ERR:' + e.code }`,
+        'process.stdout.write(JSON.stringify({',
+        '  runId: input.runId,',
+        '  status: rayRead.startsWith("ERR:") && dshRead.startsWith("ERR:") ? "completed" : "rejected",',
+        '  reason: JSON.stringify({ rayRead, dshRead }),',
+        '  startedAt: Date.now(),',
+        '  finishedAt: Date.now(),',
+        '  requestsUsed: 0, pagesFetched: 0, bytesFetched: 0, pages: [], attempts: [],',
+        '}))',
+      ].join('\n'),
+      'utf8',
+    )
+
+    const runner = createSandboxedWebLearningRunner({
+      workerEntryPath: probeWorker,
+      tempBaseDir: scratchBase,
+      backend: 'linux-native',
+      network: 'none',
+      rayHome,
+      dshHome,
+      readOnlyPaths: [rayHome, dshHome],
+    })
+    const out = await runner.run(makeSampleInput({ runId: 'bwrap-deny-probe' }))
+    expect(out.status).toBe('completed')
+  })
 })

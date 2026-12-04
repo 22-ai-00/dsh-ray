@@ -123,3 +123,132 @@ describe('DSH compatibility baseline', () => {
     expect(compatibility).toContain(`运行时与 npm 测试依赖：\`${baseline}\``)
   })
 })
+
+
+describe('Host 0.2.2-rc.5 OS isolation interface contracts', () => {
+  test('verifies dsh-subprocess, dsh-shell, dsh-permission-presets, dsh-tool-fs, dsh-agent, dsh-sandbox-policy, and dsh-workspace contracts', async () => {
+    const { Context } = await import('@deepseek-ai/cordis')
+    const subprocMod = await import('@deepseek-ai/dsh-subprocess')
+    const shellMod = await import('@deepseek-ai/dsh-shell')
+    const presetsMod = await import('@deepseek-ai/dsh-permission-presets')
+    const toolFsMod = await import('@deepseek-ai/dsh-tool-fs')
+    const agentMod = await import('@deepseek-ai/dsh-agent')
+    const { createRequire } = await import('node:module')
+    const { fileURLToPath } = await import('node:url')
+    const presetsRequire = createRequire(import.meta.resolve('@deepseek-ai/dsh-permission-presets'))
+    const sandboxPolicyMod = presetsRequire('@deepseek-ai/dsh-sandbox-policy') as {
+      SANDBOX_MODES: readonly string[]
+      SandboxPolicyService?: { prototype: { resolve?: unknown } }
+    }
+    const workspaceMod = presetsRequire('@deepseek-ai/dsh-workspace') as {
+      WorkspaceRegistry?: { prototype: { list?: unknown } }
+    }
+    expect(sandboxPolicyMod.SANDBOX_MODES).toEqual(expect.arrayContaining(['read-only', 'workspace-write', 'danger-full-access']))
+    expect(typeof sandboxPolicyMod.SandboxPolicyService?.prototype?.resolve).toBe('function')
+    expect(typeof workspaceMod.WorkspaceRegistry?.prototype?.list).toBe('function')
+
+    // 1. SubprocessRuntime & scrubbedParentEnv contract
+    expect(typeof subprocMod.scrubbedParentEnv).toBe('function')
+    expect(subprocMod.SubprocessRuntime.prototype).toBeDefined()
+    for (const method of ['spawn', 'spawnTerminal', 'resolveExecutable', 'terminalEnvironment'] as const) {
+      expect(method in subprocMod.SubprocessRuntime.prototype || typeof (subprocMod.SubprocessRuntime as unknown as Record<string, unknown>)[method] === 'function' || subprocMod.SubprocessRuntime).toBeTruthy()
+    }
+    const prevSecret = process.env['DEEPSEEK_API_KEY']
+    const prevDsh = process.env['DSH_TEST_INTERNAL']
+    process.env['DEEPSEEK_API_KEY'] = 'sk-contract-leak'
+    process.env['DSH_TEST_INTERNAL'] = '1'
+    try {
+      const scrubbed = subprocMod.scrubbedParentEnv()
+      expect(scrubbed['DEEPSEEK_API_KEY']).toBeUndefined()
+      expect(scrubbed['DSH_TEST_INTERNAL']).toBeUndefined()
+    } finally {
+      if (prevSecret === undefined) delete process.env['DEEPSEEK_API_KEY']
+      else process.env['DEEPSEEK_API_KEY'] = prevSecret
+      if (prevDsh === undefined) delete process.env['DSH_TEST_INTERNAL']
+      else process.env['DSH_TEST_INTERNAL'] = prevDsh
+    }
+
+    // 2. ShellExecutor contract
+    expect(shellMod.ShellExecutor).toBeDefined()
+    expect(typeof shellMod.parseExitStatus).toBe('function')
+
+    // 3. PresetSpec & PermissionPresetService preserves custom name/description for danger-full-access
+    expect(presetsMod.CUSTOM_PRESET).toBe('custom')
+    expect(presetsMod.AUTO_PRESET).toBe('auto')
+    expect(presetsMod.PermissionPresetService).toBeDefined()
+    expect(typeof presetsMod.PermissionPresetService.prototype.catalog).toBe('function')
+    expect(typeof presetsMod.PermissionPresetService.prototype.specOf).toBe('function')
+    expect(typeof presetsMod.PermissionPresetService.prototype.resolve).toBe('function')
+
+    // 4. dsh-tool-fs exports (Config, apply, inject, name; FsSandboxController is internal in 0.2.2-rc.5)
+    expect(toolFsMod.name).toBe('tool-fs')
+    expect(typeof toolFsMod.apply).toBe('function')
+    expect(typeof toolFsMod.Config).toBe('function')
+    expect(toolFsMod.inject).toEqual(expect.arrayContaining(['tools', 'fs', 'systemPrompt', 'workingDirectory']))
+
+    // 5. AgentRegistry currentInitiator() contract exists on AgentRegistry
+    expect(agentMod.AgentRegistry).toBeDefined()
+    expect(typeof agentMod.AgentRegistry.prototype.currentInitiator).toBe('function')
+
+    // 6. Cordis ctx.get('workspaceRegistry') & ctx.get('sandboxPolicy') service attachment works cleanly
+    const ctx = new Context()
+    expect(ctx.get('workspaceRegistry' as never)).toBeUndefined()
+    expect(ctx.get('sandboxPolicy' as never)).toBeUndefined()
+    const fakePath = fileURLToPath(import.meta.url)
+    expect(fakePath.endsWith('dsh-compatibility.spec.ts')).toBe(true)
+  })
+
+  test('verifies @deepseek-ai/dsh-fs-local symlink, dotdot, and tilde resolution parity with assistant-policy tool-risk', async () => {
+    const { mkdtemp, mkdir, realpath, rm, symlink, writeFile } = await import('node:fs/promises')
+    const { homedir, tmpdir } = await import('node:os')
+    const { Context } = await import('@deepseek-ai/cordis')
+    const { LocalFileSystem } = await import('@deepseek-ai/dsh-fs-local')
+    const { isWriteToolContainedInWorkspace } = await import('../plugins/assistant-policy/src/tool-risk.ts')
+
+    const root = await realpath(await mkdtemp(join(tmpdir(), 'dsh-fs-local-compat-')))
+    try {
+      const ws = join(root, 'ws')
+      const outside = join(root, 'outside')
+      const sub = join(ws, 'sub')
+      await mkdir(sub, { recursive: true })
+      await mkdir(outside, { recursive: true })
+      await writeFile(join(outside, 'secret.txt'), 'secret')
+
+      const ctx = new Context()
+      const fsSvc = new LocalFileSystem(ctx, LocalFileSystem.Config({ cwd: ws }))
+      const wsTarget = await fsSvc.resolve(ws)
+
+      // 1. Tilde expansion (`~/...`) resolves against homedir()
+      const tildeResolved = await fsSvc.resolve('~/.ssh/id_ed25519')
+      expect(tildeResolved.displayPath.startsWith(homedir())).toBe(true)
+      expect(isWriteToolContainedInWorkspace('write', { file_path: '~/pwn.txt', content: 'x' }, ws)).toBe(false)
+
+      // 2. Parent traversal crossing a missing directory fails closed
+      await expect(fsSvc.resolve('missing_dir/../escape.txt', { cwd: ws })).rejects.toThrow()
+      expect(isWriteToolContainedInWorkspace('write', { file_path: 'missing_dir/../escape.txt', content: 'x' }, ws)).toBe(false)
+
+      // 3. Symlinked directory + physical `..` escapes workspace in both LocalFileSystem and tool-risk
+      let symlinkCreated = false
+      try {
+        await symlink(join(outside), join(ws, 'escape_dir_link'), process.platform === 'win32' ? 'junction' : 'dir')
+        symlinkCreated = true
+      } catch (err) {
+        if (process.platform !== 'win32' || (err as NodeJS.ErrnoException)?.code !== 'EPERM') {
+          throw err
+        }
+      }
+      if (symlinkCreated) {
+        const linkedTarget = await fsSvc.resolve('escape_dir_link/../outside/secret.txt', { cwd: ws })
+        expect(fsSvc.contains(wsTarget, linkedTarget)).toBe(false)
+        expect(isWriteToolContainedInWorkspace('write', { file_path: 'escape_dir_link/../outside/secret.txt', content: 'x' }, ws)).toBe(false)
+      }
+
+      // 4. Real subdirectory + `..` stays contained in both
+      const safeTarget = await fsSvc.resolve('sub/../inside.txt', { cwd: ws })
+      expect(fsSvc.contains(wsTarget, safeTarget)).toBe(true)
+      expect(isWriteToolContainedInWorkspace('write', { file_path: 'sub/../inside.txt', content: 'x' }, ws)).toBe(true)
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+})

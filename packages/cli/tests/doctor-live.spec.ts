@@ -173,6 +173,7 @@ describe('collectLiveDoctorReport & enriched collectStatus', () => {
       }
       if (command === fakeTraex && args[0] === 'login') return { status: 0, stdout: 'Logged in using Trae\n', stderr: '' }
       if (command === fakeAgy && args[0] === 'models') return { status: 0, stdout: 'gemini-3\n', stderr: '' }
+      if (command === fakeBwrap && args.includes('--unshare-user')) return { status: 0, stdout: '', stderr: '' }
       if (command === 'systemctl' && args[1] === 'is-active') return { status: 0, stdout: 'active\n', stderr: '' }
       if (command === 'systemctl' && args[1] === 'show-environment') return { status: 0, stdout: 'PATH=/usr/bin\n', stderr: '' }
       if (command === 'loginctl') return { status: 0, stdout: 'yes\n', stderr: '' }
@@ -569,5 +570,102 @@ describe('collectLiveDoctorReport & enriched collectStatus', () => {
     })
     expect(symReport.ok).toBe(false)
     expect(symReport.checks.some(c => c.status === 'fail' && c.id === 'profile.desktop')).toBe(true)
+  })
+
+  test('报告 OS 沙箱隔离后端、Linux userns 探测状态、可写根目录、统一屏蔽掩码与 Windows 边界说明', async () => {
+    const root = await makeTempDir('dsh-live-iso-')
+    const dshHome = join(root, 'dsh')
+    const rayHome = join(root, 'ray-home')
+    await mkdir(rayHome, { recursive: true })
+
+    // Linux with working bwrap & userns
+    const linuxOk = await collectLiveDoctorReport({
+      dshHome,
+      home: root,
+      platform: 'linux',
+      env: { PATH: '/usr/bin', RAY_HOME: rayHome },
+      findExecutable: names => (names.includes('bwrap') ? '/usr/bin/bwrap' : undefined),
+      runner: (cmd, args) => {
+        if (cmd === '/usr/bin/bwrap' && args.includes('--unshare-user')) {
+          return { status: 0, stdout: '', stderr: '' }
+        }
+        return { status: 0, stdout: '0.2.2-rc.5\n', stderr: '' }
+      },
+    })
+    expect(linuxOk.isolation?.backend).toBe('linux-native')
+    expect(linuxOk.isolation?.defaultOn).toBe(true)
+    expect(linuxOk.isolation?.usernsProbe?.available).toBe(true)
+    expect(linuxOk.checks.find(c => c.id === 'platform.bwrap-userns')?.status).toBe('ok')
+    expect(linuxOk.isolation?.writableRoots).toContain(join(rayHome, 'plugins', 'sources'))
+    expect(linuxOk.isolation?.denyMaskSummary.samplePaths).toContain(join(dshHome, '.credentials.yaml'))
+    expect(linuxOk.isolation?.denyMaskSummary.samplePaths).toContain(join(rayHome, 'kernel'))
+    const text = formatLiveDoctorReport(linuxOk)
+    expect(text).toContain('OS 沙箱隔离：backend=linux-native defaultOn=true userns=ok')
+
+    // Linux with failed userns probe reports fail + remediation
+    const linuxDenied = await collectLiveDoctorReport({
+      dshHome,
+      home: root,
+      platform: 'linux',
+      env: { PATH: '/usr/bin', RAY_HOME: rayHome },
+      findExecutable: names => (names.includes('bwrap') ? '/usr/bin/bwrap' : undefined),
+      runner: (cmd, args) => {
+        if (cmd === '/usr/bin/bwrap' && args.includes('--unshare-user')) {
+          return { status: 1, stdout: '', stderr: 'setting up uid map: Permission denied' }
+        }
+        return { status: 0, stdout: '0.2.2-rc.5\n', stderr: '' }
+      },
+    })
+    expect(linuxDenied.ok).toBe(false)
+    expect(linuxDenied.isolation?.usernsProbe?.available).toBe(false)
+    expect(linuxDenied.checks.find(c => c.id === 'platform.bwrap-userns')?.advice).toContain('kernel.unprivileged_userns_clone=1')
+
+    // Windows reports boundary note honestly (no Linux/macOS OS FS parity claim)
+    const winReport = await collectLiveDoctorReport({
+      dshHome,
+      home: root,
+      platform: 'win32',
+      env: { PATH: '' },
+      runner: () => ({ status: 0, stdout: '0.2.2-rc.5\n', stderr: '' }),
+    })
+    expect(winReport.isolation?.backend).toBe('windows-job')
+    expect(winReport.isolation?.windowsBoundaryNote).toContain('Job Object')
+    expect(formatLiveDoctorReport(winReport)).toContain('Windows 边界说明')
+
+    // Reads extraWritableRoots from <rayHome>/kernel/kernel.json and filters overbroad / protected home subpaths
+    const extraRoot = join(root, 'extra-writable')
+    const symToSelf = join(root, 'sym-to-self')
+    await mkdir(join(rayHome, 'kernel'), { recursive: true })
+    await mkdir(join(rayHome, 'self'), { recursive: true })
+    await mkdir(join(dshHome, 'credentials-keychain'), { recursive: true })
+    await mkdir(extraRoot, { recursive: true })
+    await symlink(join(rayHome, 'self'), symToSelf)
+    await writeFile(join(rayHome, 'kernel', 'kernel.json'), JSON.stringify({
+      extraWritableRoots: [
+        extraRoot,
+        '/',
+        rayHome,
+        join(rayHome, 'self'),
+        symToSelf,
+        dshHome,
+        join(dshHome, 'credentials-keychain'),
+      ],
+    }))
+    const withKernelRoots = await collectLiveDoctorReport({
+      dshHome,
+      home: root,
+      platform: 'linux',
+      env: { PATH: '/usr/bin', RAY_HOME: rayHome },
+      findExecutable: names => (names.includes('bwrap') ? '/usr/bin/bwrap' : undefined),
+      runner: () => ({ status: 0, stdout: '0.2.2-rc.5\n', stderr: '' }),
+    })
+    expect(withKernelRoots.isolation?.writableRoots).toContain(extraRoot)
+    expect(withKernelRoots.isolation?.writableRoots).not.toContain('/')
+    expect(withKernelRoots.isolation?.writableRoots).not.toContain(rayHome)
+    expect(withKernelRoots.isolation?.writableRoots).not.toContain(join(rayHome, 'self'))
+    expect(withKernelRoots.isolation?.writableRoots).not.toContain(symToSelf)
+    expect(withKernelRoots.isolation?.writableRoots).not.toContain(dshHome)
+    expect(withKernelRoots.isolation?.writableRoots).not.toContain(join(dshHome, 'credentials-keychain'))
+    expect(withKernelRoots.isolation?.denyMaskSummary.totalDenyPaths).toBeGreaterThan(30)
   })
 })

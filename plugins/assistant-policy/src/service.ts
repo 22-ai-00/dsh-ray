@@ -1,15 +1,22 @@
 import { homedir } from 'node:os'
 import { isAbsolute, join } from 'node:path'
 import { Buffer } from 'node:buffer'
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { Context, Service } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
+import type { GenerateOptions, StreamChunk } from '@deepseek-ai/dsh-llm'
 import type { PermissionPresetService } from '@deepseek-ai/dsh-permission-presets'
 import type { Session } from '@deepseek-ai/dsh-session'
 import Schema from '@deepseek-ai/schemastery'
 import type { ToolDefinition, ToolExecution, ToolGuard } from '@deepseek-ai/dsh-tools'
 import type { ApprovalRequest } from '@deepseek-ai/dsh-user-approval'
-import { defaultRayPluginStatePath } from '@dsh-ray/assistant-growth-contract'
+import {
+  defaultRayPluginStatePath,
+  normalizeKernelExtraWritableRoots,
+  type TaintSourceKind,
+  type TurnIsolationScope,
+  type TurnIsolationScopeProvider,
+} from '@dsh-ray/assistant-growth-contract'
 import { isAutoReviewEscalation, registerAutoReviewAnswerer, type AutoReviewConfig } from './auto-review.js'
 import { reviewOwnerRequestDetailed, type OwnerRequestReviewResult } from './owner-request-review.js'
 import { HumanApprovalRouter, type HumanApprovalAnswerer } from './approval-routing.js'
@@ -22,9 +29,17 @@ import {
 } from './approval-reviewer.js'
 import { registerApprovalReviewerSessionEvent } from './session-event-registration.js'
 import {
+  SessionTaintLedger,
+  type SessionTaintSnapshot,
+} from './session-taint.js'
+import {
   AUTO_REVIEW_APPROVAL_REASON,
   HUMAN_APPROVAL_REASON,
+  WRITE_TOOLS,
   classifyToolRisk,
+  extractExternalAgentCliTarget,
+  extractWriteToolTargets,
+  isWriteToolContainedInWorkspace,
 } from './tool-risk.js'
 import { compilePolicy, evaluatePolicy, matchesRuleScope } from './evaluator.js'
 import { RayHomeRuntime, resolveConfiguredRayHome } from './ray-home-runtime.js'
@@ -80,6 +95,7 @@ export interface Config {
   rules?: PolicyRule[]
   budgets?: PolicyBudgetConfig[]
   proposalMaintenanceIntervalMs?: number
+  extraWritableRoots?: string[]
 }
 
 export interface PolicyBudgetReservationInput {
@@ -154,6 +170,108 @@ interface OwnerRequestedScope {
   readonly requester: string
   used: boolean
   mismatch: boolean
+}
+
+export interface ExternalPermissionToolRule {
+  readonly id: string
+  readonly matches: (execution: Readonly<ToolExecution>) => boolean
+  readonly extractTarget?: (execution: Readonly<ToolExecution>) => string
+  readonly gateWhenUntainted?: boolean
+  readonly taintsOnResult?: TaintSourceKind
+}
+
+export interface ProposalChangeEvent {
+  readonly revision: number
+  readonly kind: 'created' | 'decided' | 'expired'
+  readonly proposalId: string
+  readonly action?: string
+  readonly status?: 'pending' | 'approved' | 'rejected' | 'expired'
+  readonly sessionId?: string
+}
+
+interface VerifiedToolGrant {
+  readonly proposalId: string
+  readonly toolName: string
+  readonly target: string
+  readonly paramsHash: string
+  readonly principal: string
+  readonly workspace: string
+  readonly expiresAt: number
+}
+
+const EXTERNAL_CLI_PROVIDER_IDS = new Set([
+  'traex-agent',
+  'agy-agent',
+  'codex-subscription',
+  'claude-subscription',
+  'cursor-subscription',
+  'grok-subscription',
+])
+
+export function isExternalCliModelProvider(provider: unknown): boolean {
+  if (typeof provider !== 'string') return false
+  const normalized = provider.trim().toLowerCase()
+  if (normalized === '') return false
+  if (EXTERNAL_CLI_PROVIDER_IDS.has(normalized)) return true
+  return normalized.startsWith('traex-')
+    || normalized.startsWith('agy-')
+    || normalized.endsWith('-subscription')
+}
+
+function extractGatedActionTarget(execution: Readonly<ToolExecution>): string {
+  const args = execution.arguments
+  if (args !== null && typeof args === 'object' && !Array.isArray(args)) {
+    const rec = args as Record<string, unknown>
+    for (const key of ['url', 'receiveId', 'grantId', 'calendarId', 'executable', 'command', 'title', 'target', 'path', 'file_path']) {
+      if (typeof rec[key] === 'string' && rec[key].trim() !== '') {
+        return rec[key].trim().slice(0, 512)
+      }
+    }
+  }
+  return execution.name
+}
+
+const TOOL_APPROVAL_TTL_MS = 300_000
+
+function computeCanonicalParamsHash(args: unknown): string {
+  const serialized = canonicalJson(args ?? null) ?? 'null'
+  return createHash('sha256').update(serialized).digest('hex')
+}
+
+function buildToolApprovalDiff(input: {
+  readonly toolName: string
+  readonly target: string
+  readonly params: unknown
+  readonly paramsHash: string
+  readonly sessionId: string
+  readonly workspace: string
+  readonly principal: string
+}): string {
+  const full = canonicalJson({
+    kind: 'tool-approval/v1',
+    toolName: input.toolName,
+    target: input.target,
+    params: input.params ?? null,
+    paramsHash: input.paramsHash,
+    sessionId: input.sessionId,
+    workspace: input.workspace,
+    principal: input.principal,
+  })
+  if (full !== undefined && Buffer.byteLength(full, 'utf8') <= 58 * 1024) {
+    return full
+  }
+  const preview = (canonicalJson(input.params ?? null) ?? 'null').slice(0, 2048)
+  return canonicalJson({
+    kind: 'tool-approval/v1',
+    toolName: input.toolName,
+    target: input.target,
+    paramsPreview: preview,
+    paramsTruncated: true,
+    paramsHash: input.paramsHash,
+    sessionId: input.sessionId,
+    workspace: input.workspace,
+    principal: input.principal,
+  })!
 }
 
 /** Read-only, Host-only record of the active policy configuration. */
@@ -233,6 +351,7 @@ const configSchema = Schema.object({
     maxTokens: Schema.number().step(1).min(1).max(4_096).default(512),
   })]),
   proposalMaintenanceIntervalMs: Schema.number().step(1).min(0).max(2_147_483_647).default(15_000),
+  extraWritableRoots: Schema.array(Schema.string()),
   rules: Schema.array(ruleSchema).default([]),
   budgets: Schema.array(Schema.object({
     id: Schema.string().min(1).required(),
@@ -533,6 +652,16 @@ export class AssistantPolicyService extends Service {
   private ownerRequestedScope: OwnerRequestedScope | undefined
   private active = true
   private readonly rayHomeRuntime: RayHomeRuntime | undefined
+  private readonly turnIsolationScopeProviders = new Set<TurnIsolationScopeProvider>()
+  private readonly sessionTaintLedger: SessionTaintLedger
+  private readonly externalPermissionRules = new Map<string, ExternalPermissionToolRule>()
+  private readonly approvalChannelProbes = new Set<() => boolean>()
+  private readonly ownerDirectReplyPredicates = new Set<(execution: Readonly<ToolExecution>) => boolean>()
+  private readonly ownerPrincipalResolvers = new Set<(execution: Readonly<ToolExecution>) => string | undefined>()
+  private readonly verifiedToolGrants = new WeakMap<Readonly<ToolExecution>, VerifiedToolGrant>()
+  private readonly proposalChangeListeners = new Set<(event: ProposalChangeEvent) => void>()
+  private readonly proposalRevisionWaiters = new Set<{ afterRevision: number; resolve: (rev: number) => void }>()
+  private proposalRevision = 0
 
   get raySelf(): RayHomeRuntime | undefined {
     return this.rayHomeRuntime
@@ -540,6 +669,177 @@ export class AssistantPolicyService extends Service {
 
   rayHomeDir(): string | undefined {
     return this.rayHomeRuntime?.rayHome
+  }
+
+  getExtraWritableRoots(): readonly string[] {
+    const out = new Set<string>(normalizeKernelExtraWritableRoots(this.rawConfig.extraWritableRoots))
+    if (this.rayHomeRuntime !== undefined) {
+      for (const root of this.rayHomeRuntime.extraWritableRoots()) {
+        out.add(root)
+      }
+    }
+    return Object.freeze([...out].sort((a, b) => a.length - b.length || a.localeCompare(b)))
+  }
+
+  registerTurnIsolationScopeProvider(provider: TurnIsolationScopeProvider): () => void {
+    this.assertActive()
+    this.turnIsolationScopeProviders.add(provider)
+    return () => {
+      this.turnIsolationScopeProviders.delete(provider)
+    }
+  }
+
+  resolveTurnIsolationScope(sessionId: string | undefined): TurnIsolationScope | undefined {
+    if (!this.active) return undefined
+    let merged: TurnIsolationScope | undefined
+    for (const provider of this.turnIsolationScopeProviders) {
+      const next = provider(sessionId)
+      if (!next) continue
+      if (!merged) {
+        merged = next
+        continue
+      }
+      // Monotonic taint latch across providers: tainted cannot revert to untainted.
+      const tainted = merged.tainted || next.tainted
+      const boundWorkspace = merged.tainted && merged.boundWorkspace !== undefined
+        ? merged.boundWorkspace
+        : (next.boundWorkspace ?? merged.boundWorkspace)
+      const frozenWritableRoots = next.frozenWritableRoots ?? merged.frozenWritableRoots
+      const turnKey = next.turnKey ?? merged.turnKey
+      const taintSources = (merged.taintSources !== undefined || next.taintSources !== undefined)
+        ? Object.freeze([...new Set([...(merged.taintSources ?? []), ...(next.taintSources ?? [])])])
+        : undefined
+      const taintSeqs = (merged.taintSeqs !== undefined || next.taintSeqs !== undefined)
+        ? Object.freeze([...new Set([...(merged.taintSeqs ?? []), ...(next.taintSeqs ?? [])])].sort((a, b) => a - b))
+        : undefined
+      merged = {
+        ...(sessionId !== undefined ? { sessionId } : {}),
+        tainted,
+        ...(boundWorkspace !== undefined ? { boundWorkspace } : {}),
+        ...(frozenWritableRoots !== undefined ? { frozenWritableRoots } : {}),
+        ...(turnKey !== undefined ? { turnKey } : {}),
+        ...(taintSources !== undefined ? { taintSources } : {}),
+        ...(taintSeqs !== undefined ? { taintSeqs } : {}),
+      }
+    }
+    return merged
+  }
+
+  markSessionTaint(
+    sessionId: string,
+    input: { readonly source: TaintSourceKind; readonly seq?: number; readonly callId?: string; readonly inherited?: boolean },
+  ): void {
+    if (!this.active) return
+    this.sessionTaintLedger.markSessionTaint(sessionId, input)
+  }
+
+  markCallTaint(sessionId: string, callId: string, source: TaintSourceKind): void {
+    if (!this.active) return
+    this.sessionTaintLedger.markCallTaint(sessionId, callId, source)
+  }
+
+  setRuntimeContextTaint(sessionId: string, source: TaintSourceKind, active: boolean): void {
+    if (!this.active) return
+    this.sessionTaintLedger.setRuntimeContextTaint(sessionId, source, active)
+  }
+
+  setSessionIsolationBinding(
+    sessionId: string,
+    binding: { readonly boundWorkspace?: string; readonly frozenWritableRoots?: readonly string[] },
+  ): void {
+    if (!this.active) return
+    this.sessionTaintLedger.setSessionIsolationBinding(sessionId, binding)
+  }
+
+  getSessionTaintState(sessionId: string): SessionTaintSnapshot {
+    this.assertActive()
+    return this.sessionTaintLedger.getSnapshot(sessionId)
+  }
+
+  registerExternalPermissionTool(rule: ExternalPermissionToolRule): () => void {
+    this.assertActive()
+    this.externalPermissionRules.set(rule.id, rule)
+    return () => {
+      if (this.externalPermissionRules.get(rule.id) === rule) {
+        this.externalPermissionRules.delete(rule.id)
+      }
+    }
+  }
+
+  registerApprovalChannelProbe(probe: () => boolean): () => void {
+    this.assertActive()
+    this.approvalChannelProbes.add(probe)
+    return () => {
+      this.approvalChannelProbes.delete(probe)
+    }
+  }
+
+  registerOwnerDirectReplyPredicate(predicate: (execution: Readonly<ToolExecution>) => boolean): () => void {
+    this.assertActive()
+    this.ownerDirectReplyPredicates.add(predicate)
+    return () => {
+      this.ownerDirectReplyPredicates.delete(predicate)
+    }
+  }
+
+  registerOwnerPrincipalResolver(resolver: (execution: Readonly<ToolExecution>) => string | undefined): () => void {
+    this.assertActive()
+    this.ownerPrincipalResolvers.add(resolver)
+    return () => {
+      this.ownerPrincipalResolvers.delete(resolver)
+    }
+  }
+
+  onProposalChanged(listener: (event: ProposalChangeEvent) => void): () => void {
+    this.assertActive()
+    this.proposalChangeListeners.add(listener)
+    return () => {
+      this.proposalChangeListeners.delete(listener)
+    }
+  }
+
+  getProposalRevision(): number {
+    return this.proposalRevision
+  }
+
+  async waitForProposalRevision(afterRevision: number, timeoutMs = 25_000): Promise<number> {
+    if (!this.active || this.proposalRevision > afterRevision) {
+      return this.proposalRevision
+    }
+    const clampedMs = Math.max(50, Math.min(30_000, Math.trunc(timeoutMs)))
+    return await new Promise<number>((resolve) => {
+      const entry = {
+        afterRevision,
+        resolve: (rev: number) => {
+          clearTimeout(timer)
+          this.proposalRevisionWaiters.delete(entry)
+          resolve(rev)
+        },
+      }
+      const timer = setTimeout(() => {
+        this.proposalRevisionWaiters.delete(entry)
+        resolve(this.proposalRevision)
+      }, clampedMs)
+      timer.unref?.()
+      this.proposalRevisionWaiters.add(entry)
+    })
+  }
+
+  private emitProposalChange(event: Omit<ProposalChangeEvent, 'revision'>): void {
+    this.proposalRevision += 1
+    const fullEvent: ProposalChangeEvent = Object.freeze({ ...event, revision: this.proposalRevision })
+    for (const waiter of Array.from(this.proposalRevisionWaiters)) {
+      if (this.proposalRevision > waiter.afterRevision) {
+        waiter.resolve(this.proposalRevision)
+      }
+    }
+    for (const listener of Array.from(this.proposalChangeListeners)) {
+      try {
+        listener(fullEvent)
+      } catch {
+        // Ignore isolated listener failures.
+      }
+    }
   }
 
   /** Host channel composition only; the channel retains all owner/call checks. */
@@ -571,6 +871,8 @@ export class AssistantPolicyService extends Service {
       toolDefaultEffect: config.toolDefaultEffect ?? 'deny', autoReview: config.autoReview ?? null })
     this.toolDefaultEffect = this.configuration.toolDefaultEffect
     this.now = options.now ?? Date.now
+    this.sessionTaintLedger = new SessionTaintLedger(this.now)
+    this.registerTurnIsolationScopeProvider((sessionId) => this.sessionTaintLedger.resolveScope(sessionId))
     const { activeRayHome, resolvedDatabasePath } = resolvePolicyStorageIdentity(config)
     this.ledger = new PolicyLedger({
       path: resolvedDatabasePath,
@@ -603,6 +905,18 @@ export class AssistantPolicyService extends Service {
     registerAutoReviewAnswerer(ctx, this.configuration.autoReview ?? undefined,
       (request, next) => this.humanApprovalRouter.dispatch(request, next))
 
+    ctx.inject(['sessions'], (sessionsCtx) => {
+      for (const session of sessionsCtx.sessions.list()) {
+        this.sessionTaintLedger.registerSession(session)
+      }
+      sessionsCtx.on('session/created', (session) => {
+        this.sessionTaintLedger.registerSession(session)
+      })
+      sessionsCtx.on('session/event', (session, event) => {
+        this.sessionTaintLedger.onSessionEvent(session, event)
+      })
+    })
+
     // PermissionPresetService predates AssistantPolicy's third permission
     // dimension. Repair exact legacy native-full sessions at creation/resume,
     // and keep the same promise as a tool-dispatch barrier so concurrent calls
@@ -615,9 +929,127 @@ export class AssistantPolicyService extends Service {
       for (const session of permissionCtx.sessions.list()) adopt(session)
     })
 
+    ctx.on('agent/pre-step', async (payload, next) => {
+      const agent = (payload as { agent?: Agent } | undefined)?.agent
+      const modelSelection = (payload as { modelSelection?: { provider?: string; model?: string } } | undefined)?.modelSelection
+      const session = agent?.session
+      if (agent !== undefined && session !== undefined && modelSelection !== undefined && isExternalCliModelProvider(modelSelection.provider)) {
+        const sessionId = String(session.id)
+        const origin = (session.header as { origin?: unknown } | undefined)?.origin
+        const isDelegatedAgent = origin === 'subagent' || sessionId.startsWith('ray_worker_')
+        if (isDelegatedAgent) {
+          const scope = this.resolveTurnIsolationScope(sessionId)
+          if (scope?.tainted === true) {
+            const workspace = session.header.cwd ?? process.cwd()
+            const target = `${String(modelSelection.provider)}/${String(modelSelection.model ?? '')}`
+            const syntheticArgs = {
+              provider: modelSelection.provider,
+              model: modelSelection.model ?? '',
+              origin: String(origin ?? 'worker'),
+            }
+            const principal = this.resolveToolApprovalPrincipalForSession(agent)
+            const paramsHash = computeCanonicalParamsHash(syntheticArgs)
+            const diff = buildToolApprovalDiff({
+              toolName: 'external_cli_model_route',
+              target,
+              params: syntheticArgs,
+              paramsHash,
+              sessionId,
+              workspace,
+              principal,
+            })
+            const expectedDiffHash = createHash('sha256').update(diff).digest('hex')
+            const grant = this.ledger.peekApprovedToolGrant({
+              toolName: 'external_cli_model_route',
+              target,
+              paramsHash,
+              principal,
+              workspace,
+              sessionId,
+              expectedDiffHash,
+            })
+            if (grant.status !== 'allowed') {
+              if (this.hasAvailableApprovalChannel()) {
+                this.ensureToolApprovalProposal({
+                  toolName: 'external_cli_model_route',
+                  target,
+                  diff,
+                  diffHash: expectedDiffHash,
+                  principal,
+                  sessionId,
+                })
+              }
+              return { kind: 'reject' as const }
+            }
+          }
+        }
+      }
+      return await next()
+    }, { prepend: true })
+
+    ctx.on('llm/stream', async function* (this: AssistantPolicyService, options: GenerateOptions, next: () => AsyncIterable<StreamChunk>) {
+      if (isExternalCliModelProvider(options.provider)) {
+        const currentAgent = (ctx.get('agents') as { currentInitiator?: () => Agent | undefined } | undefined)?.currentInitiator?.()
+        const sessionFromId = currentAgent?.session
+          ?? (options.sessionId !== undefined
+            ? (ctx.get('sessions') as { get?: (id: unknown) => Session | undefined } | undefined)?.get?.(options.sessionId)
+            : undefined)
+        const sessionId = sessionFromId !== undefined
+          ? String(sessionFromId.id)
+          : options.sessionId !== undefined
+            ? String(options.sessionId)
+            : undefined
+        if (sessionId !== undefined) {
+          const origin = (sessionFromId?.header as { origin?: unknown } | undefined)?.origin
+          const isDelegatedAgent = origin === 'subagent' || sessionId.startsWith('ray_worker_')
+          if (isDelegatedAgent && this.resolveTurnIsolationScope(sessionId)?.tainted === true) {
+            const workspace = sessionFromId?.header.cwd ?? process.cwd()
+            const target = `${String(options.provider)}/${String(options.model ?? '')}`
+            const syntheticArgs = {
+              provider: options.provider,
+              model: options.model ?? '',
+              origin: String(origin ?? 'worker'),
+            }
+            const principal = currentAgent !== undefined
+              ? this.resolveToolApprovalPrincipalForSession(currentAgent)
+              : 'owner:local'
+            const paramsHash = computeCanonicalParamsHash(syntheticArgs)
+            const diff = buildToolApprovalDiff({
+              toolName: 'external_cli_model_route',
+              target,
+              params: syntheticArgs,
+              paramsHash,
+              sessionId,
+              workspace,
+              principal,
+            })
+            const expectedDiffHash = createHash('sha256').update(diff).digest('hex')
+            const grant = this.ledger.consumeApprovedToolGrant({
+              toolName: 'external_cli_model_route',
+              target,
+              paramsHash,
+              principal,
+              workspace,
+              sessionId,
+              callId: `llm:${sessionId}:${target}`,
+              expectedDiffHash,
+            })
+            if (grant.status !== 'allowed') {
+              throw new Error(`assistant-policy: [tainted-external-cli-delegation] tainted subagent/worker cannot call external CLI provider ${options.provider} without owner approval`)
+            }
+          }
+        }
+      }
+      yield* next()
+    }.bind(this), { prepend: true })
+
     ctx.effect(() => () => {
       this.active = false
       this.clearMaintenanceTimer()
+      for (const waiter of Array.from(this.proposalRevisionWaiters)) {
+        waiter.resolve(this.proposalRevision)
+      }
+      this.proposalRevisionWaiters.clear()
       this.ownerReviewAbort.abort()
       this.rayHomeRuntime?.dispose()
       this.ledger.close()
@@ -725,10 +1157,116 @@ export class AssistantPolicyService extends Service {
         // this continuation runs, so authorization must always fold the live
         // three-dimensional state again at the final synchronous boundary.
         const session = agent.session
+        const sessionId = String(session.id)
+        this.sessionTaintLedger.registerSession(session)
+        this.sessionTaintLedger.observeToolExecution(sessionId, String(execution.callId), execution.name, execution.arguments)
         const fenceFailure = nativeAutoFenceFailure(execution)
         if (fenceFailure !== undefined) return { kind: 'deny', reason: fenceFailure }
         const events = session.snapshotEvents()
         const reviewer = getApprovalReviewer(session)
+
+        const turnScope = this.resolveTurnIsolationScope(sessionId)
+        const isTainted = turnScope?.tainted === true
+        const walledWorkspace = turnScope?.boundWorkspace ?? workspace
+        const writeBoundaryDenial = this.checkTaintedWriteBoundary(execution, isTainted, walledWorkspace)
+        if (writeBoundaryDenial !== undefined) {
+          this.ledger.appendAudit({
+            actor: `tool:${execution.name}`,
+            action: 'execute',
+            resource: { kind: 'filesystem', id: extractGatedActionTarget(execution) },
+            outcome: 'denied',
+            reasonCode: 'tainted-workspace-boundary',
+            details: { callId: execution.callId, workspace: walledWorkspace },
+          })
+          return { kind: 'deny', reason: writeBoundaryDenial }
+        }
+        const gated = this.classifyTaintedGatedTool(execution, isTainted, walledWorkspace)
+        if (gated !== undefined) {
+          const effectiveWorkspace = turnScope?.boundWorkspace ?? workspace
+          const principal = this.resolveToolApprovalPrincipal(execution)
+          const paramsHash = computeCanonicalParamsHash(execution.arguments)
+          const diff = buildToolApprovalDiff({
+            toolName: execution.name,
+            target: gated.target,
+            params: execution.arguments,
+            paramsHash,
+            sessionId,
+            workspace: effectiveWorkspace,
+            principal,
+          })
+          const expectedDiffHash = createHash('sha256').update(diff).digest('hex')
+          const grant = this.ledger.consumeApprovedToolGrant({
+            toolName: execution.name,
+            target: gated.target,
+            paramsHash,
+            principal,
+            workspace: effectiveWorkspace,
+            sessionId,
+            callId: String(execution.callId),
+            expectedDiffHash,
+          })
+          if (grant.status === 'allowed') {
+            this.verifiedToolGrants.set(execution, {
+              proposalId: grant.proposalId,
+              toolName: execution.name,
+              target: gated.target,
+              paramsHash,
+              principal,
+              workspace: effectiveWorkspace,
+              expiresAt: grant.expiresAt,
+            })
+            this.ledger.appendAudit({
+              actor: `tool:${execution.name}`,
+              action: 'tool.approval.grant-consumed',
+              resource: { kind: 'tool', id: execution.name },
+              outcome: 'allowed',
+              reasonCode: 'approved-grant',
+              details: { proposalId: grant.proposalId, callId: execution.callId, target: gated.target },
+            })
+            return next()
+          }
+          if (grant.status === 'rejected') {
+            this.ledger.appendAudit({
+              actor: `tool:${execution.name}`,
+              action: 'tool.approval.grant-rejected',
+              resource: { kind: 'tool', id: execution.name },
+              outcome: 'denied',
+              reasonCode: grant.reasonCode,
+              details: { callId: execution.callId, target: gated.target, ...(grant.proposalId ? { proposalId: grant.proposalId } : {}) },
+            })
+            return {
+              kind: 'deny',
+              reason: `assistant-policy: [${grant.reasonCode}] approved tool grant cannot be used (${grant.reasonCode})`,
+            }
+          }
+          if (!this.hasAvailableApprovalChannel()) {
+            this.ledger.appendAudit({
+              actor: `tool:${execution.name}`,
+              action: 'tool.approval.channel-unavailable',
+              resource: { kind: 'tool', id: execution.name },
+              outcome: 'denied',
+              reasonCode: 'approval-channel-unavailable',
+              details: { callId: execution.callId, target: gated.target },
+            })
+            return {
+              kind: 'deny',
+              reason: 'assistant-policy: [approval-channel-unavailable] no active owner approval channel (Desktop/Web/Lark) is available',
+            }
+          }
+          const proposalId = this.ensureToolApprovalProposal({
+            toolName: execution.name,
+            target: gated.target,
+            diff,
+            diffHash: expectedDiffHash,
+            principal,
+            sessionId,
+          })
+          return {
+            kind: 'deny',
+            reason: `assistant-policy: [approval-pending:${proposalId}] tainted context requires owner approval for ${execution.name} (${gated.target}); approval request dispatched without blocking conversation`,
+          }
+        }
+
         if (reviewer === 'none') return next()
         const preauthorization = this.preauthorizedToolDecision(execution)
         if (preauthorization?.kind === 'deny') return preauthorization
@@ -778,11 +1316,31 @@ export class AssistantPolicyService extends Service {
         }
       })
       const guard = createPolicyToolGuard(this)
-      toolsCtx.tools.guard(execution => nativeAutoFenceFailure(execution) ?? guard(execution))
+      toolsCtx.tools.guard((execution) => {
+        const defense = this.verifyGrantDefenseInDepth(execution)
+        if (defense !== undefined) return defense
+        return nativeAutoFenceFailure(execution) ?? guard(execution)
+      })
       toolsCtx.on('tools/execute', (execution, next) => {
         const fenceFailure = nativeAutoFenceFailure(execution)
         if (fenceFailure !== undefined) throw new Error(fenceFailure)
+        const defense = this.verifyGrantDefenseInDepth(execution)
+        if (defense !== undefined) throw new Error(defense)
         return next()
+      })
+      toolsCtx.on('tools/result', (execution) => {
+        const session = execution.agent?.session
+        if (session === undefined) return
+        const sessionId = String(session.id)
+        for (const rule of this.externalPermissionRules.values()) {
+          try {
+            if (rule.taintsOnResult !== undefined && rule.matches(execution)) {
+              this.sessionTaintLedger.markCallTaint(sessionId, String(execution.callId), rule.taintsOnResult)
+            }
+          } catch {
+            // Ignore malformed external rule predicates.
+          }
+        }
       })
     })
   }
@@ -1048,7 +1606,7 @@ export class AssistantPolicyService extends Service {
     const timer = setInterval(() => {
       if (!this.active) return
       try {
-        this.ledger.expireProposals(100)
+        this.expireProposals(100)
       } catch {
         // Maintenance is conservative and retried on the next bounded tick.
       }
@@ -1334,11 +1892,22 @@ export class AssistantPolicyService extends Service {
       reasonCode: result.replayed ? 'idempotent-replay' : 'proposal-created',
       details: { diffHash: result.diffHash, expiresAt: result.expiresAt },
     })
+    if (!result.replayed) {
+      const sessionId = input.requester.startsWith('session:') ? input.requester.slice('session:'.length) : undefined
+      this.emitProposalChange({
+        kind: 'created',
+        proposalId: result.proposalId,
+        action: input.action,
+        status: result.status,
+        ...(sessionId !== undefined ? { sessionId } : {}),
+      })
+    }
     return result
   }
 
   decideProposal(input: ApprovalDecisionInput): ApprovalProposalResult {
     this.assertActive()
+    const before = this.ledger.getProposal(input.proposalId)
     const result = this.ledger.decideProposal(input)
     this.ledger.appendAudit({
       actor: input.principal,
@@ -1348,12 +1917,34 @@ export class AssistantPolicyService extends Service {
       reasonCode: result.replayed ? 'idempotent-replay' : 'principal-decision',
       details: { decision: input.decision, status: result.status },
     })
+    if (!result.replayed) {
+      const sessionId = before?.requester.startsWith('session:') ? before.requester.slice('session:'.length) : undefined
+      this.emitProposalChange({
+        kind: 'decided',
+        proposalId: result.proposalId,
+        ...(before !== undefined ? { action: before.action } : {}),
+        status: result.status,
+        ...(sessionId !== undefined ? { sessionId } : {}),
+      })
+    }
     return result
   }
 
   expireProposals(limit = 100): number {
     this.assertActive()
-    return this.ledger.expireProposals(limit)
+    const expiredIds = this.ledger.expireProposalsReturningIds(limit)
+    for (const proposalId of expiredIds) {
+      const snap = this.ledger.getProposal(proposalId)
+      const sessionId = snap?.requester.startsWith('session:') ? snap.requester.slice('session:'.length) : undefined
+      this.emitProposalChange({
+        kind: 'expired',
+        proposalId,
+        ...(snap !== undefined ? { action: snap.action } : {}),
+        status: 'expired',
+        ...(sessionId !== undefined ? { sessionId } : {}),
+      })
+    }
+    return expiredIds.length
   }
 
   /**
@@ -2047,6 +2638,203 @@ export class AssistantPolicyService extends Service {
       idempotencyKey: input.idempotencyKey,
     }
     return this.ledger.reserve(ledgerInput)
+  }
+
+  private checkTaintedWriteBoundary(
+    execution: Readonly<ToolExecution>,
+    isTainted: boolean,
+    walledWorkspace?: string,
+  ): string | undefined {
+    if (!isTainted || !WRITE_TOOLS.has(execution.name)) return undefined
+    const ws = walledWorkspace ?? execution.agent?.session.header.cwd
+    const argsRec = execution.arguments !== null && typeof execution.arguments === 'object' && !Array.isArray(execution.arguments)
+      ? execution.arguments as Record<string, unknown>
+      : undefined
+    const hasEscalation = argsRec !== undefined
+      && (Object.hasOwn(argsRec, 'sandbox_permissions') || Object.hasOwn(argsRec, 'justification'))
+    if (ws === undefined || hasEscalation || !isWriteToolContainedInWorkspace(execution.name, execution.arguments, ws)) {
+      const targets = extractWriteToolTargets(execution.name, argsRec)
+      const targetLabel = (targets ?? []).join(', ') || extractGatedActionTarget(execution)
+      return `assistant-policy: [tainted-workspace-boundary] tainted turn writes are restricted to bound workspace (${ws ?? 'unknown'}): ${targetLabel}`
+    }
+    return undefined
+  }
+
+  private classifyTaintedGatedTool(
+    execution: Readonly<ToolExecution>,
+    isTainted: boolean,
+    _walledWorkspace?: string,
+  ): { readonly category: string; readonly target: string } | undefined {
+    for (const rule of this.externalPermissionRules.values()) {
+      try {
+        if (rule.matches(execution) && (isTainted || rule.gateWhenUntainted === true)) {
+          const target = rule.extractTarget?.(execution) ?? extractGatedActionTarget(execution)
+          return { category: `external:${rule.id}`, target }
+        }
+      } catch {
+        // Fail-closed on malformed rule evaluation? Don't bypass built-ins; continue.
+      }
+    }
+    if (!isTainted) return undefined
+    if (
+      execution.name === 'delivery_reply'
+      || execution.name === 'send_message'
+      || execution.name === 'action_send_message'
+      || (execution.name.startsWith('lark_') && execution.name.includes('send'))
+    ) {
+      for (const predicate of this.ownerDirectReplyPredicates) {
+        try {
+          if (predicate(execution) === true) return undefined
+        } catch {
+          // Non-owner fallback: remain gated.
+        }
+      }
+      return { category: 'outbound-message', target: extractGatedActionTarget(execution) }
+    }
+    if (execution.name.startsWith('action_')) {
+      const cliTarget = extractExternalAgentCliTarget(execution.name, execution.arguments)
+      if (cliTarget !== undefined) {
+        return { category: 'external-cli-delegation', target: cliTarget }
+      }
+      return { category: 'assistant-actions', target: extractGatedActionTarget(execution) }
+    }
+    const cliTarget = extractExternalAgentCliTarget(execution.name, execution.arguments)
+    if (cliTarget !== undefined) {
+      return { category: 'external-cli-delegation', target: cliTarget }
+    }
+    if (execution.name === 'ticket_dispatch') {
+      const argsRec = execution.arguments !== null && typeof execution.arguments === 'object' && !Array.isArray(execution.arguments)
+        ? execution.arguments as Record<string, unknown>
+        : undefined
+      const provider = argsRec?.provider
+        ?? (execution.agent?.model as { current?: () => { provider?: string } } | undefined)?.current?.()?.provider
+        ?? execution.agent?.session.requestHeader()?.config?.provider
+      if (isExternalCliModelProvider(provider)) {
+        return { category: 'external-cli-delegation', target: `ticket_dispatch:${String(provider)}` }
+      }
+    }
+    return undefined
+  }
+
+  private resolveToolApprovalPrincipal(execution: Readonly<ToolExecution>): string {
+    for (const resolver of this.ownerPrincipalResolvers) {
+      try {
+        const resolved = resolver(execution)
+        if (typeof resolved === 'string' && resolved.trim() !== '') return resolved.trim()
+      } catch {
+        // Try next resolver.
+      }
+    }
+    if (execution.agent !== undefined) {
+      const bound = this.initiators.get(execution.agent)?.principal
+      if (typeof bound === 'string' && bound.trim() !== '') return bound.trim()
+    }
+    return 'owner:local'
+  }
+
+  private resolveToolApprovalPrincipalForSession(agent: Agent): string {
+    const syntheticExecution = {
+      name: 'external_cli_model_route',
+      callId: `session:${String(agent.session.id)}`,
+      rootCallId: `session:${String(agent.session.id)}`,
+      arguments: {},
+      agent,
+      signal: new AbortController().signal,
+    } as unknown as ToolExecution
+    return this.resolveToolApprovalPrincipal(syntheticExecution)
+  }
+
+  private hasAvailableApprovalChannel(): boolean {
+    for (const probe of this.approvalChannelProbes) {
+      try {
+        if (probe() === true) return true
+      } catch {
+        // Ignore broken probe.
+      }
+    }
+    return false
+  }
+
+  private ensureToolApprovalProposal(input: {
+    readonly toolName: string
+    readonly target: string
+    readonly diff: string
+    readonly diffHash: string
+    readonly principal: string
+    readonly sessionId: string
+  }): string {
+    const existing = this.ledger.findPendingToolApprovalProposal({
+      principal: input.principal,
+      toolName: input.toolName,
+      diffHash: input.diffHash,
+    })
+    if (existing !== undefined) return existing.proposalId
+
+    const rawSummary = `授权工具 ${input.toolName}: ${input.target}`
+    const summary = Buffer.byteLength(rawSummary, 'utf8') <= 120
+      ? rawSummary
+      : `${rawSummary.slice(0, 36)}…`
+    const bindingDigest = createHash('sha256')
+      .update(`${input.principal}:${input.sessionId}:${input.toolName}:${input.diffHash}`)
+      .digest('hex')
+      .slice(0, 24)
+    const created = this.propose({
+      idempotencyKey: `tool-approval:${bindingDigest}:${randomUUID().slice(0, 12)}`,
+      requester: `session:${input.sessionId}`,
+      principal: input.principal,
+      action: 'tool.execute',
+      resource: { kind: 'tool', id: input.toolName },
+      diff: input.diff,
+      summary,
+      ttlMs: TOOL_APPROVAL_TTL_MS,
+    })
+    return created.proposalId
+  }
+
+  private verifyGrantDefenseInDepth(execution: Readonly<ToolExecution>): string | undefined {
+    const agent = execution.agent
+    const workspace = agent?.session.header.cwd
+    if (agent === undefined || workspace === undefined || !isAbsolute(workspace)) return undefined
+    const sessionId = String(agent.session.id)
+    const turnScope = this.resolveTurnIsolationScope(sessionId)
+    const writeBoundaryDenial = this.checkTaintedWriteBoundary(
+      execution,
+      turnScope?.tainted === true,
+      turnScope?.boundWorkspace ?? workspace,
+    )
+    if (writeBoundaryDenial !== undefined) {
+      return writeBoundaryDenial
+    }
+    const grant = this.verifiedToolGrants.get(execution)
+    if (grant !== undefined) {
+      if (this.ledger.getEmergencyStop().enabled) {
+        return 'assistant-policy: [emergency-stop] tool grant aborted by emergency stop'
+      }
+      if (this.now() >= grant.expiresAt) {
+        return 'assistant-policy: [tool-grant-expired] tool grant expired before execution'
+      }
+      if (computeCanonicalParamsHash(execution.arguments) !== grant.paramsHash) {
+        return 'assistant-policy: [tool-grant-mismatch] tool arguments changed after grant verification'
+      }
+      const currentTarget = this.classifyTaintedGatedTool(execution, true)?.target ?? extractGatedActionTarget(execution)
+      if (currentTarget !== grant.target) {
+        return 'assistant-policy: [tool-grant-mismatch] tool target changed after grant verification'
+      }
+      const effectiveWorkspace = turnScope?.boundWorkspace ?? workspace
+      if (effectiveWorkspace !== grant.workspace) {
+        return 'assistant-policy: [tool-grant-mismatch] workspace changed after grant verification'
+      }
+      return undefined
+    }
+    if (turnScope?.tainted === true) {
+      if (WRITE_TOOLS.has(execution.name)) {
+        return undefined
+      }
+      if (this.classifyTaintedGatedTool(execution, true, turnScope.boundWorkspace ?? workspace) !== undefined) {
+        return 'assistant-policy: [approval-required] tainted gated tool requires verified Policy grant'
+      }
+    }
+    return undefined
   }
 
   private auditToolIdentityFailure(

@@ -1,4 +1,9 @@
-import { execFileSync } from 'node:child_process'
+import {
+  ensureSandboxCacheDirs,
+  resolveSandboxCacheDirs,
+  resolveUnifiedDenyPaths,
+  runIsolatedSubprocessSync,
+} from '@dsh-ray/assistant-isolation'
 import { createHash } from 'node:crypto'
 import {
   chmodSync,
@@ -458,13 +463,79 @@ export function discoverHostPackages(rayHome: string): Map<string, ResolvedPlugi
   return found
 }
 
-function safePnpmEnv(): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = {}
-  for (const key of ['PATH', 'HOME', 'TMPDIR', 'TEMP', 'TMP', 'USER', 'LANG', 'LC_ALL', 'PNPM_HOME', 'XDG_CACHE_HOME', 'XDG_DATA_HOME', 'npm_config_store_dir', 'npm_config_cache']) {
-    if (process.env[key] !== undefined) env[key] = process.env[key]
+function resolvePnpmCommand(): { command: string; prefixArgs: readonly string[]; extraRoPaths: readonly string[] } {
+  const pathEntries = (process.env['PATH'] ?? '/usr/local/bin:/usr/bin:/bin').split(':').filter(Boolean)
+  const candidates = [
+    ...pathEntries.map(dir => join(dir, process.platform === 'win32' ? 'pnpm.cmd' : 'pnpm')),
+    join(dirname(process.execPath), process.platform === 'win32' ? 'pnpm.cmd' : 'pnpm'),
+  ]
+  for (const candidate of candidates) {
+    if (!existsSync(candidate)) continue
+    let resolved = candidate
+    try { resolved = realpathSync(candidate) } catch { /* keep candidate */ }
+    const roSet = new Set<string>([dirname(candidate), dirname(resolved)])
+    const parent = dirname(resolved)
+    if (posix.basename(parent) === 'bin' || posix.basename(parent) === '.bin') {
+      roSet.add(dirname(parent))
+    }
+    if (resolved.endsWith('.js') || resolved.endsWith('.cjs') || resolved.endsWith('.mjs')) {
+      return { command: process.execPath, prefixArgs: [resolved], extraRoPaths: [...roSet] }
+    }
+    return { command: candidate, prefixArgs: [], extraRoPaths: [...roSet] }
   }
-  env['CI'] = 'true'
-  return env
+  return { command: process.platform === 'win32' ? 'pnpm.cmd' : 'pnpm', prefixArgs: [], extraRoPaths: [] }
+}
+
+function runIsolatedPnpmInstall(
+  args: readonly string[],
+  cacheDir: string,
+  rayHome: string,
+  network: 'none' | 'outbound-https',
+  timeoutMs: number,
+): void {
+  const sandboxCacheDirs = resolveSandboxCacheDirs(rayHome)
+  ensureSandboxCacheDirs(sandboxCacheDirs)
+  const writablePaths = [cacheDir, sandboxCacheDirs.tmpDir, sandboxCacheDirs.cacheRoot]
+  const { denyPaths, readOnlyInstallPaths } = resolveUnifiedDenyPaths({
+    rayHome,
+    writableRoots: writablePaths,
+  })
+  const pnpmCmd = resolvePnpmCommand()
+  const readOnlyPaths = [...new Set([...readOnlyInstallPaths, ...pnpmCmd.extraRoPaths])]
+  const isolatedEnv: Record<string, string> = {
+    PATH: process.env['PATH'] ?? '/usr/local/bin:/usr/bin:/bin',
+    CI: 'true',
+    npm_config_cache: sandboxCacheDirs.npmCache,
+    npm_config_store_dir: sandboxCacheDirs.npmCache,
+    npm_config_userconfig: sandboxCacheDirs.npmUserConfig,
+    PNPM_HOME: sandboxCacheDirs.pnpmHome,
+    pnpm_config_store_dir: sandboxCacheDirs.pnpmStore,
+    pnpm_config_cache_dir: sandboxCacheDirs.pnpmCache,
+    pnpm_config_state_dir: sandboxCacheDirs.pnpmState,
+    pnpm_config_manage_package_manager_versions: 'false',
+    XDG_CACHE_HOME: sandboxCacheDirs.xdgCache,
+    XDG_CONFIG_HOME: sandboxCacheDirs.xdgConfig,
+    XDG_DATA_HOME: sandboxCacheDirs.xdgData,
+    XDG_STATE_HOME: sandboxCacheDirs.xdgState,
+  }
+  const result = runIsolatedSubprocessSync({
+    command: pnpmCmd.command,
+    args: [...pnpmCmd.prefixArgs, ...args],
+    cwd: cacheDir,
+    env: isolatedEnv,
+    extraAllowedEnvKeys: Object.keys(isolatedEnv).filter(k => k !== 'PATH'),
+    network,
+    readOnlyPaths,
+    writablePaths,
+    denyPaths,
+    requireDenyPaths: true,
+    allowOwnedSharedCwd: true,
+    timeoutMs,
+  })
+  if (!result.sandboxed || result.status !== 'succeeded' || result.exitCode !== 0) {
+    const detail = result.stderr.trim() || result.reason || `exit=${String(result.exitCode)}`
+    throw new Error(detail)
+  }
 }
 
 export function resolvePluginDependencies(
@@ -589,16 +660,16 @@ export function resolvePluginDependencies(
       const { writeFileSync } = COMPILER_REQUIRE('node:fs') as typeof import('node:fs')
       writeFileSync(stagingPkgPath, manifestText, { encoding: 'utf8', mode: 0o600 })
 
-      const env = safePnpmEnv()
       let installed = false
       let lastError = ''
       try {
-        execFileSync('pnpm', ['install', '--ignore-scripts', '--prod', '--no-lockfile', '--offline'], {
-          cwd: cacheDir,
-          env,
-          stdio: 'pipe',
-          timeout: 60_000,
-        })
+        runIsolatedPnpmInstall(
+          ['install', '--ignore-scripts', '--prod', '--no-lockfile', '--offline'],
+          cacheDir,
+          rayHome,
+          'none',
+          60_000,
+        )
         installed = true
       } catch (offlineErr) {
         lastError = offlineErr instanceof Error ? offlineErr.message : String(offlineErr)
@@ -606,15 +677,12 @@ export function resolvePluginDependencies(
 
       if (!installed && process.env['RAY_HOTPLUG_OFFLINE_ONLY'] !== '1') {
         try {
-          execFileSync(
-            'pnpm',
+          runIsolatedPnpmInstall(
             ['install', '--ignore-scripts', '--prod', '--no-lockfile', '--fetch-retries=0', '--fetch-timeout=5000'],
-            {
-              cwd: cacheDir,
-              env,
-              stdio: 'pipe',
-              timeout: 20_000,
-            },
+            cacheDir,
+            rayHome,
+            'outbound-https',
+            20_000,
           )
           installed = true
         } catch (onlineErr) {

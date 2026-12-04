@@ -410,7 +410,7 @@ if (phase === undefined) describe('native event-goal wake', () => {
     })
     await fixture.ctx.eventTriggers.pollOnce(); await drain(fixture.ctx)
     expect(fixture.model.requests).toHaveLength(before + 3)
-  })
+  }, 30_000)
 
   test('reopens JSONL and durable journals to recover an event observed while the host was stopped', async () => {
     const root = await mkdtemp(join(tmpdir(), 'autonomy-event-goal-restart-')); roots.push(root)

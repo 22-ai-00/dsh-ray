@@ -1438,7 +1438,7 @@ function PermissionControl({ session, permission, catalog, switching, request }:
     }, ShieldIcon()),
     el('span', {
       'aria-hidden': 'true',
-      style: { maxWidth: 108, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
+      style: { whiteSpace: 'nowrap' },
     }, label),
     ChevronDownIcon(),
     el('select', {
@@ -1937,12 +1937,17 @@ export function OwnerConsoleChat({ runtime, onOpenSettings }: OwnerConsoleChatPr
     }
   }, [runtime, binding])
 
+  const policyRevisionRef = useRef(0)
+
   const refreshPolicyApprovals = async () => {
     if (typeof runtime.pendingApprovals !== 'function') return
     try {
       const result = await runtime.pendingApprovals()
       if (!alive.current) return
       if (result.ok) {
+        if (typeof result.value.revision === 'number') {
+          policyRevisionRef.current = result.value.revision
+        }
         policyApprovalCountRef.current = result.value.items.length
         setPolicyApprovals(result.value.items)
       }
@@ -1956,11 +1961,43 @@ export function OwnerConsoleChat({ runtime, onOpenSettings }: OwnerConsoleChatPr
       setPolicyApprovals([])
       return
     }
+    let cancelled = false
     void refreshPolicyApprovals()
+    const unsubscribeRefresh = runtime.subscribeRefresh?.(() => {
+      void refreshPolicyApprovals()
+    })
+    if (typeof runtime.waitForApprovalRevision === 'function') {
+      const pump = async () => {
+        while (!cancelled && alive.current) {
+          try {
+            const waitRes = await runtime.waitForApprovalRevision!(policyRevisionRef.current, 15_000)
+            if (cancelled || !alive.current) break
+            if (waitRes.ok) {
+              if (waitRes.value.changed) {
+                policyRevisionRef.current = waitRes.value.revision
+                await refreshPolicyApprovals()
+              }
+            } else {
+              await new Promise(resolve => globalThis.setTimeout(resolve, 2_000))
+            }
+          } catch {
+            if (cancelled || !alive.current) break
+            await new Promise(resolve => globalThis.setTimeout(resolve, 2_000))
+          }
+        }
+      }
+      void pump()
+      return () => {
+        cancelled = true
+        unsubscribeRefresh?.()
+      }
+    }
     const timer = globalThis.setInterval(() => {
       void refreshPolicyApprovals()
     }, 5_000)
     return () => {
+      cancelled = true
+      unsubscribeRefresh?.()
       globalThis.clearInterval(timer)
     }
   }, [runtime])

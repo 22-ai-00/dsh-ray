@@ -24,15 +24,19 @@ import {
   buildWindowsHostRunnerEnv,
   buildWindowsJobSpec,
   computeWindowsJobLimits,
+  inspectHostIsolationDiagnostics,
   inspectIsolationGrant,
+  isForbiddenSandboxEnvKey,
   IsolatedVerifierRunner,
   isolationPrincipalDigest,
   quoteWindowsArg,
+  resolveUnifiedDenyPaths,
   runWindowsJobProcess,
   verifyIsolationAuditArchive,
   WINDOWS_JOB_LIMIT_FLAGS,
   WINDOWS_JOB_RUNNER_SCRIPT,
   WINDOWS_JOB_UI_RESTRICTIONS_FLAGS,
+  wrapHostArgvWithOsIsolation,
   type WindowsJobAdapter,
 } from '../src/index.js'
 import { reconcileIsolation, revokeIsolationGrant } from '../src/cli.js'
@@ -291,10 +295,23 @@ describe('windows-job isolation policy, PowerShell P/Invoke runner, schema-10 le
     expect(offlineEnv.HOME).toBe('C:\\Users\\alice\\ws')
     expect(offlineEnv.home).toBeUndefined()
     expect(offlineEnv.CustomCase).toBeUndefined()
-    expect(offlineEnv.customcase).toBe('second')
+    expect(offlineEnv.customcase).toBeUndefined()
     const upperKeys = Object.keys(offlineEnv).map(k => k.toUpperCase())
     expect(new Set(upperKeys).size).toBe(upperKeys.length)
-    expect(offlineEnv.SAFE_TOKEN).toBe('ok')
+    expect(offlineEnv.SAFE_TOKEN).toBeUndefined()
+
+    const optInWinEnv = buildScrubbedWindowsEnv({
+      workspacePath: 'C:\\Users\\alice\\ws',
+      tmpPath: 'C:\\Users\\alice\\tmp',
+      networkMode: 'none',
+      extraAllowedEnvKeys: ['CUSTOM_PUBLIC_FLAG'],
+      env: {
+        CUSTOM_PUBLIC_FLAG: 'enabled',
+        SAFE_TOKEN: 'secret-dropped',
+      },
+    })
+    expect(optInWinEnv.CUSTOM_PUBLIC_FLAG).toBe('enabled')
+    expect(optInWinEnv.SAFE_TOKEN).toBeUndefined()
 
     const onlineEnv = buildScrubbedWindowsEnv({
       workspacePath: 'C:\\Users\\alice\\ws',
@@ -847,6 +864,25 @@ describe('windows-job denyPaths and restricted AppContainer contract', () => {
     expect(withDeny.isolationTokenMode).toBe('restricted-appcontainer')
     expect(withDeny.denyPaths).toContain('C:\\Users\\ray\\.ray\\kernel')
     expect(withDeny.denyPaths).toContain('C:\\Users\\ray\\.ray\\energy\\energy.sqlite-wal')
+
+    const withSqlite3AndDb = buildWindowsJobSpec({
+      workspacePath: 'C:\\Users\\ray\\ws',
+      tmpPath: 'C:\\Users\\ray\\tmp',
+      command: 'echo ok',
+      networkMode: 'none',
+      denyPaths: ['C:\\Users\\ray\\.ray\\memory.sqlite3', 'C:\\Users\\ray\\.ray\\legacy.db'],
+      deadline: Date.now() + 10_000,
+      timeoutMs: 10_000,
+      maxOutputBytes: 4096,
+    })
+    expect(withSqlite3AndDb.denyPaths).toEqual(expect.arrayContaining([
+      'C:\\Users\\ray\\.ray\\memory.sqlite3-wal',
+      'C:\\Users\\ray\\.ray\\memory.sqlite3-shm',
+      'C:\\Users\\ray\\.ray\\memory.sqlite3-journal',
+      'C:\\Users\\ray\\.ray\\legacy.db-wal',
+      'C:\\Users\\ray\\.ray\\legacy.db-shm',
+      'C:\\Users\\ray\\.ray\\legacy.db-journal',
+    ]))
     expect(withDeny.readOnlyPaths).toEqual(['C:\\Tools'])
     expect(withDeny.writablePaths).toEqual(['C:\\Users\\ray\\ws'])
 
@@ -863,5 +899,161 @@ describe('windows-job denyPaths and restricted AppContainer contract', () => {
       signal: new AbortController().signal,
     }, { platform: 'win32', verifyRunner: async () => true })
     expect(conflict).toMatchObject({ status: 'failed', reason: 'denied-path-conflict' })
+
+    expect(() => buildWindowsJobSpec({
+      workspacePath: 'C:\\Users\\ray\\ws',
+      tmpPath: 'C:\\Users\\ray\\tmp',
+      command: 'echo blocked',
+      networkMode: 'none',
+      denyPaths: [],
+      requireDenyPaths: true,
+      deadline: Date.now() + 10_000,
+      timeoutMs: 10_000,
+      maxOutputBytes: 4096,
+    })).toThrow(/non-empty denyPaths required/iu)
+
+    let winSpawnCalled = false
+    const winEmptyDeny = await runWindowsJobProcess({
+      workspacePath: ws,
+      tmpPath: ws,
+      command: 'echo blocked',
+      denyPaths: [],
+      requireDenyPaths: true,
+      deadline: Date.now() + 10_000,
+      maxOutputBytes: 4096,
+      signal: new AbortController().signal,
+    }, {
+      platform: 'win32',
+      verifyRunner: async () => true,
+      spawn: (() => {
+        winSpawnCalled = true
+        throw new Error('must not spawn with empty denyPaths')
+      }) as never,
+    })
+    expect(winSpawnCalled).toBe(false)
+    expect(winEmptyDeny).toMatchObject({ status: 'failed', quiescent: true, reason: 'empty-deny-paths' })
+  })
+
+  test('FH1 resolves Windows unified deny paths, wraps host argv with env scrubbing & taint network/workspace shrink, and discloses non-OS-FS-parity diagnostics', async () => {
+    const homeDir = 'C:\\Users\\ray'
+    const rayHome = 'C:\\Users\\ray\\.ray'
+    const dshHome = 'C:\\Users\\ray\\.dsh'
+    const ws1 = 'C:\\Users\\ray\\ws1'
+    const ws2 = 'C:\\Users\\ray\\ws2'
+    const clientSigningKeyPath = 'C:\\Users\\ray\\keys\\client-ed25519.pem'
+    const brokerPublicKeyPath = 'C:\\Users\\ray\\keys\\broker-pub.pem'
+
+    const fakeCtx = {
+      get(serviceName: string) {
+        if (serviceName === 'assistantActions') {
+          return {
+            config: {
+              clientSigningKeyPath,
+              brokerPublicKeyPath,
+            },
+          }
+        }
+        return undefined
+      },
+    }
+
+    const denyResult = resolveUnifiedDenyPaths({
+      rayHome,
+      dshHome,
+      homeDir,
+      platform: 'win32',
+      ctx: fakeCtx as never,
+    })
+
+    expect(denyResult.denyPaths).toEqual(expect.arrayContaining([
+      `${dshHome}\\.credentials.yaml`,
+      `${dshHome}\\credentials-keychain`,
+      `${rayHome}\\state\\assistant-verifier\\verification.sqlite`,
+      `${rayHome}\\state\\assistant-verifier\\verification.sqlite-wal`,
+      `${rayHome}\\state\\assistant-policy\\policy.sqlite`,
+      `${rayHome}\\state\\personal-memory\\memory.sqlite`,
+      `${rayHome}\\state\\personal-wiki\\state.sqlite`,
+      `${rayHome}\\plugins\\hotplug.sqlite`,
+      `${rayHome}\\episodes\\episodes.sqlite`,
+      `${rayHome}\\ideas\\ideas.sqlite`,
+      `${rayHome}\\self\\autobiography.jsonl`,
+      `${homeDir}\\.codex\\auth.json`,
+      `${homeDir}\\.ssh`,
+      clientSigningKeyPath,
+      brokerPublicKeyPath,
+    ]))
+
+    expect(isForbiddenSandboxEnvKey('OPENAI_API_KEY')).toBe(true)
+    expect(isForbiddenSandboxEnvKey('DeepSeek_Api_Key')).toBe(true)
+    expect(isForbiddenSandboxEnvKey('GITHUB_TOKEN')).toBe(true)
+    expect(isForbiddenSandboxEnvKey('NODE_OPTIONS')).toBe(true)
+    expect(isForbiddenSandboxEnvKey('PATH')).toBe(false)
+
+    const wrapped = wrapHostArgvWithOsIsolation({
+      argv: ['C:\\Tools\\node.exe', '-e', 'console.log("ok")'],
+      cwd: ws1,
+      denyPaths: denyResult.denyPaths,
+      writableRoots: [ws1],
+      allowNetwork: false,
+      env: {
+        PATH: 'C:\\Windows\\System32;C:\\Tools',
+        OPENAI_API_KEY: 'sk-win-leak',
+        DEEPSEEK_API_KEY: 'sk-ds-win-leak',
+        GITHUB_TOKEN: 'ghp-win-leak',
+        AWS_SECRET_ACCESS_KEY: 'aws-win-leak',
+        NODE_OPTIONS: '--require C:\\evil.js',
+        node_path: 'C:\\evil-node-path',
+      },
+      options: {
+        backend: 'windows-job',
+        platform: 'win32',
+        homeDir,
+        dshHome,
+        rayHome,
+        verifyExecutable: () => true,
+      },
+    })
+
+    try {
+      const specFlagIdx = wrapped.argv.indexOf('-SpecPath')
+      expect(specFlagIdx).toBeGreaterThan(-1)
+      const specPath = wrapped.argv[specFlagIdx + 1]!
+      const spec = JSON.parse(readFileSync(specPath, 'utf8')) as {
+        isolationTokenMode: string
+        networkMode: string
+        denyPaths: string[]
+        writablePaths: string[]
+        env: Record<string, string>
+      }
+      expect(spec.isolationTokenMode).toBe('restricted-appcontainer')
+      expect(spec.networkMode).toBe('none')
+      expect(spec.writablePaths).toContain(ws1)
+      expect(spec.writablePaths).toContain(`${dshHome}\\tmp\\sandbox-cache`)
+      expect(spec.writablePaths).not.toContain(ws2)
+      expect(spec.denyPaths).toContain(`${dshHome}\\.credentials.yaml`)
+      expect(spec.denyPaths).toContain(`${rayHome}\\state\\assistant-policy\\policy.sqlite-wal`)
+      expect(spec.env['OPENAI_API_KEY']).toBeUndefined()
+      expect(spec.env['DEEPSEEK_API_KEY']).toBeUndefined()
+      expect(spec.env['GITHUB_TOKEN']).toBeUndefined()
+      expect(spec.env['AWS_SECRET_ACCESS_KEY']).toBeUndefined()
+      expect(spec.env['NODE_OPTIONS']).toBeUndefined()
+      expect(spec.env['node_path']).toBeUndefined()
+      expect(wrapped.env['OPENAI_API_KEY']).toBeUndefined()
+    } finally {
+      wrapped.cleanup()
+    }
+
+    const diagRoot = await makeTempDir('win-diag-')
+    const diag = inspectHostIsolationDiagnostics({
+      platform: 'win32',
+      cwd: join(diagRoot, 'ws1'),
+      homeDir: diagRoot,
+      dshHome: join(diagRoot, '.dsh'),
+      rayHome: join(diagRoot, '.ray'),
+    })
+    expect(diag.backend).toBe('windows-job')
+    expect(diag.defaultOn).toBe(true)
+    expect(diag.windowsJob?.note).toContain('without Linux/macOS filesystem path masking')
+    expect(diag.denySummary.totalDenyPaths).toBeGreaterThan(20)
   })
 })
