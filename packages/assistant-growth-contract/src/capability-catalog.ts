@@ -29,7 +29,21 @@ export const RESIDENT_RAY_TOOL_NAME_SET: ReadonlySet<string> = new Set<string>(R
 /** Worker-scoped resident tool (replaces owner-only resident tools in worker sessions). */
 export const WORKER_ONLY_RESIDENT_RAY_TOOL_NAMES: ReadonlySet<string> = new Set<string>(['ticket_handback'])
 
-export type CapabilityCatalogKind = 'ray-tool' | 'ray-skill' | 'ray-plugin-tool'
+export const MCP_RESOURCE_TOOL_NAMES: ReadonlySet<string> = new Set<string>([
+  'list_mcp_resources',
+  'list_mcp_resource_templates',
+  'read_mcp_resource',
+])
+
+export function isMcpResourceToolName(name: string): boolean {
+  return MCP_RESOURCE_TOOL_NAMES.has(name)
+}
+
+export function isMcpToolName(name: string): boolean {
+  return name.startsWith('mcp__') || MCP_RESOURCE_TOOL_NAMES.has(name)
+}
+
+export type CapabilityCatalogKind = 'ray-tool' | 'ray-skill' | 'ray-plugin-tool' | 'mcp-tool' | 'mcp-resource-tool'
 
 export type CapabilityCatalogToolUpdateMode = 'addition-only' | 'in-history'
 
@@ -39,6 +53,7 @@ export interface CapabilityCatalogEntry {
   readonly name: string
   readonly description: string
   readonly plugin: string
+  readonly serverName?: string
   readonly resident?: boolean
   readonly summary?: string
   readonly tags?: readonly string[]
@@ -88,6 +103,7 @@ export interface CapabilityCatalogServicePort {
 export interface CatalogToolMeta {
   readonly plugin: string
   readonly kind?: CapabilityCatalogKind
+  readonly serverName?: string
   readonly resident?: boolean
   readonly summary?: string
   readonly tags?: readonly string[]
@@ -320,6 +336,7 @@ export function registerCatalogAwareTool<TDef extends CatalogToolDefinitionLike>
     name: def.name,
     description: def.description,
     plugin: meta.plugin,
+    ...(meta.serverName === undefined ? {} : { serverName: meta.serverName }),
     resident: isResident,
     ...(meta.summary === undefined ? {} : { summary: meta.summary }),
     ...(meta.tags === undefined ? {} : { tags: meta.tags }),

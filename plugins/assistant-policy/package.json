@@ -78,6 +78,9 @@
     "@deepseek-ai/cordis": "^4.1.0",
     "@deepseek-ai/dsh-agent": ">=0.2.2-rc.5 <0.3.0",
     "@deepseek-ai/dsh-llm": ">=0.2.2-rc.5 <0.3.0",
+    "@deepseek-ai/dsh-mcp-client": ">=0.2.2-rc.5 <0.3.0",
+    "@deepseek-ai/dsh-mcp-manager": ">=0.2.2-rc.5 <0.3.0",
+    "@deepseek-ai/dsh-mcp-resources": ">=0.2.2-rc.5 <0.3.0",
     "@deepseek-ai/dsh-permission-presets": ">=0.2.2-rc.5 <0.3.0",
     "@deepseek-ai/dsh-session": ">=0.2.2-rc.5 <0.3.0",
     "@deepseek-ai/dsh-tools": ">=0.2.2-rc.5 <0.3.0",
@@ -91,6 +94,15 @@
       "optional": true
     },
     "@deepseek-ai/dsh-llm": {
+      "optional": true
+    },
+    "@deepseek-ai/dsh-mcp-client": {
+      "optional": true
+    },
+    "@deepseek-ai/dsh-mcp-manager": {
+      "optional": true
+    },
+    "@deepseek-ai/dsh-mcp-resources": {
       "optional": true
     },
     "@deepseek-ai/dsh-permission-presets": {
@@ -112,6 +124,9 @@
     "@deepseek-ai/dsh-agent-loop": "catalog:",
     "@deepseek-ai/dsh-agent-loop-testkit": "catalog:",
     "@deepseek-ai/dsh-llm": "catalog:",
+    "@deepseek-ai/dsh-mcp-client": "catalog:",
+    "@deepseek-ai/dsh-mcp-manager": "catalog:",
+    "@deepseek-ai/dsh-mcp-resources": "catalog:",
     "@deepseek-ai/dsh-permission-presets": "catalog:",
     "@deepseek-ai/dsh-session": "catalog:",
     "@deepseek-ai/dsh-system-prompt": "catalog:",

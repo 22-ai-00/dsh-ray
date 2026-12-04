@@ -69,6 +69,9 @@ catalog:
   '@deepseek-ai/dsh-user-questions': 0.2.2-rc.5
   '@deepseek-ai/dsh-tool-executor-ptc': 0.2.2-rc.5
   '@deepseek-ai/dsh-tool-executor-native': 0.2.2-rc.5
+  '@deepseek-ai/dsh-mcp-client': 0.2.2-rc.5
+  '@deepseek-ai/dsh-mcp-manager': 0.2.2-rc.5
+  '@deepseek-ai/dsh-mcp-resources': 0.2.2-rc.5
   '@deepseek-ai/schemastery': 3.19.0
   '@deepseek-ai/cordis': 4.1.0
   '@deepseek-ai/cordis-plugin-group': 1.1.0
@@ -163,5 +166,8 @@ minimumReleaseAgeExclude:
   - '@deepseek-ai/dsh-user-questions@0.2.2-rc.5'
   - '@deepseek-ai/dsh-tool-executor-ptc@0.2.2-rc.5'
   - '@deepseek-ai/dsh-tool-executor-native@0.2.2-rc.5'
+  - '@deepseek-ai/dsh-mcp-client@0.2.2-rc.5'
+  - '@deepseek-ai/dsh-mcp-manager@0.2.2-rc.5'
+  - '@deepseek-ai/dsh-mcp-resources@0.2.2-rc.5'
   - '@deepseek-ai/cordis-plugin-group@1.1.0'
   - '@deepseek-ai/cordis-plugin-include@1.1.0'

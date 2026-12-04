@@ -1,11 +1,12 @@
 import type { ResolvedHostWritableScope } from '@dsh-ray/assistant-growth-contract'
 import type { Context } from '@deepseek-ai/cordis'
-import { existsSync, lstatSync, realpathSync } from 'node:fs'
+import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync } from 'node:fs'
+import { createRequire } from 'node:module'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { resolveDshHomeDir, resolveUnifiedDenyPaths } from './deny-paths.js'
-import { resolveSandboxCacheDirs, type SandboxCacheDirs } from './env-allowlist.js'
+import { isForbiddenSandboxEnvKey, resolveSandboxCacheDirs, type SandboxCacheDirs } from './env-allowlist.js'
 import { canonicalAbsolutePath, isPrivateDirectoryStats, matchesOwnerUid } from './fs-ownership.js'
 import { resolveHostIsolationScope, type RayHomeResolver } from './host-kernel-isolation.js'
 import { DEFAULT_MACOS_SANDBOX_EXEC } from './macos-command.js'
@@ -131,6 +132,24 @@ export interface HostIsolationDiagnosticInput {
   readonly platform?: NodeJS.Platform
 }
 
+export interface McpServerCredentialFinding {
+  readonly serverName: string
+  readonly transport: 'stdio' | 'streamable-http' | 'unknown'
+  readonly source: 'mcpManager' | 'profileConfig'
+  readonly profile?: string
+  readonly status: 'credential-ref' | 'literal-secret-flagged' | 'no-secret-keys'
+  readonly flaggedKeys: readonly string[]
+  readonly credentialRefsCount: number
+}
+
+export interface HostMcpIsolationDiagnostic {
+  readonly stdioIsolation: 'scrubbed-parent-env-outside-bwrap'
+  readonly note: string
+  readonly profileConfigMasked: boolean
+  readonly servers: readonly McpServerCredentialFinding[]
+  readonly flaggedCount: number
+}
+
 export interface HostIsolationDiagnostic {
   readonly platform: NodeJS.Platform
   readonly backend: IsolationBackend
@@ -150,6 +169,225 @@ export interface HostIsolationDiagnostic {
     readonly extractedKeyPaths: readonly string[]
   }
   readonly sandboxCacheDirs: SandboxCacheDirs
+  readonly mcpIsolation: HostMcpIsolationDiagnostic
+}
+
+const CREDENTIAL_REF_TOKEN_RE = /\$\{credential:[A-Za-z_][A-Za-z0-9_]*\}/u
+const CREDENTIAL_REF_GLOBAL_RE = /\$\{credential:[A-Za-z_][A-Za-z0-9_]*\}/gu
+const LITERAL_SECRET_VALUE_RE = /^(?:Bearer\s+\S+|(?:ghp|github_pat|sk|xox[baprs])[-_][A-Za-z0-9_-]{8,}|(?:AKIA|ASIA)[A-Z0-9]{16})/iu
+const LITERAL_URI_USERINFO_RE = /^[a-z][a-z0-9+.-]*:\/\/[^/@\s]+:[^/@\s]+@/iu
+
+function inspectMcpServerEntryConfig(
+  serverName: string,
+  rawEntry: unknown,
+  source: 'mcpManager' | 'profileConfig',
+  profile?: string,
+): McpServerCredentialFinding {
+  const entry = rawEntry !== null && typeof rawEntry === 'object' && !Array.isArray(rawEntry)
+    ? rawEntry as Record<string, unknown>
+    : {}
+  const transport: 'stdio' | 'streamable-http' | 'unknown' =
+    entry['transport'] === 'stdio' || entry['transport'] === 'streamable-http'
+      ? entry['transport']
+      : 'unknown'
+  const flaggedKeys = new Set<string>()
+  let credentialRefsCount = 0
+
+  const inspectDict = (dict: unknown, prefix: string): void => {
+    if (dict === null || typeof dict !== 'object' || Array.isArray(dict)) return
+    for (const [key, value] of Object.entries(dict as Record<string, unknown>)) {
+      if (typeof value !== 'string') continue
+      const refs = value.match(CREDENTIAL_REF_GLOBAL_RE)
+      if (refs !== null) credentialRefsCount += refs.length
+      if (value.trim() === '') continue
+      const hasRef = CREDENTIAL_REF_TOKEN_RE.test(value)
+      if (isForbiddenSandboxEnvKey(key)) {
+        if (!hasRef) flaggedKeys.add(`${prefix}.${key}`)
+      } else if (!hasRef && LITERAL_SECRET_VALUE_RE.test(value.trim())) {
+        flaggedKeys.add(`${prefix}.${key}`)
+      }
+    }
+  }
+
+  inspectDict(entry['env'], 'env')
+  inspectDict(entry['headers'], 'headers')
+  if (typeof entry['url'] === 'string') {
+    const urlRefs = entry['url'].match(CREDENTIAL_REF_GLOBAL_RE)
+    if (urlRefs !== null) credentialRefsCount += urlRefs.length
+    if (!CREDENTIAL_REF_TOKEN_RE.test(entry['url']) && LITERAL_URI_USERINFO_RE.test(entry['url'].trim())) {
+      flaggedKeys.add('url')
+    }
+  }
+
+  const flagged = [...flaggedKeys].sort()
+  const status: McpServerCredentialFinding['status'] = flagged.length > 0
+    ? 'literal-secret-flagged'
+    : credentialRefsCount > 0
+      ? 'credential-ref'
+      : 'no-secret-keys'
+  return {
+    serverName,
+    transport,
+    source,
+    ...(profile === undefined ? {} : { profile }),
+    status,
+    flaggedKeys: flagged,
+    credentialRefsCount,
+  }
+}
+
+function collectProfileMcpServersFromYamlRows(
+  rows: unknown,
+  profile: string,
+  out: McpServerCredentialFinding[],
+): void {
+  const list = Array.isArray(rows)
+    ? rows
+    : rows !== null && typeof rows === 'object' && Array.isArray((rows as { plugins?: unknown }).plugins)
+      ? (rows as { plugins: unknown[] }).plugins
+      : undefined
+  if (list === undefined) return
+  for (const row of list) {
+    if (row === null || typeof row !== 'object' || Array.isArray(row)) continue
+    const rec = row as Record<string, unknown>
+    const cfg = rec['config']
+    if (cfg === null || typeof cfg !== 'object' || Array.isArray(cfg)) continue
+    const cfgRec = cfg as Record<string, unknown>
+    if (
+      rec['name'] === '@deepseek-ai/dsh-mcp-manager'
+      || rec['id'] === 'mcp-manager'
+      || (cfgRec['servers'] !== null && typeof cfgRec['servers'] === 'object' && !Array.isArray(cfgRec['servers']))
+    ) {
+      const servers = cfgRec['servers']
+      if (servers !== null && typeof servers === 'object' && !Array.isArray(servers)) {
+        for (const [serverName, entry] of Object.entries(servers as Record<string, unknown>)) {
+          out.push(inspectMcpServerEntryConfig(serverName, entry, 'profileConfig', profile))
+        }
+      }
+    } else if (rec['name'] === '@deepseek-ai/dsh-mcp-client' && typeof cfgRec['serverName'] === 'string' && cfgRec['serverName'].trim() !== '') {
+      out.push(inspectMcpServerEntryConfig(cfgRec['serverName'].trim(), cfgRec, 'profileConfig', profile))
+    }
+  }
+}
+
+type YamlParseDocument = (source: string) => { toJSON(): unknown }
+
+function loadYamlParseDocument(): YamlParseDocument | null {
+  try {
+    const req = createRequire(import.meta.url)
+    const mod = req('yaml') as { parseDocument?: unknown } | undefined
+    return typeof mod?.parseDocument === 'function'
+      ? (mod.parseDocument as YamlParseDocument)
+      : null
+  } catch {
+    return null
+  }
+}
+
+function inspectMcpIsolationDiagnostics(
+  ctx: Context | undefined,
+  dshHome: string,
+  platform: NodeJS.Platform,
+): HostMcpIsolationDiagnostic {
+  const findings: McpServerCredentialFinding[] = []
+  const seenManagerServers = new Set<string>()
+  let yamlParserUnavailable = false
+
+  if (ctx !== undefined) {
+    try {
+      const mcpManager = ctx.get('mcpManager' as never) as {
+        list?: () => readonly { name?: string }[]
+        config?: { servers?: { get?: () => Readonly<Record<string, unknown>> } }
+      } | undefined
+      const configured = mcpManager?.config?.servers?.get?.()
+      if (configured !== null && configured !== undefined && typeof configured === 'object') {
+        for (const [serverName, entry] of Object.entries(configured)) {
+          seenManagerServers.add(serverName)
+          findings.push(inspectMcpServerEntryConfig(serverName, entry, 'mcpManager'))
+        }
+      }
+      const listed = mcpManager?.list?.()
+      if (Array.isArray(listed)) {
+        for (const item of listed) {
+          if (typeof item?.name === 'string' && item.name !== '' && !seenManagerServers.has(item.name)) {
+            seenManagerServers.add(item.name)
+            findings.push(inspectMcpServerEntryConfig(item.name, {}, 'mcpManager'))
+          }
+        }
+      }
+    } catch {
+      // Ignore unavailable mcpManager service.
+    }
+  }
+
+  if (platform === process.platform) {
+    const profilesDir = join(dshHome, 'profiles')
+    let cachedYamlParseDocument: YamlParseDocument | null | undefined
+    try {
+      for (const entry of readdirSync(profilesDir, { withFileTypes: true })) {
+        if (entry.name.startsWith('.')) continue
+        const profileDir = join(profilesDir, entry.name)
+        let isDir = entry.isDirectory()
+        if (entry.isSymbolicLink()) {
+          try {
+            isDir = lstatSync(realpathSync(profileDir)).isDirectory()
+          } catch {
+            isDir = false
+          }
+        }
+        if (!isDir) continue
+        for (const yamlName of ['cordis.yml', 'cordis.patch.yml']) {
+          const yamlPath = join(profileDir, yamlName)
+          if (!existsSync(yamlPath)) continue
+          if (cachedYamlParseDocument === undefined) {
+            cachedYamlParseDocument = loadYamlParseDocument()
+          }
+          if (cachedYamlParseDocument === null) {
+            yamlParserUnavailable = true
+            continue
+          }
+          try {
+            const parsed = cachedYamlParseDocument(readFileSync(yamlPath, 'utf8')).toJSON() as unknown
+            collectProfileMcpServersFromYamlRows(parsed, entry.name, findings)
+          } catch {
+            // Ignore malformed YAML without printing raw contents.
+          }
+        }
+        const settingsPath = join(profileDir, 'settings.json')
+        if (existsSync(settingsPath)) {
+          try {
+            const parsed = JSON.parse(readFileSync(settingsPath, 'utf8')) as {
+              mcp?: { servers?: Record<string, unknown> }
+              servers?: Record<string, unknown>
+            }
+            const servers = parsed?.mcp?.servers ?? parsed?.servers
+            if (servers !== null && servers !== undefined && typeof servers === 'object' && !Array.isArray(servers)) {
+              for (const [serverName, srv] of Object.entries(servers)) {
+                findings.push(inspectMcpServerEntryConfig(serverName, srv, 'profileConfig', entry.name))
+              }
+            }
+          } catch {
+            // Ignore malformed settings.json.
+          }
+        }
+      }
+    } catch {
+      // $DSH_HOME/profiles may not exist yet.
+    }
+  }
+
+  const baseNote = 'Host dsh-mcp-client spawns stdio servers via @modelcontextprotocol/client/stdio with scrubbedParentEnv() + per-server env outside ctx.subprocess (not bwrap/seatbelt confined); bash remains confined via --clearenv and $DSH_HOME/profiles/* config masking.'
+  const note = yamlParserUnavailable
+    ? `${baseNote} Profile YAML MCP config inspection skipped because the "yaml" package is unavailable.`
+    : baseNote
+
+  return {
+    stdioIsolation: 'scrubbed-parent-env-outside-bwrap',
+    note,
+    profileConfigMasked: platform !== 'win32',
+    servers: findings,
+    flaggedCount: findings.filter(f => f.status === 'literal-secret-flagged').length,
+  }
 }
 
 /**
@@ -209,6 +447,8 @@ export function inspectHostIsolationDiagnostics(
     usernsProbe = probeLinuxBwrapUsernsSync(bwrapPath)
   }
 
+  const mcpIsolation = inspectMcpIsolationDiagnostics(input.ctx, dshHome, platform)
+
   return {
     platform,
     backend,
@@ -238,5 +478,6 @@ export function inspectHostIsolationDiagnostics(
       extractedKeyPaths: [...denyResult.summary.extractedKeyPaths],
     },
     sandboxCacheDirs,
+    mcpIsolation,
   }
 }

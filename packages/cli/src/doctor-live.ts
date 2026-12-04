@@ -1719,6 +1719,32 @@ function collectDoctorUnifiedDenyMask(input: {
       3,
       new Set(['assistant-workspace', 'profiles', 'node_modules', '.git', 'tmp', 'workspaces']),
     )
+    try {
+      const profilesDir = join(input.dshHome, 'profiles')
+      for (const entry of readdirSync(profilesDir, { withFileTypes: true })) {
+        if (entry.name.startsWith('.')) continue
+        const profileDir = join(profilesDir, entry.name)
+        let isDir = entry.isDirectory()
+        if (entry.isSymbolicLink()) {
+          try {
+            isDir = lstatSync(realpathSync(profileDir)).isDirectory()
+          } catch {
+            isDir = false
+          }
+        }
+        if (!isDir) continue
+        for (const file of ['cordis.yml', 'cordis.patch.yml', 'settings.json']) {
+          addDeny(join(profileDir, file))
+        }
+        try {
+          for (const child of readdirSync(profileDir, { withFileTypes: true })) {
+            if (child.name.startsWith('cordis.patch.yml.')) {
+              addDeny(join(profileDir, child.name))
+            }
+          }
+        } catch {}
+      }
+    } catch {}
   }
 
   if (input.rayHome) {

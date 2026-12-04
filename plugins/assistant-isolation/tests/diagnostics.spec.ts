@@ -1,7 +1,9 @@
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { spawnSync } from 'node:child_process'
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
+import { dirname, join, resolve } from 'node:path'
 import { tmpdir } from 'node:os'
 import { DatabaseSync } from 'node:sqlite'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import { afterEach, describe, expect, it } from 'vitest'
 import { inspectHostIsolationDiagnostics, inspectIsolationGrant } from '../src/diagnostics.ts'
 import { IsolationLedger } from '../src/ledger.ts'
@@ -167,5 +169,100 @@ describe('read-only isolation grant diagnostics', () => {
       })
       expect(symDiag.writableRoots).toContain(realWs)
     }
+  })
+
+  it('imports @dsh-ray/assistant-isolation cleanly in a cold profile without yaml and still parses profile YAML when yaml is available', () => {
+    const pkgRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..')
+    const repoRoot = resolve(pkgRoot, '../..')
+    expect(existsSync(join(pkgRoot, 'lib', 'index.js'))).toBe(true)
+
+    const coldBase = root()
+    const profile = join(coldBase, 'profile')
+    const dshRayScope = join(profile, 'node_modules', '@dsh-ray')
+    const deepseekScope = join(profile, 'node_modules', '@deepseek-ai')
+    mkdirSync(dshRayScope, { recursive: true })
+    mkdirSync(deepseekScope, { recursive: true })
+
+    const isoDest = join(dshRayScope, 'assistant-isolation')
+    mkdirSync(isoDest, { recursive: true })
+    cpSync(join(pkgRoot, 'package.json'), join(isoDest, 'package.json'))
+    cpSync(join(pkgRoot, 'lib'), join(isoDest, 'lib'), { recursive: true })
+
+    const linkType = process.platform === 'win32' ? 'junction' : 'dir'
+    for (const pkg of ['assistant-growth-contract', 'task-acceptance-contract']) {
+      symlinkSync(realpathSync(join(repoRoot, 'packages', pkg)), join(dshRayScope, pkg), linkType)
+    }
+    for (const slug of ['cordis', 'dsh-tools', 'schemastery']) {
+      symlinkSync(realpathSync(join(pkgRoot, 'node_modules', '@deepseek-ai', slug)), join(deepseekScope, slug), linkType)
+    }
+
+    const dshHome = join(coldBase, 'dsh-home')
+    const rayHome = join(coldBase, 'ray-home')
+    const ws = join(coldBase, 'ws')
+    const webProfileDir = join(dshHome, 'profiles', 'web')
+    mkdirSync(webProfileDir, { recursive: true })
+    mkdirSync(ws, { recursive: true })
+    writeFileSync(join(webProfileDir, 'cordis.patch.yml'), [
+      '- id: mcp-manager',
+      '  name: "@deepseek-ai/dsh-mcp-manager"',
+      '  config:',
+      '    servers:',
+      '      srv_ok:',
+      '        transport: stdio',
+      '        command: /usr/bin/env',
+      '        env:',
+      '          MCP_TOKEN: "${credential:MCP_TOKEN}"',
+      '      srv_lit:',
+      '        transport: stdio',
+      '        command: /usr/bin/env',
+      '        env:',
+      '          GITHUB_TOKEN: ghp_cold_profile_canary_1234567890',
+    ].join('\n'), 'utf8')
+
+    const isoUrl = pathToFileURL(join(isoDest, 'lib', 'index.js')).href
+    const coldScript = `
+      const iso = await import(${JSON.stringify(isoUrl)});
+      if (typeof iso.inspectHostIsolationDiagnostics !== 'function') throw new Error('missing export');
+      const diag = iso.inspectHostIsolationDiagnostics({
+        cwd: ${JSON.stringify(ws)},
+        rayHome: ${JSON.stringify(rayHome)},
+        dshHome: ${JSON.stringify(dshHome)},
+        homeDir: ${JSON.stringify(coldBase)},
+      });
+      process.stdout.write(JSON.stringify({
+        note: diag.mcpIsolation.note,
+        servers: diag.mcpIsolation.servers,
+        flaggedCount: diag.mcpIsolation.flaggedCount,
+      }));
+    `
+    const coldRun = spawnSync(process.execPath, ['--input-type=module', '-e', coldScript], {
+      cwd: profile,
+      encoding: 'utf8',
+      timeout: 15_000,
+    })
+    expect(coldRun.status, coldRun.stderr).toBe(0)
+    const coldParsed = JSON.parse(coldRun.stdout) as { note: string; servers: unknown[]; flaggedCount: number }
+    expect(coldParsed.note).toContain('unavailable')
+    expect(coldParsed.servers).toEqual([])
+    expect(coldParsed.flaggedCount).toBe(0)
+
+    // With yaml installed in the normal runtime, cordis.patch.yml MCP servers are parsed as expected.
+    const normalDiag = inspectHostIsolationDiagnostics({
+      cwd: ws,
+      rayHome,
+      dshHome,
+      homeDir: coldBase,
+    })
+    expect(normalDiag.mcpIsolation.note).not.toContain('unavailable')
+    expect(normalDiag.mcpIsolation.flaggedCount).toBe(1)
+    expect(normalDiag.mcpIsolation.servers.find(s => s.serverName === 'srv_ok')).toMatchObject({
+      status: 'credential-ref',
+      credentialRefsCount: 1,
+      flaggedKeys: [],
+    })
+    expect(normalDiag.mcpIsolation.servers.find(s => s.serverName === 'srv_lit')).toMatchObject({
+      status: 'literal-secret-flagged',
+      flaggedKeys: ['env.GITHUB_TOKEN'],
+    })
   })
 })

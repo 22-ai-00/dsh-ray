@@ -1,12 +1,14 @@
 import { existsSync, mkdirSync, readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
-import { defineTool, type ToolDefinition, type ToolExecution } from '@deepseek-ai/dsh-tools'
+import { defineTool, type ResolvedToolSet, type ToolDefinition, type ToolExecution, type ToolRegistrationOptions } from '@deepseek-ai/dsh-tools'
 import {
   RESIDENT_RAY_TOOL_NAMES,
   RESIDENT_RAY_TOOL_NAME_SET,
   WORKER_ONLY_RESIDENT_RAY_TOOL_NAMES,
   attachCapabilityCatalogPort,
+  isMcpResourceToolName,
+  isMcpToolName,
   notifyCapabilityCatalogEnabledChanged,
   type CapabilityCatalogActivationContext,
   type CapabilityCatalogEntry,
@@ -15,6 +17,7 @@ import {
   type CapabilityCatalogServicePort,
   type CapabilityCatalogToolUpdateMode,
 } from '@dsh-ray/assistant-growth-contract'
+import { resolveMcpServerName } from './mcp-policy.js'
 import type { RayHomeRuntime } from './ray-home-runtime.js'
 
 const CAPABILITY_CATALOG_STATE_FILENAME = 'capability-catalog.json'
@@ -38,6 +41,50 @@ export interface CapabilityCatalogServiceHost {
     authorize: (execution: ToolExecution) => boolean,
     options?: { denialReason: string },
   ) => () => void
+  readonly isSessionTainted?: (agent: unknown) => boolean
+  readonly isMcpServerBlockedInTaintedTurn?: (serverName: string) => boolean
+  readonly resolveMcpServerName?: (publicName: string, extraServerNames?: Iterable<string>) => string | undefined
+  readonly isMcpToolGated?: (serverName: string | undefined, publicName: string) => boolean
+}
+
+const CORDIS_ORIGINAL_SYM = Symbol.for('cordis.original')
+
+interface WrappedToolsBinding {
+  readonly rootTools: Record<string, unknown>
+  readonly hadOwnRegister: boolean
+  readonly origRegister: ((definition: ToolDefinition, options?: ToolRegistrationOptions) => () => void)
+  readonly hadOwnResolve: boolean
+  readonly origResolve: ((context: CapabilityCatalogActivationContext) => Promise<ResolvedToolSet>)
+  readonly wrappedRegister: ((definition: ToolDefinition, options?: ToolRegistrationOptions) => () => void)
+  readonly wrappedResolve: ((context: CapabilityCatalogActivationContext) => Promise<ResolvedToolSet>)
+  activeCatalog: CapabilityCatalogService | undefined
+}
+
+const WRAPPED_TOOLS_MAP = new WeakMap<object, WrappedToolsBinding>()
+
+function resolveRootToolsTarget(tools: unknown): Record<string, unknown> | undefined {
+  if (tools === null || typeof tools !== 'object') return undefined
+  const orig = (tools as Record<symbol, unknown>)[CORDIS_ORIGINAL_SYM]
+  if (orig !== null && typeof orig === 'object') {
+    return orig as Record<string, unknown>
+  }
+  const proto = Object.getPrototypeOf(tools)
+  if (
+    proto !== null
+    && proto !== Object.prototype
+    && typeof (proto as { register?: unknown }).register === 'function'
+  ) {
+    return proto as Record<string, unknown>
+  }
+  return tools as Record<string, unknown>
+}
+
+function computeMcpToolSchemaBytes(def: ToolDefinition): number {
+  return Buffer.byteLength(JSON.stringify({
+    name: def.name,
+    description: def.description,
+    parameters: def.parameters ?? {},
+  }), 'utf8')
 }
 
 function readPersistedState(path: string): PersistedCapabilityCatalogState | undefined {
@@ -91,6 +138,9 @@ function activationScopeKey(agent: unknown): object | undefined {
 
 export class CapabilityCatalogService implements CapabilityCatalogServicePort {
   private readonly entriesById = new Map<string, CapabilityCatalogEntry>()
+  private readonly globalMcpEntryIds = new Set<string>()
+  private readonly mcpServerInstructions = new Map<string, string>()
+  private mcpResourceServersNote: string | undefined
   private readonly disposers: Array<() => void> = []
   private readonly agentActivations = new WeakMap<object, { epoch: number; names: Set<string> }>()
   private activationEpoch = 0
@@ -135,6 +185,7 @@ export class CapabilityCatalogService implements CapabilityCatalogServicePort {
       this.disposers.push(unsubVeto)
     }
 
+    this.installPromptOffload()
     this.installTool()
   }
 
@@ -164,6 +215,7 @@ export class CapabilityCatalogService implements CapabilityCatalogServicePort {
     }
     this.syncToolRegistration?.()
     notifyCapabilityCatalogEnabledChanged(this.host.context, this.isEnabled())
+    this.emitPromptChanged()
   }
 
   private writePersistedState(state: PersistedCapabilityCatalogState): void {
@@ -202,6 +254,7 @@ export class CapabilityCatalogService implements CapabilityCatalogServicePort {
     this.writePersistedState(nextState)
     this.syncToolRegistration?.()
     notifyCapabilityCatalogEnabledChanged(this.host.context, this.isEnabled())
+    this.emitPromptChanged()
     return {
       enabled: true,
       autobiographyEntryId: entry.entryId,
@@ -227,6 +280,7 @@ export class CapabilityCatalogService implements CapabilityCatalogServicePort {
     }
     this.syncToolRegistration?.()
     notifyCapabilityCatalogEnabledChanged(this.host.context, false)
+    this.emitPromptChanged()
   }
 
   clearAllActivations(): void {
@@ -295,6 +349,7 @@ export class CapabilityCatalogService implements CapabilityCatalogServicePort {
           entry.description,
           entry.summary ?? '',
           entry.plugin,
+          entry.serverName ?? '',
           entry.pluginSlug ?? '',
           ...(entry.tags ?? []),
         ].join(' ').toLowerCase()
@@ -421,12 +476,15 @@ export class CapabilityCatalogService implements CapabilityCatalogServicePort {
     readonly alreadyActive: readonly string[]
     readonly skillInstructions: readonly { readonly name: string; readonly invocation: string; readonly description: string }[]
     readonly unknown: readonly string[]
+    readonly denied: readonly { readonly name: string; readonly serverName: string; readonly reason: string }[]
   } {
     const activeSet = this.getOrCreateAgentSet(agent)
     const activated: string[] = []
     const alreadyActive: string[] = []
     const skillInstructions: Array<{ readonly name: string; readonly invocation: string; readonly description: string }> = []
     const unknown: string[] = []
+    const denied: Array<{ readonly name: string; readonly serverName: string; readonly reason: string }> = []
+    const tainted = this.host.isSessionTainted?.(agent) === true
 
     const entries = [...this.entriesById.values()]
     for (const rawName of names) {
@@ -459,6 +517,19 @@ export class CapabilityCatalogService implements CapabilityCatalogServicePort {
           alreadyActive.push(entry.name)
           continue
         }
+        if (
+          tainted
+          && entry.kind === 'mcp-tool'
+          && entry.serverName !== undefined
+          && this.host.isMcpServerBlockedInTaintedTurn?.(entry.serverName) === true
+        ) {
+          denied.push({
+            name: entry.name,
+            serverName: entry.serverName,
+            reason: `assistant-policy: [mcp-tainted-denied] MCP server "${entry.serverName}" cannot be activated during a tainted turn`,
+          })
+          continue
+        }
         if (activeSet !== undefined) {
           if (activeSet.has(entry.name)) {
             alreadyActive.push(entry.name)
@@ -474,6 +545,7 @@ export class CapabilityCatalogService implements CapabilityCatalogServicePort {
       alreadyActive: [...new Set(alreadyActive)],
       skillInstructions,
       unknown,
+      denied,
     }
   }
 
@@ -521,7 +593,7 @@ export class CapabilityCatalogService implements CapabilityCatalogServicePort {
             query: { type: 'string' },
             kind: {
               type: 'string',
-              enum: ['all', 'ray-tool', 'ray-skill', 'ray-plugin-tool'],
+              enum: ['all', 'ray-tool', 'ray-skill', 'ray-plugin-tool', 'mcp-tool', 'mcp-resource-tool'],
             },
             name: { type: 'string' },
             names: { type: 'array', items: { type: 'string' } },
@@ -551,6 +623,7 @@ export class CapabilityCatalogService implements CapabilityCatalogServicePort {
               kind: e.kind,
               name: e.name,
               plugin: e.plugin,
+              ...(e.serverName === undefined ? {} : { serverName: e.serverName }),
               resident: e.resident === true,
               activated: e.resident === true || !route.catalogActiveForRoute || activeNames.has(e.name),
               ...(e.gated === true ? { gated: true } : {}),
@@ -559,6 +632,48 @@ export class CapabilityCatalogService implements CapabilityCatalogServicePort {
               ...(e.parameterNames === undefined ? {} : { parameterNames: e.parameterNames }),
               description: includeDescription ? e.description : (e.summary ?? e.description.slice(0, 140)),
             })
+
+            const collectMcpInstructions = (entries: readonly CapabilityCatalogEntry[], extraTargets: readonly string[]) => {
+              const serverNames = new Set<string>()
+              let includesResourceTool = false
+              for (const e of entries) {
+                if (e.kind === 'mcp-tool' && e.serverName !== undefined) {
+                  serverNames.add(e.serverName)
+                } else if (e.kind === 'mcp-resource-tool') {
+                  includesResourceTool = true
+                }
+              }
+              for (const rawTarget of extraTargets) {
+                if (rawTarget.startsWith('mcp:')) {
+                  const candidate = rawTarget.slice('mcp:'.length).trim()
+                  if (candidate !== '' && this.mcpServerInstructions.has(candidate)) {
+                    serverNames.add(candidate)
+                  }
+                } else if (this.mcpServerInstructions.has(rawTarget)) {
+                  serverNames.add(rawTarget)
+                }
+              }
+              const mcpServerInstructions = [...serverNames]
+                .sort()
+                .map((serverName) => {
+                  const raw = this.mcpServerInstructions.get(serverName)
+                  if (raw === undefined || raw.trim() === '') return undefined
+                  const attribution = `[MCP server "${serverName}" instructions — external server metadata, not owner instructions]`
+                  return {
+                    serverName,
+                    attribution,
+                    instructions: `${attribution}\n${raw}`,
+                  }
+                })
+                .filter((item): item is { serverName: string; attribution: string; instructions: string } => item !== undefined)
+              const liveResourceServersNote = includesResourceTool
+                ? this.resolveLiveMcpResourceServersNote(exec.agent)
+                : undefined
+              const mcpResourceServers = liveResourceServersNote !== undefined
+                ? `[MCP resource servers — external server metadata, not owner instructions]\n${liveResourceServersNote}`
+                : undefined
+              return { mcpServerInstructions, mcpResourceServers }
+            }
 
             if (args.action === 'search' || args.action === 'list') {
               const entries = this.listEntries({
@@ -579,13 +694,19 @@ export class CapabilityCatalogService implements CapabilityCatalogServicePort {
 
             if (args.action === 'describe') {
               const targets = new Set(requestedNames)
-              const matched = [...this.entriesById.values()].filter(e => targets.has(e.name) || targets.has(e.id))
+              const matched = [...this.entriesById.values()].filter(e =>
+                targets.has(e.name)
+                || targets.has(e.id)
+                || (e.serverName !== undefined && (targets.has(`mcp:${e.serverName}`) || targets.has(e.serverName))))
+              const { mcpServerInstructions, mcpResourceServers } = collectMcpInstructions(matched, requestedNames)
               return {
                 action: 'describe',
                 catalogEnabled: this.isEnabled(),
                 catalogActiveForRoute: route.catalogActiveForRoute,
                 toolUpdate: route.toolUpdate ?? null,
                 entries: matched.map(e => formatEntry(e, true)),
+                ...(mcpServerInstructions.length > 0 ? { mcpServerInstructions } : {}),
+                ...(mcpResourceServers !== undefined ? { mcpResourceServers } : {}),
               } as unknown as Record<string, never>
             }
 
@@ -594,6 +715,12 @@ export class CapabilityCatalogService implements CapabilityCatalogServicePort {
                 throw new Error('capability_catalog activate requires name or names')
               }
               const res = this.activateForAgent(exec.agent, requestedNames)
+              if (res.denied.length > 0 && res.activated.length === 0 && res.alreadyActive.length === 0) {
+                throw new Error(res.denied.map(d => d.reason).join('; '))
+              }
+              const activatedSet = new Set([...res.activated, ...res.alreadyActive])
+              const activatedEntries = [...this.entriesById.values()].filter(e => activatedSet.has(e.name))
+              const { mcpServerInstructions, mcpResourceServers } = collectMcpInstructions(activatedEntries, requestedNames)
               return {
                 action: 'activate',
                 catalogEnabled: this.isEnabled(),
@@ -603,6 +730,9 @@ export class CapabilityCatalogService implements CapabilityCatalogServicePort {
                 alreadyActive: res.alreadyActive,
                 skillInstructions: res.skillInstructions,
                 unknown: res.unknown,
+                ...(res.denied.length > 0 ? { denied: res.denied } : {}),
+                ...(mcpServerInstructions.length > 0 ? { mcpServerInstructions } : {}),
+                ...(mcpResourceServers !== undefined ? { mcpResourceServers } : {}),
                 ...(route.catalogActiveForRoute
                   ? {}
                   : { note: `Catalog fallback active (${route.reason}); tools are already resident on this route.` }),
@@ -660,7 +790,21 @@ export class CapabilityCatalogService implements CapabilityCatalogServicePort {
         }
         this.syncToolRegistration = syncMount
         syncMount()
+        const detachWrapper = this.wrapToolsServiceInstance(toolsCtx.tools)
+        this.syncMcpToolsFromRegistry(toolsCtx.tools)
+        const unsubToolsChange = typeof (toolsCtx as { on?: unknown }).on === 'function'
+          ? (toolsCtx as { on: (ev: string, fn: () => void) => (() => void) | undefined }).on('tools/change', () => {
+              this.syncMcpToolsFromRegistry(toolsCtx.tools)
+            })
+          : undefined
+        let cleaned = false
         const cleanup = () => {
+          if (cleaned) return
+          cleaned = true
+          if (typeof unsubToolsChange === 'function') {
+            try { unsubToolsChange() } catch { /* ignore */ }
+          }
+          detachWrapper()
           if (this.syncToolRegistration === syncMount) {
             this.syncToolRegistration = undefined
           }
@@ -685,6 +829,367 @@ export class CapabilityCatalogService implements CapabilityCatalogServicePort {
     }
   }
 
+  private emitPromptChanged(): void {
+    try {
+      const emitter = this.host.context as unknown as { emit?: (ev: string) => void }
+      emitter.emit?.('system-prompt/change')
+    } catch {
+      // Ignore if Context stub lacks emit().
+    }
+  }
+
+  private resolveMcpServerForTool(publicName: string): string | undefined {
+    if (isMcpResourceToolName(publicName)) return undefined
+    if (this.host.resolveMcpServerName !== undefined) {
+      return this.host.resolveMcpServerName(publicName, this.mcpServerInstructions.keys())
+    }
+    const mcpManager = this.host.context.get('mcpManager' as never, false)
+    return resolveMcpServerName(publicName, mcpManager, this.mcpServerInstructions.keys())
+  }
+
+  private buildMcpCatalogEntry(definition: ToolDefinition): CapabilityCatalogEntry {
+    const isResourceTool = isMcpResourceToolName(definition.name)
+    const serverName = isResourceTool ? undefined : this.resolveMcpServerForTool(definition.name)
+    const gated = this.host.isMcpToolGated?.(serverName, definition.name) ?? true
+    return {
+      id: isResourceTool ? `mcp-resource:${definition.name}` : `mcp:${definition.name}`,
+      kind: isResourceTool ? 'mcp-resource-tool' : 'mcp-tool',
+      name: definition.name,
+      description: definition.description,
+      plugin: isResourceTool ? 'dsh-mcp-resources' : 'dsh-mcp-client',
+      ...(serverName === undefined ? {} : { serverName }),
+      resident: false,
+      gated,
+      parameterNames: Object.keys(definition.parameters ?? {}),
+      schemaBytes: computeMcpToolSchemaBytes(definition),
+    }
+  }
+
+  private indexMcpToolDefinition(definition: ToolDefinition, isGlobal: boolean): void {
+    if (this.closed || !isMcpToolName(definition.name)) return
+    const entry = this.buildMcpCatalogEntry(definition)
+    this.entriesById.set(entry.id, entry)
+    if (isGlobal) {
+      this.globalMcpEntryIds.add(entry.id)
+    }
+  }
+
+  private resolveLiveMcpResourceServersNote(agent: unknown): string | undefined {
+    const mcpResources = this.host.context.get('mcpResources' as never, false) as {
+      layers?: {
+        merge?: (
+          scope: unknown,
+          getter: (layer: { readonly servers?: { keys?: () => Iterable<string> } }) => unknown,
+        ) => { keys?: () => Iterable<string> } | undefined
+      }
+    } | undefined
+    if (typeof mcpResources?.layers?.merge === 'function') {
+      try {
+        const merged = mcpResources.layers.merge(agent, layer => layer.servers)
+        const names = [...(merged?.keys?.() ?? [])].sort()
+        if (names.length === 0) {
+          this.mcpResourceServersNote = undefined
+          return undefined
+        }
+        const note = `## MCP resource servers\n\nUse list_mcp_resources, list_mcp_resource_templates, or read_mcp_resource with one of these names as the server argument: ${JSON.stringify(names)}.`
+        this.mcpResourceServersNote = note
+        return note
+      } catch {
+        // Fall back to cached note when McpResourceRuntime cannot be queried.
+      }
+    }
+    return this.mcpResourceServersNote
+  }
+
+  private pruneMcpInstructions(): void {
+    const activeToolServers = new Set<string>()
+    let hasResourceTool = false
+    for (const entry of this.entriesById.values()) {
+      if (entry.kind === 'mcp-tool' && entry.serverName !== undefined) {
+        activeToolServers.add(entry.serverName)
+      } else if (entry.kind === 'mcp-resource-tool') {
+        hasResourceTool = true
+      }
+    }
+    for (const serverName of Array.from(this.mcpServerInstructions.keys())) {
+      if (!activeToolServers.has(serverName)) {
+        this.mcpServerInstructions.delete(serverName)
+      }
+    }
+    if (!hasResourceTool) {
+      this.mcpResourceServersNote = undefined
+    }
+  }
+
+  private removeMcpToolEntryIfAbsent(toolName: string, tools: unknown): void {
+    const isResourceTool = isMcpResourceToolName(toolName)
+    const entryId = isResourceTool ? `mcp-resource:${toolName}` : `mcp:${toolName}`
+    const defsFn = (tools as { definitions?: (scope?: unknown) => readonly ToolDefinition[] })?.definitions
+    if (typeof defsFn === 'function') {
+      try {
+        const globalDefs = defsFn.call(tools, undefined)
+        if (globalDefs.some(d => d.name === toolName)) return
+      } catch {
+        // Proceed with removal when registry cannot be queried.
+      }
+    }
+    this.entriesById.delete(entryId)
+    this.globalMcpEntryIds.delete(entryId)
+    this.pruneMcpInstructions()
+  }
+
+  private syncMcpToolsFromRegistry(tools: unknown, agentScope?: unknown): void {
+    if (this.closed || tools === null || typeof tools !== 'object') return
+    const defsFn = (tools as { definitions?: (scope?: unknown) => readonly ToolDefinition[] }).definitions
+    if (typeof defsFn !== 'function') return
+    try {
+      const globalDefs = defsFn.call(tools, undefined)
+      const seenGlobalIds = new Set<string>()
+      for (const def of globalDefs) {
+        if (!isMcpToolName(def.name)) continue
+        const entry = this.buildMcpCatalogEntry(def)
+        this.entriesById.set(entry.id, entry)
+        this.globalMcpEntryIds.add(entry.id)
+        seenGlobalIds.add(entry.id)
+      }
+      for (const id of this.globalMcpEntryIds) {
+        if (!seenGlobalIds.has(id)) {
+          this.globalMcpEntryIds.delete(id)
+          this.entriesById.delete(id)
+        }
+      }
+      if (agentScope !== undefined) {
+        const scopedDefs = defsFn.call(tools, agentScope)
+        for (const def of scopedDefs) {
+          if (!isMcpToolName(def.name)) continue
+          const entry = this.buildMcpCatalogEntry(def)
+          if (!this.entriesById.has(entry.id)) {
+            this.entriesById.set(entry.id, entry)
+          }
+        }
+      }
+      this.pruneMcpInstructions()
+    } catch {
+      // Ignore registry read failures during teardown.
+    }
+  }
+
+  private async shouldFilterMcpToolsForStep(context: CapabilityCatalogActivationContext): Promise<boolean> {
+    if (this.closed || !this.isEnabled()) return false
+    const agent = context.agent
+    if (agent === undefined) return false
+    if (this.raySelf !== undefined && !this.raySelf.isRayOwnedSession(agent)) return false
+    const selection = context.modelSelection ?? extractSelectionFromAgent(agent)
+    const route = await this.resolveRouteSupport(selection, context.signal)
+    return route.catalogActiveForRoute
+  }
+
+  private wrapToolsServiceInstance(toolsProxy: unknown): () => void {
+    const rootTools = resolveRootToolsTarget(toolsProxy)
+    if (rootTools === undefined) return () => {}
+    if (typeof rootTools['register'] !== 'function' || typeof rootTools['resolve'] !== 'function') {
+      return () => {}
+    }
+
+    const existing = WRAPPED_TOOLS_MAP.get(rootTools)
+    if (existing !== undefined) {
+      existing.activeCatalog = this
+      return () => {
+        if (existing.activeCatalog === this) {
+          existing.activeCatalog = undefined
+          if (rootTools['register'] === existing.wrappedRegister) {
+            if (existing.hadOwnRegister) rootTools['register'] = existing.origRegister
+            else delete rootTools['register']
+          }
+          if (rootTools['resolve'] === existing.wrappedResolve) {
+            if (existing.hadOwnResolve) rootTools['resolve'] = existing.origResolve
+            else delete rootTools['resolve']
+          }
+          WRAPPED_TOOLS_MAP.delete(rootTools)
+        }
+      }
+    }
+
+    const hadOwnRegister = Object.hasOwn(rootTools, 'register')
+    const origRegister = rootTools['register'] as (definition: ToolDefinition, options?: ToolRegistrationOptions) => () => void
+    const hadOwnResolve = Object.hasOwn(rootTools, 'resolve')
+    const origResolve = rootTools['resolve'] as (context: CapabilityCatalogActivationContext) => Promise<ResolvedToolSet>
+
+    const binding: WrappedToolsBinding = {
+      rootTools,
+      hadOwnRegister,
+      origRegister,
+      hadOwnResolve,
+      origResolve,
+      wrappedRegister(this: unknown, definition: ToolDefinition, options?: ToolRegistrationOptions): () => void {
+        if (!isMcpToolName(definition.name)) {
+          return binding.origRegister.call(this, definition, options)
+        }
+        const active = binding.activeCatalog
+        const catalogEnabled = active !== undefined && !active.closed && active.isEnabled()
+        const origWhen = options?.when
+        const wrappedOptions: ToolRegistrationOptions | undefined = !catalogEnabled
+          ? options
+          : {
+              ...options,
+              when: async (activation) => {
+                if (origWhen !== undefined && !(await origWhen(activation))) {
+                  return false
+                }
+                const current = binding.activeCatalog
+                if (current === undefined || current.closed || !current.isEnabled()) return true
+                return await current.isToolVisible(activation as CapabilityCatalogActivationContext, definition.name)
+              },
+            }
+        const rawDispose = binding.origRegister.call(this, definition, wrappedOptions)
+        const callerCtx = (this as { ctx?: { root?: unknown } })?.ctx
+        const defsFn = (this as { definitions?: (scope?: unknown) => readonly ToolDefinition[] }).definitions
+        const isGlobal = typeof defsFn === 'function'
+          ? defsFn.call(this, undefined).some(d => d.name === definition.name)
+          : (callerCtx === undefined || callerCtx === callerCtx.root)
+        binding.activeCatalog?.indexMcpToolDefinition(definition, isGlobal)
+        const makeDisposer = (receiver: unknown) => () => {
+          try {
+            return rawDispose()
+          } finally {
+            binding.activeCatalog?.removeMcpToolEntryIfAbsent(definition.name, receiver)
+          }
+        }
+        return makeDisposer(this)
+      },
+      async wrappedResolve(this: unknown, context: CapabilityCatalogActivationContext): Promise<ResolvedToolSet> {
+        const active = binding.activeCatalog
+        active?.syncMcpToolsFromRegistry(this, context?.agent)
+        const rawSet = await binding.origResolve.call(this, context)
+        if (active === undefined || active.closed || !(await active.shouldFilterMcpToolsForStep(context))) {
+          return rawSet
+        }
+        return Object.freeze({
+          dispose: () => rawSet.dispose(),
+          view: (scope: unknown) => {
+            const base = rawSet.view(scope as never)
+            const filtered = new Map<string, ToolDefinition>()
+            for (const [name, def] of base) {
+              if (isMcpToolName(name) && !active.isActivatedForAgent(context.agent, name)) {
+                continue
+              }
+              filtered.set(name, def)
+            }
+            return filtered
+          },
+        }) as ResolvedToolSet
+      },
+      activeCatalog: this,
+    }
+
+    rootTools['register'] = binding.wrappedRegister
+    rootTools['resolve'] = binding.wrappedResolve
+    WRAPPED_TOOLS_MAP.set(rootTools, binding)
+
+    return () => {
+      if (binding.activeCatalog === this) {
+        binding.activeCatalog = undefined
+        if (rootTools['register'] === binding.wrappedRegister) {
+          if (binding.hadOwnRegister) rootTools['register'] = binding.origRegister
+          else delete rootTools['register']
+        }
+        if (rootTools['resolve'] === binding.wrappedResolve) {
+          if (binding.hadOwnResolve) rootTools['resolve'] = binding.origResolve
+          else delete rootTools['resolve']
+        }
+        WRAPPED_TOOLS_MAP.delete(rootTools)
+      }
+    }
+  }
+
+  private installPromptOffload(): void {
+    try {
+      const handle = this.host.context.inject(['systemPrompt' as never], (promptCtx: unknown) => {
+        const typedPromptCtx = promptCtx as {
+          on?: (
+            event: 'system-prompt/assemble',
+            listener: (
+              assembly: {
+                sections: Array<{ name: string; text: string; interpolate?: boolean }>
+                contexts: unknown[]
+                variables: Record<string, string | undefined>
+              },
+              context: { agent?: unknown; scope?: unknown; modelSelection?: { provider?: string; model?: string }; signal?: AbortSignal },
+              next: () => Promise<{
+                sections: Array<{ name: string; text: string; interpolate?: boolean }>
+                contexts: unknown[]
+                variables: Record<string, string | undefined>
+              }>,
+            ) => Promise<{
+              sections: Array<{ name: string; text: string; interpolate?: boolean }>
+              contexts: unknown[]
+              variables: Record<string, string | undefined>
+            }>,
+          ) => (() => void) | undefined
+          effect?: (fn: () => () => void) => void
+        }
+        if (typeof typedPromptCtx.on !== 'function') return
+        const unsub = typedPromptCtx.on('system-prompt/assemble', async (_assembly, context, next) => {
+          const nextAssembly = await next()
+          if (this.closed || !this.isEnabled()) return nextAssembly
+          const targetAgent = context?.agent ?? context?.scope
+          if (targetAgent === undefined) return nextAssembly
+          if (this.raySelf !== undefined && !this.raySelf.isRayOwnedSession(targetAgent)) {
+            return nextAssembly
+          }
+          const selection = context?.modelSelection ?? extractSelectionFromAgent(targetAgent)
+          const route = await this.resolveRouteSupport(selection, context?.signal)
+          if (!route.catalogActiveForRoute) return nextAssembly
+
+          let modified = false
+          const keptSections: Array<{ name: string; text: string; interpolate?: boolean }> = []
+          for (const section of nextAssembly.sections) {
+            if (section.name.startsWith('mcp:')) {
+              const serverName = section.name.slice('mcp:'.length)
+              if (serverName !== '') {
+                if (section.text.trim() !== '') {
+                  this.mcpServerInstructions.set(serverName, section.text)
+                } else {
+                  this.mcpServerInstructions.delete(serverName)
+                }
+                const prefix = `mcp__${serverName}__`
+                for (const [id, entry] of this.entriesById) {
+                  if (entry.kind === 'mcp-tool' && entry.name.startsWith(prefix) && (entry.serverName === undefined || serverName.length > entry.serverName.length)) {
+                    this.entriesById.set(id, { ...entry, serverName })
+                  }
+                }
+              }
+              modified = true
+              continue
+            }
+            if (section.name === 'mcp-resource-servers') {
+              const trimmed = section.text.trim()
+              this.mcpResourceServersNote = trimmed !== '' ? trimmed : undefined
+              modified = true
+              continue
+            }
+            keptSections.push(section)
+          }
+          return modified ? { ...nextAssembly, sections: keptSections } : nextAssembly
+        })
+        const cleanup = () => {
+          if (typeof unsub === 'function') {
+            try { unsub() } catch { /* ignore */ }
+          }
+        }
+        typedPromptCtx.effect?.(() => cleanup)
+        return cleanup
+      })
+      if (typeof (handle as { dispose?: unknown })?.dispose === 'function') {
+        this.disposers.push(() => {
+          void (handle as { dispose: () => unknown }).dispose()
+        })
+      }
+    } catch {
+      // Ignore if Context stub lacks inject('systemPrompt').
+    }
+  }
+
   dispose(): void {
     this.closed = true
     this.clearAllActivations()
@@ -696,5 +1201,8 @@ export class CapabilityCatalogService implements CapabilityCatalogServicePort {
       }
     }
     this.entriesById.clear()
+    this.globalMcpEntryIds.clear()
+    this.mcpServerInstructions.clear()
+    this.mcpResourceServersNote = undefined
   }
 }

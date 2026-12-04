@@ -5,6 +5,7 @@ import { version } from './version.js'
 export const name = 'dsh-ray-assistant-policy'
 export { AssistantPolicyService, Config, version }
 export type {
+  McpServerPolicy,
   RayIdeal,
   RayInterest,
   RayStageGoal,

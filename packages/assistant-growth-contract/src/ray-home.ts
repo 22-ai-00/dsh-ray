@@ -84,6 +84,14 @@ export interface RayKernelChangeProposal {
   readonly decidedBy?: string
 }
 
+export interface McpServerPolicy {
+  readonly trustTier?: 'external' | 'local-readonly'
+  readonly allowInTaintedTurn?: boolean
+  readonly alwaysRequireApproval?: boolean
+  readonly trustedReadOnlyTools?: readonly string[]
+  readonly taintsResult?: boolean
+}
+
 export interface RayBodyKernel {
   readonly protocol: typeof RAY_BODY_KERNEL_PROTOCOL
   readonly version: number
@@ -91,10 +99,42 @@ export interface RayBodyKernel {
   readonly fundamentalStance: Readonly<RayKernelFundamentalStance>
   readonly energy: Readonly<RayKernelEnergyConfig>
   readonly extraWritableRoots?: readonly string[]
+  readonly mcpServers?: Readonly<Record<string, McpServerPolicy>>
   readonly credentialsExcludedFromRayHome: true
   readonly externalSideEffectsRequireAuthorization: true
   readonly independentVerifierRequired: true
   readonly rollbackEnabled: true
+}
+
+export function normalizeMcpServerPolicyMap(raw: unknown): Readonly<Record<string, McpServerPolicy>> | undefined {
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return undefined
+  const out: Record<string, McpServerPolicy> = {}
+  for (const [rawServer, rawPolicy] of Object.entries(raw as Record<string, unknown>)) {
+    const serverName = rawServer.trim()
+    if (serverName === '' || rawPolicy === null || typeof rawPolicy !== 'object' || Array.isArray(rawPolicy)) {
+      continue
+    }
+    const rec = rawPolicy as Record<string, unknown>
+    const trustTier: 'external' | 'local-readonly' = rec['trustTier'] === 'local-readonly' ? 'local-readonly' : 'external'
+    const allowInTaintedTurn = rec['allowInTaintedTurn'] === false ? false : true
+    const alwaysRequireApproval = rec['alwaysRequireApproval'] === true
+    const taintsResult = rec['taintsResult'] === false ? false : true
+    const trustedReadOnlyTools = Array.isArray(rec['trustedReadOnlyTools'])
+      ? Object.freeze(
+          rec['trustedReadOnlyTools']
+            .filter((item): item is string => typeof item === 'string' && item.trim() !== '')
+            .map(item => item.trim()),
+        )
+      : undefined
+    out[serverName] = Object.freeze({
+      trustTier,
+      allowInTaintedTurn,
+      alwaysRequireApproval,
+      ...(trustedReadOnlyTools !== undefined ? { trustedReadOnlyTools } : {}),
+      taintsResult,
+    })
+  }
+  return Object.keys(out).length > 0 ? Object.freeze(out) : undefined
 }
 
 export interface RayIdeal {

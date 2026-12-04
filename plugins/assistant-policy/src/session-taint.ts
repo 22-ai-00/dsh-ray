@@ -1,11 +1,22 @@
 import type { Session } from '@deepseek-ai/dsh-session'
-import type { TaintSourceKind, TurnIsolationScope } from '@dsh-ray/assistant-growth-contract'
+import { isMcpToolName, type TaintSourceKind, type TurnIsolationScope } from '@dsh-ray/assistant-growth-contract'
 
 export interface SurfaceTaintRecord {
   readonly seq: number
   readonly source: TaintSourceKind
   readonly clearsOnShadowByRayEpisodic: boolean
   readonly acquiredAt: number
+}
+
+export interface CallDispositionEntry {
+  status: 'observed' | 'dispatched' | 'blocked'
+  name?: string
+  arguments?: unknown
+  taintSource?: TaintSourceKind
+  toolCallSeq?: number
+  fromToolCallEvent?: boolean
+  fromObserve?: boolean
+  watermarkSeq: number
 }
 
 export interface SessionTaintState {
@@ -17,8 +28,12 @@ export interface SessionTaintState {
   readonly activeRuntimeContextTaints: Set<TaintSourceKind>
   readonly carriedCompactionTaint: Set<TaintSourceKind>
   readonly inheritedTaint: Set<TaintSourceKind>
+  readonly callDispositions: Map<string, CallDispositionEntry[]>
   readonly pendingCallTaints: Map<string, TaintSourceKind>
   readonly observedToolCalls: Map<string, { readonly name: string; readonly arguments: unknown }>
+  readonly dispatchedResultSeqs: Set<number>
+  readonly blockedResultSeqs: Set<number>
+  readonly priorResultSeqs: Set<number>
   taintedInCurrentTurn: boolean
   hydratedFromEvents: boolean
 }
@@ -56,6 +71,12 @@ function asRecord(value: unknown): Record<string, unknown> | undefined {
   return value as Record<string, unknown>
 }
 
+function extractToolResultCallId(data: Record<string, unknown> | undefined): string | undefined {
+  if (typeof data?.callId === 'string') return data.callId
+  const msgSourceCallId = asRecord(asRecord(data?.message)?.source)?.callId
+  return typeof msgSourceCallId === 'string' ? msgSourceCallId : undefined
+}
+
 export function classifyToolCallTaintSource(
   toolName: string,
   args: unknown,
@@ -67,6 +88,7 @@ export function classifyToolCallTaintSource(
     const rec = asRecord(args)
     if (rec?.operation === 'lark.read-messages') return 'untrusted-tool'
   }
+  if (isMcpToolName(toolName)) return 'untrusted-tool'
   return undefined
 }
 
@@ -110,9 +132,14 @@ export class SessionTaintLedger {
   private readonly states = new Map<string, SessionTaintState>()
   private readonly sessions = new Map<string, Session>()
   private readonly now: () => number
+  private readonly toolCallClassifier: (toolName: string, args: unknown) => TaintSourceKind | undefined
 
-  constructor(now: () => number = Date.now) {
+  constructor(
+    now: () => number = Date.now,
+    toolCallClassifier: (toolName: string, args: unknown) => TaintSourceKind | undefined = classifyToolCallTaintSource,
+  ) {
     this.now = now
+    this.toolCallClassifier = toolCallClassifier
   }
 
   private getOrCreateState(sessionId: string): SessionTaintState {
@@ -124,14 +151,25 @@ export class SessionTaintLedger {
         activeRuntimeContextTaints: new Set(),
         carriedCompactionTaint: new Set(),
         inheritedTaint: new Set(),
+        callDispositions: new Map(),
         pendingCallTaints: new Map(),
         observedToolCalls: new Map(),
+        dispatchedResultSeqs: new Set(),
+        blockedResultSeqs: new Set(),
+        priorResultSeqs: new Set(),
         taintedInCurrentTurn: false,
         hydratedFromEvents: false,
       }
       this.states.set(sessionId, state)
     }
     return state
+  }
+
+  private latestSessionSeq(session: Session | undefined): number {
+    if (session === undefined) return 0
+    const events = session.snapshotEvents()
+    const last = events[events.length - 1]
+    return typeof last?.seq === 'number' && Number.isSafeInteger(last.seq) ? last.seq : 0
   }
 
   registerSession(session: Session): void {
@@ -208,8 +246,19 @@ export class SessionTaintLedger {
       const callId = typeof data?.callId === 'string' ? data.callId : undefined
       const name = typeof data?.name === 'string' ? data.name : undefined
       if (callId !== undefined && name !== undefined) {
+        const autoSource = this.toolCallClassifier(name, data?.arguments)
+        const queue = state.callDispositions.get(callId) ?? []
+        queue.push({
+          status: 'observed',
+          name,
+          arguments: data?.arguments,
+          ...(autoSource !== undefined ? { taintSource: autoSource } : {}),
+          ...(seq !== undefined ? { toolCallSeq: seq } : {}),
+          fromToolCallEvent: true,
+          watermarkSeq: seq ?? this.latestSessionSeq(session),
+        })
+        state.callDispositions.set(callId, queue)
         state.observedToolCalls.set(callId, { name, arguments: data?.arguments })
-        const autoSource = classifyToolCallTaintSource(name, data?.arguments)
         if (autoSource !== undefined && !state.pendingCallTaints.has(callId)) {
           state.pendingCallTaints.set(callId, autoSource)
         }
@@ -250,6 +299,9 @@ export class SessionTaintLedger {
         if (type === 'tool/result') {
           // ToolResultPruner leaves truncated head/tail slices on the surface -> preserve taint on replacement seq.
           const primary = shadowedRecords[0]!
+          if (shadowedRecords.some(rec => state.dispatchedResultSeqs.has(rec.seq))) {
+            state.dispatchedResultSeqs.add(seq)
+          }
           state.activeSurfaceTaints.set(seq, {
             seq,
             source: primary.source,
@@ -296,28 +348,113 @@ export class SessionTaintLedger {
     }
 
     if (type === 'tool/result') {
-      const callId = typeof data?.callId === 'string'
-        ? data.callId
-        : typeof messageSource?.callId === 'string'
-          ? messageSource.callId
-          : undefined
-      let source: TaintSourceKind | undefined
+      if (isReplaceOp) return
+      const callId = extractToolResultCallId(data)
+      let matchedEntry: CallDispositionEntry | undefined
+      let isBlockedOnly = false
+
       if (callId !== undefined) {
-        source = state.pendingCallTaints.get(callId)
+        const queue = state.callDispositions.get(callId)
+        if (queue !== undefined && queue.length > 0) {
+          if (sourceEventSeqs !== undefined) {
+            const idx = queue.findIndex(entry => entry.toolCallSeq !== undefined && sourceEventSeqs.has(entry.toolCallSeq))
+            if (idx >= 0) {
+              matchedEntry = queue.splice(idx, 1)[0]
+              const hasOverlappingDispatched = queue.some(entry => entry.status === 'dispatched')
+              if (matchedEntry?.status === 'blocked') {
+                if (!hasOverlappingDispatched) {
+                  isBlockedOnly = true
+                } else {
+                  const activeDispatched = queue.find(entry => entry.status === 'dispatched')
+                  const resolvedName = activeDispatched?.name ?? matchedEntry.name
+                  const resolvedArgs = activeDispatched?.arguments ?? matchedEntry.arguments
+                  const resolvedTaint = activeDispatched?.taintSource ?? matchedEntry.taintSource
+                  matchedEntry = {
+                    ...matchedEntry,
+                    status: 'dispatched',
+                    ...(resolvedName !== undefined ? { name: resolvedName } : {}),
+                    ...(resolvedArgs !== undefined ? { arguments: resolvedArgs } : {}),
+                    ...(resolvedTaint !== undefined ? { taintSource: resolvedTaint } : {}),
+                  }
+                }
+              }
+            }
+          }
+          if (matchedEntry === undefined && queue.length > 0) {
+            const hasDispatched = queue.some(entry => entry.status === 'dispatched')
+            const hasOnlyBlocked = queue.every(entry => entry.status === 'blocked')
+            if (hasOnlyBlocked) {
+              matchedEntry = queue.shift()
+              isBlockedOnly = true
+            } else if (hasDispatched) {
+              const msgIsError = asRecord(data?.message)?.isError === true || data?.error !== undefined
+              if (!msgIsError) {
+                const dIdx = queue.findIndex(entry => entry.status === 'dispatched')
+                matchedEntry = dIdx >= 0 ? queue.splice(dIdx, 1)[0] : queue.shift()
+              } else {
+                const bIdx = queue.findIndex(entry => entry.status === 'blocked')
+                if (bIdx >= 0) {
+                  // Fail closed under concurrent/ambiguous duplicate-callId overlap:
+                  // consume the blocked entry while retaining taint from the active dispatched call.
+                  const blockedEntry = queue.splice(bIdx, 1)[0]!
+                  const activeDispatched = queue.find(entry => entry.status === 'dispatched')
+                  const resolvedName = activeDispatched?.name ?? blockedEntry.name
+                  const resolvedArgs = activeDispatched?.arguments ?? blockedEntry.arguments
+                  const resolvedTaint = activeDispatched?.taintSource ?? blockedEntry.taintSource
+                  matchedEntry = {
+                    ...blockedEntry,
+                    status: 'dispatched',
+                    ...(resolvedName !== undefined ? { name: resolvedName } : {}),
+                    ...(resolvedArgs !== undefined ? { arguments: resolvedArgs } : {}),
+                    ...(resolvedTaint !== undefined ? { taintSource: resolvedTaint } : {}),
+                  }
+                } else {
+                  const dIdx = queue.findIndex(entry => entry.status === 'dispatched')
+                  matchedEntry = dIdx >= 0 ? queue.splice(dIdx, 1)[0] : queue.shift()
+                }
+              }
+            } else {
+              matchedEntry = queue.shift()
+              if (matchedEntry?.status === 'blocked') {
+                isBlockedOnly = true
+              }
+            }
+          }
+          if (queue.length === 0) {
+            state.callDispositions.delete(callId)
+          }
+        }
+      }
+
+      if (isBlockedOnly) {
+        state.blockedResultSeqs.add(seq)
+        return
+      }
+
+      state.dispatchedResultSeqs.add(seq)
+
+      let source: TaintSourceKind | undefined = matchedEntry?.taintSource
+      if (source === undefined && callId !== undefined) {
+        if (matchedEntry?.name !== undefined) {
+          source = this.toolCallClassifier(matchedEntry.name, matchedEntry.arguments)
+        }
+        if (source === undefined) {
+          source = state.pendingCallTaints.get(callId)
+        }
         if (source === undefined) {
           const observed = state.observedToolCalls.get(callId)
           if (observed !== undefined) {
-            source = classifyToolCallTaintSource(observed.name, observed.arguments)
+            source = this.toolCallClassifier(observed.name, observed.arguments)
           }
         }
       }
       if (source === undefined && typeof data?.name === 'string') {
-        source = classifyToolCallTaintSource(data.name, undefined)
+        source = this.toolCallClassifier(data.name, undefined)
+      }
+      if (callId !== undefined && !state.callDispositions.get(callId)?.some(entry => entry.status === 'dispatched')) {
+        state.pendingCallTaints.delete(callId)
       }
       if (source !== undefined) {
-        if (callId !== undefined) {
-          state.pendingCallTaints.delete(callId)
-        }
         state.activeSurfaceTaints.set(seq, {
           seq,
           source,
@@ -325,6 +462,90 @@ export class SessionTaintLedger {
           acquiredAt: this.now(),
         })
         state.taintedInCurrentTurn = true
+      }
+    }
+  }
+
+  discardBlockedToolCall(sessionId: string, callId: string): void {
+    const state = this.getOrCreateState(sessionId)
+    const session = this.sessions.get(sessionId)
+    const queue = state.callDispositions.get(callId) ?? []
+    let target: CallDispositionEntry | undefined
+    for (let i = queue.length - 1; i >= 0; i -= 1) {
+      if (queue[i]!.status === 'observed') {
+        target = queue[i]!
+        break
+      }
+    }
+    const watermarkSeq = this.latestSessionSeq(session)
+    if (target !== undefined) {
+      target.status = 'blocked'
+      target.watermarkSeq = Math.max(target.watermarkSeq, watermarkSeq)
+    } else {
+      queue.push({
+        status: 'blocked',
+        watermarkSeq,
+      })
+    }
+    state.callDispositions.set(callId, queue)
+    if (!queue.some(entry => entry.status === 'dispatched')) {
+      state.pendingCallTaints.delete(callId)
+      state.observedToolCalls.delete(callId)
+    }
+  }
+
+  unblockDispatchedToolCall(
+    sessionId: string,
+    callId: string,
+    toolName?: string,
+    args?: unknown,
+  ): void {
+    const state = this.getOrCreateState(sessionId)
+    const session = this.sessions.get(sessionId)
+    if (session !== undefined) {
+      for (const ev of session.snapshotEvents()) {
+        if (ev.type === 'tool/result' && typeof ev.seq === 'number' && Number.isSafeInteger(ev.seq)) {
+          const evCallId = extractToolResultCallId(asRecord(ev.data))
+          if (evCallId === callId) {
+            state.priorResultSeqs.add(ev.seq)
+          }
+        }
+      }
+    }
+    const queue = state.callDispositions.get(callId) ?? []
+    let target: CallDispositionEntry | undefined
+    for (let i = queue.length - 1; i >= 0; i -= 1) {
+      if (queue[i]!.status === 'observed') {
+        target = queue[i]!
+        break
+      }
+    }
+    const watermarkSeq = this.latestSessionSeq(session)
+    if (target !== undefined) {
+      target.status = 'dispatched'
+      if (toolName !== undefined) target.name = toolName
+      if (args !== undefined) target.arguments = args
+      if (target.taintSource === undefined && target.name !== undefined) {
+        const autoSource = this.toolCallClassifier(target.name, target.arguments)
+        if (autoSource !== undefined) target.taintSource = autoSource
+      }
+      target.watermarkSeq = Math.max(target.watermarkSeq, watermarkSeq)
+    } else {
+      const source = toolName !== undefined ? this.toolCallClassifier(toolName, args) : undefined
+      queue.push({
+        status: 'dispatched',
+        ...(toolName !== undefined ? { name: toolName } : {}),
+        ...(args !== undefined ? { arguments: args } : {}),
+        ...(source !== undefined ? { taintSource: source } : {}),
+        watermarkSeq,
+      })
+      target = queue[queue.length - 1]!
+    }
+    state.callDispositions.set(callId, queue)
+    if (toolName !== undefined) {
+      state.observedToolCalls.set(callId, { name: toolName, arguments: args })
+      if (target.taintSource !== undefined) {
+        state.pendingCallTaints.set(callId, target.taintSource)
       }
     }
   }
@@ -337,8 +558,36 @@ export class SessionTaintLedger {
     extraSource?: TaintSourceKind,
   ): void {
     const state = this.getOrCreateState(sessionId)
+    const session = this.sessions.get(sessionId)
+    const source = extraSource ?? this.toolCallClassifier(toolName, args)
+    const queue = state.callDispositions.get(callId) ?? []
+    let target: CallDispositionEntry | undefined
+    for (let i = queue.length - 1; i >= 0; i -= 1) {
+      const entry = queue[i]!
+      if (entry.status === 'observed' && entry.fromToolCallEvent && !entry.fromObserve) {
+        target = entry
+        break
+      }
+    }
+    const watermarkSeq = this.latestSessionSeq(session)
+    if (target !== undefined) {
+      target.name = toolName
+      target.arguments = args
+      if (source !== undefined) target.taintSource = source
+      target.fromObserve = true
+      target.watermarkSeq = Math.max(target.watermarkSeq, watermarkSeq)
+    } else {
+      queue.push({
+        status: 'observed',
+        name: toolName,
+        arguments: args,
+        ...(source !== undefined ? { taintSource: source } : {}),
+        fromObserve: true,
+        watermarkSeq,
+      })
+    }
+    state.callDispositions.set(callId, queue)
     state.observedToolCalls.set(callId, { name: toolName, arguments: args })
-    const source = extraSource ?? classifyToolCallTaintSource(toolName, args)
     if (source !== undefined) {
       state.pendingCallTaints.set(callId, source)
     }
@@ -346,15 +595,49 @@ export class SessionTaintLedger {
 
   markCallTaint(sessionId: string, callId: string, source: TaintSourceKind): void {
     const state = this.getOrCreateState(sessionId)
-    state.pendingCallTaints.set(callId, source)
+    const queue = state.callDispositions.get(callId)
+    if (queue !== undefined && queue.length > 0) {
+      const hasActiveOrDispatched = queue.some(entry => entry.status !== 'blocked')
+      if (!hasActiveOrDispatched) return
+      let target: CallDispositionEntry | undefined
+      for (let i = queue.length - 1; i >= 0; i -= 1) {
+        const entry = queue[i]!
+        if (entry.status === 'dispatched' && entry.taintSource === undefined) {
+          target = entry
+          break
+        }
+      }
+      if (target === undefined) {
+        for (let i = queue.length - 1; i >= 0; i -= 1) {
+          const entry = queue[i]!
+          if (entry.status !== 'blocked') {
+            target = entry
+            break
+          }
+        }
+      }
+      if (target !== undefined) {
+        target.taintSource = source
+      }
+    } else {
+      state.pendingCallTaints.set(callId, source)
+    }
     const session = this.sessions.get(sessionId)
     if (session !== undefined) {
-      // If tool/result was already appended, attach directly to its surface seq.
-      for (const ev of session.snapshotEvents()) {
-        if (ev.type === 'tool/result') {
-          const msgSource = asRecord(asRecord(ev.data)?.message)?.source
-          if (asRecord(msgSource)?.callId === callId && session.surface.nodes.includes(ev.seq)) {
-            state.pendingCallTaints.delete(callId)
+      // If tool/result was already appended for this execution, attach directly to its latest surface seq.
+      const events = session.snapshotEvents()
+      for (let i = events.length - 1; i >= 0; i -= 1) {
+        const ev = events[i]!
+        if (ev.type === 'tool/result' && typeof ev.seq === 'number' && Number.isSafeInteger(ev.seq)) {
+          if (state.blockedResultSeqs.has(ev.seq) || state.priorResultSeqs.has(ev.seq)) {
+            continue
+          }
+          const evCallId = extractToolResultCallId(asRecord(ev.data))
+          if (evCallId === callId && session.surface.nodes.includes(ev.seq)) {
+            if (!state.callDispositions.get(callId)?.some(entry => entry.status === 'dispatched')) {
+              state.pendingCallTaints.delete(callId)
+            }
+            state.dispatchedResultSeqs.add(ev.seq)
             state.activeSurfaceTaints.set(Number(ev.seq), {
               seq: Number(ev.seq),
               source,
@@ -362,6 +645,7 @@ export class SessionTaintLedger {
               acquiredAt: this.now(),
             })
             state.taintedInCurrentTurn = true
+            break
           }
         }
       }

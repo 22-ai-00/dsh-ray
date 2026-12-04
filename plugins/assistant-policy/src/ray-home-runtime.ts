@@ -72,9 +72,11 @@ import {
   isRayKernelPath,
   isRayProtectedPath,
   normalizeKernelExtraWritableRoots,
+  normalizeMcpServerPolicyMap,
   registerCatalogAwareTool,
   resolveConfiguredRayHome,
   type AutobiographyKind,
+  type McpServerPolicy,
   type RayAutobiographyEntry,
   type RayBodyKernel,
   type RayCapabilityProvenance,
@@ -467,16 +469,24 @@ function normalizeLoadedBodyKernel(existing: RayBodyKernel): RayBodyKernel {
     : undefined
   const extraRootsChanged = hasRawExtraWritableRoots
     && JSON.stringify(normalizedExtraWritableRoots) !== JSON.stringify((existing as { extraWritableRoots?: unknown }).extraWritableRoots)
+  const hasRawMcpServers = existing.mcpServers !== undefined
+  const normalizedMcpServers = hasRawMcpServers
+    ? normalizeMcpServerPolicyMap(existing.mcpServers)
+    : undefined
+  const mcpServersChanged = hasRawMcpServers
+    && JSON.stringify(normalizedMcpServers ?? null) !== JSON.stringify(existing.mcpServers ?? null)
   const needsUpdate = rawEnergy.maxConcurrentWorkers === undefined
     || rawEnergy.freeEnergyReserveRatio === undefined
     || rawEnergy.windDownUtilizationRatio === undefined
     || existing.credentialsExcludedFromRayHome !== true
     || extraRootsChanged
+    || mcpServersChanged
   if (!needsUpdate) return existing
   return Object.freeze({
     ...existing,
     credentialsExcludedFromRayHome: true as const,
     ...(normalizedExtraWritableRoots !== undefined ? { extraWritableRoots: normalizedExtraWritableRoots } : {}),
+    ...(normalizedMcpServers !== undefined ? { mcpServers: normalizedMcpServers } : {}),
     energy: Object.freeze({
       dailyTokenCap,
       freeEnergyRatioBp,
@@ -699,6 +709,11 @@ export class RayHomeRuntime {
     return normalizeKernelExtraWritableRoots(raw).filter(
       root => !isPathInsideRoot(this.rayHome, root) && !isRayProtectedPath(this.rayHome, root),
     )
+  }
+
+  mcpServerPolicies(): Readonly<Record<string, McpServerPolicy>> | undefined {
+    this.assertActive()
+    return this.kernel.mcpServers
   }
 
   checkOwnerEnergyBudget(requestedTokens: number): RayEnergyBudgetCheck {

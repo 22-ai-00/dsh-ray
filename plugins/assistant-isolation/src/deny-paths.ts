@@ -282,6 +282,47 @@ function scanSensitiveFiles(
   }
 }
 
+function addProfileConfigDenyPaths(
+  dshHome: string,
+  out: Set<string>,
+  platform: NodeJS.Platform,
+): void {
+  const pathApi = platform === 'win32' ? win32 : posix
+  const profilesDir = pathApi.join(dshHome, 'profiles')
+  let profileEntries: Dirent[]
+  try {
+    profileEntries = readdirSync(profilesDir, { withFileTypes: true })
+  } catch {
+    return
+  }
+  const fixedConfigFiles = ['cordis.yml', 'cordis.patch.yml', 'settings.json']
+  for (const entry of profileEntries) {
+    if (entry.name.startsWith('.')) continue
+    const profileDir = pathApi.join(profilesDir, entry.name)
+    let isDir = entry.isDirectory()
+    if (entry.isSymbolicLink()) {
+      try {
+        isDir = lstatSync(realpathSync(profileDir)).isDirectory()
+      } catch {
+        isDir = false
+      }
+    }
+    if (!isDir) continue
+    for (const file of fixedConfigFiles) {
+      addWithSqliteSidecars(out, pathApi.join(profileDir, file), platform)
+    }
+    try {
+      for (const child of readdirSync(profileDir, { withFileTypes: true })) {
+        if (child.name.startsWith('cordis.patch.yml.')) {
+          addWithSqliteSidecars(out, pathApi.join(profileDir, child.name), platform)
+        }
+      }
+    } catch {
+      // Ignore unreadable profile directory.
+    }
+  }
+}
+
 function collectKeyPathsFromRecord(
   value: unknown,
   out: Set<string>,
@@ -516,6 +557,7 @@ export function resolveUnifiedDenyPaths(
         3,
         new Set(['assistant-workspace', 'profiles', 'node_modules', '.git', 'tmp', 'workspaces']),
       )
+      addProfileConfigDenyPaths(dh, denySet, platform)
     }
   }
 

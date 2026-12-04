@@ -8,12 +8,15 @@ import type { GenerateOptions, StreamChunk } from '@deepseek-ai/dsh-llm'
 import type { PermissionPresetService } from '@deepseek-ai/dsh-permission-presets'
 import type { Session } from '@deepseek-ai/dsh-session'
 import Schema from '@deepseek-ai/schemastery'
-import type { ToolDefinition, ToolExecution, ToolGuard } from '@deepseek-ai/dsh-tools'
+import type { PreToolDecision, ToolDefinition, ToolExecution, ToolGuard } from '@deepseek-ai/dsh-tools'
 import type { ApprovalRequest } from '@deepseek-ai/dsh-user-approval'
 import {
   defaultRayPluginStatePath,
   formatCapabilityAbApprovalTarget,
+  isMcpResourceToolName,
+  isMcpToolName,
   normalizeKernelExtraWritableRoots,
+  type McpServerPolicy,
   type TaintSourceKind,
   type TurnIsolationScope,
   type TurnIsolationScopeProvider,
@@ -31,8 +34,16 @@ import {
 import { registerApprovalReviewerSessionEvent } from './session-event-registration.js'
 import {
   SessionTaintLedger,
+  classifyToolCallTaintSource,
   type SessionTaintSnapshot,
 } from './session-taint.js'
+import {
+  intersectTrustedReadOnlyTools,
+  isTrustedReadOnlyMcpTool,
+  resolveEffectiveMcpServerPolicy,
+  resolveMcpResourceServerArg,
+  resolveMcpServerName,
+} from './mcp-policy.js'
 import {
   AUTO_REVIEW_APPROVAL_REASON,
   HUMAN_APPROVAL_REASON,
@@ -100,6 +111,7 @@ export interface Config {
   proposalMaintenanceIntervalMs?: number
   extraWritableRoots?: string[]
   capabilityCatalog?: boolean
+  mcpServers?: Record<string, McpServerPolicy>
 }
 
 export interface PolicyBudgetReservationInput {
@@ -343,6 +355,14 @@ const ruleSchema = Schema.object({
   idempotencyKey: tokenStringSchema,
 })
 
+const mcpServerPolicySchema = Schema.object({
+  trustTier: Schema.union(['external', 'local-readonly'] as const).default('external'),
+  allowInTaintedTurn: Schema.boolean().default(true),
+  alwaysRequireApproval: Schema.boolean().default(false),
+  trustedReadOnlyTools: Schema.array(Schema.string()),
+  taintsResult: Schema.boolean().default(true),
+})
+
 const configSchema = Schema.object({
   databasePath: Schema.string(),
   rayHome: Schema.union([Schema.string(), Schema.const(false)]),
@@ -357,6 +377,7 @@ const configSchema = Schema.object({
   proposalMaintenanceIntervalMs: Schema.number().step(1).min(0).max(2_147_483_647).default(15_000),
   extraWritableRoots: Schema.array(Schema.string()),
   capabilityCatalog: Schema.boolean().default(false),
+  mcpServers: Schema.dict(mcpServerPolicySchema),
   rules: Schema.array(ruleSchema).default([]),
   budgets: Schema.array(Schema.object({
     id: Schema.string().min(1).required(),
@@ -661,10 +682,13 @@ export class AssistantPolicyService extends Service {
   private readonly turnIsolationScopeProviders = new Set<TurnIsolationScopeProvider>()
   private readonly sessionTaintLedger: SessionTaintLedger
   private readonly externalPermissionRules = new Map<string, ExternalPermissionToolRule>()
+  private readonly mcpServerPolicies = new Map<string, McpServerPolicy>()
   private readonly approvalChannelProbes = new Set<() => boolean>()
   private readonly ownerDirectReplyPredicates = new Set<(execution: Readonly<ToolExecution>) => boolean>()
   private readonly ownerPrincipalResolvers = new Set<(execution: Readonly<ToolExecution>) => string | undefined>()
   private readonly verifiedToolGrants = new WeakMap<Readonly<ToolExecution>, VerifiedToolGrant>()
+  private readonly preDispatchDeniedExecutions = new WeakSet<Readonly<ToolExecution>>()
+  private readonly dispatchedExecutions = new WeakSet<Readonly<ToolExecution>>()
   private readonly proposalChangeListeners = new Set<(event: ProposalChangeEvent) => void>()
   private readonly proposalRevisionWaiters = new Set<{ afterRevision: number; resolve: (rev: number) => void }>()
   private proposalRevision = 0
@@ -881,7 +905,12 @@ export class AssistantPolicyService extends Service {
       toolDefaultEffect: config.toolDefaultEffect ?? 'deny', autoReview: config.autoReview ?? null })
     this.toolDefaultEffect = this.configuration.toolDefaultEffect
     this.now = options.now ?? Date.now
-    this.sessionTaintLedger = new SessionTaintLedger(this.now)
+    this.sessionTaintLedger = new SessionTaintLedger(this.now, (toolName, args) => {
+      if (isMcpToolName(toolName)) {
+        return this.shouldMcpToolCallTaintResult(toolName, args) ? 'untrusted-tool' : undefined
+      }
+      return classifyToolCallTaintSource(toolName, args)
+    })
     this.registerTurnIsolationScopeProvider((sessionId) => this.sessionTaintLedger.resolveScope(sessionId))
     this.externalPermissionRules.set('builtin:evaluation_capability_ab', {
       id: 'builtin:evaluation_capability_ab',
@@ -912,11 +941,32 @@ export class AssistantPolicyService extends Service {
           rayHome: activeRayHome,
           now: this.now,
         })
+    this.refreshMcpServerPolicies(config.mcpServers)
     this.capabilityCatalogService = new CapabilityCatalogService({
       context: ctx,
       isActive: () => this.active,
       registerPreauthorizedTool: (caller, definition, authorize, opts) =>
         this.registerPreauthorizedTool(caller, definition, authorize, opts),
+      isSessionTainted: (agent) => {
+        const sid = (agent as { session?: { id?: unknown } } | undefined)?.session?.id
+        return typeof sid === 'string' && sid !== '' ? this.resolveTurnIsolationScope(sid)?.tainted === true : false
+      },
+      isMcpServerBlockedInTaintedTurn: (serverName) =>
+        resolveEffectiveMcpServerPolicy(this.mcpServerPolicies.get(serverName)).allowInTaintedTurn === false,
+      resolveMcpServerName: (publicName, extraServerNames) => {
+        const mcpManager = this.policyContext.get('mcpManager' as never, false)
+        const combined = new Set<string>(this.mcpServerPolicies.keys())
+        if (extraServerNames !== undefined) {
+          for (const s of extraServerNames) combined.add(s)
+        }
+        return resolveMcpServerName(publicName, mcpManager, combined)
+      },
+      isMcpToolGated: (serverName, publicName) => {
+        const effectiveServer = serverName ?? 'unknown'
+        const policy = this.mcpServerPolicies.get(effectiveServer)
+        const mcpManager = this.policyContext.get('mcpManager' as never, false)
+        return !isTrustedReadOnlyMcpTool(effectiveServer, publicName, policy, mcpManager)
+      },
     }, this.rayHomeRuntime, {
       configEnabled: config.capabilityCatalog === true,
       now: this.now,
@@ -1106,6 +1156,7 @@ export class AssistantPolicyService extends Service {
       this.configuration = nextConfiguration
       this.policy = nextEffective.policy
       this.budgets = nextEffective.budgets
+      this.refreshMcpServerPolicies(nextConfig.mcpServers)
       this.capabilityCatalogService?.setConfigEnabled(nextConfig.capabilityCatalog === true)
       const nextIntervalMs = nextConfig.proposalMaintenanceIntervalMs ?? 15_000
       if (nextIntervalMs !== this.maintenanceIntervalMs) {
@@ -1163,7 +1214,16 @@ export class AssistantPolicyService extends Service {
         }
         if (!start.nativeAutoLive || approvalPermissionFingerprint(events) !== start.fingerprint) return changed
       }
+      const markBlockedBeforeDispatch = (execution: Readonly<ToolExecution>): void => {
+        if (this.preDispatchDeniedExecutions.has(execution)) return
+        this.preDispatchDeniedExecutions.add(execution)
+        const sessionId = execution.agent?.session?.id
+        if (sessionId !== undefined) {
+          this.sessionTaintLedger.discardBlockedToolCall(String(sessionId), String(execution.callId))
+        }
+      }
       toolsCtx.on('tools/pre-execute', async (execution, next) => {
+        const decision = await (async (): Promise<PreToolDecision> => {
         const kernelDenial = this.rayHomeRuntime?.inspectToolExecutionForKernel(execution)
         if (kernelDenial !== undefined) {
           this.ledger.appendAudit({
@@ -1213,6 +1273,18 @@ export class AssistantPolicyService extends Service {
             details: { callId: execution.callId, workspace: walledWorkspace },
           })
           return { kind: 'deny', reason: writeBoundaryDenial }
+        }
+        const mcpTaintedDenial = this.checkTaintedMcpDeny(execution, isTainted)
+        if (mcpTaintedDenial !== undefined) {
+          this.ledger.appendAudit({
+            actor: `tool:${execution.name}`,
+            action: 'execute',
+            resource: { kind: 'tool', id: execution.name },
+            outcome: 'denied',
+            reasonCode: 'mcp-tainted-denied',
+            details: { callId: execution.callId },
+          })
+          return { kind: 'deny', reason: mcpTaintedDenial }
         }
         const gated = this.classifyTaintedGatedTool(execution, isTainted, walledWorkspace)
         if (gated !== undefined) {
@@ -1348,25 +1420,60 @@ export class AssistantPolicyService extends Service {
             ? AUTO_REVIEW_APPROVAL_REASON
             : HUMAN_APPROVAL_REASON,
         }
+        })()
+        if (decision?.kind === 'deny' || decision?.kind === 'cancel') {
+          markBlockedBeforeDispatch(execution)
+        }
+        return decision
       })
       const guard = createPolicyToolGuard(this)
       toolsCtx.tools.guard((execution) => {
         const defense = this.verifyGrantDefenseInDepth(execution)
-        if (defense !== undefined) return defense
-        return nativeAutoFenceFailure(execution) ?? guard(execution)
+        if (defense !== undefined) {
+          markBlockedBeforeDispatch(execution)
+          return defense
+        }
+        const denial = nativeAutoFenceFailure(execution) ?? guard(execution)
+        if (denial !== undefined) {
+          markBlockedBeforeDispatch(execution)
+        }
+        return denial
       })
       toolsCtx.on('tools/execute', (execution, next) => {
         const fenceFailure = nativeAutoFenceFailure(execution)
-        if (fenceFailure !== undefined) throw new Error(fenceFailure)
+        if (fenceFailure !== undefined) {
+          markBlockedBeforeDispatch(execution)
+          throw new Error(fenceFailure)
+        }
         const defense = this.verifyGrantDefenseInDepth(execution)
-        if (defense !== undefined) throw new Error(defense)
+        if (defense !== undefined) {
+          markBlockedBeforeDispatch(execution)
+          throw new Error(defense)
+        }
+        this.dispatchedExecutions.add(execution)
+        const session = execution.agent?.session
+        if (session !== undefined) {
+          this.sessionTaintLedger.unblockDispatchedToolCall(
+            String(session.id),
+            String(execution.callId),
+            execution.name,
+            execution.arguments,
+          )
+        }
         return next()
       })
       toolsCtx.on('tools/post-execute', createShellTruncationPostExecuteHandler())
       toolsCtx.on('tools/result', (execution) => {
+        if (this.preDispatchDeniedExecutions.has(execution) || !this.dispatchedExecutions.has(execution)) {
+          markBlockedBeforeDispatch(execution)
+          return
+        }
         const session = execution.agent?.session
         if (session === undefined) return
         const sessionId = String(session.id)
+        if (isMcpToolName(execution.name) && this.shouldMcpToolCallTaintResult(execution.name, execution.arguments)) {
+          this.sessionTaintLedger.markCallTaint(sessionId, String(execution.callId), 'untrusted-tool')
+        }
         for (const rule of this.externalPermissionRules.values()) {
           try {
             if (rule.taintsOnResult !== undefined && rule.matches(execution)) {
@@ -2695,6 +2802,71 @@ export class AssistantPolicyService extends Service {
     return undefined
   }
 
+  private refreshMcpServerPolicies(configMcpServers?: Readonly<Record<string, McpServerPolicy>>): void {
+    this.mcpServerPolicies.clear()
+    const kernelPolicies = this.rayHomeRuntime?.mcpServerPolicies()
+    if (kernelPolicies !== undefined) {
+      for (const [serverName, rawPolicy] of Object.entries(kernelPolicies)) {
+        const clean = serverName.trim()
+        if (clean !== '') {
+          this.mcpServerPolicies.set(clean, resolveEffectiveMcpServerPolicy(rawPolicy))
+        }
+      }
+    }
+    if (configMcpServers !== undefined && configMcpServers !== null && typeof configMcpServers === 'object') {
+      for (const [serverName, rawPolicy] of Object.entries(configMcpServers)) {
+        const clean = serverName.trim()
+        if (clean === '') continue
+        const fromKernel = this.mcpServerPolicies.get(clean)
+        const resolved = resolveEffectiveMcpServerPolicy(rawPolicy)
+        // Kernel restrictions (trustTier: 'external' / allowInTaintedTurn: false / alwaysRequireApproval: true / trustedReadOnlyTools / taintsResult: true) cannot be weakened by config.
+        this.mcpServerPolicies.set(clean, fromKernel === undefined ? resolved : {
+          ...resolved,
+          trustTier: fromKernel.trustTier === 'external' ? 'external' : resolved.trustTier,
+          allowInTaintedTurn: fromKernel.allowInTaintedTurn === false ? false : resolved.allowInTaintedTurn,
+          alwaysRequireApproval: fromKernel.alwaysRequireApproval === true || resolved.alwaysRequireApproval,
+          trustedReadOnlyTools: intersectTrustedReadOnlyTools(
+            clean,
+            fromKernel.trustedReadOnlyTools ?? [],
+            resolved.trustedReadOnlyTools ?? [],
+          ),
+          taintsResult: fromKernel.taintsResult === false ? resolved.taintsResult : true,
+        })
+      }
+    }
+  }
+
+  private resolveMcpPolicyAndServer(toolName: string, args: unknown): {
+    readonly serverName: string
+    readonly policy: Readonly<Required<McpServerPolicy>>
+    readonly mcpManager: unknown
+  } {
+    const mcpManager = this.policyContext.get('mcpManager' as never, false)
+    const serverName = isMcpResourceToolName(toolName)
+      ? resolveMcpResourceServerArg(args)
+      : (resolveMcpServerName(toolName, mcpManager, this.mcpServerPolicies.keys()) ?? 'unknown')
+    const policy = resolveEffectiveMcpServerPolicy(this.mcpServerPolicies.get(serverName))
+    return { serverName, policy, mcpManager }
+  }
+
+  private shouldMcpToolCallTaintResult(toolName: string, args: unknown): boolean {
+    if (!isMcpToolName(toolName)) return false
+    const { serverName, policy, mcpManager } = this.resolveMcpPolicyAndServer(toolName, args)
+    return !(policy.taintsResult === false && isTrustedReadOnlyMcpTool(serverName, toolName, policy, mcpManager))
+  }
+
+  private checkTaintedMcpDeny(
+    execution: Readonly<ToolExecution>,
+    isTainted: boolean,
+  ): string | undefined {
+    if (!isTainted || !isMcpToolName(execution.name)) return undefined
+    const { serverName, policy } = this.resolveMcpPolicyAndServer(execution.name, execution.arguments)
+    if (policy.allowInTaintedTurn === false) {
+      return `assistant-policy: [mcp-tainted-denied] MCP server "${serverName}" is disallowed in tainted turns`
+    }
+    return undefined
+  }
+
   private classifyTaintedGatedTool(
     execution: Readonly<ToolExecution>,
     isTainted: boolean,
@@ -2709,6 +2881,17 @@ export class AssistantPolicyService extends Service {
       } catch {
         // Fail-closed on malformed rule evaluation? Don't bypass built-ins; continue.
       }
+    }
+    if (isMcpToolName(execution.name)) {
+      const { serverName, policy, mcpManager } = this.resolveMcpPolicyAndServer(execution.name, execution.arguments)
+      if (isTainted && policy.allowInTaintedTurn === false) {
+        return { category: 'mcp-external', target: `${serverName}:${execution.name}` }
+      }
+      const exempt = isTrustedReadOnlyMcpTool(serverName, execution.name, policy, mcpManager)
+      if (!exempt && (isTainted || policy.alwaysRequireApproval)) {
+        return { category: 'mcp-external', target: `${serverName}:${execution.name}` }
+      }
+      return undefined
     }
     if (!isTainted) return undefined
     if (
@@ -2858,6 +3041,10 @@ export class AssistantPolicyService extends Service {
     )
     if (writeBoundaryDenial !== undefined) {
       return writeBoundaryDenial
+    }
+    const mcpTaintedDenial = this.checkTaintedMcpDeny(execution, turnScope?.tainted === true)
+    if (mcpTaintedDenial !== undefined) {
+      return mcpTaintedDenial
     }
     const grant = this.verifiedToolGrants.get(execution)
     if (grant !== undefined) {

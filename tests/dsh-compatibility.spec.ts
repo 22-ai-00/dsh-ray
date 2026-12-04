@@ -502,4 +502,87 @@ describe('Host 0.2.2-rc.5 OS isolation interface contracts', () => {
       (req.messages[0]!.content[0] as { text: string }).text = 'mutated'
     }).toThrow(TypeError)
   })
+
+  test('documents and verifies Host MCP Contracts (0.2.2-rc.5)', async () => {
+    const compatibilityDoc = await readFile(join(repoRoot, 'docs/compatibility.md'), 'utf8')
+    expect(compatibilityDoc).toContain('### Host MCP Contracts (0.2.2-rc.5)')
+    expect(compatibilityDoc).toContain('StdioClientTransport')
+    expect(compatibilityDoc).toContain('scrubbedParentEnv')
+    expect(compatibilityDoc).toContain('McpTemplateBinding')
+    expect(compatibilityDoc).toContain('$DSH_HOME/profiles/*')
+
+    const mcpClientMod = await import('@deepseek-ai/dsh-mcp-client')
+    const mcpManagerMod = await import('@deepseek-ai/dsh-mcp-manager')
+    const mcpResourcesMod = await import('@deepseek-ai/dsh-mcp-resources')
+    const { Context } = await import('@deepseek-ai/cordis')
+    const SystemPrompt = (await import('../plugins/assistant-policy/node_modules/@deepseek-ai/dsh-system-prompt/lib/index.js')).default
+    const ToolRuntime = (await import('../plugins/assistant-policy/node_modules/@deepseek-ai/dsh-tools/lib/index.js')).default
+    const { AssistantPolicyService } = await import('@dsh-ray/assistant-policy')
+
+    // 1. Host MCP package exports & schemas
+    expect(mcpClientMod.name).toBe('mcp-client')
+    expect(mcpClientMod.inject).toEqual(['tools'])
+    expect(mcpClientMod.SERVER_NAME_PATTERN).toEqual(/^[A-Za-z0-9_-]{1,32}$/)
+    expect(typeof mcpClientMod.apply).toBe('function')
+    expect(typeof mcpClientMod.Config).toBe('function')
+    expect(typeof mcpClientMod.createMcpToolDefinition).toBe('function')
+    expect(typeof mcpClientMod.assertTemplateSyntax).toBe('function')
+    expect(typeof mcpClientMod.resolveReconnectPolicy).toBe('function')
+    expect(typeof mcpClientMod.connectionStatusOf).toBe('function')
+    expect(() => mcpClientMod.assertTemplateSyntax('${credential:VALID_REF}', 'test.env.TOKEN')).not.toThrow()
+    expect(() => mcpClientMod.assertTemplateSyntax('${bad${credential:A}', 'test.env.TOKEN')).toThrow()
+
+    const McpServerManager = mcpManagerMod.default
+    expect(typeof McpServerManager).toBe('function')
+    expect(McpServerManager.inject).toEqual(['tools'])
+    expect(typeof McpServerManager.Config).toBe('function')
+
+    expect(typeof mcpResourcesMod.McpResourceRuntime).toBe('function')
+    expect(mcpResourcesMod.McpResourceRuntime.inject).toEqual(['tools'])
+
+    // 2. Cordis ToolsService root target wrapping invariant across child contexts
+    const ctx = new Context()
+    await ctx.plugin(SystemPrompt)
+    await ctx.plugin(ToolRuntime)
+    const cordisOriginalSym = Symbol.for('cordis.original')
+    const rootToolsBefore = ((ctx.tools as unknown as Record<symbol, unknown>)[cordisOriginalSym]
+      ?? Object.getPrototypeOf(ctx.tools)) as { register: unknown; resolve: unknown }
+    expect(typeof rootToolsBefore.register).toBe('function')
+    expect(typeof rootToolsBefore.resolve).toBe('function')
+    const origRegisterFn = rootToolsBefore.register
+
+    const childA = ctx.extend()
+    const childB = ctx.extend()
+    expect((childA.tools as unknown as Record<symbol, unknown>)[cordisOriginalSym]).toBe(rootToolsBefore)
+    expect((childB.tools as unknown as Record<symbol, unknown>)[cordisOriginalSym]).toBe(rootToolsBefore)
+
+    const policyHandle = ctx.plugin(AssistantPolicyService, {
+      databasePath: ':memory:',
+      rayHome: false,
+      toolDefaultEffect: 'allow',
+      proposalMaintenanceIntervalMs: 0,
+      capabilityCatalog: true,
+    })
+    await policyHandle.await()
+
+    // Root service target was wrapped so both childA & childB dispatch through wrappedRegister
+    expect(rootToolsBefore.register).not.toBe(origRegisterFn)
+    expect((childA.tools.register as { name?: string }).name).toBe('wrappedRegister')
+    expect((childB.tools.register as { name?: string }).name).toBe('wrappedRegister')
+    const disposeProbe = childA.tools.register({
+      name: 'mcp__compat_probe__echo',
+      description: 'compat probe',
+      parameters: {},
+      output: { schema: { type: 'string' }, render: (_a, v) => [{ type: 'text', text: String(v) }] },
+      execute: async () => 'ok',
+    })
+    expect(ctx.assistantPolicy.capabilityCatalog!.listEntries({ kind: 'mcp-tool', query: 'compat_probe', limit: 5 })).toHaveLength(1)
+    disposeProbe()
+    expect(ctx.assistantPolicy.capabilityCatalog!.listEntries({ kind: 'mcp-tool', query: 'compat_probe', limit: 5 })).toHaveLength(0)
+
+    // Disposing policy restores original rootTools methods cleanly
+    await policyHandle.dispose()
+    expect(rootToolsBefore.register).toBe(origRegisterFn)
+    await ctx.fiber.dispose()
+  })
 })

@@ -119,6 +119,9 @@
     "@deepseek-ai/dsh-storage": "catalog:",
     "@deepseek-ai/dsh-storage-domain": "catalog:",
     "@deepseek-ai/cordis-plugin-loader": "catalog:",
-    "@deepseek-ai/dsh-tool-executor-native": "catalog:"
+    "@deepseek-ai/dsh-tool-executor-native": "catalog:",
+    "@deepseek-ai/dsh-mcp-client": "catalog:",
+    "@deepseek-ai/dsh-mcp-manager": "catalog:",
+    "@deepseek-ai/dsh-mcp-resources": "catalog:"
   }
 }
