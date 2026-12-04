@@ -379,9 +379,28 @@ export function defaultRayPluginStatePath(
   return join(rayHome, 'state', pluginSlug, ...segments)
 }
 
-function resolvePathAllowMissingLeafNoThrow(targetPath: string, depth = 0): string {
+const MAX_SYMLINK_DEPTH = 16
+
+function isMissingPathErrno(error: unknown): boolean {
+  const code = (error as NodeJS.ErrnoException | undefined)?.code
+  return code === 'ENOENT' || code === 'ENOTDIR'
+}
+
+function symlinkVisitKey(cursor: string): string {
+  try {
+    return join(realpathSync(dirname(cursor)), basename(cursor))
+  } catch {
+    return cursor
+  }
+}
+
+function resolvePathAllowMissingLeafStrict(
+  targetPath: string,
+  depth = 0,
+  visited: Set<string> = new Set(),
+): string | undefined {
+  if (depth > MAX_SYMLINK_DEPTH) return undefined
   const resolved = resolve(targetPath)
-  if (depth > 16) return resolved
   let cursor = resolved
   const suffix: string[] = []
   for (;;) {
@@ -391,33 +410,47 @@ function resolvePathAllowMissingLeafNoThrow(targetPath: string, depth = 0): stri
         try {
           const canon = realpathSync(cursor)
           return suffix.length === 0 ? canon : join(canon, ...suffix)
-        } catch {
-          // Dangling symlink: resolve link target relative to its parent directory.
-          try {
-            const linkTarget = readlinkSync(cursor)
-            const resolvedTarget = isAbsolute(linkTarget)
-              ? linkTarget
-              : resolve(dirname(cursor), linkTarget)
-            const fullTarget = suffix.length === 0 ? resolvedTarget : join(resolvedTarget, ...suffix)
-            return resolvePathAllowMissingLeafNoThrow(fullTarget, depth + 1)
-          } catch {
-            return suffix.length === 0 ? cursor : join(cursor, ...suffix)
+        } catch (realError) {
+          if (!isMissingPathErrno(realError)) {
+            return undefined
           }
+          // Dangling symlink: resolve link target relative to its parent directory.
+          const visitKey = symlinkVisitKey(cursor)
+          if (visited.has(cursor) || visited.has(visitKey)) {
+            return undefined
+          }
+          let linkTarget: string
+          try {
+            linkTarget = readlinkSync(cursor)
+          } catch {
+            return undefined
+          }
+          const nextVisited = new Set(visited)
+          nextVisited.add(cursor)
+          nextVisited.add(visitKey)
+          const resolvedTarget = isAbsolute(linkTarget)
+            ? linkTarget
+            : resolve(dirname(cursor), linkTarget)
+          const fullTarget = suffix.length === 0 ? resolvedTarget : join(resolvedTarget, ...suffix)
+          return resolvePathAllowMissingLeafStrict(fullTarget, depth + 1, nextVisited)
         }
       }
       const canon = realpathSync(cursor)
       return suffix.length === 0 ? canon : join(canon, ...suffix)
     } catch (error) {
-      const code = (error as NodeJS.ErrnoException)?.code
-      if (code !== 'ENOENT' && code !== 'ENOTDIR') {
-        return resolved
+      if (!isMissingPathErrno(error)) {
+        return undefined
       }
       const parent = dirname(cursor)
-      if (parent === cursor) return resolved
+      if (parent === cursor) return undefined
       suffix.unshift(basename(cursor))
       cursor = parent
     }
   }
+}
+
+function resolvePathAllowMissingLeafNoThrow(targetPath: string): string {
+  return resolvePathAllowMissingLeafStrict(targetPath) ?? resolve(targetPath)
 }
 
 function rayHomeCandidateRoots(rayHome: string): readonly string[] {
@@ -648,9 +681,9 @@ function isPathWithinOrEqualForPlatform(
   return rel === '' || (!rel.startsWith('..') && !api.isAbsolute(rel))
 }
 
-function resolveAllowMissingForPlatform(target: string, platform: NodeJS.Platform): string {
-  if (platform !== process.platform || platform === 'win32') return target
-  return resolvePathAllowMissingLeafNoThrow(target)
+function resolveAllowMissingForPlatformStrict(target: string, platform: NodeJS.Platform): string | undefined {
+  if (platform === 'win32' || process.platform === 'win32') return target
+  return resolvePathAllowMissingLeafStrict(target)
 }
 
 export function isDisallowedIsolationHomeSubpath(
@@ -660,16 +693,23 @@ export function isDisallowedIsolationHomeSubpath(
   dshHome: string,
   platform: NodeJS.Platform = process.platform,
 ): boolean {
+  if (
+    resolveAllowMissingForPlatformStrict(candidate, platform) === undefined
+    || resolveAllowMissingForPlatformStrict(resolved, platform) === undefined
+  ) {
+    return true
+  }
   const pathApi = isWin32StylePath(dshHome, platform) || isWin32StylePath(candidate, platform) ? win32 : posix
   const allowedRaySubtrees: string[] = []
   if (rayHome) {
-    const realRay = resolveAllowMissingForPlatform(rayHome, platform)
+    const realRay = resolveAllowMissingForPlatformStrict(rayHome, platform)
+    if (realRay === undefined) return true
     for (const r of [rayHome, realRay]) {
       for (const rel of RAY_WRITABLE_SUBTREE_RELPATHS) {
         allowedRaySubtrees.push(pathApi.join(r, ...rel.split('/')))
       }
     }
-    if (platform === process.platform && isAbsolute(rayHome)) {
+    if (platform !== 'win32' && process.platform !== 'win32' && isAbsolute(rayHome)) {
       try {
         for (const sub of getRayWritableSubtrees(rayHome)) {
           allowedRaySubtrees.push(sub)
@@ -691,7 +731,8 @@ export function isDisallowedIsolationHomeSubpath(
     }
   }
 
-  const realDsh = resolveAllowMissingForPlatform(dshHome, platform)
+  const realDsh = resolveAllowMissingForPlatformStrict(dshHome, platform)
+  if (realDsh === undefined) return true
   const allowedDshSubtrees: string[] = [...allowedRaySubtrees]
   for (const dh of [dshHome, realDsh]) {
     allowedDshSubtrees.push(
@@ -721,7 +762,8 @@ export function isOverbroadIsolationWritableRoot(
   dshHome: string,
   platform: NodeJS.Platform = process.platform,
 ): boolean {
-  const resolved = resolveAllowMissingForPlatform(candidate, platform)
+  const resolved = resolveAllowMissingForPlatformStrict(candidate, platform)
+  if (resolved === undefined) return true
   if (isWin32StylePath(candidate, platform)) {
     if (/^[A-Za-z]:\\?$/u.test(candidate)) return true
     if (candidate === homeDir) return true
@@ -733,11 +775,11 @@ export function isOverbroadIsolationWritableRoot(
   if (FIXED_OVERBROAD_POSIX_WRITABLE_ROOTS.has(candidate) || FIXED_OVERBROAD_POSIX_WRITABLE_ROOTS.has(resolved)) {
     return true
   }
-  const realHome = resolveAllowMissingForPlatform(homeDir, platform)
+  const realHome = resolveAllowMissingForPlatformStrict(homeDir, platform) ?? homeDir
   if (candidate === homeDir || resolved === homeDir || candidate === realHome || resolved === realHome) return true
   const osHome = safeOsUserHomeDir()
   if (osHome !== undefined) {
-    const realOsHome = resolveAllowMissingForPlatform(osHome, platform)
+    const realOsHome = resolveAllowMissingForPlatformStrict(osHome, platform) ?? osHome
     if (candidate === osHome || resolved === osHome || candidate === realOsHome || resolved === realOsHome) {
       return true
     }
@@ -772,7 +814,10 @@ export function filterKernelExtraWritableRoots(
     ) {
       continue
     }
-    const real = resolveAllowMissingForPlatform(resolved, platform)
+    const real = resolveAllowMissingForPlatformStrict(resolved, platform)
+    if (real === undefined) {
+      continue
+    }
     if (
       real !== resolved
       && isOverbroadIsolationWritableRoot(real, context.homeDir, context.rayHome, context.dshHome, platform)

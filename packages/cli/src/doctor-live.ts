@@ -1380,34 +1380,74 @@ function isDoctorWin32StylePath(candidate: string, platform: NodeJS.Platform): b
   return platform === 'win32' && (process.platform === 'win32' || /^[A-Za-z]:/u.test(candidate))
 }
 
-function resolveDoctorPathAllowMissingLeaf(target: string, platform: NodeJS.Platform, depth = 0): string {
-  if (platform !== process.platform || platform === 'win32' || depth > 16) return target
+const DOCTOR_MAX_SYMLINK_DEPTH = 16
+
+function isDoctorMissingPathErrno(error: unknown): boolean {
+  const code = (error as NodeJS.ErrnoException | undefined)?.code
+  return code === 'ENOENT' || code === 'ENOTDIR'
+}
+
+function doctorSymlinkVisitKey(cursor: string): string {
   try {
-    return realpathSync(target)
+    return posix.join(realpathSync(posix.dirname(cursor)), posix.basename(cursor))
   } catch {
+    return cursor
+  }
+}
+
+function resolveDoctorPathAllowMissingLeaf(
+  target: string,
+  platform: NodeJS.Platform,
+  depth = 0,
+  visited: Set<string> = new Set(),
+): string | undefined {
+  if (platform === 'win32' || process.platform === 'win32') return target
+  if (depth > DOCTOR_MAX_SYMLINK_DEPTH) return undefined
+  const resolved = posix.resolve(target)
+  let cursor = resolved
+  const suffix: string[] = []
+  for (;;) {
     try {
-      const info = lstatSync(target)
+      const info = lstatSync(cursor)
       if (info.isSymbolicLink()) {
-        const linkTarget = readlinkSync(target)
-        const resolvedTarget = linkTarget.startsWith('/') ? linkTarget : posix.resolve(posix.dirname(target), linkTarget)
-        return resolveDoctorPathAllowMissingLeaf(resolvedTarget, platform, depth + 1)
+        try {
+          const canon = realpathSync(cursor)
+          return suffix.length === 0 ? canon : posix.join(canon, ...suffix)
+        } catch (realError) {
+          if (!isDoctorMissingPathErrno(realError)) {
+            return undefined
+          }
+          // Dangling symlink: resolve link target relative to its parent directory.
+          const visitKey = doctorSymlinkVisitKey(cursor)
+          if (visited.has(cursor) || visited.has(visitKey)) {
+            return undefined
+          }
+          let linkTarget: string
+          try {
+            linkTarget = readlinkSync(cursor)
+          } catch {
+            return undefined
+          }
+          const nextVisited = new Set(visited)
+          nextVisited.add(cursor)
+          nextVisited.add(visitKey)
+          const resolvedTarget = linkTarget.startsWith('/')
+            ? linkTarget
+            : posix.resolve(posix.dirname(cursor), linkTarget)
+          const fullTarget = suffix.length === 0 ? resolvedTarget : posix.join(resolvedTarget, ...suffix)
+          return resolveDoctorPathAllowMissingLeaf(fullTarget, platform, depth + 1, nextVisited)
+        }
       }
-    } catch {
-      // Fall through to ancestor walk.
-    }
-    let cur = target
-    const tail: string[] = []
-    while (cur !== '/' && cur !== '.' && !existsSync(cur)) {
-      const parent = posix.dirname(cur)
-      if (parent === cur) break
-      tail.unshift(posix.basename(cur))
-      cur = parent
-    }
-    try {
-      const base = realpathSync(cur)
-      return tail.length > 0 ? posix.join(base, ...tail) : base
-    } catch {
-      return target
+      const canon = realpathSync(cursor)
+      return suffix.length === 0 ? canon : posix.join(canon, ...suffix)
+    } catch (error) {
+      if (!isDoctorMissingPathErrno(error)) {
+        return undefined
+      }
+      const parent = posix.dirname(cursor)
+      if (parent === cursor) return undefined
+      suffix.unshift(posix.basename(cursor))
+      cursor = parent
     }
   }
 }
@@ -1426,10 +1466,17 @@ function isDoctorDisallowedHomeSubpath(
   dshHome: string,
   platform: NodeJS.Platform,
 ): boolean {
+  if (
+    resolveDoctorPathAllowMissingLeaf(candidate, platform) === undefined
+    || resolveDoctorPathAllowMissingLeaf(resolved, platform) === undefined
+  ) {
+    return true
+  }
   const pathApi = isDoctorWin32StylePath(dshHome, platform) || isDoctorWin32StylePath(candidate, platform) ? win32 : posix
   const allowedRaySubtrees: string[] = []
   if (rayHome) {
     const realRay = resolveDoctorPathAllowMissingLeaf(rayHome, platform)
+    if (realRay === undefined) return true
     for (const r of [rayHome, realRay]) {
       for (const rel of DOCTOR_RAY_WRITABLE_SUBTREE_RELPATHS) {
         allowedRaySubtrees.push(pathApi.join(r, ...rel.split('/')))
@@ -1448,6 +1495,7 @@ function isDoctorDisallowedHomeSubpath(
   }
 
   const realDsh = resolveDoctorPathAllowMissingLeaf(dshHome, platform)
+  if (realDsh === undefined) return true
   const allowedDshSubtrees: string[] = [...allowedRaySubtrees]
   for (const dh of [dshHome, realDsh]) {
     allowedDshSubtrees.push(
@@ -1478,6 +1526,7 @@ function isDoctorOverbroadWritableRoot(
   platform: NodeJS.Platform,
 ): boolean {
   const resolved = resolveDoctorPathAllowMissingLeaf(candidate, platform)
+  if (resolved === undefined) return true
   if (isDoctorWin32StylePath(candidate, platform)) {
     if (/^[A-Za-z]:\\?$/u.test(candidate)) return true
     if (candidate === homeDir) return true
@@ -1486,13 +1535,13 @@ function isDoctorOverbroadWritableRoot(
     return isDoctorDisallowedHomeSubpath(candidate, resolved, rayHome, dshHome, platform)
   }
   if (DOCTOR_OVERBROAD_ROOTS.has(candidate) || DOCTOR_OVERBROAD_ROOTS.has(resolved)) return true
-  const realHome = resolveDoctorPathAllowMissingLeaf(homeDir, platform)
+  const realHome = resolveDoctorPathAllowMissingLeaf(homeDir, platform) ?? homeDir
   if (candidate === homeDir || resolved === homeDir || candidate === realHome || resolved === realHome) return true
   try {
     const osHome = userInfo().homedir
     if (osHome && isAbsolute(osHome)) {
       const resolvedOsHome = resolve(osHome)
-      const realOsHome = resolveDoctorPathAllowMissingLeaf(resolvedOsHome, platform)
+      const realOsHome = resolveDoctorPathAllowMissingLeaf(resolvedOsHome, platform) ?? resolvedOsHome
       if (candidate === resolvedOsHome || resolved === resolvedOsHome || candidate === realOsHome || resolved === realOsHome) {
         return true
       }
@@ -1523,6 +1572,7 @@ function filterDoctorKernelExtraWritableRoots(
     const resolved = api.resolve(trimmed)
     if (isDoctorOverbroadWritableRoot(resolved, homeDir, rayHome, dshHome, platform)) continue
     const real = resolveDoctorPathAllowMissingLeaf(resolved, platform)
+    if (real === undefined) continue
     if (real !== resolved && isDoctorOverbroadWritableRoot(real, homeDir, rayHome, dshHome, platform)) continue
     out.add(resolved)
   }

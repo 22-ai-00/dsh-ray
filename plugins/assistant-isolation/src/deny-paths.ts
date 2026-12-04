@@ -1,6 +1,6 @@
 import { getRayProtectedPaths } from '@dsh-ray/assistant-growth-contract'
 import type { Context } from '@deepseek-ai/cordis'
-import { existsSync, lstatSync, readdirSync, readlinkSync, realpathSync, type Dirent } from 'node:fs'
+import { lstatSync, readdirSync, readlinkSync, realpathSync, type Dirent } from 'node:fs'
 import { createRequire } from 'node:module'
 import { homedir } from 'node:os'
 import { dirname, isAbsolute, join, posix, resolve, win32 } from 'node:path'
@@ -106,40 +106,83 @@ export interface UnifiedDenyPathsResult {
   }
 }
 
+const ISOLATION_MAX_SYMLINK_DEPTH = 16
+
+function isIsolationMissingPathErrno(error: unknown): boolean {
+  const code = (error as NodeJS.ErrnoException | undefined)?.code
+  return code === 'ENOENT' || code === 'ENOTDIR'
+}
+
+function isolationSymlinkVisitKey(cursor: string): string {
+  try {
+    return posix.join(realpathSync(posix.dirname(cursor)), posix.basename(cursor))
+  } catch {
+    return cursor
+  }
+}
+
+export function resolvePathAllowMissingLeafStrict(
+  target: string,
+  platform: NodeJS.Platform = process.platform,
+  depth = 0,
+  visited: Set<string> = new Set(),
+): string | undefined {
+  if (platform === 'win32' || process.platform === 'win32') return target
+  if (depth > ISOLATION_MAX_SYMLINK_DEPTH) return undefined
+  const resolved = posix.resolve(target)
+  let cursor = resolved
+  const suffix: string[] = []
+  for (;;) {
+    try {
+      const info = lstatSync(cursor)
+      if (info.isSymbolicLink()) {
+        try {
+          const canon = realpathSync(cursor)
+          return suffix.length === 0 ? canon : posix.join(canon, ...suffix)
+        } catch (realError) {
+          if (!isIsolationMissingPathErrno(realError)) {
+            return undefined
+          }
+          const visitKey = isolationSymlinkVisitKey(cursor)
+          if (visited.has(cursor) || visited.has(visitKey)) {
+            return undefined
+          }
+          let linkTarget: string
+          try {
+            linkTarget = readlinkSync(cursor)
+          } catch {
+            return undefined
+          }
+          const nextVisited = new Set(visited)
+          nextVisited.add(cursor)
+          nextVisited.add(visitKey)
+          const resolvedTarget = linkTarget.startsWith('/')
+            ? linkTarget
+            : posix.resolve(posix.dirname(cursor), linkTarget)
+          const fullTarget = suffix.length === 0 ? resolvedTarget : posix.join(resolvedTarget, ...suffix)
+          return resolvePathAllowMissingLeafStrict(fullTarget, platform, depth + 1, nextVisited)
+        }
+      }
+      const canon = realpathSync(cursor)
+      return suffix.length === 0 ? canon : posix.join(canon, ...suffix)
+    } catch (error) {
+      if (!isIsolationMissingPathErrno(error)) {
+        return undefined
+      }
+      const parent = posix.dirname(cursor)
+      if (parent === cursor) return undefined
+      suffix.unshift(posix.basename(cursor))
+      cursor = parent
+    }
+  }
+}
+
 export function resolvePathAllowMissingLeaf(
   target: string,
   platform: NodeJS.Platform = process.platform,
   depth = 0,
 ): string {
-  if (platform !== process.platform || platform === 'win32' || depth > 16) return target
-  try {
-    return realpathSync(target)
-  } catch {
-    try {
-      const info = lstatSync(target)
-      if (info.isSymbolicLink()) {
-        const linkTarget = readlinkSync(target)
-        const resolved = linkTarget.startsWith('/') ? linkTarget : posix.resolve(posix.dirname(target), linkTarget)
-        return resolvePathAllowMissingLeaf(resolved, platform, depth + 1)
-      }
-    } catch {
-      // Target or parent doesn't exist; walk up to existing ancestor.
-    }
-    let cur = target
-    const tail: string[] = []
-    while (cur !== '/' && cur !== '.' && !existsSync(cur)) {
-      const parent = posix.dirname(cur)
-      if (parent === cur) break
-      tail.unshift(posix.basename(cur))
-      cur = parent
-    }
-    try {
-      const base = realpathSync(cur)
-      return tail.length > 0 ? posix.join(base, ...tail) : base
-    } catch {
-      return target
-    }
-  }
+  return resolvePathAllowMissingLeafStrict(target, platform, depth) ?? target
 }
 
 function addWithSqliteSidecars(

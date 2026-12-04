@@ -384,8 +384,11 @@ describe('revision call foreground attribution and benefit evidence', () => {
   })
 
   test('real foreground call rows produce one candidate window', async () => {
-    const { f, entryId } = committed()
-    await new Promise(resolve => setTimeout(resolve, 150))
+    const { f, entryId, adoptedAt } = committed()
+    while (Date.now() < adoptedAt + 20) {
+      await new Promise(resolve => setTimeout(resolve, 25))
+    }
+    const fixedNow = Date.now()
     const argumentsText = '{"query":"hello"}'
     const call = (callId: string, inboxId: string) => {
       const sessionId = 'session-1', toolName = tools[0]!.name
@@ -395,7 +398,7 @@ describe('revision call foreground attribution and benefit evidence', () => {
         task: { protocol: 'assistant-delivery/foreground-task/v1', inboxId, sessionId,
           scope: { workspace: f.config.owner.workspace, preset: f.config.owner.agentPreset },
           owner: { principalRecordId: f.config.owner.principalRecordId, principalVersion: f.config.owner.principalVersion },
-          binding: { id: 'binding-' + callId, version: 1, generation: 1 }, dispatchedAt: Date.now() - 5 },
+          binding: { id: 'binding-' + callId, version: 1, generation: 1 }, dispatchedAt: fixedNow - 5 },
         turn: 1, call: { id: callId, toolName, eventSeq: 1, eventDigest: d('1'), argumentsDigest } }
       return { key, argumentsDigest, inboxId, callId, foreground }
     }
@@ -416,7 +419,7 @@ describe('revision call foreground attribution and benefit evidence', () => {
           scopeKey: 'scope', scopeWatermark: 1, triggerOutcomeId: 'outcome-' + inboxId,
           situation: 'foreground:task', objective: { outcomeId: 'objective-' + inboxId, status: 'achieved' as const,
             source: { kind: 'evaluator' as const, id: 'assistant-verifier' },
-            evaluator: { id: 'assistant-verifier', version: '1' }, evidence: [], occurredAt: Date.now() },
+            evaluator: { id: 'assistant-verifier', version: '1' }, evidence: [], occurredAt: fixedNow },
           projection: { subjectKind: 'foreground-turn' as const, subjectRef: inboxId, version: 1,
             digest: d('4'), disposition: 'upsert' as const } },
         judgement: 'independent-verifier' as const,
@@ -431,6 +434,8 @@ describe('revision call foreground attribution and benefit evidence', () => {
       withTrustedCanonicalTaskWriterFence: (_input: unknown, callback: () => unknown) => ({ matched: true, value: callback() }),
       inspectTrustedOutcomeMetrics: () => ({ inputTokens: 10, outputTokens: 5 }),
     }
+    const fixedCompletedAt = Date.now()
+    const fixedDispatchedAt = fixedCompletedAt - 1_000
     const delivery = {
       inspectOwnerForegroundLearningTask: (input: { outcomeId: string }) =>
         [...heads.values()].find(item => item.canonical.triggerOutcomeId === input.outcomeId),
@@ -442,7 +447,7 @@ describe('revision call foreground attribution and benefit evidence', () => {
           owner: { principalRecordId: f.config.owner.principalRecordId, principalVersion: f.config.owner.principalVersion },
           binding: { id: item.foreground!.task.binding.id, version: 1, generation: 1,
             sessionId: item.foreground!.task.sessionId },
-          execution: { quiescent: true, dispatchedAt: Date.now() - 1_000, completedAt: Date.now() } }
+          execution: { quiescent: true, dispatchedAt: fixedDispatchedAt, completedAt: fixedCompletedAt } }
       },
     }
     const sample = { version: { planId: version.planId, entryId: version.entryId, role: version.role,

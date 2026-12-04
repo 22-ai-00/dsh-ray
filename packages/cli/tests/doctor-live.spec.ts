@@ -1,4 +1,4 @@
-import { mkdtemp, mkdir, rm, symlink, writeFile } from 'node:fs/promises'
+import { chmod, mkdtemp, mkdir, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, test } from 'vitest'
@@ -635,11 +635,15 @@ describe('collectLiveDoctorReport & enriched collectStatus', () => {
     // Reads extraWritableRoots from <rayHome>/kernel/kernel.json and filters overbroad / protected home subpaths
     const extraRoot = join(root, 'extra-writable')
     const symToSelf = join(root, 'sym-to-self')
+    const symToRayHome = join(root, 'sym-to-ray-home')
+    const symToDanglingSelf = join(root, 'sym-to-dangling-self')
     await mkdir(join(rayHome, 'kernel'), { recursive: true })
     await mkdir(join(rayHome, 'self'), { recursive: true })
     await mkdir(join(dshHome, 'credentials-keychain'), { recursive: true })
     await mkdir(extraRoot, { recursive: true })
     await symlink(join(rayHome, 'self'), symToSelf)
+    await symlink(rayHome, symToRayHome)
+    await symlink(join(rayHome, 'self', 'future-subdir'), symToDanglingSelf)
     await writeFile(join(rayHome, 'kernel', 'kernel.json'), JSON.stringify({
       extraWritableRoots: [
         extraRoot,
@@ -647,25 +651,175 @@ describe('collectLiveDoctorReport & enriched collectStatus', () => {
         rayHome,
         join(rayHome, 'self'),
         symToSelf,
+        join(symToRayHome, 'self'),
+        symToDanglingSelf,
+        join(symToDanglingSelf, 'nested'),
         dshHome,
         join(dshHome, 'credentials-keychain'),
       ],
     }))
-    const withKernelRoots = await collectLiveDoctorReport({
-      dshHome,
-      home: root,
-      platform: 'linux',
-      env: { PATH: '/usr/bin', RAY_HOME: rayHome },
-      findExecutable: names => (names.includes('bwrap') ? '/usr/bin/bwrap' : undefined),
-      runner: () => ({ status: 0, stdout: '0.2.2-rc.5\n', stderr: '' }),
-    })
-    expect(withKernelRoots.isolation?.writableRoots).toContain(extraRoot)
-    expect(withKernelRoots.isolation?.writableRoots).not.toContain('/')
-    expect(withKernelRoots.isolation?.writableRoots).not.toContain(rayHome)
-    expect(withKernelRoots.isolation?.writableRoots).not.toContain(join(rayHome, 'self'))
-    expect(withKernelRoots.isolation?.writableRoots).not.toContain(symToSelf)
-    expect(withKernelRoots.isolation?.writableRoots).not.toContain(dshHome)
-    expect(withKernelRoots.isolation?.writableRoots).not.toContain(join(dshHome, 'credentials-keychain'))
-    expect(withKernelRoots.isolation?.denyMaskSummary.totalDenyPaths).toBeGreaterThan(30)
+    const targetPlatforms: readonly NodeJS.Platform[] = process.platform === 'win32' ? ['win32'] : ['linux', 'darwin']
+    for (const targetPlatform of targetPlatforms) {
+      const withKernelRoots = await collectLiveDoctorReport({
+        dshHome,
+        home: root,
+        platform: targetPlatform,
+        env: { PATH: '/usr/bin', RAY_HOME: rayHome },
+        findExecutable: names => (names.includes('bwrap') ? '/usr/bin/bwrap' : undefined),
+        runner: () => ({ status: 0, stdout: '0.2.2-rc.5\n', stderr: '' }),
+      })
+      expect(withKernelRoots.isolation?.writableRoots).toContain(extraRoot)
+      expect(withKernelRoots.isolation?.writableRoots).not.toContain('/')
+      expect(withKernelRoots.isolation?.writableRoots).not.toContain(rayHome)
+      expect(withKernelRoots.isolation?.writableRoots).not.toContain(join(rayHome, 'self'))
+      expect(withKernelRoots.isolation?.writableRoots).not.toContain(symToSelf)
+      expect(withKernelRoots.isolation?.writableRoots).not.toContain(join(symToRayHome, 'self'))
+      expect(withKernelRoots.isolation?.writableRoots).not.toContain(symToDanglingSelf)
+      expect(withKernelRoots.isolation?.writableRoots).not.toContain(join(symToDanglingSelf, 'nested'))
+      expect(withKernelRoots.isolation?.writableRoots).not.toContain(dshHome)
+      expect(withKernelRoots.isolation?.writableRoots).not.toContain(join(dshHome, 'credentials-keychain'))
+      expect(withKernelRoots.isolation?.denyMaskSummary.totalDenyPaths).toBeGreaterThan(30)
+    }
+  })
+
+  test('dangling symlink ancestor with nested suffix is rejected under simulated macOS /var/folders symlink layout across linux & darwin', async () => {
+    if (process.platform === 'win32') return
+    const root = await makeTempDir('dsh-live-dangling-sim-')
+    const privFolders = join(root, 'private', 'var', 'folders')
+    const simBase = join(root, 'var', 'folders', 'xx', 'T')
+    await mkdir(join(privFolders, 'xx', 'T'), { recursive: true })
+    await mkdir(join(root, 'var'), { recursive: true })
+    await symlink(privFolders, join(root, 'var', 'folders'))
+
+    const simDshHome = join(simBase, 'dsh-home')
+    const simRayHome = join(simBase, 'ray-home')
+    const simExtra = join(simBase, 'extra-writable')
+    const simSymToDanglingSelf = join(simBase, 'sym-to-dangling-self')
+    const simSymToRayHome = join(simBase, 'sym-to-ray-home')
+
+    await mkdir(join(simRayHome, 'kernel'), { recursive: true })
+    await mkdir(join(simRayHome, 'self'), { recursive: true })
+    await mkdir(simDshHome, { recursive: true })
+    await mkdir(simExtra, { recursive: true })
+    await symlink(join(simRayHome, 'self', 'future-subdir'), simSymToDanglingSelf)
+    await symlink(simRayHome, simSymToRayHome)
+
+    await writeFile(join(simRayHome, 'kernel', 'kernel.json'), JSON.stringify({
+      extraWritableRoots: [
+        simExtra,
+        simSymToDanglingSelf,
+        join(simSymToDanglingSelf, 'nested'),
+        join(simSymToRayHome, 'self', 'missing-leaf'),
+      ],
+    }))
+
+    for (const targetPlatform of ['linux', 'darwin'] as const) {
+      const report = await collectLiveDoctorReport({
+        dshHome: simDshHome,
+        home: simBase,
+        platform: targetPlatform,
+        env: { PATH: '/usr/bin', RAY_HOME: simRayHome },
+        findExecutable: names => (names.includes('bwrap') ? '/usr/bin/bwrap' : undefined),
+        fileExists: path => path === '/usr/bin/sandbox-exec',
+        runner: () => ({ status: 0, stdout: '0.2.2-rc.5\n', stderr: '' }),
+      })
+      expect(report.isolation?.writableRoots).toContain(simExtra)
+      expect(report.isolation?.writableRoots).not.toContain(simSymToDanglingSelf)
+      expect(report.isolation?.writableRoots).not.toContain(join(simSymToDanglingSelf, 'nested'))
+      expect(report.isolation?.writableRoots).not.toContain(join(simSymToRayHome, 'self', 'missing-leaf'))
+    }
+  })
+
+  test('rejects ELOOP loops, 10-hop dangling chains, >16-hop chains, and unexpected stat errors across linux & darwin', async () => {
+    if (process.platform === 'win32') return
+    const root = await makeTempDir('dsh-live-eloop-sim-')
+    const privFolders = join(root, 'private', 'var', 'folders')
+    const simBase = join(root, 'var', 'folders', 'xx', 'T')
+    await mkdir(join(privFolders, 'xx', 'T'), { recursive: true })
+    await mkdir(join(root, 'var'), { recursive: true })
+    await symlink(privFolders, join(root, 'var', 'folders'))
+
+    const simDshHome = join(simBase, 'dsh-home')
+    const simRayHome = join(simBase, 'ray-home')
+    const simExtra = join(simBase, 'extra-writable')
+    await mkdir(join(simRayHome, 'kernel'), { recursive: true })
+    await mkdir(join(simRayHome, 'self'), { recursive: true })
+    await mkdir(simDshHome, { recursive: true })
+    await mkdir(simExtra, { recursive: true })
+
+    const loopSelf = join(simBase, 'loop-self')
+    await symlink(loopSelf, loopSelf)
+    const loopA = join(simBase, 'loop-a')
+    const loopB = join(simBase, 'loop-b')
+    await symlink(loopB, loopA)
+    await symlink(loopA, loopB)
+    const relLoopA = join(simBase, 'rel-loop-a')
+    const relLoopB = join(simBase, 'rel-loop-b')
+    await symlink('rel-loop-b', relLoopA)
+    await symlink('rel-loop-a', relLoopB)
+
+    let dang10 = join(simRayHome, 'self', 'future')
+    for (let i = 1; i <= 10; i += 1) {
+      const next = join(simBase, `dang-${i}`)
+      await symlink(dang10, next)
+      dang10 = next
+    }
+
+    let deepAllowed = join(simExtra, 'future-sub')
+    for (let i = 1; i <= 18; i += 1) {
+      const next = join(simBase, `deep-allowed-${i}`)
+      await symlink(deepAllowed, next)
+      deepAllowed = next
+    }
+
+    const lockedDir = join(simBase, 'locked-dir')
+    await mkdir(join(lockedDir, 'inside'), { recursive: true })
+    const isNonRoot = typeof process.getuid === 'function' && process.getuid() !== 0
+    if (isNonRoot) {
+      await chmod(lockedDir, 0o000)
+    }
+
+    try {
+      await writeFile(join(simRayHome, 'kernel', 'kernel.json'), JSON.stringify({
+        extraWritableRoots: [
+          simExtra,
+          loopSelf,
+          loopA,
+          join(loopA, 'nested'),
+          relLoopA,
+          join(dang10, 'nested'),
+          deepAllowed,
+          join(deepAllowed, 'nested'),
+          ...(isNonRoot ? [join(lockedDir, 'inside')] : []),
+        ],
+      }))
+
+      for (const targetPlatform of ['linux', 'darwin'] as const) {
+        const report = await collectLiveDoctorReport({
+          dshHome: simDshHome,
+          home: simBase,
+          platform: targetPlatform,
+          env: { PATH: '/usr/bin', RAY_HOME: simRayHome },
+          findExecutable: names => (names.includes('bwrap') ? '/usr/bin/bwrap' : undefined),
+          fileExists: path => path === '/usr/bin/sandbox-exec',
+          runner: () => ({ status: 0, stdout: '0.2.2-rc.5\n', stderr: '' }),
+        })
+        expect(report.isolation?.writableRoots).toContain(simExtra)
+        expect(report.isolation?.writableRoots).not.toContain(loopSelf)
+        expect(report.isolation?.writableRoots).not.toContain(loopA)
+        expect(report.isolation?.writableRoots).not.toContain(join(loopA, 'nested'))
+        expect(report.isolation?.writableRoots).not.toContain(relLoopA)
+        expect(report.isolation?.writableRoots).not.toContain(join(dang10, 'nested'))
+        expect(report.isolation?.writableRoots).not.toContain(deepAllowed)
+        expect(report.isolation?.writableRoots).not.toContain(join(deepAllowed, 'nested'))
+        if (isNonRoot) {
+          expect(report.isolation?.writableRoots).not.toContain(join(lockedDir, 'inside'))
+        }
+      }
+    } finally {
+      if (isNonRoot) {
+        await chmod(lockedDir, 0o755)
+      }
+    }
   })
 })

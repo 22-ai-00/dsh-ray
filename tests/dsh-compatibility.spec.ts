@@ -238,7 +238,15 @@ describe('Host 0.2.2-rc.5 OS isolation interface contracts', () => {
       }
       expect(isWriteToolContainedInWorkspace('write', { file_path: 'missing_dir/../escape.txt', content: 'x' }, ws)).toBe(false)
 
-      // 3. Symlinked directory + physical `..` escapes workspace in both LocalFileSystem and tool-risk
+      // 3. Symlinked directory / junction handling:
+      //    On POSIX, `escape_dir_link/../outside/secret.txt` preserves physical `..` traversal
+      //    and escapes workspace in both LocalFileSystem and tool-risk (`contains === false`).
+      //    On Win32, `@deepseek-ai/dsh-fs-local`'s `localDisplayPath` normalizes via `path.resolve(cwd, path)`,
+      //    lexically collapsing `escape_dir_link/..` before junction/symlink lookup so
+      //    `escape_dir_link/../outside/secret.txt` resolves inside `wsTarget`, while direct
+      //    junction traversal (`escape_dir_link/secret.txt`) escapes `wsTarget` (`contains === false`)
+      //    and `assistant-policy` `isWriteToolContainedInWorkspace` resolves symlinks segment-by-segment
+      //    on all platforms (`false`).
       let symlinkCreated = false
       try {
         await symlink(join(outside), join(ws, 'escape_dir_link'), process.platform === 'win32' ? 'junction' : 'dir')
@@ -249,8 +257,17 @@ describe('Host 0.2.2-rc.5 OS isolation interface contracts', () => {
         }
       }
       if (symlinkCreated) {
+        const directLinkedTarget = await fsSvc.resolve('escape_dir_link/secret.txt', { cwd: ws })
+        expect(fsSvc.contains(wsTarget, directLinkedTarget)).toBe(false)
+        expect(isWriteToolContainedInWorkspace('write', { file_path: 'escape_dir_link/secret.txt', content: 'x' }, ws)).toBe(false)
+
         const linkedTarget = await fsSvc.resolve('escape_dir_link/../outside/secret.txt', { cwd: ws })
-        expect(fsSvc.contains(wsTarget, linkedTarget)).toBe(false)
+        if (process.platform === 'win32') {
+          expect(linkedTarget.targetKey).toBe(join(wsTarget.targetKey, 'outside', 'secret.txt'))
+          expect(fsSvc.contains(wsTarget, linkedTarget)).toBe(true)
+        } else {
+          expect(fsSvc.contains(wsTarget, linkedTarget)).toBe(false)
+        }
         expect(isWriteToolContainedInWorkspace('write', { file_path: 'escape_dir_link/../outside/secret.txt', content: 'x' }, ws)).toBe(false)
       }
 

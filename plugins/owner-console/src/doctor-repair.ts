@@ -856,34 +856,73 @@ function isRepairWin32StylePath(candidate: string, platform: NodeJS.Platform): b
   return platform === 'win32' && (process.platform === 'win32' || /^[A-Za-z]:/u.test(candidate))
 }
 
-function resolveRepairPathAllowMissingLeaf(target: string, platform: NodeJS.Platform, depth = 0): string {
-  if (platform !== process.platform || platform === 'win32' || depth > 16) return target
+const REPAIR_MAX_SYMLINK_DEPTH = 16
+
+function isRepairMissingPathErrno(error: unknown): boolean {
+  const code = (error as NodeJS.ErrnoException | undefined)?.code
+  return code === 'ENOENT' || code === 'ENOTDIR'
+}
+
+function repairSymlinkVisitKey(cursor: string): string {
   try {
-    return realpathSync(target)
+    return posix.join(realpathSync(posix.dirname(cursor)), posix.basename(cursor))
   } catch {
+    return cursor
+  }
+}
+
+function resolveRepairPathAllowMissingLeaf(
+  target: string,
+  platform: NodeJS.Platform,
+  depth = 0,
+  visited: Set<string> = new Set(),
+): string | undefined {
+  if (platform === 'win32' || process.platform === 'win32') return target
+  if (depth > REPAIR_MAX_SYMLINK_DEPTH) return undefined
+  const resolved = posix.resolve(target)
+  let cursor = resolved
+  const suffix: string[] = []
+  for (;;) {
     try {
-      const info = lstatSync(target)
+      const info = lstatSync(cursor)
       if (info.isSymbolicLink()) {
-        const linkTarget = readlinkSync(target)
-        const resolvedTarget = linkTarget.startsWith('/') ? linkTarget : posix.resolve(posix.dirname(target), linkTarget)
-        return resolveRepairPathAllowMissingLeaf(resolvedTarget, platform, depth + 1)
+        try {
+          const canon = realpathSync(cursor)
+          return suffix.length === 0 ? canon : posix.join(canon, ...suffix)
+        } catch (realError) {
+          if (!isRepairMissingPathErrno(realError)) {
+            return undefined
+          }
+          const visitKey = repairSymlinkVisitKey(cursor)
+          if (visited.has(cursor) || visited.has(visitKey)) {
+            return undefined
+          }
+          let linkTarget: string
+          try {
+            linkTarget = readlinkSync(cursor)
+          } catch {
+            return undefined
+          }
+          const nextVisited = new Set(visited)
+          nextVisited.add(cursor)
+          nextVisited.add(visitKey)
+          const resolvedTarget = linkTarget.startsWith('/')
+            ? linkTarget
+            : posix.resolve(posix.dirname(cursor), linkTarget)
+          const fullTarget = suffix.length === 0 ? resolvedTarget : posix.join(resolvedTarget, ...suffix)
+          return resolveRepairPathAllowMissingLeaf(fullTarget, platform, depth + 1, nextVisited)
+        }
       }
-    } catch {
-      // Fall through to ancestor walk.
-    }
-    let cur = target
-    const tail: string[] = []
-    while (cur !== '/' && cur !== '.' && !existsSync(cur)) {
-      const parent = posix.dirname(cur)
-      if (parent === cur) break
-      tail.unshift(posix.basename(cur))
-      cur = parent
-    }
-    try {
-      const base = realpathSync(cur)
-      return tail.length > 0 ? posix.join(base, ...tail) : base
-    } catch {
-      return target
+      const canon = realpathSync(cursor)
+      return suffix.length === 0 ? canon : posix.join(canon, ...suffix)
+    } catch (error) {
+      if (!isRepairMissingPathErrno(error)) {
+        return undefined
+      }
+      const parent = posix.dirname(cursor)
+      if (parent === cursor) return undefined
+      suffix.unshift(posix.basename(cursor))
+      cursor = parent
     }
   }
 }
@@ -902,10 +941,17 @@ function isRepairDisallowedHomeSubpath(
   dshHome: string,
   platform: NodeJS.Platform,
 ): boolean {
+  if (
+    resolveRepairPathAllowMissingLeaf(candidate, platform) === undefined
+    || resolveRepairPathAllowMissingLeaf(resolved, platform) === undefined
+  ) {
+    return true
+  }
   const pathApi = isRepairWin32StylePath(dshHome, platform) || isRepairWin32StylePath(candidate, platform) ? win32 : posix
   const allowedRaySubtrees: string[] = []
   if (rayHome) {
     const realRay = resolveRepairPathAllowMissingLeaf(rayHome, platform)
+    if (realRay === undefined) return true
     for (const r of [rayHome, realRay]) {
       for (const rel of REPAIR_RAY_WRITABLE_SUBTREE_RELPATHS) {
         allowedRaySubtrees.push(pathApi.join(r, ...rel.split('/')))
@@ -924,6 +970,7 @@ function isRepairDisallowedHomeSubpath(
   }
 
   const realDsh = resolveRepairPathAllowMissingLeaf(dshHome, platform)
+  if (realDsh === undefined) return true
   const allowedDshSubtrees: string[] = [...allowedRaySubtrees]
   for (const dh of [dshHome, realDsh]) {
     allowedDshSubtrees.push(
@@ -954,6 +1001,7 @@ function isRepairOverbroadWritableRoot(
   platform: NodeJS.Platform,
 ): boolean {
   const resolved = resolveRepairPathAllowMissingLeaf(candidate, platform)
+  if (resolved === undefined) return true
   if (isRepairWin32StylePath(candidate, platform)) {
     if (/^[A-Za-z]:\\?$/u.test(candidate)) return true
     if (candidate === homeDir) return true
@@ -962,13 +1010,13 @@ function isRepairOverbroadWritableRoot(
     return isRepairDisallowedHomeSubpath(candidate, resolved, rayHome, dshHome, platform)
   }
   if (REPAIR_OVERBROAD_ROOTS.has(candidate) || REPAIR_OVERBROAD_ROOTS.has(resolved)) return true
-  const realHome = resolveRepairPathAllowMissingLeaf(homeDir, platform)
+  const realHome = resolveRepairPathAllowMissingLeaf(homeDir, platform) ?? homeDir
   if (candidate === homeDir || resolved === homeDir || candidate === realHome || resolved === realHome) return true
   try {
     const osHome = userInfo().homedir
     if (osHome && isAbsolute(osHome)) {
       const resolvedOsHome = resolve(osHome)
-      const realOsHome = resolveRepairPathAllowMissingLeaf(resolvedOsHome, platform)
+      const realOsHome = resolveRepairPathAllowMissingLeaf(resolvedOsHome, platform) ?? resolvedOsHome
       if (candidate === resolvedOsHome || resolved === resolvedOsHome || candidate === realOsHome || resolved === realOsHome) {
         return true
       }
@@ -999,6 +1047,7 @@ function filterRepairKernelExtraWritableRoots(
     const resolved = api.resolve(trimmed)
     if (isRepairOverbroadWritableRoot(resolved, homeDir, rayHome, dshHome, platform)) continue
     const real = resolveRepairPathAllowMissingLeaf(resolved, platform)
+    if (real === undefined) continue
     if (real !== resolved && isRepairOverbroadWritableRoot(real, homeDir, rayHome, dshHome, platform)) continue
     out.add(resolved)
   }

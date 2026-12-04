@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, test } from 'vitest'
@@ -258,6 +258,84 @@ describe('ray-home contracts', () => {
       extraAllowed,
       join(rayHome, 'plugins', 'sources'),
     ].sort((a, b) => a.length - b.length || a.localeCompare(b)))
+  })
+
+  test('filterKernelExtraWritableRoots fails closed on ELOOP, >16-hop chains, multi-hop dangling chains, and unexpected stat errors across linux & darwin', () => {
+    if (process.platform === 'win32') return
+    const root = mkdtempSync(join(tmpdir(), 'ray-extra-eloop-'))
+    dirs.push(root)
+    const privFolders = join(root, 'private', 'var', 'folders')
+    const simBase = join(root, 'var', 'folders', 'xx', 'T')
+    mkdirSync(join(privFolders, 'xx', 'T'), { recursive: true })
+    mkdirSync(join(root, 'var'), { recursive: true })
+    symlinkSync(privFolders, join(root, 'var', 'folders'))
+
+    const homeDir = join(simBase, 'home')
+    const rayHome = join(simBase, 'ray-home')
+    const dshHome = join(simBase, 'dsh-home')
+    const extraAllowed = join(simBase, 'extra-allowed')
+    mkdirSync(join(rayHome, 'self'), { recursive: true })
+    mkdirSync(dshHome, { recursive: true })
+    mkdirSync(homeDir, { recursive: true })
+    mkdirSync(extraAllowed, { recursive: true })
+
+    // 1. Symlink loops: self-loop, 2-node loop (+ nested), relative loop
+    const loopSelf = join(simBase, 'loop-self')
+    symlinkSync(loopSelf, loopSelf)
+    const loopA = join(simBase, 'loop-a')
+    const loopB = join(simBase, 'loop-b')
+    symlinkSync(loopB, loopA)
+    symlinkSync(loopA, loopB)
+    const relLoopA = join(simBase, 'rel-loop-a')
+    const relLoopB = join(simBase, 'rel-loop-b')
+    symlinkSync('rel-loop-b', relLoopA)
+    symlinkSync('rel-loop-a', relLoopB)
+
+    // 2. 10-hop acyclic dangling chain into <rayHome>/self/future
+    let dang10 = join(rayHome, 'self', 'future')
+    for (let i = 1; i <= 10; i += 1) {
+      const next = join(simBase, `dang-${i}`)
+      symlinkSync(dang10, next)
+      dang10 = next
+    }
+
+    // 3. >16-hop symlink chain (18 hops) even when pointing to an allowed directory
+    let deepAllowed = join(extraAllowed, 'future-sub')
+    for (let i = 1; i <= 18; i += 1) {
+      const next = join(simBase, `deep-allowed-${i}`)
+      symlinkSync(deepAllowed, next)
+      deepAllowed = next
+    }
+
+    // 4. Unexpected lstatSync error (EACCES when non-root)
+    const lockedDir = join(simBase, 'locked-dir')
+    mkdirSync(join(lockedDir, 'inside'), { recursive: true })
+    const isNonRoot = typeof process.getuid === 'function' && process.getuid() !== 0
+    if (isNonRoot) {
+      chmodSync(lockedDir, 0o000)
+    }
+
+    try {
+      for (const platform of ['linux', 'darwin'] as const) {
+        const filtered = filterKernelExtraWritableRoots([
+          extraAllowed,
+          loopSelf,
+          loopA,
+          join(loopA, 'nested'),
+          relLoopA,
+          join(dang10, 'nested'),
+          deepAllowed,
+          join(deepAllowed, 'nested'),
+          ...(isNonRoot ? [join(lockedDir, 'inside')] : []),
+        ], { homeDir, rayHome, dshHome, platform })
+
+        expect(filtered).toEqual([extraAllowed])
+      }
+    } finally {
+      if (isNonRoot) {
+        chmodSync(lockedDir, 0o755)
+      }
+    }
   })
 
   test('probeLinuxBwrapUsernsSync fails closed when bwrap path is missing', () => {

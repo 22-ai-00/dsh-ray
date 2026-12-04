@@ -27,6 +27,7 @@ import { join, posix, win32 } from 'node:path'
 import {
   resolveDshHomeDir,
   resolvePathAllowMissingLeaf,
+  resolvePathAllowMissingLeafStrict,
   resolveUnifiedDenyPaths,
 } from './deny-paths.js'
 import {
@@ -140,6 +141,10 @@ function defaultVerifyExec(path: string, platform: NodeJS.Platform): boolean {
 
 function resolvePathAllowMissingLeafHost(target: string, platform: NodeJS.Platform): string {
   return resolvePathAllowMissingLeaf(target, platform)
+}
+
+function resolvePathAllowMissingLeafHostStrict(target: string, platform: NodeJS.Platform): string | undefined {
+  return resolvePathAllowMissingLeafStrict(target, platform)
 }
 
 function isOverbroadHostRoot(
@@ -371,7 +376,8 @@ export function resolveHostIsolationScope(
   for (const candidate of allCandidates) {
     if (!canonicalAbsolutePath(candidate, platform)) continue
     if (isOverbroadHostRoot(candidate, homeDir, rayHome, dshHome, platform)) continue
-    const resolved = resolvePathAllowMissingLeafHost(candidate, platform)
+    const resolved = resolvePathAllowMissingLeafHostStrict(candidate, platform)
+    if (resolved === undefined) continue
     if (isOverbroadHostRoot(resolved, homeDir, rayHome, dshHome, platform)) continue
     const conflictsDeny = denyPaths.some(denied =>
       isPathWithinOrEqual(candidate, denied, platform)
@@ -612,7 +618,8 @@ export function wrapHostArgvWithOsIsolation(input: {
     for (const candidate of rawWritableCandidates) {
       if (!canonicalAbsolutePath(candidate, 'linux')) continue
       if (isOverbroadHostRoot(candidate, homeDir, rayHome, dshHome, 'linux')) continue
-      const resolved = resolvePathAllowMissingLeafHost(candidate, 'linux')
+      const resolved = resolvePathAllowMissingLeafHostStrict(candidate, 'linux')
+      if (resolved === undefined) continue
       if (isOverbroadHostRoot(resolved, homeDir, rayHome, dshHome, 'linux')) continue
       if (expandedDenyPaths.some(d => isPathWithinOrEqual(candidate, d, 'linux') || isPathWithinOrEqual(resolved, d, 'linux'))) {
         continue
@@ -840,7 +847,8 @@ export function wrapHostArgvWithOsIsolation(input: {
     for (const w of macCandidateRoots) {
       if (!canonicalAbsolutePath(w, 'darwin')) continue
       if (isOverbroadHostRoot(w, homeDir, macRayHome, dshHome, 'darwin')) continue
-      const resolvedW = resolvePathAllowMissingLeafHost(w, 'darwin')
+      const resolvedW = resolvePathAllowMissingLeafHostStrict(w, 'darwin')
+      if (resolvedW === undefined) continue
       if (isOverbroadHostRoot(resolvedW, homeDir, macRayHome, dshHome, 'darwin')) continue
       if (expandedDenyPaths.some(d => isPathWithinOrEqual(w, d, 'darwin') || isPathWithinOrEqual(resolvedW, d, 'darwin'))) {
         continue
