@@ -1,6 +1,6 @@
 {
   "name": "@dsh-ray/assistant-deepseek-budget",
-  "version": "0.3.5",
+  "version": "0.3.6",
   "description": "A DeepSeek Harness plugin for Assistant Deepseek Budget.",
   "license": "MIT",
   "type": "module",
