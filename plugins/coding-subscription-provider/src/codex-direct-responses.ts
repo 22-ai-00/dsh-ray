@@ -16,6 +16,8 @@ const DEFAULT_MAX_REQUEST_BYTES = 32 * 1024 * 1024
 const DEFAULT_MAX_REQUEST_IMAGE_BYTES = 24 * 1024 * 1024
 const DEFAULT_MAX_RESPONSE_BYTES = 64 * 1024 * 1024
 const DEFAULT_MAX_SSE_EVENT_BYTES = 1024 * 1024
+const MAX_HTTP_400_BODY_BYTES = 64 * 1024
+const MAX_HTTP_400_DOWNGRADE_ATTEMPTS = 3
 const MAX_PROVIDER_ID_BYTES = 4 * 1024
 const MAX_CALL_ID_BYTES = 4 * 1024
 const MAX_WIRE_ITEM_ID_CHARS = 64
@@ -188,38 +190,59 @@ export async function* runCodexDirectResponses(
   const toolNames = validateToolSchemas(options)
   const built = await buildRequest(options, dependencies, limits.maxRequestImageBytes, signal)
   const { request, routing } = built
-  let serialized: string
-  try {
-    serialized = JSON.stringify(request)
-  } catch {
-    throw protocolError('Codex private Responses request is not serializable')
-  }
-  if (Buffer.byteLength(serialized, 'utf8') > limits.maxRequestBytes) {
-    throw new CodexDirectResponsesError(
-      'Codex private Responses request exceeds the configured request limit',
-      'prompt-limit',
-    )
-  }
 
-  const response = await dependencies.request(serialized, signal, routing)
-  if (signal.aborted) {
-    cancelBody(response.body)
-    throwIfAborted(signal)
-  }
-  if (!response.ok) {
-    cancelBody(response.body)
-    if (response.status === 401) {
+  let currentRequest: Record<string, unknown> = request as unknown as Record<string, unknown>
+  let response: Response
+  for (let downgradeAttempt = 0; ; downgradeAttempt += 1) {
+    let serialized: string
+    try {
+      serialized = JSON.stringify(currentRequest)
+    } catch {
+      throw protocolError('Codex private Responses request is not serializable')
+    }
+    if (Buffer.byteLength(serialized, 'utf8') > limits.maxRequestBytes) {
+      throw new CodexDirectResponsesError(
+        'Codex private Responses request exceeds the configured request limit',
+        'prompt-limit',
+      )
+    }
+
+    const candidate = await dependencies.request(serialized, signal, routing)
+    if (signal.aborted) {
+      cancelBody(candidate.body)
+      throwIfAborted(signal)
+    }
+    if (candidate.ok) {
+      response = candidate
+      break
+    }
+    if (candidate.status === 401) {
+      cancelBody(candidate.body)
       throw new CodexDirectResponsesError(
         'Codex private Responses rejected the ChatGPT subscription session',
         'subscription-auth',
         401,
       )
     }
-    throw new CodexDirectResponsesError(
-      `Codex private Responses returned HTTP ${response.status}`,
-      'provider-http',
-      response.status,
-    )
+    if (candidate.status !== 400 || downgradeAttempt >= MAX_HTTP_400_DOWNGRADE_ATTEMPTS) {
+      cancelBody(candidate.body)
+      throw new CodexDirectResponsesError(
+        `Codex private Responses returned HTTP ${candidate.status}`,
+        'provider-http',
+        candidate.status,
+      )
+    }
+    const errorBody = await readBoundedErrorText(candidate, MAX_HTTP_400_BODY_BYTES, signal)
+    if (signal.aborted) throwIfAborted(signal)
+    const downgraded = downgradeCodexRequestBody(currentRequest, errorBody)
+    if (downgraded === undefined) {
+      throw new CodexDirectResponsesError(
+        'Codex private Responses returned HTTP 400',
+        'provider-http',
+        400,
+      )
+    }
+    currentRequest = downgraded
   }
   const contentType = response.headers.get('content-type')?.toLowerCase() ?? ''
   // The ChatGPT Codex gateway currently omits Content-Type on otherwise valid
@@ -1949,4 +1972,256 @@ function abortReason(signal: AbortSignal): unknown {
 
 function protocolError(message: string): CodexDirectResponsesError {
   return new CodexDirectResponsesError(message, 'protocol')
+}
+
+interface Http400ErrorDetail {
+  readonly param: string
+  readonly code: string
+  readonly message: string
+}
+
+const REASONING_EFFORT_FALLBACK: Readonly<Record<string, string | undefined>> = {
+  max: 'high',
+  xhigh: 'high',
+  high: 'medium',
+  medium: 'low',
+}
+
+async function readBoundedErrorText(
+  response: Response,
+  maxBytes: number,
+  signal: AbortSignal,
+): Promise<string> {
+  const reader = response.body?.getReader()
+  if (reader === undefined) return ''
+  const decoder = new TextDecoder('utf-8', { fatal: false })
+  let totalBytes = 0
+  let text = ''
+  let naturalEof = false
+  try {
+    while (totalBytes < maxBytes) {
+      throwIfAborted(signal)
+      const part = await waitForAbort(reader.read(), signal)
+      if (part.done) {
+        naturalEof = true
+        break
+      }
+      const remaining = maxBytes - totalBytes
+      const slice = part.value.byteLength > remaining ? part.value.subarray(0, remaining) : part.value
+      totalBytes += slice.byteLength
+      text += decoder.decode(slice, { stream: true })
+      if (part.value.byteLength > remaining) break
+    }
+    text += decoder.decode()
+    return text
+  } catch (error: unknown) {
+    if (signal.aborted) throw error
+    return ''
+  } finally {
+    if (!naturalEof) cancelReader(reader)
+    try {
+      reader.releaseLock()
+    } catch {
+      // Best-effort cleanup; never mask the HTTP 400 outcome.
+    }
+  }
+}
+
+function extractHttp400Detail(rawText: string): Http400ErrorDetail {
+  const trimmed = rawText.trim()
+  if (trimmed.length === 0) return { param: '', code: '', message: '' }
+  try {
+    const parsed = JSON.parse(trimmed) as unknown
+    if (isRecord(parsed)) {
+      const errorObj = isRecord(parsed.error) ? parsed.error : parsed
+      const param = typeof errorObj.param === 'string' ? errorObj.param.trim().toLowerCase() : ''
+      const code = typeof errorObj.code === 'string' ? errorObj.code.trim().toLowerCase() : ''
+      if (typeof errorObj.message === 'string') {
+        return { param, code, message: errorObj.message.trim().toLowerCase() }
+      }
+      if (typeof parsed.detail === 'string') {
+        return { param, code, message: parsed.detail.trim().toLowerCase() }
+      }
+      if (Array.isArray(parsed.detail) && parsed.detail.length > 0 && isRecord(parsed.detail[0])) {
+        const first = parsed.detail[0]
+        const locParam = Array.isArray(first.loc)
+          ? first.loc
+            .filter((part): part is string | number => typeof part === 'string' || typeof part === 'number')
+            .map(String)
+            .join('.')
+            .replace(/^body\./u, '')
+            .toLowerCase()
+          : param
+        const msg = typeof first.msg === 'string' ? first.msg.trim().toLowerCase() : ''
+        const detailCode = typeof first.type === 'string' ? first.type.trim().toLowerCase() : code
+        return { param: locParam, code: detailCode, message: msg }
+      }
+    }
+  } catch {
+    // Plain-text 400 body fallback below.
+  }
+  return { param: '', code: '', message: trimmed.slice(0, 4096).toLowerCase() }
+}
+
+function isUnrecoverable400(detail: Http400ErrorDetail): boolean {
+  const { param, code, message } = detail
+  if (code === 'context_length_exceeded'
+    || code === 'insufficient_quota'
+    || code === 'model_not_found'
+    || code === 'invalid_api_key'
+    || code === 'content_policy_violation') {
+    return true
+  }
+  if (param === 'model' || param === 'instructions' || param === 'input' || param === 'messages') {
+    return true
+  }
+  if (/\b(?:context[_ ]length[_ ]exceeded|maximum context length|insufficient_quota|model[_ ]not[_ ]found)\b/u.test(message)) {
+    return true
+  }
+  // Never duplicate Host image offloading inside HTTP 400 retry.
+  if (/\b(?:image|input_image|image_url)\b/u.test(param)
+    || /\b(?:too many images|image(?:_url)? (?:is )?(?:invalid|unsupported|too large)|unsupported image)\b/u.test(message)) {
+    return true
+  }
+  return false
+}
+
+/**
+ * Safely downgrade unsupported optional wire fields on a `structuredClone`d
+ * outbound payload after HTTP 400, without ever mutating `deepFreeze`d Host
+ * options or duplicating Host image offloading.
+ */
+function downgradeCodexRequestBody(
+  currentBody: Record<string, unknown>,
+  rawErrorBody: string,
+): Record<string, unknown> | undefined {
+  const detail = extractHttp400Detail(rawErrorBody)
+  if (detail.param === '' && detail.code === '' && detail.message === '') return undefined
+  if (isUnrecoverable400(detail)) return undefined
+
+  const { param, message } = detail
+  const next = structuredClone(currentBody)
+
+  if (isRecord(next.reasoning) && 'summary' in next.reasoning && (
+    param === 'reasoning.summary'
+    || (param === 'reasoning' && /\bsummary\b/u.test(message))
+    || (param === '' && (
+      /\breasoning\.summary\b/u.test(message)
+      || (/\bsummary\b/u.test(message) && /\breasoning\b/u.test(message) && /\b(?:unsupported|unknown|unrecognized|extra|invalid|not permitted|not supported)\b/u.test(message))
+    ))
+  )) {
+    delete next.reasoning.summary
+    return next
+  }
+
+  if (isRecord(next.reasoning) && typeof next.reasoning.effort === 'string' && (
+    param === 'reasoning.effort'
+    || (param === 'reasoning' && /\beffort\b/u.test(message))
+    || (param === '' && (
+      /\breasoning\.effort\b/u.test(message)
+      || (/\beffort\b/u.test(message) && /\b(?:unsupported|invalid|unknown|not supported)\b/u.test(message))
+      || (/\bunsupported value\b/u.test(message) && message.includes(next.reasoning.effort.toLowerCase()))
+    ))
+  )) {
+    const fallback = REASONING_EFFORT_FALLBACK[next.reasoning.effort.toLowerCase()]
+    if (fallback !== undefined && fallback !== next.reasoning.effort) {
+      next.reasoning.effort = fallback
+    } else {
+      delete next.reasoning
+    }
+    return next
+  }
+
+  if ('reasoning' in next && (
+    param === 'reasoning'
+    || (param === '' && (
+      /\b(?:unsupported|unknown|unrecognized|invalid|extra)\b[^.\n]{0,40}\breasoning(?!\.)\b/u.test(message)
+      || /\breasoning(?!\.)\b[^.\n]{0,40}\b(?:unsupported|unknown|unrecognized|not supported|not permitted|expected an object|null)\b/u.test(message)
+    ))
+  )) {
+    delete next.reasoning
+    return next
+  }
+
+  if ('prompt_cache_key' in next && (
+    param === 'prompt_cache_key'
+    || (param === '' && /\bprompt_cache_key\b/u.test(message))
+  )) {
+    delete next.prompt_cache_key
+    return next
+  }
+
+  if ('include' in next && (
+    param === 'include'
+    || (param === '' && (
+      /\breasoning\.encrypted_content\b/u.test(message)
+      || /\b(?:unsupported|unknown|unrecognized|invalid|extra)\b[^.\n]{0,40}\binclude\b/u.test(message)
+      || /\binclude\b[^.\n]{0,40}\b(?:unsupported|unknown|unrecognized|not supported|not permitted)\b/u.test(message)
+    ))
+  )) {
+    delete next.include
+    return next
+  }
+
+  if ('parallel_tool_calls' in next && (
+    param === 'parallel_tool_calls'
+    || (param === '' && /\bparallel_tool_calls\b/u.test(message))
+  )) {
+    delete next.parallel_tool_calls
+    return next
+  }
+
+  if ('tool_choice' in next && (
+    param === 'tool_choice'
+    || (param === '' && /\btool_choice\b/u.test(message))
+  )) {
+    delete next.tool_choice
+    return next
+  }
+
+  if (Array.isArray(next.tools) && next.tools.some(tool => isRecord(tool) && 'strict' in tool) && (
+    param === 'strict'
+    || param.endsWith('.strict')
+    || (param === '' && (
+      /\btools(?:\[\d+\])?\.strict\b/u.test(message)
+      || (/\bstrict\b/u.test(message) && /\b(?:unsupported|unknown|unrecognized|extra|not supported|not permitted)\b/u.test(message))
+    ))
+  )) {
+    next.tools = next.tools.map(tool => {
+      if (!isRecord(tool) || !('strict' in tool)) return tool
+      const { strict: _strict, ...rest } = tool
+      return rest
+    })
+    return next
+  }
+
+  if (Array.isArray(next.input)) {
+    if (next.input.some(item => isRecord(item) && item.type === 'message' && 'phase' in item) && (
+      /(?:^|\.)phase$/u.test(param)
+      || (param === '' && (
+        /\binput(?:\[\d+\]|\.\d+)?\.phase\b/u.test(message)
+        || (/\bphase\b/u.test(message) && /\b(?:unsupported|unknown|unrecognized|extra|not supported|not permitted)\b/u.test(message))
+      ))
+    )) {
+      next.input = next.input.map(item => {
+        if (!isRecord(item) || item.type !== 'message' || !('phase' in item)) return item
+        const { phase: _phase, ...rest } = item
+        return rest
+      })
+      return next
+    }
+    if (next.input.some(item => isRecord(item) && item.type === 'message' && 'id' in item) && (
+      /^input(?:\[\d+\]|\.\d+)?\.id$/u.test(param)
+      || (param === '' && /\binput(?:\[\d+\]|\.\d+)?\.id\b/u.test(message))
+    )) {
+      next.input = next.input.map(item => {
+        if (!isRecord(item) || item.type !== 'message' || !('id' in item)) return item
+        const { id: _id, ...rest } = item
+        return rest
+      })
+      return next
+    }
+  }
+
+  return undefined
 }

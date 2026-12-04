@@ -1,6 +1,7 @@
 import { readFile, readdir } from 'node:fs/promises'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import type { GenerateOptions, StreamChunk } from '@deepseek-ai/dsh-llm'
 import { describe, expect, test } from 'vitest'
 import { parse } from 'yaml'
 
@@ -408,5 +409,97 @@ describe('Host 0.2.2-rc.5 OS isolation interface contracts', () => {
         })?.toolUpdate).toBeUndefined()
       }
     }
+  })
+
+  test('documents and verifies Host llm/stream deepFreeze and offloadImages contracts (FH4c)', async () => {
+    const compatibilityDoc = await readFile(join(repoRoot, 'docs/compatibility.md'), 'utf8')
+    expect(compatibilityDoc).toContain('### Host `llm/stream` `deepFreeze` & `codex-direct` Self-Heal Contract (FH4c)')
+    expect(compatibilityDoc).toContain('deepFreeze')
+    expect(compatibilityDoc).toContain('structuredClone')
+    expect(compatibilityDoc).toContain('offloadImages')
+    expect(compatibilityDoc).toContain('requiredImageOffload')
+    expect(compatibilityDoc).toContain('projectOffloadedImages')
+
+    const { Context } = await import('@deepseek-ai/cordis')
+    const AgentLoop = (await import('@deepseek-ai/dsh-agent-loop')).default
+    const { mountAgentLoopTestDependencies } = await import('@deepseek-ai/dsh-agent-loop-testkit')
+    const {
+      IMAGE_OFFLOAD_REQUIRED_CODE,
+      LlmAdapter,
+      LlmError,
+      createUserMessage,
+      projectOffloadedImages,
+      requiredImageOffload,
+    } = await import('@deepseek-ai/dsh-llm')
+    const { SessionId } = await import('@deepseek-ai/dsh-session')
+    const ApprovalService = (await import('@deepseek-ai/dsh-user-approval')).default
+
+    // 1. Verify Host offloadImages exports and behavior
+    expect(typeof requiredImageOffload).toBe('function')
+    expect(typeof projectOffloadedImages).toBe('function')
+    expect(IMAGE_OFFLOAD_REQUIRED_CODE).toBe('IMAGE_OFFLOAD_REQUIRED')
+    const imageRef = { attachmentId: 'sha256:compat-img', mediaType: 'image/png' as const, bytes: 2048, width: 1, height: 1 }
+    const offloadCount = requiredImageOffload(
+      [{ role: 'user', content: [{ type: 'image', attachment: imageRef }] }] as GenerateOptions['messages'],
+      { maxBytes: 1024, representation: 'raw' },
+      block => block.attachment.bytes,
+    )
+    expect(offloadCount).toBe(1)
+    const offloadErr = LlmError.fromFailure({
+      message: 'Offload required',
+      code: IMAGE_OFFLOAD_REQUIRED_CODE,
+      offloadImages: offloadCount,
+    })
+    expect(offloadErr.code).toBe('IMAGE_OFFLOAD_REQUIRED')
+    expect(offloadErr.failure.offloadImages).toBe(1)
+
+    // 2. Verify AgentLoop + LlmRuntime freeze GenerateOptions across llm/stream into LlmAdapter.stream()
+    const observedWaterfall: GenerateOptions[] = []
+    const observedAdapter: GenerateOptions[] = []
+    class FreezeProbeAdapter extends LlmAdapter {
+      override async * stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
+        observedAdapter.push(options)
+        yield { type: 'block-start', index: 0, blockType: 'text' }
+        yield { type: 'text-delta', index: 0, text: 'frozen-ok' }
+        yield { type: 'block-end', index: 0, block: { type: 'text', text: 'frozen-ok' } }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      }
+    }
+
+    const ctx = new Context()
+    await mountAgentLoopTestDependencies(ctx, { personaPrefix: 'Test system.' })
+    await ctx.plugin(ApprovalService, { policy: 'ask' })
+    await ctx.plugin(AgentLoop)
+    ctx.llm.registerAdapter(['freeze-probe'], new FreezeProbeAdapter())
+    ctx.on('llm/stream', (options, next) => {
+      observedWaterfall.push(options)
+      return next()
+    })
+
+    const handle = await ctx.agents.create({
+      sessionId: SessionId('compat-freeze-probe'),
+      meta: { cwd: repoRoot, agentPreset: 'standard' },
+      agentOptions: { provider: 'freeze-probe', model: 'default' },
+    })
+    handle.agent.followup(createUserMessage({
+      content: [{ type: 'text', text: 'verify freeze' }],
+      source: { kind: 'user' },
+    }))
+    await handle.agent.whenIdle()
+    await handle.dispose()
+    await ctx.fiber.dispose()
+
+    expect(observedWaterfall).toHaveLength(1)
+    expect(observedAdapter).toHaveLength(1)
+    const req = observedAdapter[0]!
+    expect(Object.isFrozen(observedWaterfall[0])).toBe(true)
+    expect(Object.isFrozen(req)).toBe(true)
+    expect(Object.isFrozen(req.messages)).toBe(true)
+    expect(Object.isFrozen(req.messages[0])).toBe(true)
+    expect(Object.isFrozen(req.messages[0]!.content)).toBe(true)
+    expect(Object.isFrozen(req.messages[0]!.content[0])).toBe(true)
+    expect(() => {
+      (req.messages[0]!.content[0] as { text: string }).text = 'mutated'
+    }).toThrow(TypeError)
   })
 })

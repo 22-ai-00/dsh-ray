@@ -148,7 +148,7 @@ codex exec --json --ephemeral --ignore-user-config --ignore-rules --skip-git-rep
 - Cursor Agent：`--print --output-format stream-json --mode=ask`；prompt 经 stdin且不传 `--force`。Ask 模式可能允许只读搜索，不是纯 token endpoint 或强沙箱。
 - Grok Build：使用 `--output-format streaming-json --permission-mode dontAsk --no-auto-update --no-memory --no-subagents --disable-web-search --verbatim`，并用 allowlist + denylist 收敛原生工具集。Linux、macOS、Windows 都通过 OS 用户临时目录内独占创建的私有 prompt 文件传入正文，关闭后清理；不重新打开 `/dev/stdin`。
 
-每次调用都是独立任务，不恢复外部 CLI session。插件不在普通失败后自动切换 provider 或模型，也不做通用重试；唯一例外是 direct 401 刷新后的原请求单次重试。
+每次调用都是独立任务，不恢复外部 CLI session。插件不在普通失败后自动切换 provider 或模型，也不挂接 Agent Loop 通用重试（`providerRetryPolicy` 固定 `maxRetries: 0`）；仅有的内置自愈是 direct 401 刷新后的原请求单次重试，以及 `runCodexDirectResponses` 内部对本地 `structuredClone` 出站请求体在可降级 HTTP 400 参数拒绝时的有限次（最多 3 次）降级重发。
 
 ### 输入、输出与诊断
 

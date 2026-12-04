@@ -1732,4 +1732,114 @@ describe('coding subscription LLM adapter', () => {
     expect(calls).toHaveLength(1)
     expect(calls[0]).toMatchObject({ phase: 'spawn', outcome: 'not-found', promptSubmissionState: 'not-submitted' })
   })
+
+  it('self-heals HTTP 400 strictly inside codex-direct stream() over deepFreeze LlmRuntime options without AgentLoop retry', async () => {
+    const config = Config({
+      codex: { transport: 'direct-responses', directModel: 'gpt-direct-self-heal' },
+    } as never)
+    const sentBodies: Array<Record<string, unknown>> = []
+    const requestResponses = vi.fn(async (body: string) => {
+      sentBodies.push(JSON.parse(body) as Record<string, unknown>)
+      if (sentBodies.length === 1) {
+        return new Response(JSON.stringify({
+          error: { message: "Unsupported parameter: 'reasoning.summary'", param: 'reasoning.summary' },
+        }), { status: 400, headers: { 'content-type': 'application/json' } })
+      }
+      const events = [
+        {
+          type: 'response.output_item.done',
+          item: {
+            type: 'message',
+            role: 'assistant',
+            content: [{ type: 'output_text', text: 'healed-via-direct-stream' }],
+          },
+        },
+        { type: 'response.completed', response: { id: 'resp-healed' } },
+      ]
+      return new Response(events.map(event => `data: ${JSON.stringify(event)}\n\n`).join(''), {
+        status: 200,
+        headers: { 'content-type': 'text/event-stream' },
+      })
+    })
+    const adapter = new RawCodingSubscriptionAdapter(config, {
+      codexCredentials: { requestResponses },
+      liveSessions: {
+        get: () => ({ id: TEST_SESSION_ID, header: { cwd: process.cwd() } }),
+      },
+    } as never)
+    expect(adapter.providerRetryPolicy('codex-subscription')).toMatchObject({
+      mode: 'normal',
+      maxRetries: 0,
+      retryableCodes: [],
+    })
+
+    const ctx = new Context()
+    await ctx.plugin(LlmRuntime)
+    ctx.llm.registerAdapter(['codex-subscription'], adapter)
+    const prepared = await ctx.llm.prepareCall({
+      provider: 'codex-subscription',
+      model: 'default',
+      reasoningEffort: ReasoningEffortId('high'),
+    })
+    const frozenRequest = loopOwnedRequest({
+      ...request('default', 'high'),
+      tools: [{ name: 'inspect', description: 'Inspect', parameters: { type: 'object', properties: {} } }],
+    })
+    const chunks: StreamChunk[] = []
+    for await (const chunk of prepared.stream(frozenRequest)) chunks.push(chunk)
+
+    expect(requestResponses).toHaveBeenCalledTimes(2)
+    expect(sentBodies[0]!.reasoning).toEqual({ effort: 'high', summary: 'auto' })
+    expect(sentBodies[1]!.reasoning).toEqual({ effort: 'high' })
+    expect(sentBodies[1]!.prompt_cache_key).toBe(sentBodies[0]!.prompt_cache_key)
+    expect(chunks.at(-1)).toMatchObject({ type: 'finish', reason: { kind: 'stop' } })
+    expect(chunks).toContainEqual({
+      type: 'block-end',
+      index: 0,
+      block: { type: 'text', text: 'healed-via-direct-stream' },
+    })
+    await ctx.fiber.dispose()
+  })
+
+  it('surfaces exhausted HTTP 400 self-heal through LlmRuntime as redacted CODEX_DIRECT_PROVIDER_HTTP with status 400', async () => {
+    const config = Config({
+      codex: { transport: 'direct-responses', directModel: 'gpt-direct-exhausted' },
+    } as never)
+    const secret = 'SECRET_UPSTREAM_400_DETAIL'
+    const requestResponses = vi.fn(async () => new Response(JSON.stringify({
+      error: { message: `Unsupported parameter 'reasoning.effort' ${secret}`, param: 'reasoning.effort' },
+    }), { status: 400, headers: { 'content-type': 'application/json' } }))
+    const adapter = new RawCodingSubscriptionAdapter(config, {
+      codexCredentials: { requestResponses },
+      liveSessions: {
+        get: () => ({ id: TEST_SESSION_ID, header: { cwd: process.cwd() } }),
+      },
+    } as never)
+
+    const ctx = new Context()
+    await ctx.plugin(LlmRuntime)
+    ctx.llm.registerAdapter(['codex-subscription'], adapter)
+    const prepared = await ctx.llm.prepareCall({
+      provider: 'codex-subscription',
+      model: 'default',
+      reasoningEffort: ReasoningEffortId('max'),
+    })
+    const chunks: StreamChunk[] = []
+    for await (const chunk of prepared.stream(loopOwnedRequest(request('default', 'max')))) chunks.push(chunk)
+
+    expect(requestResponses).toHaveBeenCalledTimes(4)
+    expect(chunks.at(-1)).toEqual({
+      type: 'finish',
+      reason: {
+        kind: 'error',
+        failure: {
+          code: 'CODEX_DIRECT_PROVIDER_HTTP',
+          message: 'Codex private Responses provider request failed',
+          status: 400,
+        },
+      },
+    })
+    expect(JSON.stringify(chunks)).not.toContain(secret)
+    await ctx.fiber.dispose()
+  })
 })

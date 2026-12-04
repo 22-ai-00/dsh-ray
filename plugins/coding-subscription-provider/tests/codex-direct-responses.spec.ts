@@ -7,6 +7,7 @@ import {
   type StreamChunk,
 } from '@deepseek-ai/dsh-llm'
 import { describe, expect, it, vi, type Mock } from 'vitest'
+import { deepFreeze } from './deep-freeze.ts'
 import {
   runCodexDirectResponses,
   type CodexDirectRequestRouting,
@@ -2642,5 +2643,412 @@ describe('Codex private Responses transport', () => {
     ])
     expect(result).toEqual({ kind: 'rejected', error: reason })
     expect(dependencies.request).not.toHaveBeenCalled()
+  })
+
+  describe('prompt_cache_key abnormal-path and consistency regressions', () => {
+    it('rotates sessionScope, threadId, and prompt_cache_key on every unattested call without sessionId', async () => {
+      const first = await captureDirectRequest(request([user('hello')]))
+      const second = await captureDirectRequest(request([user('hello')]))
+
+      expect(first.routing.promptCacheKey).toMatch(/^pck_[0-9a-f]{24}$/u)
+      expect(second.routing.promptCacheKey).toMatch(/^pck_[0-9a-f]{24}$/u)
+      expect(first.routing.sessionId).not.toBe(second.routing.sessionId)
+      expect(first.routing.threadId).not.toBe(second.routing.threadId)
+      expect(first.routing.promptCacheKey).not.toBe(second.routing.promptCacheKey)
+      expect(first.body.prompt_cache_key).toBe(first.routing.promptCacheKey)
+      expect(second.body.prompt_cache_key).toBe(second.routing.promptCacheKey)
+    })
+
+    it('separates empty, delimiter-containing, Unicode, and oversized sessionIds without leaking raw ids', async () => {
+      const emptySession = '' as NonNullable<GenerateOptions['sessionId']>
+      const zeroSession = '0' as NonNullable<GenerateOptions['sessionId']>
+      const nulSession = 'a\0b' as NonNullable<GenerateOptions['sessionId']>
+      const prefixSession = 'a' as NonNullable<GenerateOptions['sessionId']>
+      const unicodeLong = `${'文鳐🦀'.repeat(80)}:secret-tail` as NonNullable<GenerateOptions['sessionId']>
+
+      const captured = await Promise.all([
+        captureDirectRequest(request([user('hi')], { sessionId: emptySession })),
+        captureDirectRequest(request([user('hi')], { sessionId: zeroSession })),
+        captureDirectRequest(request([user('hi')], { sessionId: nulSession })),
+        captureDirectRequest(request([user('hi')], { sessionId: prefixSession })),
+        captureDirectRequest(request([user('hi')], { sessionId: unicodeLong })),
+      ])
+
+      const keys = captured.map(item => item.routing.promptCacheKey)
+      expect(new Set(keys).size).toBe(captured.length)
+      for (const item of captured) {
+        expect(item.routing.sessionId.length).toBeLessThanOrEqual(64)
+        expect(item.routing.threadId.length).toBeLessThanOrEqual(64)
+        expect(item.routing.promptCacheKey.length).toBeLessThanOrEqual(64)
+      }
+      expect(JSON.stringify(captured.at(-1))).not.toContain('文鳐')
+      expect(JSON.stringify(captured.at(-1))).not.toContain('secret-tail')
+    })
+
+    it('normalizes missing vs empty instructions and Harmony tokens identically while separating distinct instructions', async () => {
+      const sessionId = 'session-instructions-edge' as NonNullable<GenerateOptions['sessionId']>
+      const omitted = await captureDirectRequest({
+        provider: 'codex-subscription',
+        model: 'gpt-5.6-sol',
+        messages: [user('hi')],
+        sessionId,
+      })
+      const empty = await captureDirectRequest(request([user('hi')], { sessionId, system: '' }))
+      const whitespace = await captureDirectRequest(request([user('hi')], { sessionId, system: ' ' }))
+      const harmonyRaw = await captureDirectRequest(request([user('hi')], {
+        sessionId,
+        system: 'Prefix <|\u200bstart|> body',
+      }))
+      const harmonyNeutralized = await captureDirectRequest(request([user('hi')], {
+        sessionId,
+        system: 'Prefix <\uff5cstart\uff5c> body',
+      }))
+      const multiByteA = await captureDirectRequest(request([user('hi')], {
+        sessionId,
+        system: '文鳐\0a',
+      }))
+      const multiByteB = await captureDirectRequest(request([user('hi')], {
+        sessionId,
+        system: '文鳐',
+      }))
+
+      expect(empty.routing.promptCacheKey).toBe(omitted.routing.promptCacheKey)
+      expect(whitespace.routing.promptCacheKey).not.toBe(empty.routing.promptCacheKey)
+      expect(harmonyNeutralized.routing.promptCacheKey).toBe(harmonyRaw.routing.promptCacheKey)
+      expect(harmonyRaw.routing.sessionId).toBe(omitted.routing.sessionId)
+      expect(multiByteA.routing.promptCacheKey).not.toBe(multiByteB.routing.promptCacheKey)
+    })
+
+    it('canonicalizes undefined vs empty tools, nested key orders, and code-point sorting while preserving array order sensitivity', async () => {
+      const sessionId = 'session-tools-canonical' as NonNullable<GenerateOptions['sessionId']>
+      const omittedTools = await captureDirectRequest(request([user('hi')], { sessionId }))
+      const emptyTools = await captureDirectRequest(request([user('hi')], { sessionId, tools: [] }))
+      expect(emptyTools.routing.promptCacheKey).toBe(omittedTools.routing.promptCacheKey)
+
+      const nestedA = await captureDirectRequest(request([user('hi')], {
+        sessionId,
+        tools: [
+          {
+            name: 'ä_tool',
+            description: 'First <|\u200bend|>',
+            parameters: {
+              type: 'object',
+              properties: {
+                nested: {
+                  b: [1, { y: true, x: null }],
+                  a: 'val',
+                },
+              },
+              required: ['nested', 'other'],
+            },
+          },
+          {
+            name: 'Z_tool',
+            description: 'Upper Z',
+            parameters: { type: 'object', additionalProperties: false },
+          },
+        ],
+      }))
+      const nestedReordered = await captureDirectRequest(request([user('hi')], {
+        sessionId,
+        tools: [
+          {
+            name: 'Z_tool',
+            description: 'Upper Z',
+            parameters: { additionalProperties: false, type: 'object' },
+          },
+          {
+            name: 'ä_tool',
+            description: 'First <\uff5cend\uff5c>',
+            parameters: {
+              required: ['nested', 'other'],
+              type: 'object',
+              properties: {
+                nested: {
+                  a: 'val',
+                  b: [1, { x: null, y: true }],
+                },
+              },
+            },
+          },
+        ],
+      }))
+      const requiredOrderChanged = await captureDirectRequest(request([user('hi')], {
+        sessionId,
+        tools: [
+          {
+            name: 'Z_tool',
+            description: 'Upper Z',
+            parameters: { additionalProperties: false, type: 'object' },
+          },
+          {
+            name: 'ä_tool',
+            description: 'First <\uff5cend\uff5c>',
+            parameters: {
+              required: ['other', 'nested'],
+              type: 'object',
+              properties: {
+                nested: {
+                  a: 'val',
+                  b: [1, { x: null, y: true }],
+                },
+              },
+            },
+          },
+        ],
+      }))
+
+      expect(nestedReordered.routing.promptCacheKey).toBe(nestedA.routing.promptCacheKey)
+      expect(requiredOrderChanged.routing.promptCacheKey).not.toBe(nestedA.routing.promptCacheKey)
+    })
+
+    it('fails closed before network I/O on duplicate or non-JSON tool schemas without emitting a prompt_cache_key', async () => {
+      const duplicateTools = directDependencies(sse([]))
+      await expect(collect(runCodexDirectResponses(request([user('hi')], {
+        sessionId: 'session-bad-tools' as NonNullable<GenerateOptions['sessionId']>,
+        tools: [
+          { name: 'dup', description: 'A', parameters: { type: 'object' } },
+          { name: 'dup', description: 'B', parameters: { type: 'object' } },
+        ],
+      }), duplicateTools))).rejects.toMatchObject({ cause: 'protocol' })
+      expect(duplicateTools.request).not.toHaveBeenCalled()
+
+      const nonFiniteTools = directDependencies(sse([]))
+      await expect(collect(runCodexDirectResponses(request([user('hi')], {
+        sessionId: 'session-nan-tools' as NonNullable<GenerateOptions['sessionId']>,
+        tools: [{ name: 'bad', description: 'Bad', parameters: { default: Number.NaN } }],
+      }), nonFiniteTools))).rejects.toMatchObject({ cause: 'protocol' })
+      expect(nonFiniteTools.request).not.toHaveBeenCalled()
+    })
+
+    it('keeps prompt_cache_key, sessionId, and threadId consistent across bounded HTTP 400 retries (even without sessionId)', async () => {
+      const sentBodies: Array<Record<string, unknown>> = []
+      const sentRoutings: CodexDirectRequestRouting[] = []
+      const requester = vi.fn<CodexResponsesRequester>(async (body, _signal, routing) => {
+        sentBodies.push(JSON.parse(body) as Record<string, unknown>)
+        sentRoutings.push(routing)
+        if (sentBodies.length === 1) {
+          return new Response(JSON.stringify({
+            error: { message: "Unsupported parameter: 'reasoning.summary'", param: 'reasoning.summary' },
+          }), { status: 400, headers: { 'content-type': 'application/json' } })
+        }
+        return sse([{ type: 'response.completed', response: completedResponse() }])
+      })
+
+      const chunks = await collect(runCodexDirectResponses(
+        deepFreeze(request([user('hello')], {
+          reasoningEffort: ReasoningEffortId('high'),
+        })),
+        { request: requester },
+      ))
+
+      expect(chunks.at(-1)).toMatchObject({ type: 'finish', reason: { kind: 'stop' } })
+      expect(sentBodies).toHaveLength(2)
+      expect(sentRoutings[1]).toEqual(sentRoutings[0])
+      expect(sentBodies[1]!.prompt_cache_key).toBe(sentBodies[0]!.prompt_cache_key)
+    })
+  })
+
+  describe('HTTP 400 self-heal and deepFreeze boundary', () => {
+    it('never mutates deepFreeze input options and uses structuredClone when downgrading on HTTP 400', async () => {
+      const frozenOptions = deepFreeze(request([user('hello')], {
+        sessionId: 'session-frozen-400' as NonNullable<GenerateOptions['sessionId']>,
+        reasoningEffort: ReasoningEffortId('ultra'),
+        tools: [{
+          name: 'read_file',
+          description: 'Read a file',
+          parameters: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] },
+        }],
+      }))
+      const sentBodies: Array<Record<string, unknown>> = []
+      const requester = vi.fn<CodexResponsesRequester>(async (body) => {
+        sentBodies.push(JSON.parse(body) as Record<string, unknown>)
+        if (sentBodies.length === 1) {
+          return new Response(JSON.stringify({
+            error: { message: "Unsupported parameter: 'reasoning.summary'", param: 'reasoning.summary' },
+          }), { status: 400, headers: { 'content-type': 'application/json' } })
+        }
+        if (sentBodies.length === 2) {
+          return new Response(JSON.stringify({
+            error: { message: "Unsupported value: 'max' is not supported with this model.", param: 'reasoning.effort', code: 'unsupported_value' },
+          }), { status: 400, headers: { 'content-type': 'application/json' } })
+        }
+        if (sentBodies.length === 3) {
+          return new Response(JSON.stringify({
+            error: { message: "Unsupported parameter: 'tools[0].strict'", param: 'tools.0.strict' },
+          }), { status: 400, headers: { 'content-type': 'application/json' } })
+        }
+        return sse([{ type: 'response.completed', response: completedResponse() }])
+      })
+
+      const chunks = await collect(runCodexDirectResponses(frozenOptions, { request: requester }))
+
+      expect(chunks.at(-1)).toMatchObject({ type: 'finish', reason: { kind: 'stop' } })
+      expect(sentBodies).toHaveLength(4)
+      expect(sentBodies[0]!.reasoning).toEqual({ effort: 'max', summary: 'auto' })
+      expect(sentBodies[1]!.reasoning).toEqual({ effort: 'max' })
+      expect(sentBodies[2]!.reasoning).toEqual({ effort: 'high' })
+      expect((sentBodies[2]!.tools as Array<Record<string, unknown>>)[0]).toHaveProperty('strict', false)
+      expect((sentBodies[3]!.tools as Array<Record<string, unknown>>)[0]).not.toHaveProperty('strict')
+      expect(Object.isFrozen(frozenOptions)).toBe(true)
+      expect(Object.isFrozen(frozenOptions.tools)).toBe(true)
+      expect(frozenOptions.reasoningEffort).toBe('ultra')
+    })
+
+    it.each([
+      {
+        label: 'reasoning: null rejection',
+        overrides: {},
+        errorBody: { error: { message: "Invalid type for 'reasoning': expected an object, but got null", param: 'reasoning' } },
+        verifyNext: (body: Record<string, unknown>) => { expect(body).not.toHaveProperty('reasoning') },
+      },
+      {
+        label: 'prompt_cache_key rejection',
+        overrides: {},
+        errorBody: { error: { message: "Unknown parameter: 'prompt_cache_key'", param: 'prompt_cache_key' } },
+        verifyNext: (body: Record<string, unknown>) => { expect(body).not.toHaveProperty('prompt_cache_key') },
+      },
+      {
+        label: 'include rejection',
+        overrides: {},
+        errorBody: { error: { message: "Unsupported value: 'reasoning.encrypted_content'", param: 'include' } },
+        verifyNext: (body: Record<string, unknown>) => { expect(body).not.toHaveProperty('include') },
+      },
+      {
+        label: 'parallel_tool_calls rejection',
+        overrides: {},
+        errorBody: { detail: [{ loc: ['body', 'parallel_tool_calls'], msg: 'Extra inputs are not permitted', type: 'extra_forbidden' }] },
+        verifyNext: (body: Record<string, unknown>) => { expect(body).not.toHaveProperty('parallel_tool_calls') },
+      },
+      {
+        label: 'tool_choice rejection',
+        overrides: {},
+        errorBody: { error: { message: "Unsupported parameter: 'tool_choice'", param: 'tool_choice' } },
+        verifyNext: (body: Record<string, unknown>) => { expect(body).not.toHaveProperty('tool_choice') },
+      },
+    ])('downgrades $label on HTTP 400 and succeeds on retry', async ({ overrides, errorBody, verifyNext }) => {
+      const sentBodies: Array<Record<string, unknown>> = []
+      const requester = vi.fn<CodexResponsesRequester>(async (body) => {
+        sentBodies.push(JSON.parse(body) as Record<string, unknown>)
+        if (sentBodies.length === 1) {
+          return new Response(JSON.stringify(errorBody), { status: 400, headers: { 'content-type': 'application/json' } })
+        }
+        return sse([{ type: 'response.completed', response: completedResponse() }])
+      })
+
+      const chunks = await collect(runCodexDirectResponses(
+        deepFreeze(request([user('hello')], overrides)),
+        { request: requester },
+      ))
+
+      expect(chunks.at(-1)).toMatchObject({ type: 'finish', reason: { kind: 'stop' } })
+      expect(sentBodies).toHaveLength(2)
+      verifyNext(sentBodies[1]!)
+    })
+
+    it('strips optional replay phase and id metadata on HTTP 400 without dropping message content', async () => {
+      const replayAssistant = createMessage({
+        role: 'assistant',
+        source: {
+          kind: 'model',
+          provider: 'codex-subscription',
+          model: 'gpt-5.6-sol',
+          replayState: {
+            response: {
+              kind: 'codex-private-responses',
+              version: 3,
+              provider: 'codex-subscription',
+              model: 'gpt-5.6-sol',
+              responseId: 'resp-prev',
+              output: [{
+                type: 'message',
+                id: 'msg-replay-1',
+                role: 'assistant',
+                status: 'completed',
+                phase: 'commentary',
+                content: [{ type: 'output_text', text: 'Prior step' }],
+              }],
+              blockOrder: ['text:@output:0:0'],
+            },
+          },
+        },
+        content: [{ type: 'text', text: 'Prior step' }],
+      })
+      const sentBodies: Array<Record<string, unknown>> = []
+      const requester = vi.fn<CodexResponsesRequester>(async (body) => {
+        sentBodies.push(JSON.parse(body) as Record<string, unknown>)
+        if (sentBodies.length === 1) {
+          return new Response(JSON.stringify({
+            error: { message: "Unknown parameter: 'input[0].phase'", param: 'input.0.phase' },
+          }), { status: 400, headers: { 'content-type': 'application/json' } })
+        }
+        if (sentBodies.length === 2) {
+          return new Response(JSON.stringify({
+            error: { message: "Unknown parameter: 'input[0].id'", param: 'input.0.id' },
+          }), { status: 400, headers: { 'content-type': 'application/json' } })
+        }
+        return sse([{ type: 'response.completed', response: completedResponse() }])
+      })
+
+      const chunks = await collect(runCodexDirectResponses(
+        deepFreeze(request([replayAssistant, user('continue')])),
+        { request: requester },
+      ))
+
+      expect(chunks.at(-1)).toMatchObject({ type: 'finish', reason: { kind: 'stop' } })
+      expect(sentBodies).toHaveLength(3)
+      const finalFirstItem = (sentBodies[2]!.input as Array<Record<string, unknown>>)[0]!
+      expect(finalFirstItem).not.toHaveProperty('phase')
+      expect(finalFirstItem).not.toHaveProperty('id')
+      expect(finalFirstItem.content).toEqual([{ type: 'output_text', text: 'Prior step' }])
+    })
+
+    it('enforces a strict finite attempt cap when HTTP 400 downgradeable rejections keep repeating', async () => {
+      const secret = 'SECRET_EXHAUSTED_400'
+      const requester = vi.fn<CodexResponsesRequester>(async (body) => {
+        const parsed = JSON.parse(body) as Record<string, unknown>
+        const effort = (parsed.reasoning as { effort?: string } | undefined)?.effort
+        return new Response(JSON.stringify({
+          error: {
+            message: `Unsupported value '${effort ?? 'none'}' ${secret}`,
+            param: 'reasoning.effort',
+          },
+        }), { status: 400, headers: { 'content-type': 'application/json' } })
+      })
+
+      const error = await collect(runCodexDirectResponses(
+        deepFreeze(request([user('hello')], { reasoningEffort: ReasoningEffortId('max') })),
+        { request: requester },
+      )).then(() => undefined, value => value as Error)
+
+      expect(requester).toHaveBeenCalledTimes(4)
+      expect(error).toMatchObject({ cause: 'provider-http', status: 400 })
+      expect(error?.message).not.toContain(secret)
+    })
+
+    it.each([
+      ['HTTP 500', 500, JSON.stringify({ error: { message: 'internal SECRET_UNRECOVERABLE', param: 'reasoning.summary' } })],
+      ['HTTP 403', 403, JSON.stringify({ error: { message: 'forbidden SECRET_UNRECOVERABLE', param: 'prompt_cache_key' } })],
+      ['HTTP 429', 429, JSON.stringify({ error: { message: 'rate_limit SECRET_UNRECOVERABLE', param: 'include' } })],
+      ['unrecoverable 400 model_not_found', 400, JSON.stringify({ error: { message: 'bad model SECRET_UNRECOVERABLE', code: 'model_not_found', param: 'model' } })],
+      ['unrecoverable 400 context_length_exceeded', 400, JSON.stringify({ error: { message: 'too long SECRET_UNRECOVERABLE', code: 'context_length_exceeded' } })],
+      ['unrecoverable empty 400', 400, ''],
+      ['unrecoverable image 400 (does not duplicate offloadImages)', 400, JSON.stringify({ error: { message: 'too many images in request SECRET_UNRECOVERABLE', param: 'input_image' } })],
+    ] as const)('fails cleanly without retrying on %s', async (_label, status, bodyText) => {
+      const secret = 'SECRET_UNRECOVERABLE'
+      const requester = vi.fn<CodexResponsesRequester>(async () => new Response(
+        bodyText,
+        { status, headers: { 'content-type': 'application/json' } },
+      ))
+
+      const error = await collect(runCodexDirectResponses(
+        deepFreeze(request([user('hello')], { reasoningEffort: ReasoningEffortId('high') })),
+        { request: requester },
+      )).then(() => undefined, value => value as Error)
+
+      expect(requester).toHaveBeenCalledTimes(1)
+      expect(error).toMatchObject({ cause: 'provider-http', status })
+      expect(error?.message).not.toContain(secret)
+    })
   })
 })
