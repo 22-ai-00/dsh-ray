@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto'
 import type { Context } from '@deepseek-ai/cordis'
 import { defineTool, type ToolDefinition } from '@deepseek-ai/dsh-tools'
+import { registerCatalogAwareTool } from '@dsh-ray/assistant-growth-contract'
 import type { PeerPolicyService } from './peers.js'
 import type { AssistantWorkItemsService } from './service.js'
 import type { WorkItemReportStatus } from './types.js'
@@ -28,7 +29,7 @@ export function registerWorkItemTools(ctx: Context, service: AssistantWorkItemsS
     // The pinned DSL otherwise leaves root arguments open. Reject selectors
     // such as itemId/path in both its validator and the model-facing schema.
     Object.assign(definition.parameters, { additionalProperties: false })
-    ctx.tools.register(definition)
+    registerCatalogAwareTool(ctx, { plugin: 'assistant-work-items', resident: false }, definition)
     definitions.push(definition)
   }
   register(defineTool({

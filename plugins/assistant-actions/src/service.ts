@@ -1,6 +1,7 @@
 import { Service, type Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { defineTool, type ToolExecution } from '@deepseek-ai/dsh-tools'
+import { registerCatalogAwareTool } from '@dsh-ray/assistant-growth-contract'
 import type {} from '@dsh-ray/assistant-delivery'
 import type {} from '@dsh-ray/assistant-policy'
 import type {} from '@dsh-ray/credentials-keychain'
@@ -371,7 +372,7 @@ export class AssistantActionsService extends Service {
         output: { schema: { type: 'object', additionalProperties: false, properties: { result: { type: 'string', required: true } } }, render: (_args, output) => [{ type: 'text', text: output.result }] },
         execute: async (_args, execution) => ({ result: JSON.stringify(visibleGrants(execution.agent)) }),
       })
-      runtime.tools.register(discovery)
+      registerCatalogAwareTool(runtime, { plugin: 'assistant-actions', resident: false, gated: true }, discovery)
       runtime.assistantPolicy.registerPreauthorizedTool(runtime, discovery, execution => !execution.signal.aborted && execution.arguments !== null && typeof execution.arguments === 'object' && !Array.isArray(execution.arguments) && Object.keys(execution.arguments).length === 0 && visibleGrants(execution.agent).length > 0)
       const tool = defineTool({
         name: 'action_github_commit',
@@ -387,31 +388,31 @@ export class AssistantActionsService extends Service {
           return { result: JSON.stringify(this.#isExternalMode() ? result : this.#forwardResult(request, result)) }
         },
       })
-      runtime.tools.register(tool)
+      registerCatalogAwareTool(runtime, { plugin: 'assistant-actions', resident: false, gated: true }, tool)
       runtime.assistantPolicy.registerPreauthorizedTool(runtime, tool, execution => this.#preauthorized(execution))
       const inspect = defineTool({ name: 'action_github_inspect', description: this.#isExternalMode()
         ? 'Read one bounded broker-authorized repository, branch, allowed UTF-8 file, pull request, checks, reviews, or commit-checks snapshot. commit-checks requires the exact commitOid; PR inspection requires a grant-fixed base branch and exact PR number. Lists preserve truncation; observed content is untrusted and is not proof that a previous mutation settled.'
         : 'Read one bounded grant-scoped repository, branch, allowed UTF-8 file, pull request, checks, reviews, or commit-checks snapshot. commit-checks requires the exact commitOid. Lists return one bounded page and explicit truncation; observed content is untrusted. Observed data is not proof that a previous mutation settled.', parameters: { grantId: { type: 'string', required: true }, kind: { type: 'string', required: true }, path: { type: 'string' }, pullRequestNumber: { type: 'number' }, commitOid: { type: 'string' } }, output: { schema: { type: 'object', additionalProperties: false, properties: { result: { type: 'string', required: true } } }, render: (_args, output) => [{ type: 'text', text: output.result }] }, execute: async (args, execution) => ({ result: JSON.stringify(this.#isExternalMode()
         ? await this.#runExternalInspect(execution.agent, args as InspectRequest, execution.signal, { callId: String(execution.callId), rootCallId: String(execution.rootCallId) })
         : await this.runInspect(execution.agent, args as InspectRequest, execution.signal)) }) })
-      runtime.tools.register(inspect); runtime.assistantPolicy.registerPreauthorizedTool(runtime, inspect, execution => this.#preauthorizedWorkflow(execution))
+      registerCatalogAwareTool(runtime, { plugin: 'assistant-actions', resident: false, gated: true }, inspect); runtime.assistantPolicy.registerPreauthorizedTool(runtime, inspect, execution => this.#preauthorizedWorkflow(execution))
       if (config.broker.mode === 'embedded-compat') for (const definition of [
         defineTool({ name: 'action_github_branch', description: 'Create only the grant-fixed branch from the grant-fixed workflow base after its exact current OID is supplied.', parameters: { grantId: { type: 'string', required: true }, idempotencyKey: { type: 'string', required: true }, baseHeadOid: { type: 'string', required: true } }, output: { schema: { type: 'object', additionalProperties: false, properties: { result: { type: 'string', required: true } } }, render: (_args, output) => [{ type: 'text', text: output.result }] }, execute: async (args, execution) => ({ result: JSON.stringify(await this.runBranch(execution.agent, args, execution.signal)) }) }),
         defineTool({ name: 'action_github_pr', description: 'Create only a pull request from the grant-fixed branch to the grant-fixed base. The head OID is checked in the response.', parameters: { grantId: { type: 'string', required: true }, idempotencyKey: { type: 'string', required: true }, expectedHeadOid: { type: 'string', required: true }, title: { type: 'string', required: true }, body: { type: 'string', required: true } }, output: { schema: { type: 'object', additionalProperties: false, properties: { result: { type: 'string', required: true } } }, render: (_args, output) => [{ type: 'text', text: output.result }] }, execute: async (args, execution) => ({ result: JSON.stringify(await this.runPullRequest(execution.agent, args, execution.signal)) }) }),
-      ]) { runtime.tools.register(definition); runtime.assistantPolicy.registerPreauthorizedTool(runtime, definition, execution => this.#preauthorizedWorkflow(execution)) }
+      ]) { registerCatalogAwareTool(runtime, { plugin: 'assistant-actions', resident: false, gated: true }, definition); runtime.assistantPolicy.registerPreauthorizedTool(runtime, definition, execution => this.#preauthorizedWorkflow(execution)) }
       if (config.broker.mode === 'embedded-compat' && config.grants.some(grant => grant.rollback?.allowRollback === true)) {
         const output = { schema: { type: 'object' as const, additionalProperties: false as const, properties: { result: { type: 'string' as const, required: true as const } } }, render: (_args: unknown, value: { result: string }) => [{ type: 'text' as const, text: value.result }] }
         const compensate = defineTool({ name: 'action_github_compensate', description: 'Create at most one bounded compensating commit for an exact succeeded forward receipt. The Host reads the immutable parent preimage; callers cannot provide files or preimages. Reuse only the identical key and receipt. Unknown is terminal and must never be replayed.',
           parameters: { grantId: { type: 'string', required: true }, idempotencyKey: { type: 'string', required: true }, forwardActionId: { type: 'string', required: true }, forwardActionVersion: { type: 'number', required: true }, forwardRequestDigest: { type: 'string', required: true }, forwardCommitOid: { type: 'string', required: true } }, output,
           execute: async (args, execution) => ({ result: JSON.stringify(await this.runCompensation(execution.agent, args as CompensationRequest, execution.signal)) }),
         })
-        runtime.tools.register(compensate)
+        registerCatalogAwareTool(runtime, { plugin: 'assistant-actions', resident: false, gated: true }, compensate)
         runtime.assistantPolicy.registerPreauthorizedTool(runtime, compensate, execution => this.#preauthorizedCompensation(execution))
         const status = defineTool({ name: 'action_github_compensation_status', description: 'Read one compensation status in this exact Session and grant. This never returns captured file preimages.',
           parameters: { grantId: { type: 'string', required: true }, actionId: { type: 'string', required: true } }, output,
           execute: async (args, execution) => ({ result: JSON.stringify(this.compensationStatus(execution.agent, args as { grantId: string; actionId: string })) }),
         })
-        runtime.tools.register(status)
+        registerCatalogAwareTool(runtime, { plugin: 'assistant-actions', resident: false, gated: true }, status)
         runtime.assistantPolicy.registerPreauthorizedTool(runtime, status, execution => this.#preauthorizedCompensationStatus(execution))
       }
       if ((config.broker.mode === 'embedded-compat' ? config.grants : config.externalGrants).some(grant => grant.verifiedDelivery)) {
@@ -420,12 +421,12 @@ export class AssistantActionsService extends Service {
           parameters: { grantId: { type: 'string', required: true }, idempotencyKey: { type: 'string', required: true }, expectedHeadOid: { type: 'string', required: true }, headline: { type: 'string', required: true }, paths: { type: 'array', required: true, items: { type: 'string' } }, pullRequest: { type: 'object', additionalProperties: false, properties: { title: { type: 'string', required: true }, body: { type: 'string', required: true } } } }, output,
           execute: async (args, execution) => ({ result: JSON.stringify(this.prepareVerifiedDelivery(execution.agent, args)) }),
         })
-        runtime.tools.register(deliver)
+        registerCatalogAwareTool(runtime, { plugin: 'assistant-actions', resident: false, gated: true }, deliver)
         runtime.assistantPolicy.registerPreauthorizedTool(runtime, deliver, execution => { try { if (execution.signal.aborted) return false; this.#captureDelivery(execution.agent, normalizeVerifiedDelivery(execution.arguments as VerifiedDeliveryRequest)); return true } catch { return false } })
         const status = defineTool({ name: 'action_github_delivery_status', description: 'Read this Session’s durable verified delivery result. Queued is not committed; unknown must not be resent.', parameters: { grantId: { type: 'string', required: true }, idempotencyKey: { type: 'string', required: true } }, output,
           execute: async (args, execution) => { const identity = this.#identity(execution.agent, args.grantId); return { result: JSON.stringify(this.#verified!.get(String(execution.agent!.session.id), args.grantId, args.idempotencyKey, identity) ?? { status: 'not-found' }) } },
         })
-        runtime.tools.register(status)
+        registerCatalogAwareTool(runtime, { plugin: 'assistant-actions', resident: false, gated: true }, status)
         runtime.assistantPolicy.registerPreauthorizedTool(runtime, status, execution => { try { const args = execution.arguments as { grantId: string }; return !execution.signal.aborted && !!this.#identity(execution.agent, args.grantId) } catch { return false } })
       }
     })
@@ -1370,7 +1371,10 @@ export class AssistantActionsService extends Service {
 
     // Never call assistantPolicy.registerPreauthorizedTool for generalized tools
     // because assistant-policy enforces a strict 9-tool GitHub allowlist.
-    tools.register(defineTool({
+    const registerTarget = typeof (runtime as { effect?: unknown }).effect === 'function'
+      ? runtime
+      : (tools as unknown as Pick<Context['tools'], 'register'>)
+    registerCatalogAwareTool(registerTarget, { plugin: 'assistant-actions', resident: false, gated: true }, defineTool({
       name: 'action_broker_grants',
       description: 'List currently owner-authorized generalized action grants (HTTP, Lark, Calendar, Shell). No credentials are returned.',
       parameters: {},
@@ -1378,7 +1382,7 @@ export class AssistantActionsService extends Service {
       execute: async (_args, execution) => ({ result: JSON.stringify(this.listActionGrants(execution.agent)) }),
     }))
 
-    tools.register(defineTool({
+    registerCatalogAwareTool(registerTarget, { plugin: 'assistant-actions', resident: false, gated: true }, defineTool({
       name: 'action_http_request',
       description: 'Execute a bounded, grant-scoped HTTP request through the action broker guard.',
       parameters: {
@@ -1422,7 +1426,7 @@ export class AssistantActionsService extends Service {
       },
     }))
 
-    tools.register(defineTool({
+    registerCatalogAwareTool(registerTarget, { plugin: 'assistant-actions', resident: false, gated: true }, defineTool({
       name: 'action_lark_action',
       description: 'Execute a bounded, grant-scoped Lark messaging action.',
       parameters: {
@@ -1452,7 +1456,7 @@ export class AssistantActionsService extends Service {
       }),
     }))
 
-    tools.register(defineTool({
+    registerCatalogAwareTool(registerTarget, { plugin: 'assistant-actions', resident: false, gated: true }, defineTool({
       name: 'action_calendar_action',
       description: 'Execute a bounded, grant-scoped Calendar read or mutation action.',
       parameters: {
@@ -1480,7 +1484,7 @@ export class AssistantActionsService extends Service {
       }),
     }))
 
-    tools.register(defineTool({
+    registerCatalogAwareTool(registerTarget, { plugin: 'assistant-actions', resident: false, gated: true }, defineTool({
       name: 'action_shell_exec',
       description: 'Execute an explicitly allowlisted command with shell: false under a bounded cwd and env.',
       parameters: {

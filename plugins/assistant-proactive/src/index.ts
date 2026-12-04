@@ -2,6 +2,7 @@ import { Context, Service } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { LlmRuntime } from '@deepseek-ai/dsh-llm'
 import { defineTool, type ToolExecution } from '@deepseek-ai/dsh-tools'
+import { registerCatalogAwareTool } from '@dsh-ray/assistant-growth-contract'
 import type { AssistantDeliveryService } from '@dsh-ray/assistant-delivery'
 import type { AssistantPolicyService } from '@dsh-ray/assistant-policy'
 import Schema from '@deepseek-ai/schemastery'
@@ -334,11 +335,11 @@ export class AssistantProactiveService extends Service {
         parameters: { goal_id: { type: 'string' } }, output,
         execute: async (args, execution) => { return { context: JSON.stringify(this.inspect(execution.agent, args.goal_id)) } },
       })
-      runtime.tools.register(statusTool)
+      registerCatalogAwareTool(runtime, { plugin: 'assistant-proactive', resident: false }, statusTool)
       if (runtime.assistantPolicy.contextToolPreauthorizationVersion?.() === 1) {
         runtime.assistantPolicy.registerPreauthorizedTool?.(runtime, statusTool, execution => this.preauthorizeStatus(execution))
       }
-      runtime.tools.register(defineTool({
+      registerCatalogAwareTool(runtime, { plugin: 'assistant-proactive', resident: false }, defineTool({
         name: 'proactive_feedback',
         description: 'Record current authenticated owner feedback on an opportunity. Rejection starts a durable cooldown for subsequent decisions. Feedback grants no execution permission and does not undo an already dispatched goal.',
         parameters: { decision_id: { type: 'string', required: true }, feedback: { type: 'string', enum: ['accepted', 'rejected'], required: true } }, output,

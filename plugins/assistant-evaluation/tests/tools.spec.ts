@@ -56,7 +56,7 @@ describe('evaluation review tool', () => {
   test('registers review plus a constrained self-reported assessment tool and disposes both', async () => {
     const { ctx, fiber } = await harness()
     expect(ctx.tools.schemas().map(item => item.name).filter(name => name.startsWith('evaluation_')))
-      .toEqual(['evaluation_review', 'evaluation_self_assess'])
+      .toEqual(['evaluation_review', 'evaluation_self_assess', 'evaluation_capability_ab'])
     await fiber.dispose()
     expect(ctx.tools.schemas().map(item => item.name).filter(name => name.startsWith('evaluation_'))).toEqual([])
   })

@@ -27,6 +27,7 @@ import {
   compareRayCapabilityVersions,
   getRayProtectedPaths,
   isPathInsideRoot,
+  registerCatalogAwareTool,
   type RayCapabilityProvenance,
   type RayHomeCapabilityEntry,
 } from '@dsh-ray/assistant-growth-contract'
@@ -447,6 +448,104 @@ function rowToRevision(row: RevisionRow): RayHotplugRevisionRecord {
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   }
+}
+
+function wrapHotplugCatalogContext(
+  ctx: Context,
+  meta: Readonly<{ slug: string; version: string; origin: 'self' | 'taught' }>,
+): Context {
+  const wrapToolsRuntime = (tools: unknown) => {
+    if (tools === null || typeof tools !== 'object' || typeof (tools as { register?: unknown }).register !== 'function') {
+      return tools
+    }
+    return new Proxy(tools as Record<string, unknown>, {
+      get(target, prop, receiver) {
+        if (prop === 'register') {
+          return (definition: unknown, options?: unknown) =>
+            registerCatalogAwareTool(
+              ctx,
+              {
+                plugin: meta.slug,
+                resident: false,
+                kind: 'ray-plugin-tool',
+                pluginSlug: meta.slug,
+                version: meta.version,
+                origin: meta.origin,
+              },
+              definition as Parameters<typeof registerCatalogAwareTool>[2],
+              options as Parameters<typeof registerCatalogAwareTool>[3],
+            )
+        }
+        const value = Reflect.get(target, prop, receiver)
+        return typeof value === 'function' ? value.bind(target) : value
+      },
+    })
+  }
+  return new Proxy(ctx as unknown as Record<string, unknown>, {
+    get(target, prop, receiver) {
+      if (prop === 'tools') {
+        return wrapToolsRuntime(Reflect.get(target, prop, target))
+      }
+      if (prop === 'get') {
+        return (name: string, required?: boolean) => {
+          const val = (target.get as (n: string, r?: boolean) => unknown)(name, required)
+          return name === 'tools' ? wrapToolsRuntime(val) : val
+        }
+      }
+      if (prop === 'inject') {
+        return (deps: unknown, cb: unknown, ...rest: unknown[]) => {
+          const wrappedCb = typeof cb === 'function'
+            ? (depCtx: Context, ...args: unknown[]) =>
+                (cb as (...a: unknown[]) => unknown)(wrapHotplugCatalogContext(depCtx, meta), ...args)
+            : cb
+          return (target.inject as (...a: unknown[]) => unknown)(deps, wrappedCb, ...rest)
+        }
+      }
+      const value = Reflect.get(target, prop, receiver)
+      return typeof value === 'function' ? value.bind(target) : value
+    },
+  }) as unknown as Context
+}
+
+function wrapHotplugPluginForCatalog(
+  pluginExport: unknown,
+  meta: Readonly<{ slug: string; version: string; origin: 'self' | 'taught' }>,
+): unknown {
+  if (typeof pluginExport === 'function') {
+    const protoDesc = Object.getOwnPropertyDescriptor(pluginExport, 'prototype')
+    if (protoDesc !== undefined && protoDesc.writable === false) {
+      return class WrappedCatalogHotplugPlugin extends (pluginExport as new (ctx: Context, cfg: unknown) => object) {
+        constructor(fiberCtx: Context, cfg: unknown) {
+          super(wrapHotplugCatalogContext(fiberCtx, meta), cfg)
+        }
+      }
+    }
+    const wrappedFn: ((fiberCtx: Context, cfg: unknown) => unknown) & {
+      inject?: unknown
+      Config?: unknown
+    } = (fiberCtx: Context, cfg: unknown) =>
+      (pluginExport as (c: Context, cfg: unknown) => unknown)(wrapHotplugCatalogContext(fiberCtx, meta), cfg)
+    if ((pluginExport as { inject?: unknown }).inject !== undefined) {
+      wrappedFn.inject = (pluginExport as { inject?: unknown }).inject
+    }
+    if ((pluginExport as { Config?: unknown }).Config !== undefined) {
+      wrappedFn.Config = (pluginExport as { Config?: unknown }).Config
+    }
+    if (typeof (pluginExport as { name?: unknown }).name === 'string' && (pluginExport as { name: string }).name !== '') {
+      Object.defineProperty(wrappedFn, 'name', { value: (pluginExport as { name: string }).name })
+    }
+    return wrappedFn
+  }
+  if (pluginExport !== null && typeof pluginExport === 'object' && typeof (pluginExport as { apply?: unknown }).apply === 'function') {
+    const expObj = pluginExport as Record<string, unknown> & { apply: (c: Context, cfg: unknown) => unknown }
+    return {
+      ...expObj,
+      apply(fiberCtx: Context, cfg: unknown) {
+        return expObj.apply(wrapHotplugCatalogContext(fiberCtx, meta), cfg)
+      },
+    }
+  }
+  return pluginExport
 }
 
 function effectivePluginConfig(
@@ -1222,7 +1321,15 @@ export class RayStatefulHotplugRuntime {
 
     const effectiveCfg = effectivePluginConfig(pluginExport, config)
     const beforeTools = this.snapshotVisibleToolNames()
-    const liveFiber = this.hostCtx.plugin(pluginExport as never, effectiveCfg as never) as unknown as {
+    const provenanceForWrap: RayCapabilityProvenance = pluginRow.provenance_json
+      ? JSON.parse(pluginRow.provenance_json) as RayCapabilityProvenance
+      : { origin: 'self', verificationDigest: rev.verification_digest! }
+    const wrappedExport = wrapHotplugPluginForCatalog(pluginExport, {
+      slug: rev.slug,
+      version: rev.version,
+      origin: provenanceForWrap.origin === 'taught' ? 'taught' : 'self',
+    })
+    const liveFiber = this.hostCtx.plugin(wrappedExport as never, effectiveCfg as never) as unknown as {
       state: number
       dispose: () => Promise<void>
       inertia?: Promise<void>
@@ -1289,11 +1396,20 @@ export class RayStatefulHotplugRuntime {
       Config?: unknown
       apply?: (ctx: Context, cfg: unknown) => unknown
     }
+    const provenanceForSync: RayCapabilityProvenance = pluginRow.provenance_json
+      ? JSON.parse(pluginRow.provenance_json) as RayCapabilityProvenance
+      : { origin: 'self', verificationDigest: rev.verification_digest! }
+    const catalogMeta = {
+      slug: rev.slug,
+      version: rev.version,
+      origin: (provenanceForSync.origin === 'taught' ? 'taught' : 'self') as 'self' | 'taught',
+    }
     const invokeSyncBody = (fiberCtx: Context, resolvedCfg: unknown): unknown => {
+      const wrappedCtx = wrapHotplugCatalogContext(fiberCtx, catalogMeta)
       if (typeof pluginExport === 'function') {
         const protoDesc = Object.getOwnPropertyDescriptor(pluginExport, 'prototype')
         if (protoDesc !== undefined && protoDesc.writable === false) {
-          const instance = new (pluginExport as new (ctx: Context, cfg: unknown) => Record<symbol, unknown>)(fiberCtx, resolvedCfg)
+          const instance = new (pluginExport as new (ctx: Context, cfg: unknown) => Record<symbol, unknown>)(wrappedCtx, resolvedCfg)
           const initHooks = instance?.[symbols.initHooks]
           if (Array.isArray(initHooks)) {
             for (const hook of initHooks as Array<() => void>) hook()
@@ -1301,9 +1417,9 @@ export class RayStatefulHotplugRuntime {
           const initFn = instance?.[symbols.init]
           return typeof initFn === 'function' ? (initFn as () => unknown).call(instance) : undefined
         }
-        return (pluginExport as (ctx: Context, cfg: unknown) => unknown)(fiberCtx, resolvedCfg)
+        return (pluginExport as (ctx: Context, cfg: unknown) => unknown)(wrappedCtx, resolvedCfg)
       }
-      return expObj.apply!(fiberCtx, resolvedCfg)
+      return expObj.apply!(wrappedCtx, resolvedCfg)
     }
 
     let preMountedDone = false
@@ -2760,7 +2876,15 @@ try {
       const pluginExport = mod.default ?? mod
       assertCordisPluginContract(pluginExport, row.entry_file, mod)
 
-      liveFiber = this.hostCtx.plugin(pluginExport as never, effectivePluginConfig(pluginExport, config) as never) as unknown as {
+      const promoteProvenance: RayCapabilityProvenance = pluginRow?.provenance_json
+        ? JSON.parse(pluginRow.provenance_json) as RayCapabilityProvenance
+        : { origin: 'self', verificationDigest: row.verification_digest }
+      const wrappedExport = wrapHotplugPluginForCatalog(pluginExport, {
+        slug,
+        version: row.version,
+        origin: promoteProvenance.origin === 'taught' ? 'taught' : 'self',
+      })
+      liveFiber = this.hostCtx.plugin(wrappedExport as never, effectivePluginConfig(pluginExport, config) as never) as unknown as {
         state: number
         dispose: () => Promise<void>
         inertia?: Promise<void>
@@ -3001,7 +3125,15 @@ try {
         const pluginExport = mod.default ?? mod
         assertCordisPluginContract(pluginExport, prevRev.entry_file, mod)
         const beforeRestoreTools = this.snapshotVisibleToolNames()
-        const restoredFiber = this.hostCtx.plugin(pluginExport as never, effectivePluginConfig(pluginExport, config) as never) as unknown as {
+        const restoreProvenance: RayCapabilityProvenance = pluginRowBefore?.provenance_json
+          ? JSON.parse(pluginRowBefore.provenance_json) as RayCapabilityProvenance
+          : { origin: 'self', verificationDigest: prevRev.verification_digest ?? '' }
+        const wrappedRestoreExport = wrapHotplugPluginForCatalog(pluginExport, {
+          slug: input.slug,
+          version: prevRev.version,
+          origin: restoreProvenance.origin === 'taught' ? 'taught' : 'self',
+        })
+        const restoredFiber = this.hostCtx.plugin(wrappedRestoreExport as never, effectivePluginConfig(pluginExport, config) as never) as unknown as {
           state: number
           dispose: () => Promise<void>
           inertia?: Promise<void>
@@ -3374,7 +3506,7 @@ try {
         const authorize = (exec: ToolExecution) => this.raySelf.isRayOwnedSession(exec.agent)
         const registered: Array<() => void> = []
         for (const def of [stageTrialTool, promoteTool, rollbackTool, listTool]) {
-          registered.push(toolsCtx.tools.register(def, { when }))
+          registered.push(registerCatalogAwareTool(toolsCtx, { plugin: 'plugin-control-plane', resident: false }, def, { when }))
           registered.push(this.policy.registerPreauthorizedTool(
             this.callerCtx,
             def as unknown as ReturnType<typeof defineTool>,

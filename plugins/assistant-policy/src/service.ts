@@ -12,6 +12,7 @@ import type { ToolDefinition, ToolExecution, ToolGuard } from '@deepseek-ai/dsh-
 import type { ApprovalRequest } from '@deepseek-ai/dsh-user-approval'
 import {
   defaultRayPluginStatePath,
+  formatCapabilityAbApprovalTarget,
   normalizeKernelExtraWritableRoots,
   type TaintSourceKind,
   type TurnIsolationScope,
@@ -42,6 +43,7 @@ import {
   isWriteToolContainedInWorkspace,
 } from './tool-risk.js'
 import { compilePolicy, evaluatePolicy, matchesRuleScope } from './evaluator.js'
+import { CapabilityCatalogService, extractSelectionFromAgent } from './capability-catalog.js'
 import { RayHomeRuntime, resolveConfiguredRayHome } from './ray-home-runtime.js'
 import {
   PolicyLedger,
@@ -96,6 +98,7 @@ export interface Config {
   budgets?: PolicyBudgetConfig[]
   proposalMaintenanceIntervalMs?: number
   extraWritableRoots?: string[]
+  capabilityCatalog?: boolean
 }
 
 export interface PolicyBudgetReservationInput {
@@ -352,6 +355,7 @@ const configSchema = Schema.object({
   })]),
   proposalMaintenanceIntervalMs: Schema.number().step(1).min(0).max(2_147_483_647).default(15_000),
   extraWritableRoots: Schema.array(Schema.string()),
+  capabilityCatalog: Schema.boolean().default(false),
   rules: Schema.array(ruleSchema).default([]),
   budgets: Schema.array(Schema.object({
     id: Schema.string().min(1).required(),
@@ -652,6 +656,7 @@ export class AssistantPolicyService extends Service {
   private ownerRequestedScope: OwnerRequestedScope | undefined
   private active = true
   private readonly rayHomeRuntime: RayHomeRuntime | undefined
+  private readonly capabilityCatalogService: CapabilityCatalogService | undefined
   private readonly turnIsolationScopeProviders = new Set<TurnIsolationScopeProvider>()
   private readonly sessionTaintLedger: SessionTaintLedger
   private readonly externalPermissionRules = new Map<string, ExternalPermissionToolRule>()
@@ -665,6 +670,10 @@ export class AssistantPolicyService extends Service {
 
   get raySelf(): RayHomeRuntime | undefined {
     return this.rayHomeRuntime
+  }
+
+  get capabilityCatalog(): CapabilityCatalogService | undefined {
+    return this.capabilityCatalogService
   }
 
   rayHomeDir(): string | undefined {
@@ -873,6 +882,12 @@ export class AssistantPolicyService extends Service {
     this.now = options.now ?? Date.now
     this.sessionTaintLedger = new SessionTaintLedger(this.now)
     this.registerTurnIsolationScopeProvider((sessionId) => this.sessionTaintLedger.resolveScope(sessionId))
+    this.externalPermissionRules.set('builtin:evaluation_capability_ab', {
+      id: 'builtin:evaluation_capability_ab',
+      matches: (execution) => execution.name === 'evaluation_capability_ab',
+      extractTarget: (execution) => formatCapabilityAbApprovalTarget(execution),
+      gateWhenUntainted: true,
+    })
     const { activeRayHome, resolvedDatabasePath } = resolvePolicyStorageIdentity(config)
     this.ledger = new PolicyLedger({
       path: resolvedDatabasePath,
@@ -883,12 +898,28 @@ export class AssistantPolicyService extends Service {
       : new RayHomeRuntime({
           context: ctx,
           isActive: () => this.active,
+          isCapabilityCatalogEnabled: () => this.capabilityCatalogService?.isEnabled() === true,
+          isCapabilityCatalogActiveForStep: async (agent, modelSelection, signal) => {
+            if (this.capabilityCatalogService === undefined) return false
+            const selection = modelSelection ?? extractSelectionFromAgent(agent)
+            const route = await this.capabilityCatalogService.resolveRouteSupport(selection, signal)
+            return route.catalogActiveForRoute
+          },
           registerPreauthorizedTool: (caller, definition, authorize, opts) =>
             this.registerPreauthorizedTool(caller, definition, authorize, opts),
         }, {
           rayHome: activeRayHome,
           now: this.now,
         })
+    this.capabilityCatalogService = new CapabilityCatalogService({
+      context: ctx,
+      isActive: () => this.active,
+      registerPreauthorizedTool: (caller, definition, authorize, opts) =>
+        this.registerPreauthorizedTool(caller, definition, authorize, opts),
+    }, this.rayHomeRuntime, {
+      configEnabled: config.capabilityCatalog === true,
+      now: this.now,
+    })
     const effective = resolveEffectivePolicyAndBudgets(this.configuration, this.rayHomeRuntime !== undefined)
     this.policy = effective.policy
     this.budgets = effective.budgets
@@ -1051,6 +1082,7 @@ export class AssistantPolicyService extends Service {
       }
       this.proposalRevisionWaiters.clear()
       this.ownerReviewAbort.abort()
+      this.capabilityCatalogService?.dispose()
       this.rayHomeRuntime?.dispose()
       this.ledger.close()
     }, 'assistant-policy.database')
@@ -1073,6 +1105,7 @@ export class AssistantPolicyService extends Service {
       this.configuration = nextConfiguration
       this.policy = nextEffective.policy
       this.budgets = nextEffective.budgets
+      this.capabilityCatalogService?.setConfigEnabled(nextConfig.capabilityCatalog === true)
       const nextIntervalMs = nextConfig.proposalMaintenanceIntervalMs ?? 15_000
       if (nextIntervalMs !== this.maintenanceIntervalMs) {
         this.maintenanceIntervalMs = nextIntervalMs
@@ -1263,7 +1296,7 @@ export class AssistantPolicyService extends Service {
           })
           return {
             kind: 'deny',
-            reason: `assistant-policy: [approval-pending:${proposalId}] tainted context requires owner approval for ${execution.name} (${gated.target}); approval request dispatched without blocking conversation`,
+            reason: `assistant-policy: [approval-pending:${proposalId}] ${isTainted ? 'tainted context' : 'protected tool'} requires owner approval for ${execution.name} (${gated.target}); approval request dispatched without blocking conversation`,
           }
         }
 
@@ -1392,7 +1425,7 @@ export class AssistantPolicyService extends Service {
       : ['plugin_source_gaps', 'plugin_source_read', 'plugin_source_create', 'plugin_source_job_status',
         'plugin_source_revision_targets', 'plugin_source_revision_inspect', 'plugin_source_revise'].includes(definition.name) ? 'dsh-ray-assistant-growth-driver'
       : ['skill_run', 'skill_status'].includes(definition.name) ? 'dsh-ray-assistant-skills'
-      : ['ray_read_self', 'ray_evolve_self', 'ray_propose_kernel_change'].includes(definition.name) ? ['dsh-ray-assistant-policy', 'AssistantPolicyService']
+      : ['ray_read_self', 'ray_evolve_self', 'ray_propose_kernel_change', 'capability_catalog'].includes(definition.name) ? ['dsh-ray-assistant-policy', 'AssistantPolicyService']
       : ['ray_plugin_stage_trial', 'ray_plugin_promote', 'ray_plugin_rollback', 'ray_plugin_list'].includes(definition.name) ? ['dsh-ray-plugin-control-plane', 'PluginControlPlaneService', 'dsh-ray-stateful-hotplug', 'RayStatefulHotplugService']
       : ['ray_owner_veto', 'ray_home_import', 'ray_teach_export', 'ray_teach_import', 'ticket_dispatch', 'ticket_list', 'ticket_followup', 'ticket_handback'].includes(definition.name) ? ['dsh-ray-assistant-delivery', 'AssistantDeliveryService']
       : undefined
@@ -2791,6 +2824,25 @@ export class AssistantPolicyService extends Service {
     return created.proposalId
   }
 
+  hasVerifiedToolGrant(execution: Readonly<ToolExecution>, expectedToolName?: string): boolean {
+    if (!this.active || execution === null || typeof execution !== 'object') return false
+    if (this.ledger.getEmergencyStop().enabled) return false
+    const grant = this.verifiedToolGrants.get(execution)
+    if (grant === undefined) return false
+    if (expectedToolName !== undefined && grant.toolName !== expectedToolName) return false
+    if (this.now() >= grant.expiresAt) return false
+    if (computeCanonicalParamsHash(execution.arguments) !== grant.paramsHash) return false
+    const workspace = execution.agent?.session.header.cwd
+    if (workspace === undefined || !isAbsolute(workspace)) return false
+    const sessionId = String(execution.agent!.session.id)
+    const turnScope = this.resolveTurnIsolationScope(sessionId)
+    const effectiveWorkspace = turnScope?.boundWorkspace ?? workspace
+    if (effectiveWorkspace !== grant.workspace) return false
+    const currentTarget = this.classifyTaintedGatedTool(execution, true)?.target ?? extractGatedActionTarget(execution)
+    if (currentTarget !== grant.target) return false
+    return true
+  }
+
   private verifyGrantDefenseInDepth(execution: Readonly<ToolExecution>): string | undefined {
     const agent = execution.agent
     const workspace = agent?.session.header.cwd
@@ -2826,13 +2878,14 @@ export class AssistantPolicyService extends Service {
       }
       return undefined
     }
-    if (turnScope?.tainted === true) {
-      if (WRITE_TOOLS.has(execution.name)) {
-        return undefined
-      }
-      if (this.classifyTaintedGatedTool(execution, true, turnScope.boundWorkspace ?? workspace) !== undefined) {
-        return 'assistant-policy: [approval-required] tainted gated tool requires verified Policy grant'
-      }
+    const isTainted = turnScope?.tainted === true
+    if (isTainted && WRITE_TOOLS.has(execution.name)) {
+      return undefined
+    }
+    if (this.classifyTaintedGatedTool(execution, isTainted, turnScope?.boundWorkspace ?? workspace) !== undefined) {
+      return isTainted
+        ? 'assistant-policy: [approval-required] tainted gated tool requires verified Policy grant'
+        : 'assistant-policy: [approval-required] gated tool requires verified Policy grant'
     }
     return undefined
   }

@@ -1,5 +1,6 @@
 import type { Context } from '@deepseek-ai/cordis'
 import { defineTool } from '@deepseek-ai/dsh-tools'
+import { registerCatalogAwareTool } from '@dsh-ray/assistant-growth-contract'
 import type { AutomationSchedule } from './schedule.js'
 import type { AssistantAutomationsService } from './service.js'
 
@@ -55,7 +56,7 @@ function schedule(args: {
 }
 
 export function registerAutomationTools(ctx: Context, service: AssistantAutomationsService): void {
-  ctx.tools.register(defineTool({
+  registerCatalogAwareTool(ctx, { plugin: 'assistant-automations', resident: false }, defineTool({
     name: 'automation_create',
     description: 'Propose one immutable, approval-gated background automation. This never creates it directly.',
     parameters: {
@@ -89,7 +90,7 @@ export function registerAutomationTools(ctx: Context, service: AssistantAutomati
     },
   }))
 
-  ctx.tools.register(defineTool({
+  registerCatalogAwareTool(ctx, { plugin: 'assistant-automations', resident: false }, defineTool({
     name: 'automation_list',
     description: 'List bounded automation metadata without prompts, principals, database paths, or run paths.',
     parameters: {},
@@ -116,7 +117,7 @@ export function registerAutomationTools(ctx: Context, service: AssistantAutomati
     },
   }))
 
-  ctx.tools.register(defineTool({
+  registerCatalogAwareTool(ctx, { plugin: 'assistant-automations', resident: false }, defineTool({
     name: 'automation_manage',
     description: 'Propose an approval-gated pause, resume, or delete against an exact automation version.',
     parameters: {
@@ -136,7 +137,7 @@ export function registerAutomationTools(ctx: Context, service: AssistantAutomati
     },
   }))
 
-  ctx.tools.register(defineTool({
+  registerCatalogAwareTool(ctx, { plugin: 'assistant-automations', resident: false }, defineTool({
     name: 'automation_run',
     description: 'Run one deduplicated dry-run occurrence with an empty tool allowlist; this cannot request delivery.',
     parameters: { automation_id: { type: 'string', required: true }, idempotency_key: { type: 'string', required: true } },
@@ -178,7 +179,7 @@ export function registerAutomationTools(ctx: Context, service: AssistantAutomati
     },
   }))
 
-  ctx.tools.register(defineTool({
+  registerCatalogAwareTool(ctx, { plugin: 'assistant-automations', resident: false }, defineTool({
     name: 'automation_pending',
     description: 'List automation proposals still awaiting approval, so an already-requested change is not proposed twice.',
     parameters: { limit: { type: 'integer' } },
@@ -207,7 +208,7 @@ export function registerAutomationTools(ctx: Context, service: AssistantAutomati
     },
   }))
 
-  ctx.tools.register(defineTool({
+  registerCatalogAwareTool(ctx, { plugin: 'assistant-automations', resident: false }, defineTool({
     name: 'automation_history',
     description:
       'Read newest-first execution history from the current exact workspace and preset. '

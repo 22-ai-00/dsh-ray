@@ -1,5 +1,6 @@
 import type { Context } from '@deepseek-ai/cordis'
 import { defineTool } from '@deepseek-ai/dsh-tools'
+import { registerCatalogAwareTool } from '@dsh-ray/assistant-growth-contract'
 import type { MemoryWikiBridgeService } from './service.js'
 
 const proposalOutput = {
@@ -12,7 +13,7 @@ const proposalOutput = {
 } as const
 
 export function registerMemoryWikiBridgeTools(ctx: Context, service: MemoryWikiBridgeService): void {
-  ctx.tools.register(defineTool({
+  registerCatalogAwareTool(ctx, { plugin: 'memory-wiki-bridge', resident: false }, defineTool({
     name: 'knowledge_promote',
     description: 'Create an approval-gated derived Wiki proposal from exact selected Memory ids and versions.',
     parameters: {
@@ -43,7 +44,7 @@ export function registerMemoryWikiBridgeTools(ctx: Context, service: MemoryWikiB
     },
   }))
 
-  ctx.tools.register(defineTool({
+  registerCatalogAwareTool(ctx, { plugin: 'memory-wiki-bridge', resident: false }, defineTool({
     name: 'knowledge_pin',
     description: 'Create an approval-gated Memory proposal from one exact Wiki revision and a bounded summary.',
     parameters: {

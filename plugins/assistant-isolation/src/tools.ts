@@ -1,5 +1,6 @@
 import type { Context } from '@deepseek-ai/cordis'
 import { defineTool } from '@deepseek-ai/dsh-tools'
+import { registerCatalogAwareTool } from '@dsh-ray/assistant-growth-contract'
 import type { AssistantIsolationService } from './service.js'
 
 export function registerIsolationTools(ctx: Context, service: AssistantIsolationService): void {
@@ -45,7 +46,8 @@ export function registerIsolationTools(ctx: Context, service: AssistantIsolation
       }, exec.signal)) }
     },
   })
-  ctx.tools.register(grants); ctx.tools.register(tool)
+  registerCatalogAwareTool(ctx, { plugin: 'assistant-isolation', resident: false }, grants)
+  registerCatalogAwareTool(ctx, { plugin: 'assistant-isolation', resident: false }, tool)
   if (ctx.assistantPolicy.contextToolPreauthorizationVersion?.() === 1) {
     ctx.assistantPolicy.registerPreauthorizedTool?.(ctx, grants, execution => service.preauthorizeDiscovery(execution))
   }

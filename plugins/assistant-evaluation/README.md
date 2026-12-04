@@ -309,3 +309,10 @@ The input reserve is the production contract's conservative 2,097,152-token uppe
 `./benchmark/skills` 提供 `createNativeSkillGoalRuntime`、`runNativeSkillBenchmark` 和 `nativeSkillBenchmarkReport`。它复用原生 DSH Goal、Skills 委派、BenchmarkStore 和 prospective authority；冻结同供应/预算后才生成隐藏任务，最终签名验收后才计算成功率。训练用量单列，unknown 不重派，报告不授权晋升。来源服务需保持存活，所有实验资源需显式关闭；详见[接线与证据边界](../../docs/native-skill-reuse.md)。
 
 此入口显式写入私有 runtime、SQLite 和逐 cell 原始证据，并使用 Skills 的 NDJSON authority transport（继承 Host 环境/cwd）；默认 Evaluation bundle 的权限不变。真实模型凭据由调用方提供，候选只有隔离执行能力。
+
+### Capability Catalog 在线 A/B 评估（FH3 `evaluation_capability_ab`）
+
+- 注册工具 `evaluation_capability_ab`（同样受 `registerCatalogAwareTool` 管理），复用现有 `runBenchmark` / `BenchmarkStore` / `benchmarkReport` 执行同供应、串行配对对照（`catalog-off` baseline vs `catalog-on` candidate）：
+  - **严格失败关闭门禁**：必须处于已认证的前台 Owner 会话（拒绝 `subagent`、`worker`、`worker-free`、`reflection` 与 `ray_worker_*`）、显式传入 `owner_authorized: true` 且持有内核 `assistantPolicy` 签发的单次 `tool.execute` 审批授权（`ExternalPermissionToolRule` `gateWhenUntainted: true`，即使在 `danger-full-access` 下也需经过 Desktop/Web/Lark 主人审批或宿主不可伪造的 `ownerAttestation`，仅模型传参 `owner_authorized: true` 一律失败关闭）；显式传入 `policy_budget_id` 但未在 `PolicyLedger` 配置时同样失败关闭；污染会话（`resolveTurnIsolationScope(sessionId)?.tainted === true`）一律拒绝；目标路由须支持 `toolUpdate ∈ {'addition-only', 'in-history'}`（`undefined` 直接拒绝为 `unsupported-route`）。
+  - **预算与同供应冻结**：在同一 `provider`/`model`/`reasoningEffort` 哈希约束下运行全部 cell，运行前通过 `RayEnergyRuntime` 对应车道（`owner` 或 `free`）与可选 `PolicyLedger` 预算完成容量检查与预留，运行后按实耗结算并在失败/超额时释放。
+  - **严苛采纳与 1 轮回滚**：仅当 `unknown === 0`、无质量回归（`losses === 0` 且 `successRateDelta >= 0`、`rework`/`interventions` 不回归）、输入 token 或费用实际下降且额外工具轮次与延迟增长在阈值内时，才将当前 owner profile 的本地 `capabilityCatalog` 切换为开启并写入自传 `evolution:capabilityCatalog`（支持 `/veto` 1 轮回滚关闭）；仓库配置默认值与 `cordis.patch.yml` 始终保持 `false`。

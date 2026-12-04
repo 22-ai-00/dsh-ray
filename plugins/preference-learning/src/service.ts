@@ -344,7 +344,7 @@ export class PreferenceLearningService extends Service {
       const identity = serviceIdentity(tools)
       if (toolsBinding?.identity === identity) return toolsBinding.dispose
       toolsBinding?.dispose()
-      const unregister = registerPreferenceTools(tools, this)
+      const unregister = registerPreferenceTools(tools, this, this.ctx)
       let disposed = false
       const binding = { identity, dispose: () => {
         if (disposed) return

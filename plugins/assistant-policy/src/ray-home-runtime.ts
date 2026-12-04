@@ -72,6 +72,7 @@ import {
   isRayKernelPath,
   isRayProtectedPath,
   normalizeKernelExtraWritableRoots,
+  registerCatalogAwareTool,
   resolveConfiguredRayHome,
   type AutobiographyKind,
   type RayAutobiographyEntry,
@@ -301,6 +302,12 @@ export type RayVetoHandler = (input: Readonly<{
 export interface RayHomeRuntimeHost {
   readonly context: Context
   readonly isActive: () => boolean
+  readonly isCapabilityCatalogEnabled?: () => boolean
+  readonly isCapabilityCatalogActiveForStep?: (
+    agent: unknown,
+    modelSelection?: { readonly provider?: string; readonly model?: string },
+    signal?: AbortSignal,
+  ) => Promise<boolean>
   readonly registerPreauthorizedTool: (
     caller: Context,
     definition: ReturnType<typeof defineTool>,
@@ -707,6 +714,11 @@ export class RayHomeRuntime {
   tryConsumeFreeEnergy(tokens: number, source: string, sessionId?: string) {
     this.assertActive()
     return this.energy.tryConsumeFreeEnergy(tokens, source, sessionId)
+  }
+
+  consumeOwnerEnergy(tokens: number, source: string, sessionId?: string) {
+    this.assertActive()
+    return this.energy.consumeOwnerEnergy(tokens, source, sessionId)
   }
 
   recordGrowthEvent(input: RayGrowthEventInput): string {
@@ -1278,7 +1290,9 @@ export class RayHomeRuntime {
       ...(activeWorkersLine ? [activeWorkersLine] : []),
       ...(workspace ? [`当前工作区：${workspace}`] : []),
       `精力规则：每日总上限 ${this.kernel.energy.dailyTokenCap} tokens，自由时间占比 ${(this.kernel.energy.freeEnergyRatioBp / 100).toFixed(0)}%，owner 任务永远优先。`,
-      '按需索引：ray_read_self / episode_recall / ticket_list / ticket_dispatch / ticket_followup / ray_reflect / ray_idea_pool / assoc_read / memory_search',
+      this.host.isCapabilityCatalogEnabled?.() === true
+        ? '按需索引：capability_catalog（工具/技能/自创插件目录）/ ray_read_self / episode_recall / ticket_list / ticket_dispatch / ticket_followup / ray_reflect / ray_idea_pool / assoc_read / memory_search'
+        : '按需索引：ray_read_self / episode_recall / ticket_list / ticket_dispatch / ticket_followup / ray_reflect / ray_idea_pool / assoc_read / memory_search',
     ].join('\n')
   }
 
@@ -1432,20 +1446,19 @@ export class RayHomeRuntime {
 
         const stepNum = typeof payload.step === 'number' ? payload.step : 1
         const claimedCount = Array.isArray(payload.messages) ? payload.messages.length : 0
-        const shouldEmit = stepNum > 1
-          ? (decision.messages.length > 0 || claimedCount === 0)
-          : decision.messages.length > 0
-        if (!shouldEmit) return decision
-
+        const catalogActiveForStep = await this.host.isCapabilityCatalogActiveForStep?.(
+          agent,
+          payload.modelSelection,
+          payload.signal,
+        ) === true
         const session = agent.session
+        const priorMeterSeqs: SessionSeq[] = []
         if (
           session !== undefined
           && Array.isArray(session.surface?.nodes)
           && typeof session.eventAt === 'function'
-          && typeof session.append === 'function'
         ) {
           const nodes = [...session.surface.nodes]
-          const priorMeterSeqs: SessionSeq[] = []
           for (let i = 1; i < nodes.length; i += 1) {
             const seq = nodes[i]!
             const ev = session.eventAt(seq)
@@ -1455,6 +1468,19 @@ export class RayHomeRuntime {
               priorMeterSeqs.push(seq)
             }
           }
+        }
+        const shouldEmit = catalogActiveForStep
+          ? (stepNum === 1 && decision.messages.length > 0 && priorMeterSeqs.length === 0)
+          : (stepNum > 1
+              ? (decision.messages.length > 0 || claimedCount === 0)
+              : decision.messages.length > 0)
+        if (!shouldEmit) return decision
+
+        if (
+          !catalogActiveForStep
+          && session !== undefined
+          && typeof session.append === 'function'
+        ) {
           for (const oldSeq of priorMeterSeqs) {
             session.append(
               'user/message',
@@ -1691,7 +1717,12 @@ export class RayHomeRuntime {
         const when = (activation: { agent?: unknown }) => this.isRayOwnedSession(activation.agent)
         const authorize = (exec: ToolExecution) => this.isRayOwnedSession(exec.agent)
         for (const def of [readSelfTool, evolveSelfTool, proposeKernelTool]) {
-          registered.push(toolsCtx.tools.register(def, { when }))
+          registered.push(registerCatalogAwareTool(
+            toolsCtx,
+            { plugin: 'assistant-policy', resident: false },
+            def,
+            { when },
+          ))
           try {
             registered.push(this.host.registerPreauthorizedTool(
               this.host.context,
@@ -3900,6 +3931,41 @@ export class RayHomeRuntime {
       importedEpisodes,
       importedReflections,
     }
+  }
+
+  writePrivateStateJson(path: string, value: unknown): void {
+    this.assertActive()
+    if (!isPathInsideRoot(this.rayHome, path)) {
+      throw new Error(`assistant-policy: state path outside Ray Home: ${path}`)
+    }
+    atomicWritePrivateText(path, `${JSON.stringify(value, null, 2)}\n`)
+  }
+
+  adoptCapabilityCatalogEvolution(input: Readonly<{
+    planDigest: string
+    supplier: string
+    reason: string
+    metricsSummary?: Readonly<Record<string, unknown>>
+  }>): RayAutobiographyEntry {
+    this.assertActive()
+    this.registerCapability('evolution:capabilityCatalog', {
+      kind: 'tool',
+      version: '1.0.0',
+      active: true,
+      provenance: { origin: 'self' },
+    })
+    const metricsNote = input.metricsSummary !== undefined
+      ? `（指标：${JSON.stringify(input.metricsSummary)}）`
+      : ''
+    const entry = this.recordAutobiography({
+      kind: 'evolution-adopted',
+      summary: `在 Owner 授权与同供应商（${input.supplier}）A/B 评估通过后开启按需能力目录 evolution:capabilityCatalog${metricsNote}。`,
+      reason: input.reason,
+      targetRef: 'evolution:capabilityCatalog',
+    })
+    this.emitPromptChanged()
+    this.emitCapabilitiesChanged()
+    return entry
   }
 
   private emitPromptChanged(): void {

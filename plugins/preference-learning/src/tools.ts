@@ -1,5 +1,7 @@
+import type { Context } from '@deepseek-ai/cordis'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import type { ToolRuntime } from '@deepseek-ai/dsh-tools'
+import { registerCatalogAwareTool } from '@dsh-ray/assistant-growth-contract'
 import type { PreferenceLearningService } from './service.js'
 import type { PreferenceHypothesis } from './types.js'
 
@@ -56,6 +58,7 @@ const hypothesisOutput = {
 export function registerPreferenceTools(
   tools: Pick<ToolRuntime, 'register'>,
   service: PreferenceLearningService,
+  ctx?: Context,
 ): () => void {
   const mutatedAgents = new WeakSet<object>()
   const reserveMutation = (agent: object | undefined): void => {
@@ -68,7 +71,8 @@ export function registerPreferenceTools(
     mutatedAgents.add(agent)
   }
 
-  const disposeReview = tools.register(defineTool({
+  const registerTarget = ctx ?? tools
+  const disposeReview = registerCatalogAwareTool(registerTarget, { plugin: 'preference-learning', resident: false }, defineTool({
     name: 'preference_review',
     description:
       'Review exact-scope, typed preference hypotheses. Read-only; it cannot create signals or confirm a preference.',
@@ -95,7 +99,7 @@ export function registerPreferenceTools(
     },
   }))
 
-  const disposeActivate = tools.register(defineTool({
+  const disposeActivate = registerCatalogAwareTool(registerTarget, { plugin: 'preference-learning', resident: false }, defineTool({
     name: 'preference_activate',
     description:
       'Activate one evidence-ready T1 catalog hypothesis using exact optimistic concurrency. T2/T3 can never activate.',
@@ -113,7 +117,7 @@ export function registerPreferenceTools(
     },
   }))
 
-  const disposeRollback = tools.register(defineTool({
+  const disposeRollback = registerCatalogAwareTool(registerTarget, { plugin: 'preference-learning', resident: false }, defineTool({
     name: 'preference_rollback',
     description:
       'Request removal of one exact-scope shadow or active hypothesis. The Host fixes the audit reason; '

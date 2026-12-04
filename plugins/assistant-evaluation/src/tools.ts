@@ -1,5 +1,7 @@
+import type { Context } from '@deepseek-ai/cordis'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import type { ToolRuntime } from '@deepseek-ai/dsh-tools'
+import { registerCatalogAwareTool } from '@dsh-ray/assistant-growth-contract'
 import type { AssistantEvaluationService } from './service.js'
 import type { OutcomeSummary, ProjectedOutcome, StoredSelfAssessment } from './types.js'
 
@@ -75,8 +77,10 @@ function safeSelfAssessment(assessment: StoredSelfAssessment) {
 export function registerEvaluationTools(
   tools: Pick<ToolRuntime, 'register'>,
   service: AssistantEvaluationService,
+  ctx?: Context,
 ): () => void {
-  const disposeReview = tools.register(defineTool({
+  const registerTarget = ctx ?? tools
+  const disposeReview = registerCatalogAwareTool(registerTarget, { plugin: 'assistant-evaluation', resident: false }, defineTool({
     name: 'evaluation_review',
     description:
       'Review bounded, scope-local outcome summaries. Read-only: it cannot record evidence or mark self-reports trusted.',
@@ -180,7 +184,7 @@ export function registerEvaluationTools(
     },
   }))
 
-  const disposeSelfAssess = tools.register(defineTool({
+  const disposeSelfAssess = registerCatalogAwareTool(registerTarget, { plugin: 'assistant-evaluation', resident: false }, defineTool({
     name: 'evaluation_self_assess',
     description:
       'Attach one scope-bound, memory-assisted objective judgement to an existing outcome. '
@@ -220,7 +224,87 @@ export function registerEvaluationTools(
     },
   }))
 
+  const disposeCapabilityAb = registerCatalogAwareTool(registerTarget, { plugin: 'assistant-evaluation', resident: false, gated: true }, defineTool({
+    name: 'evaluation_capability_ab',
+    description:
+      'Run an owner-authorized, frozen-supplier serial A/B benchmark comparing capabilityCatalog=false vs capabilityCatalog=true '
+      + 'with RayEnergyRuntime and PolicyLedger budget enforcement. Always requires verified single-use owner approval; rejects workers, tainted sessions, and unsupported routes.',
+    parameters: {
+      owner_authorized: { type: 'boolean', required: true },
+      task_set_id: { type: 'string' },
+      repeats: { type: 'integer' },
+      dry_run: { type: 'boolean' },
+      apply_on_pass: { type: 'boolean' },
+      provider: { type: 'string' },
+      model: { type: 'string' },
+      reasoning_effort: { type: 'string' },
+      policy_budget_id: { type: 'string' },
+      policy_principal: { type: 'string' },
+      idempotency_key: { type: 'string' },
+      reason: { type: 'string' },
+      energy_lane: { type: 'string', enum: ['owner', 'free'] },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          ok: { type: 'boolean', required: true },
+          adopted: { type: 'boolean', required: true },
+          applied: { type: 'boolean', required: true },
+          dryRun: { type: 'boolean', required: true },
+          reason: { type: 'string', required: true },
+          planId: { type: 'string' },
+          planDigest: { type: 'string' },
+          routeToolUpdate: { type: 'string' },
+          energyLane: { type: 'string' },
+          tokensRecorded: { type: 'integer' },
+          autobiographyEntryId: { type: 'string' },
+        },
+      },
+      render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }],
+    },
+    async execute(args, exec) {
+      const result = await service.evaluateCapabilityCatalogAb(exec.agent, {
+        ownerAuthorized: args.owner_authorized === true,
+        toolExecution: exec,
+        ...(args.task_set_id === undefined ? {} : { taskSetId: args.task_set_id }),
+        ...(args.repeats === undefined ? {} : { repeats: args.repeats }),
+        ...(args.dry_run === undefined ? {} : { dryRun: args.dry_run }),
+        ...(args.apply_on_pass === undefined ? {} : { applyOnPass: args.apply_on_pass }),
+        ...(args.provider !== undefined && args.model !== undefined
+          ? {
+              supplier: {
+                provider: args.provider,
+                model: args.model,
+                ...(args.reasoning_effort === undefined ? {} : { reasoningEffort: args.reasoning_effort }),
+              },
+            }
+          : {}),
+        ...(args.policy_budget_id === undefined ? {} : { policyBudgetId: args.policy_budget_id }),
+        ...(args.policy_principal === undefined ? {} : { policyPrincipal: args.policy_principal }),
+        ...(args.idempotency_key === undefined ? {} : { idempotencyKey: args.idempotency_key }),
+        ...(args.reason === undefined ? {} : { reason: args.reason }),
+        ...(args.energy_lane === 'owner' || args.energy_lane === 'free' ? { energyLane: args.energy_lane } : {}),
+      }, exec.signal)
+      return {
+        ok: result.ok,
+        adopted: result.adopted,
+        applied: result.applied,
+        dryRun: result.dryRun,
+        reason: result.reason,
+        ...(result.planId === undefined ? {} : { planId: result.planId }),
+        ...(result.planDigest === undefined ? {} : { planDigest: result.planDigest }),
+        ...(result.routeToolUpdate === undefined ? {} : { routeToolUpdate: result.routeToolUpdate }),
+        ...(result.energyLane === undefined ? {} : { energyLane: result.energyLane }),
+        ...(result.tokensRecorded === undefined ? {} : { tokensRecorded: result.tokensRecorded }),
+        ...(result.autobiographyEntryId === undefined ? {} : { autobiographyEntryId: result.autobiographyEntryId }),
+      }
+    },
+  }))
+
   return () => {
+    disposeCapabilityAb()
     disposeSelfAssess()
     disposeReview()
   }

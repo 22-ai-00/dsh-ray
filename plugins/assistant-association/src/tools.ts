@@ -1,6 +1,6 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type { ToolDefinition, ToolExecution } from '@deepseek-ai/dsh-tools'
-import { wrapQuarantinedData } from '@dsh-ray/assistant-growth-contract'
+import { registerCatalogAwareTool, wrapQuarantinedData } from '@dsh-ray/assistant-growth-contract'
 import type {
   AssociationSensitivity,
   AssociationTrust,
@@ -154,7 +154,7 @@ export function registerAssociationTools(
 
   const toolsFiber = ctx.inject(['tools'], (toolsCtx) => {
     if (disposed) return
-    unregisterTool = toolsCtx.tools.register(readTool)
+    unregisterTool = registerCatalogAwareTool(toolsCtx, { plugin: 'assistant-association', resident: false }, readTool)
     return () => {
       unregisterTool?.()
       unregisterTool = undefined

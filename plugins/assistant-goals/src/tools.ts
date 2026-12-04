@@ -1,5 +1,6 @@
 import type { Context } from '@deepseek-ai/cordis'
 import { defineTool } from '@deepseek-ai/dsh-tools'
+import { registerCatalogAwareTool } from '@dsh-ray/assistant-growth-contract'
 import type { AssistantGoalsService } from './service.js'
 import type { GoalWake } from './wake-store.js'
 import type { GoalEventWait } from './event-wait-store.js'
@@ -35,7 +36,7 @@ export function registerGoalTools(ctx: Context, service: AssistantGoalsService):
         return { context: JSON.stringify(await service.runStrategy(execution.agent, args, execution.signal)) }
       },
     })
-    ctx.tools.register(strategy)
+    registerCatalogAwareTool(ctx, { plugin: 'assistant-goals', resident: false }, strategy)
     ctx.assistantPolicy.registerPreauthorizedTool?.(ctx, strategy, execution => service.preauthorizeStrategy(execution))
   }
   const scheduleTool = defineTool({
@@ -49,7 +50,7 @@ export function registerGoalTools(ctx: Context, service: AssistantGoalsService):
       return { context: JSON.stringify({ wake: wakeView(wake) }) }
     },
   })
-  ctx.tools.register(scheduleTool)
+  registerCatalogAwareTool(ctx, { plugin: 'assistant-goals', resident: false }, scheduleTool)
   if (service.preauthorizedScheduleEnabled) {
     ctx.assistantPolicy.registerPreauthorizedTool?.(ctx, scheduleTool, execution => service.preauthorizeSchedule(execution))
   }
@@ -66,7 +67,7 @@ export function registerGoalTools(ctx: Context, service: AssistantGoalsService):
         return { context: JSON.stringify({ wait: eventWaitView(wait) }) }
       },
     })
-    ctx.tools.register(waitTool)
+    registerCatalogAwareTool(ctx, { plugin: 'assistant-goals', resident: false }, waitTool)
     if (service.preauthorizedScheduleEnabled) ctx.assistantPolicy.registerPreauthorizedTool?.(ctx, waitTool,
       execution => service.preauthorizeEventWait(execution),
       { denialReason: 'assistant-goals: event wait is outside the current goal, source, budget or verification-window authority. Inspect goal_context and the current wait limits; approving a tool cannot extend these limits.' })
@@ -97,7 +98,7 @@ export function registerGoalTools(ctx: Context, service: AssistantGoalsService):
         + service.describe(created) }
     },
   })
-  ctx.tools.register(createTool)
+  registerCatalogAwareTool(ctx, { plugin: 'assistant-goals', resident: false }, createTool)
   if (service.preauthorizedCreateEnabled) ctx.assistantPolicy.registerPreauthorizedTool?.(ctx, createTool, execution => service.preauthorizeCreate(execution))
   if (service.ownerAcceptanceEnabled) {
     const catalogTool = defineTool({
@@ -108,7 +109,7 @@ export function registerGoalTools(ctx: Context, service: AssistantGoalsService):
         return { context: JSON.stringify(service.inspectAcceptanceAuthorities(exec.agent)) }
       },
     })
-    ctx.tools.register(catalogTool)
+    registerCatalogAwareTool(ctx, { plugin: 'assistant-goals', resident: false }, catalogTool)
   }
   const contextTool = defineTool({
     name: 'goal_context',
@@ -122,7 +123,7 @@ export function registerGoalTools(ctx: Context, service: AssistantGoalsService):
       return { context: service.describeForAgent(exec.agent, (args.focus === true ? service.focus(exec.agent, args.goal_id) : service.inspect(exec.agent, args.goal_id)).id) }
     },
   })
-  ctx.tools.register(contextTool)
+  registerCatalogAwareTool(ctx, { plugin: 'assistant-goals', resident: false }, contextTool)
   if (ctx.assistantPolicy?.contextToolPreauthorizationVersion?.() === 1) {
     ctx.assistantPolicy.registerPreauthorizedTool?.(ctx, contextTool, execution => service.preauthorizeContext(execution))
   }
@@ -145,12 +146,12 @@ export function registerGoalTools(ctx: Context, service: AssistantGoalsService):
       })) }
     },
   })
-  ctx.tools.register(checkpointTool)
+  registerCatalogAwareTool(ctx, { plugin: 'assistant-goals', resident: false }, checkpointTool)
   const checkpointPolicy = ctx.assistantPolicy as typeof ctx.assistantPolicy & { checkpointToolPreauthorizationVersion?: () => 1 }
   if (checkpointPolicy?.checkpointToolPreauthorizationVersion?.() === 1) {
     checkpointPolicy.registerPreauthorizedTool?.(ctx, checkpointTool, execution => service.preauthorizeCheckpoint(execution))
   }
-  ctx.tools.register(defineTool({
+  registerCatalogAwareTool(ctx, { plugin: 'assistant-goals', resident: false }, defineTool({
     name: 'goal_control',
     description: 'Edit, pause, resume, or clear the current session native goal that is bound to this business goal. Requires a live authenticated owner turn and Policy permission for the requested operation. expected_revision is the native goal revision; clearing retains the business goal tombstone and history.',
     parameters: {

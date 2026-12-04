@@ -1,9 +1,10 @@
 import type { Context } from '@deepseek-ai/cordis'
 import { defineTool } from '@deepseek-ai/dsh-tools'
+import { registerCatalogAwareTool } from '@dsh-ray/assistant-growth-contract'
 import type { AssistantHealthService } from './service.js'
 
 export function registerAssistantHealthTool(ctx: Context, service: AssistantHealthService): void {
-  ctx.tools.register(defineTool({
+  registerCatalogAwareTool(ctx, { plugin: 'assistant-health', resident: false }, defineTool({
     name: 'assistant_health',
     description: 'Read a policy-gated, content-free health report. This detects issues and never repairs state.',
     parameters: {},

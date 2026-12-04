@@ -165,6 +165,26 @@ export type {
   AttentionOwnerQuestionTickAction,
 } from './attention-owner-questions.js'
 export * from './types.js'
+export {
+  createCapabilityAbOwnerAttestation,
+  evaluateAbAdoptionGate,
+  runCapabilityCatalogAb,
+} from './capability-ab.js'
+export type {
+  CapabilityCatalogAbCaseSpec,
+  CapabilityCatalogAbCellRequest,
+  CapabilityCatalogAbCellRunner,
+  CapabilityCatalogAbDeliveryHost,
+  CapabilityCatalogAbGateCheck,
+  CapabilityCatalogAbInput,
+  CapabilityCatalogAbLlmHost,
+  CapabilityCatalogAbMetricsSummary,
+  CapabilityCatalogAbOwnerAttestation,
+  CapabilityCatalogAbPolicyHost,
+  CapabilityCatalogAbResult,
+  CapabilityCatalogAbSupplier,
+  CapabilityCatalogAbToolExecution,
+} from './capability-ab.js'
 
 export function apply(ctx: Context, config: ConfigType): void {
   new AssistantEvaluationService(ctx, config)

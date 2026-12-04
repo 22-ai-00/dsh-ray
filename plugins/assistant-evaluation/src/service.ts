@@ -5,6 +5,7 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import type SkillRegistry from '@deepseek-ai/dsh-skill'
 import type { ToolRuntime } from '@deepseek-ai/dsh-tools'
 import Schema from '@deepseek-ai/schemastery'
+import { formatCapabilityAbApprovalTarget } from '@dsh-ray/assistant-growth-contract'
 import { acceptanceDigest, goalDefinitionSituation, validateTaskAcceptanceContract, validateTaskVerificationReceipt } from '@dsh-ray/task-acceptance-contract'
 import {
   EvaluationStore,
@@ -13,6 +14,17 @@ import {
   evaluationLearningProjectionDigest,
 } from './store.js'
 import { registerEvaluationTools } from './tools.js'
+import {
+  createCapabilityAbOwnerAttestation,
+  runCapabilityCatalogAb,
+  type CapabilityCatalogAbCellRunner,
+  type CapabilityCatalogAbDeliveryHost,
+  type CapabilityCatalogAbInput,
+  type CapabilityCatalogAbLlmHost,
+  type CapabilityCatalogAbOwnerAttestation,
+  type CapabilityCatalogAbPolicyHost,
+  type CapabilityCatalogAbResult,
+} from './capability-ab.js'
 import {
   defaultAttentionTuningParameters,
   isAttentionLoosening,
@@ -737,10 +749,16 @@ export class AssistantEvaluationService extends Service implements TrustedEvalua
   private readonly attentionCohorts: readonly AttentionCohort[]
   private readonly looseningListeners = new Set<(event: AttentionLooseningConsumerEvent) => void>()
   private readonly tuningChangeListeners = new Set<(event: AttentionLooseningConsumerEvent) => void>()
+  private capabilityCatalogAbRunner: CapabilityCatalogAbCellRunner | undefined
   private active = true
 
-  constructor(ctx: Context, input: Config, options: { now?: () => number } = {}) {
+  constructor(
+    ctx: Context,
+    input: Config,
+    options: { now?: () => number; capabilityCatalogAbRunner?: CapabilityCatalogAbCellRunner } = {},
+  ) {
     super(ctx, 'assistantEvaluation')
+    this.capabilityCatalogAbRunner = options.capabilityCatalogAbRunner
     if (input === undefined || input === null || typeof input !== 'object' || Array.isArray(input)) {
       throw new Error('assistant-evaluation: invalid configuration: configuration object is required')
     }
@@ -891,11 +909,11 @@ export class AssistantEvaluationService extends Service implements TrustedEvalua
     // service generation, and hand the existing registration to the injected
     // Fiber so provider removal releases it before a replacement registers.
     let toolsBinding: { identity: object, dispose: () => void } | undefined
-    const bindTools = (tools: ToolRuntime) => {
+    const bindTools = (tools: ToolRuntime, ownerCtx?: Context) => {
       const identity = serviceIdentity(tools)
       if (toolsBinding?.identity === identity) return toolsBinding.dispose
       toolsBinding?.dispose()
-      const unregister = registerEvaluationTools(tools, this)
+      const unregister = registerEvaluationTools(tools, this, ownerCtx ?? this.ctx)
       let disposed = false
       const binding = { identity, dispose: () => {
         if (disposed) return
@@ -907,8 +925,45 @@ export class AssistantEvaluationService extends Service implements TrustedEvalua
       return binding.dispose
     }
     const currentTools = ctx.get('tools') as ToolRuntime | undefined
-    if (currentTools !== undefined) bindTools(currentTools)
-    ctx.inject(['tools'], toolsCtx => bindTools(toolsCtx.tools))
+    if (currentTools !== undefined) bindTools(currentTools, this.ctx)
+    ctx.inject(['tools'], toolsCtx => bindTools(toolsCtx.tools, toolsCtx))
+    let policyRuleBinding: { identity: object, dispose: () => void } | undefined
+    const bindPolicyRule = (policySvc: unknown) => {
+      if (policySvc === null || typeof policySvc !== 'object') return
+      const registerExternal = (policySvc as {
+        registerExternalPermissionTool?: (rule: {
+          readonly id: string
+          readonly matches: (execution: Readonly<{ name: string; arguments: unknown; agent?: Agent }>) => boolean
+          readonly extractTarget?: (execution: Readonly<{ name: string; arguments: unknown; agent?: Agent }>) => string
+          readonly gateWhenUntainted?: boolean
+        }) => () => void
+      }).registerExternalPermissionTool
+      if (typeof registerExternal !== 'function') return
+      const identity = serviceIdentity(policySvc)
+      if (policyRuleBinding?.identity === identity) return policyRuleBinding.dispose
+      policyRuleBinding?.dispose()
+      const unregister = registerExternal.call(policySvc, {
+        id: 'assistant-evaluation:capability-ab',
+        matches: (execution) => execution.name === 'evaluation_capability_ab',
+        extractTarget: (execution) => formatCapabilityAbApprovalTarget(execution),
+        gateWhenUntainted: true,
+      })
+      let disposed = false
+      const binding = {
+        identity,
+        dispose: () => {
+          if (disposed) return
+          disposed = true
+          if (policyRuleBinding === binding) policyRuleBinding = undefined
+          unregister()
+        },
+      }
+      policyRuleBinding = binding
+      return binding.dispose
+    }
+    const currentPolicyForRule = ctx.get('assistantPolicy' as never, false) as unknown
+    if (currentPolicyForRule !== undefined) bindPolicyRule(currentPolicyForRule)
+    ctx.inject(['assistantPolicy' as never], policyCtx => bindPolicyRule(policyCtx.get('assistantPolicy' as never)))
     const registerSkill = (skills: SkillRegistry) => skills.register({
       name: 'personal-assistant-self-evaluation',
       description: 'Review one completed task against run evidence and confirmed Memory, then store a low-trust self-assessment.',
@@ -1056,6 +1111,7 @@ export class AssistantEvaluationService extends Service implements TrustedEvalua
       this.verifierBinding?.dispose()
       this.workItemsBinding?.dispose()
       toolsBinding?.dispose()
+      policyRuleBinding?.dispose()
       skillBinding?.dispose()
       this.looseningListeners.clear()
       this.tuningChangeListeners.clear()
@@ -3546,6 +3602,43 @@ export class AssistantEvaluationService extends Service implements TrustedEvalua
     } finally {
       if (timeout !== undefined) clearTimeout(timeout)
     }
+  }
+
+  setCapabilityCatalogAbRunner(runner: CapabilityCatalogAbCellRunner | undefined): void {
+    this.assertActive()
+    this.capabilityCatalogAbRunner = runner
+  }
+
+  issueCapabilityAbOwnerAttestation(input: {
+    readonly principal: string
+    readonly reason?: string
+  }): CapabilityCatalogAbOwnerAttestation {
+    this.assertActive()
+    return createCapabilityAbOwnerAttestation({
+      principal: input.principal,
+      issuedAt: this.now(),
+      ...(input.reason === undefined ? {} : { reason: input.reason }),
+    })
+  }
+
+  async evaluateCapabilityCatalogAb(
+    agent: Agent | undefined,
+    input: CapabilityCatalogAbInput,
+    signal?: AbortSignal,
+  ): Promise<CapabilityCatalogAbResult> {
+    this.assertActive()
+    const policy = this.ctx.get('assistantPolicy' as never, false) as CapabilityCatalogAbPolicyHost | undefined
+    const llm = this.ctx.get('llm' as never, false) as CapabilityCatalogAbLlmHost | undefined
+    const delivery = this.ctx.get('assistantDelivery' as never, false) as CapabilityCatalogAbDeliveryHost | undefined
+    return runCapabilityCatalogAb({
+      agent,
+      input,
+      policy,
+      llm,
+      delivery,
+      runner: this.capabilityCatalogAbRunner,
+      ...(signal === undefined ? {} : { signal }),
+    })
   }
 
   private assertActive(): void {

@@ -1,5 +1,6 @@
 import type { Context } from '@deepseek-ai/cordis'
 import { defineTool, type ToolDefinition } from '@deepseek-ai/dsh-tools'
+import { registerCatalogAwareTool } from '@dsh-ray/assistant-growth-contract'
 import type { PersonalWikiService } from './service.js'
 import type { WikiPageInput, WikiSource, WikiUpsertMutation } from './types.js'
 
@@ -89,7 +90,7 @@ export function registerWikiTools(
       }
     },
   })
-  ctx.tools.register(search)
+  registerCatalogAwareTool(ctx, { plugin: 'personal-wiki', resident: true }, search)
 
   const read = defineTool({
     name: 'wiki_read',
@@ -133,7 +134,7 @@ export function registerWikiTools(
       }
     },
   })
-  ctx.tools.register(read)
+  registerCatalogAwareTool(ctx, { plugin: 'personal-wiki', resident: false }, read)
   ctx.inject(['assistantDelivery'], deliveryCtx => {
     const delivery = deliveryCtx.get('assistantDelivery') as {
       registerRestartSafeTool?: (owner: Context, definition: ToolDefinition) => () => void
@@ -222,7 +223,7 @@ export function registerWikiTools(
       }
     },
   })
-  ctx.tools.register(upsert)
+  registerCatalogAwareTool(ctx, { plugin: 'personal-wiki', resident: false }, upsert)
   const policy = ctx.get('assistantPolicy') as { registerPreauthorizedTool?: (
     caller: Context, definition: typeof upsert, authorize: (exec: Parameters<PersonalWikiService['hasCurrentOwnerToolProof']>[0]) => boolean,
   ) => void } | undefined
@@ -232,7 +233,7 @@ export function registerWikiTools(
     // An older Policy release does not have the exact wiki tool allowlist.
   }
 
-  ctx.tools.register(defineTool({
+  registerCatalogAwareTool(ctx, { plugin: 'personal-wiki', resident: false }, defineTool({
     name: 'wiki_lint',
     description: 'Inspect the wiki for deterministic bounded findings without changing files or indexes.',
     parameters: { limit: { type: 'integer' } },

@@ -2,6 +2,7 @@ import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import { defineTool } from '@deepseek-ai/dsh-tools'
+import { registerCatalogAwareTool } from '@dsh-ray/assistant-growth-contract'
 import type { AssistantDeliveryService } from './service.js'
 
 export function registerDeliveryTools(ctx: Context, service: AssistantDeliveryService): void {
@@ -19,12 +20,12 @@ export function registerDeliveryTools(ctx: Context, service: AssistantDeliverySe
       return result
     },
     })
-    ctx.tools.register(restart)
+    registerCatalogAwareTool(ctx, { plugin: 'assistant-delivery', resident: false }, restart)
     ctx.assistantPolicy.registerPreauthorizedTool(ctx, restart,
       execution => service.canRequestRestart(execution.agent),
       { denialReason: 'assistant-delivery: planned restart is outside the current owner task authority' })
   }
-  ctx.tools.register(defineTool({
+  registerCatalogAwareTool(ctx, { plugin: 'assistant-delivery', resident: true }, defineTool({
     name: 'delivery_reply',
     description: 'Persist one reply to the current verified channel binding. The target cannot be overridden.',
     parameters: {
@@ -75,7 +76,7 @@ export function registerDeliveryTools(ctx: Context, service: AssistantDeliverySe
       }
     },
   })
-  ctx.tools.register(status)
+  registerCatalogAwareTool(ctx, { plugin: 'assistant-delivery', resident: false }, status)
   service.registerRestartSafeTool(ctx, status)
 
   const rayVetoTool = defineTool({
@@ -217,7 +218,12 @@ export function registerDeliveryTools(ctx: Context, service: AssistantDeliverySe
   if (service.raySelfRuntime() !== undefined) {
     const isOwner = (activation: { agent?: unknown }) => service.isOwnerSessionAgent(activation.agent as Parameters<typeof service.isOwnerSessionAgent>[0])
     for (const rayTool of [rayVetoTool, rayImportTool, rayTeachExportTool, rayTeachImportTool]) {
-      ctx.tools.register(rayTool, { when: isOwner })
+      registerCatalogAwareTool(
+        ctx,
+        { plugin: 'assistant-delivery', resident: rayTool.name === 'ray_owner_veto' },
+        rayTool,
+        { when: isOwner },
+      )
       if (typeof ctx.assistantPolicy?.registerPreauthorizedTool === 'function') {
         ctx.assistantPolicy.registerPreauthorizedTool(
           ctx,
@@ -399,7 +405,12 @@ export function registerDeliveryTools(ctx: Context, service: AssistantDeliverySe
     const isOwner = (activation: { agent?: unknown }) => service.isOwnerSessionAgent(activation.agent as Parameters<typeof service.isOwnerSessionAgent>[0])
     const isWorker = (activation: { agent?: unknown }) => service.ownsWorkerSessionAgent(activation.agent as Parameters<typeof service.ownsWorkerSessionAgent>[0])
     for (const ownerTool of [ticketDispatchTool, ticketListTool, ticketFollowupTool]) {
-      ctx.tools.register(ownerTool, { when: isOwner })
+      registerCatalogAwareTool(
+        ctx,
+        { plugin: 'assistant-delivery', resident: ownerTool.name !== 'ticket_list' },
+        ownerTool,
+        { when: isOwner },
+      )
       if (typeof ctx.assistantPolicy?.registerPreauthorizedTool === 'function') {
         ctx.assistantPolicy.registerPreauthorizedTool(
           ctx,
@@ -409,7 +420,7 @@ export function registerDeliveryTools(ctx: Context, service: AssistantDeliverySe
         )
       }
     }
-    ctx.tools.register(ticketHandbackTool, { when: isWorker })
+    registerCatalogAwareTool(ctx, { plugin: 'assistant-delivery', resident: true }, ticketHandbackTool, { when: isWorker })
     if (typeof ctx.assistantPolicy?.registerPreauthorizedTool === 'function') {
       ctx.assistantPolicy.registerPreauthorizedTool(
         ctx,

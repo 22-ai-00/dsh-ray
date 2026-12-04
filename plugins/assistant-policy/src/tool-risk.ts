@@ -27,7 +27,7 @@ const READ_ONLY_NETWORK_TOOLS = new Set(['web_fetch', 'web_search'])
 // credentials: the acceptance catalog only lists the deployment's installed,
 // already-sanitized authorities, so requiring a human approval would interrupt
 // a harmless read that every owner-prepared delegation needs first.
-const READ_ONLY_HOST_TOOLS = new Set(['goal_acceptance_catalog'])
+const READ_ONLY_HOST_TOOLS = new Set(['goal_acceptance_catalog', 'capability_catalog'])
 const AUTO_ONLY_COORDINATION_TOOLS = new Set(['skill'])
 const NATIVE_ESCALATION_TOOLS = new Set(['bash', 'pwsh', 'write', 'edit', 'apply_patch'])
 const NATIVE_ESCALATION_TARGETS = new Set(['workspace-write', 'danger-full-access'])

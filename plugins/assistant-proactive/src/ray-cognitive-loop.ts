@@ -7,6 +7,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { BlockAssembler, createUserMessage, type LlmRuntime, type UserMessage } from '@deepseek-ai/dsh-llm'
 import { defineTool, type ToolExecution } from '@deepseek-ai/dsh-tools'
+import { registerCatalogAwareTool } from '@dsh-ray/assistant-growth-contract'
 import type {
   AssistantPolicyService,
   RayHomeRuntime,
@@ -1548,7 +1549,7 @@ export class RayCognitiveLoopRuntime {
         const authorize = (exec: ToolExecution) => this.isEligibleSession(exec.agent)
         const registered: Array<() => void> = []
         for (const def of [ideaPoolTool, reflectTool]) {
-          registered.push(toolsCtx.tools.register(def, { when }))
+          registered.push(registerCatalogAwareTool(toolsCtx, { plugin: 'assistant-proactive', resident: false }, def, { when }))
           registered.push(this.policy.registerPreauthorizedTool(
             this.ctx,
             def as unknown as ReturnType<typeof defineTool>,

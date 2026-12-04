@@ -1,5 +1,6 @@
 import type { Context } from '@deepseek-ai/cordis'
 import { defineTool } from '@deepseek-ai/dsh-tools'
+import { registerCatalogAwareTool } from '@dsh-ray/assistant-growth-contract'
 import type { AssistantHeartbeatService } from './service.js'
 
 const output = {
@@ -15,14 +16,14 @@ const output = {
 } as const
 
 export function registerHeartbeatTools(ctx: Context, service: AssistantHeartbeatService): void {
-  ctx.tools.register(defineTool({
+  registerCatalogAwareTool(ctx, { plugin: 'assistant-heartbeat', resident: false }, defineTool({
     name: 'heartbeat_status',
     description: 'Read content-free heartbeat state and the scratch revision for this exact Agent identity.',
     parameters: { heartbeat_id: { type: 'string', required: true } },
     output,
     async execute(args, exec) { return service.status(exec.agent, args.heartbeat_id) },
   }))
-  ctx.tools.register(defineTool({
+  registerCatalogAwareTool(ctx, { plugin: 'assistant-heartbeat', resident: false }, defineTool({
     name: 'heartbeat_scratch_update',
     description: 'Replace an owner heartbeat checklist using exact revision CAS. Policy authorization is required.',
     parameters: {

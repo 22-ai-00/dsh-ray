@@ -1,5 +1,6 @@
 import type { Context } from '@deepseek-ai/cordis'
 import { defineTool } from '@deepseek-ai/dsh-tools'
+import { registerCatalogAwareTool } from '@dsh-ray/assistant-growth-contract'
 import type { AssistantEvolutionService } from './service.js'
 import type { EvolutionProposalMutation } from './types.js'
 
@@ -34,7 +35,7 @@ function renderUntrustedJson(tag: string, value: unknown): string {
 export function registerEvolutionTools(ctx: Context, service: AssistantEvolutionService): void {
   const proposedAgents = new WeakSet<object>()
   const rollbackAgents = new WeakSet<object>()
-  ctx.tools.register(defineTool({
+  registerCatalogAwareTool(ctx, { plugin: 'assistant-evolution', resident: false }, defineTool({
     name: 'evolution_adoption_review',
     description:
       'Review at most one evidence-backed adoption candidate. This capability is restricted '
@@ -129,7 +130,7 @@ export function registerEvolutionTools(ctx: Context, service: AssistantEvolution
     },
   }))
 
-  ctx.tools.register(defineTool({
+  registerCatalogAwareTool(ctx, { plugin: 'assistant-evolution', resident: false }, defineTool({
     name: 'evolution_adoption_propose',
     description:
       'Propose guidance for the exact frozen adoption review. It always creates or joins '
@@ -156,7 +157,7 @@ export function registerEvolutionTools(ctx: Context, service: AssistantEvolution
     },
   }))
 
-  ctx.tools.register(defineTool({
+  registerCatalogAwareTool(ctx, { plugin: 'assistant-evolution', resident: false }, defineTool({
     name: 'evolution_observe',
     description:
       'Append a self-reported operational observation for audit. It cannot create a learning candidate.',
@@ -193,7 +194,7 @@ export function registerEvolutionTools(ctx: Context, service: AssistantEvolution
     },
   }))
 
-  ctx.tools.register(defineTool({
+  registerCatalogAwareTool(ctx, { plugin: 'assistant-evolution', resident: false }, defineTool({
     name: 'evolution_review',
     description: 'List candidate guidance changes implied by recorded outcomes, plus currently active rules. Read-only.',
     parameters: {},
@@ -281,7 +282,7 @@ export function registerEvolutionTools(ctx: Context, service: AssistantEvolution
     },
   }))
 
-  ctx.tools.register(defineTool({
+  registerCatalogAwareTool(ctx, { plugin: 'assistant-evolution', resident: false }, defineTool({
     name: 'evolution_propose',
     description:
       'Propose adopting new guidance for a situation, or retiring an existing rule. '
@@ -340,7 +341,7 @@ export function registerEvolutionTools(ctx: Context, service: AssistantEvolution
     },
   }))
 
-  ctx.tools.register(defineTool({
+  registerCatalogAwareTool(ctx, { plugin: 'assistant-evolution', resident: false }, defineTool({
     name: 'evolution_undo',
     description:
       'Ask the current authenticated owner to immediately remove one exact active guidance version. '
@@ -370,7 +371,7 @@ export function registerEvolutionTools(ctx: Context, service: AssistantEvolution
     },
   }))
 
-  ctx.tools.register(defineTool({
+  registerCatalogAwareTool(ctx, { plugin: 'assistant-evolution', resident: false }, defineTool({
     name: 'evolution_rollback',
     description:
       'Retire one exact active guidance rule only when the Host proves sufficient trusted '

@@ -1,6 +1,7 @@
 import { existsSync } from 'node:fs'
 import type { Context } from '@deepseek-ai/cordis'
 import { defineTool } from '@deepseek-ai/dsh-tools'
+import { registerCatalogAwareTool } from '@dsh-ray/assistant-growth-contract'
 import { TypertRemoteService } from '@deepseek-ai/dsh-typert-protocol'
 import { isMap, isSeq, type YAMLMap } from 'yaml'
 import type { OwnerConsoleConfig } from './index.js'
@@ -288,9 +289,15 @@ export class OwnerConsoleService extends TypertRemoteService {
           },
         })
         const disposers: Array<() => void> = []
-        const disposeTool = tools.register(toolDef, {
-          when: (activation: { agent?: unknown }) => this.isAuthorizedOwnerAgent(activation.agent),
-        })
+        const registerTarget = typeof (toolCtx as { effect?: unknown }).effect === 'function'
+          ? (toolCtx as Context)
+          : (tools as { register: (def: unknown, opts?: unknown) => () => void })
+        const disposeTool = registerCatalogAwareTool(
+          registerTarget as Context,
+          { plugin: 'owner-console', resident: false },
+          toolDef,
+          { when: (activation: { agent?: unknown }) => this.isAuthorizedOwnerAgent(activation.agent) },
+        )
         if (typeof disposeTool === 'function') disposers.push(disposeTool)
         this.bindOptionalPolicyPreauth(toolCtx, toolDef, 'owner-console: self-iteration control requires an authorized owner session', disposers)
         return () => {
@@ -345,9 +352,15 @@ export class OwnerConsoleService extends TypertRemoteService {
           },
         })
         const disposers: Array<() => void> = []
-        const disposeTool = tools.register(toolDef, {
-          when: (activation: { agent?: unknown }) => this.isAuthorizedOwnerAgent(activation.agent),
-        })
+        const registerTarget = typeof (toolCtx as { effect?: unknown }).effect === 'function'
+          ? (toolCtx as Context)
+          : (tools as { register: (def: unknown, opts?: unknown) => () => void })
+        const disposeTool = registerCatalogAwareTool(
+          registerTarget as Context,
+          { plugin: 'owner-console', resident: false },
+          toolDef,
+          { when: (activation: { agent?: unknown }) => this.isAuthorizedOwnerAgent(activation.agent) },
+        )
         if (typeof disposeTool === 'function') disposers.push(disposeTool)
         this.bindOptionalPolicyPreauth(toolCtx, toolDef, 'owner-console: version info requires an authorized owner session', disposers)
         return () => {

@@ -141,6 +141,7 @@
   },
   "dependencies": {
     "@deepseek-ai/schemastery": "catalog:",
+    "@dsh-ray/assistant-growth-contract": "workspace:*",
     "@dsh-ray/task-acceptance-contract": "workspace:*"
   }
 }

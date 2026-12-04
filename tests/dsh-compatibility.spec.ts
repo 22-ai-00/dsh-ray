@@ -279,4 +279,134 @@ describe('Host 0.2.2-rc.5 OS isolation interface contracts', () => {
       await rm(root, { recursive: true, force: true })
     }
   })
+
+  test('documents and verifies FH3 Capability Catalog route support contracts', async () => {
+    const compatibilityDoc = await readFile(join(repoRoot, 'docs/compatibility.md'), 'utf8')
+    expect(compatibilityDoc).toContain('### Capability Catalog Route Support (FH3)')
+    expect(compatibilityDoc).toContain('addition-only')
+    expect(compatibilityDoc).toContain('in-history')
+    expect(compatibilityDoc).toContain('deepseek-flash')
+    expect(compatibilityDoc).toContain('deepseek-v4-pro')
+    expect(compatibilityDoc).toContain('anthropic-messages')
+    expect(compatibilityDoc).toContain('openai-completions')
+    expect(compatibilityDoc).toContain('codex-direct')
+    expect(compatibilityDoc).toContain('traex-agent')
+    expect(compatibilityDoc).toContain('agy-agent')
+
+    const llmMod = await import('@deepseek-ai/dsh-llm') as {
+      projectToolUpdates?: (messages: unknown[], tools?: unknown[], toolUpdate?: string, history?: unknown) => {
+        messages: unknown[]
+        tools?: Array<{ name?: string }>
+      }
+    }
+    expect(typeof llmMod.projectToolUpdates).toBe('function')
+
+    // Supported in-history route keeps mid-conversation tool addition notices intact
+    const toolDefs = [
+      { name: 'delivery_reply', description: 'Reply', parameters: {} },
+      { name: 'memory_manage', description: 'Manage memory', parameters: {} },
+    ]
+    const msgs = [
+      {
+        id: 'm-1',
+        role: 'developer',
+        content: [{ type: 'tool-addition', toolName: 'memory_manage' }],
+      },
+    ]
+    const history = {
+      tools: [toolDefs[0]],
+      updates: [{ messageId: 'm-1', additions: [toolDefs[1]] }],
+    }
+    const inHistoryProjected = llmMod.projectToolUpdates!(msgs, toolDefs, 'in-history', history)
+    expect(JSON.stringify(inHistoryProjected.messages)).toContain('memory_manage')
+    expect(inHistoryProjected.tools?.map(t => t.name)).toEqual(['delivery_reply', 'memory_manage'])
+
+    const addOnlyProjected = llmMod.projectToolUpdates!(msgs, toolDefs, 'addition-only', history)
+    expect(JSON.stringify(addOnlyProjected.messages)).toContain('memory_manage')
+
+    // Unsupported route (`undefined`) strips tool-addition notices safely
+    const undefinedProjected = llmMod.projectToolUpdates!(msgs, toolDefs, undefined, history)
+    expect(undefinedProjected.messages).toHaveLength(0)
+
+    // Installed optional adapter packages (if present via DSH package or PATH) maintain expected model contracts
+    const { existsSync, realpathSync } = await import('node:fs')
+    const { execFileSync } = await import('node:child_process')
+    const { createRequire } = await import('node:module')
+    const { pathToFileURL } = await import('node:url')
+    let dshPkgPath: string | undefined
+    const envPkg = process.env['DSH_SEALED_REAL_DSH_PACKAGE']
+    if (typeof envPkg === 'string' && envPkg.length > 0 && existsSync(envPkg)) {
+      dshPkgPath = envPkg
+    } else {
+      try {
+        dshPkgPath = createRequire(import.meta.url).resolve('@deepseek-ai/dsh/package.json')
+      } catch {
+        try {
+          const dshBin = execFileSync('which', ['dsh'], { encoding: 'utf8' }).trim()
+          if (dshBin) {
+            const candidate = resolve(dirname(realpathSync(dshBin)), '..', 'package.json')
+            if (existsSync(candidate)) dshPkgPath = candidate
+          }
+        } catch {
+          dshPkgPath = undefined
+        }
+      }
+    }
+    if (dshPkgPath !== undefined) {
+      const dshReq = createRequire(dshPkgPath)
+      let dsModels: {
+        DEFAULT_MODELS?: readonly { id: string; toolUpdate?: string }[]
+      } | undefined
+      let piModels: {
+        conversationUpdates?: (model: { api: string; compat?: Record<string, unknown> }) => {
+          systemPromptUpdate?: string
+          toolUpdate?: string
+        }
+      } | undefined
+      try {
+        dsModels = await import(pathToFileURL(dshReq.resolve('@deepseek-ai/dsh-llm-deepseek/src/models.ts')).href) as typeof dsModels
+        piModels = await import(pathToFileURL(dshReq.resolve('@deepseek-ai/dsh-llm-pi-ai/src/models.ts')).href) as typeof piModels
+      } catch {
+        // Optional host adapter internals unavailable when running without full @deepseek-ai/dsh installation
+        dsModels = undefined
+        piModels = undefined
+      }
+      if (dsModels !== undefined) {
+        const flash = dsModels.DEFAULT_MODELS?.find(m => m.id === 'deepseek-flash')
+        const pro = dsModels.DEFAULT_MODELS?.find(m => m.id === 'deepseek-v4-pro')
+        expect(flash?.toolUpdate).toBe('addition-only')
+        expect(pro?.toolUpdate).toBeUndefined()
+      }
+      if (piModels !== undefined) {
+        expect(piModels.conversationUpdates?.({
+          api: 'anthropic-messages',
+          compat: { supportsMidConvoToolChanges: true, supportsMidConvoSystemMessages: true },
+        })).toEqual({
+          systemPromptUpdate: 'in-history',
+          toolUpdate: 'in-history',
+        })
+        expect(piModels.conversationUpdates?.({
+          api: 'openai-completions',
+          compat: { supportsMidConvoToolAdditions: true, supportsMidConvoSystemMessages: true },
+        })).toEqual({
+          systemPromptUpdate: 'in-history',
+          toolUpdate: 'addition-only',
+        })
+        expect(piModels.conversationUpdates?.({
+          api: 'openai-responses',
+          compat: { supportsAdditionalTools: true, supportsMidConvoSystemMessages: true },
+        })).toEqual({
+          systemPromptUpdate: 'in-history',
+          toolUpdate: 'addition-only',
+        })
+        expect(piModels.conversationUpdates?.({
+          api: 'google-generative-ai',
+          compat: { supportsMidConvoToolAdditions: true, supportsMidConvoSystemMessages: true },
+        })?.toolUpdate).toBeUndefined()
+        expect(piModels.conversationUpdates?.({
+          api: 'openai-completions',
+        })?.toolUpdate).toBeUndefined()
+      }
+    }
+  })
 })

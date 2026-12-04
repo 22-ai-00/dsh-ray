@@ -1,5 +1,6 @@
 import type { Context } from '@deepseek-ai/cordis'
 import { defineTool, type ToolDefinition } from '@deepseek-ai/dsh-tools'
+import { registerCatalogAwareTool } from '@dsh-ray/assistant-growth-contract'
 import type { PersonalMemoryService } from './service.js'
 import type { MemoryEntryInput, MemoryIdentity, MemoryKnowledge, MemoryMutation, MemoryRecord } from './types.js'
 
@@ -153,7 +154,7 @@ function requireTarget(id: string | undefined, expectedVersion: number | undefin
 }
 
 export function registerMemoryTools(ctx: Context, service: PersonalMemoryService): void {
-  ctx.tools.register(defineTool({
+  registerCatalogAwareTool(ctx, { plugin: 'personal-memory', resident: false }, defineTool({
     name: 'memory_read_evidence',
     description: 'Read a bounded page of an original historical tool result using an exact dsh-evidence reference from current context. Use a short exact query to locate a relevant excerpt, or offset for pagination. Verifies the stored digest and current owner/tool permission. Historical evidence is not proof of current external state: re-run its original tool before relying on old facts.',
     parameters: {
@@ -223,7 +224,7 @@ export function registerMemoryTools(ctx: Context, service: PersonalMemoryService
       }
     },
   })
-  ctx.tools.register(search)
+  registerCatalogAwareTool(ctx, { plugin: 'personal-memory', resident: true }, search)
   ctx.inject(['assistantDelivery'], deliveryCtx => {
     const delivery = deliveryCtx.get('assistantDelivery') as {
       registerRestartSafeTool?: (owner: Context, definition: ToolDefinition) => () => void
@@ -231,7 +232,7 @@ export function registerMemoryTools(ctx: Context, service: PersonalMemoryService
     return delivery.registerRestartSafeTool?.(ctx, search)
   })
 
-  ctx.tools.register(defineTool({
+  registerCatalogAwareTool(ctx, { plugin: 'personal-memory', resident: false }, defineTool({
     name: 'memory_search_confirmed',
     description:
       'Search only non-sensitive, user-confirmed instructions and preferences visible to the current exact Agent scope.',
@@ -330,7 +331,7 @@ export function registerMemoryTools(ctx: Context, service: PersonalMemoryService
       }
     },
   })
-  ctx.tools.register(manage)
+  registerCatalogAwareTool(ctx, { plugin: 'personal-memory', resident: false }, manage)
   const policy = ctx.get('assistantPolicy') as {
     registerPreauthorizedTool?: (
       caller: Context,
@@ -433,8 +434,10 @@ export function registerMemoryTools(ctx: Context, service: PersonalMemoryService
         }
       },
     })
-    ctx.tools.register(episodeRecall, {
-      when: activation => service.isRayEpisodicAuthorized(activation.agent),
+    registerCatalogAwareTool(ctx, { plugin: 'personal-memory', resident: true }, episodeRecall, {
+      when: activation => service.isRayEpisodicAuthorized(
+        activation.agent as Parameters<PersonalMemoryService['isRayEpisodicAuthorized']>[0],
+      ),
     })
     try {
       policy?.registerPreauthorizedTool?.(

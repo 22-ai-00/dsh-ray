@@ -22,6 +22,11 @@ export {
   type RayKernelGrowthReport,
 } from './ray-energy-runtime.js'
 export {
+  CapabilityCatalogService,
+  type CapabilityCatalogServiceHost,
+  type PersistedCapabilityCatalogState,
+} from './capability-catalog.js'
+export {
   LEGACY_RAY_HOME_MANIFEST_PROTOCOL,
   RayHomeRuntime,
   defaultUserRayHome,
