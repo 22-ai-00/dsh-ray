@@ -164,6 +164,19 @@ export {
   type IntakeRulePresetEntry,
   type IntakeRulePresetTier,
 } from './intake-presets.js'
+export {
+  DEFAULT_SHELL_TRUNCATION_HEAD_BYTES,
+  DEFAULT_SHELL_TRUNCATION_TAIL_BYTES,
+  SHELL_TRUNCATION_TOOL_NAMES,
+  createShellTruncationPostExecuteHandler,
+  detectBinaryBuffer,
+  readBoundedSpillFile,
+  transformTruncatedShellValue,
+  trimLeadingIncompleteUtf8,
+  trimTrailingIncompleteUtf8,
+  type ShellTruncationOptions,
+  type SpillReadOutcome,
+} from './shell-truncation.js'
 export * from './types.js'
 
 export function apply(ctx: Context, config: import('./service.js').Config): void {

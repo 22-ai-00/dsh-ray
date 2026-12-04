@@ -68,6 +68,7 @@ import {
   type PreDispatchRollbackInput,
   type StatefulAuthorizationInput,
 } from './ledger.js'
+import { createShellTruncationPostExecuteHandler } from './shell-truncation.js'
 import type {
   CompiledPolicy,
   PolicyDecision,
@@ -1361,6 +1362,7 @@ export class AssistantPolicyService extends Service {
         if (defense !== undefined) throw new Error(defense)
         return next()
       })
+      toolsCtx.on('tools/post-execute', createShellTruncationPostExecuteHandler())
       toolsCtx.on('tools/result', (execution) => {
         const session = execution.agent?.session
         if (session === undefined) return
