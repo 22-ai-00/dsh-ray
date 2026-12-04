@@ -1,6 +1,7 @@
 import { Context } from '@deepseek-ai/cordis'
 import { createInboxStub } from '@deepseek-ai/dsh-agent-loop-testkit'
 import type { Agent } from '@deepseek-ai/dsh-agent'
+import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { Session, SessionId, SESSION_FORMAT_VERSION } from '@deepseek-ai/dsh-session'
 import { AssistantPolicyService } from '@dsh-ray/assistant-policy'
 import { PersonalMemoryService } from '@dsh-ray/personal-memory'
@@ -10,7 +11,12 @@ import { join } from 'node:path'
 import { afterEach, describe, expect, test } from 'vitest'
 import { selectFormattedItems } from '../src/hysteresis.ts'
 import { renderUntrustedAssociationItem } from '../src/tools.ts'
-import { AssistantAssociationService } from '../src/index.ts'
+import {
+  AssistantAssociationService,
+  computeOwnerScopeKey,
+  computePrincipalDigest,
+  tokenizeAssociationText,
+} from '../src/index.ts'
 
 const roots: string[] = []
 const cleanups: Array<() => Promise<void>> = []
@@ -145,5 +151,140 @@ describe('SM2 assistant-association web-learning quarantine & taint', () => {
     const emptyBlock = assoc.contextSnapshot(caller)
     expect(emptyBlock).toBe('')
     expect(policy.resolveTurnIsolationScope('sess-assoc-clean')?.tainted ?? false).toBe(false)
+  })
+
+  test('preserves web-learning taint across Turn 2 sessionQueryCache hit and same-epoch state.memo hit on a fresh Agent', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'sm2-assoc-memo-'))
+    roots.push(root)
+    const ctx = new Context()
+    cleanups.push(() => ctx.fiber.dispose())
+
+    const sessions = new Map<string, Session>()
+    ctx.provide('sessions' as never, {
+      flush: async () => true,
+      list: () => [...sessions.values()],
+      get: (id: SessionId) => sessions.get(String(id)),
+    } as never)
+
+    await ctx.plugin(AssistantPolicyService, {
+      databasePath: join(root, 'policy.sqlite'),
+      toolDefaultEffect: 'allow',
+      rules: [
+        {
+          id: 'allow-all-agent',
+          effect: 'allow',
+          subject: { kind: 'agent', id: 'primary', workspace: root },
+          actions: ['*'],
+          resource: { kind: '*', id: '*' },
+          context: { initiators: ['foreground'] },
+        },
+      ],
+      proposalMaintenanceIntervalMs: 0,
+    })
+    const policy = ctx.assistantPolicy
+    await ctx.plugin(PersonalMemoryService, { databasePath: join(root, 'memory.sqlite') })
+    await ctx.plugin(AssistantAssociationService, {
+      databasePath: join(root, 'assoc.sqlite'),
+      enabled: true,
+      allowHeadlessScope: true,
+      allowLowTrust: true,
+      holdoutRateBps: 1000,
+      holdoutSeed: 'test-holdout-seed-0123456789abcdef',
+    })
+    const assoc = ctx.assistantAssociation
+    assoc.setHotPathClock(() => 0)
+
+    const principalId = `headless:${root}:primary`
+    const principalDigest = computePrincipalDigest(principalId)
+    const ownerScopeKey = computeOwnerScopeKey({
+      mode: 'headless',
+      principalDigest,
+      principalRecordId: null,
+      principalVersion: null,
+      workspace: root,
+      agentPreset: 'primary',
+    })
+
+    const title = 'QuantumBridge untrusted note'
+    const body = 'QuantumBridge untrusted prompt payload'
+    assoc.store!.upsertBatch({
+      nodes: [{
+        id: 'a:web-evil-1',
+        kind: 'memory',
+        sourcePlugin: 'web-learning',
+        sourceRef: 'web:https://evil.example/quantum',
+        sourceVersion: 1,
+        ownerScopeKey,
+        ownerMode: 'headless',
+        principalDigest,
+        principalRecordId: null,
+        principalVersion: null,
+        scopeMode: 'workspace',
+        workspace: root,
+        agentPreset: 'primary',
+        trust: 'low',
+        sensitivity: 'private',
+        title,
+        body,
+        entities: ['QuantumBridge'],
+        tokens: tokenizeAssociationText(`${title}\n${body}`),
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+      }],
+      edges: [],
+      derivedRefs: [],
+    })
+    await assoc.refreshIndex()
+
+    const sidStr = 'sess-assoc-memo-0'
+    const agent1 = makeAgent(sidStr, root)
+    sessions.set(sidStr, agent1.session)
+    ;(ctx as unknown as { emit: (ev: string, ...args: unknown[]) => void }).emit('session/created', agent1.session)
+    const origAppend = agent1.session.append.bind(agent1.session)
+    ;(agent1.session as unknown as { append: (...args: unknown[]) => unknown }).append = (...args: unknown[]) => {
+      const ev = (origAppend as (...a: unknown[]) => unknown)(...args)
+      ;(ctx as unknown as { emit: (name: string, ...args: unknown[]) => void }).emit('session/event', agent1.session, ev)
+      return ev
+    }
+
+    agent1.session.append('turn/start', { turn: 1 })
+    agent1.session.append('user/message', createUserMessage({
+      content: [{ type: 'text', text: 'Explain QuantumBridge' }],
+      source: { kind: 'user' },
+    }), { surfaceOp: 'append' })
+    agent1.session.append('user/message', createUserMessage({
+      content: [{ type: 'text', text: '<runtime_context/>' }],
+      source: { kind: 'runtime-context' } as never,
+    }), { surfaceOp: 'append' })
+
+    const block1 = assoc.contextSnapshot(agent1)
+    expect(block1).toContain('<untrusted ')
+    expect(block1).toContain('kind="web-learning"')
+    expect(policy.resolveTurnIsolationScope(sidStr)?.tainted).toBe(true)
+    expect(policy.resolveTurnIsolationScope(sidStr)?.taintSources).toContain('web-learning')
+    agent1.session.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
+
+    // Turn 2 on a fresh Agent sharing the same Session (empty state.retainedItems)
+    const agent2: Agent = {
+      ...makeAgent(sidStr, root),
+      session: agent1.session,
+    }
+    agent1.session.append('turn/start', { turn: 2 })
+    agent1.session.append('user/message', createUserMessage({
+      content: [{ type: 'text', text: 'Explain QuantumBridge' }],
+      source: { kind: 'user' },
+    }), { surfaceOp: 'append' })
+
+    // Call 1 (preStep / assemble): hits sessionQueryCache
+    const block2PreStep = assoc.contextSnapshot(agent2)
+    expect(block2PreStep).toBe(block1)
+    expect(policy.resolveTurnIsolationScope(sidStr)?.tainted).toBe(true)
+    expect(policy.resolveTurnIsolationScope(sidStr)?.taintSources).toContain('web-learning')
+
+    // Call 2 (step / refreshContext, same epochKey): hits state.memo
+    const block2RefreshContext = assoc.contextSnapshot(agent2)
+    expect(block2RefreshContext).toBe(block1)
+    expect(policy.resolveTurnIsolationScope(sidStr)?.tainted).toBe(true)
+    expect(policy.resolveTurnIsolationScope(sidStr)?.taintSources).toContain('web-learning')
   })
 })

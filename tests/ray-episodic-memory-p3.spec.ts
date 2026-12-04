@@ -305,15 +305,17 @@ describe('Ray P3 end-to-end: verbatim life-stream episodic memory & zero-LLM sur
     expect(finalDesktopReply).toContain('青鸟七号密钥-K92')
     expect(finalDesktopReply).toContain('10.88.4.19:8443')
 
-    // Verify ray:episodic-recall runtime context renders in SystemPrompt assembly & reaches the live LLM request
+    // Verify ray:episodic-recall is offloaded from SystemPrompt runtime-context and reaches live LLM via separate ray-episodic channel
     const assembled = await ctx.systemPrompt.assemble({
       scope: desktopHandle.agent as never,
       agent: desktopHandle.agent,
     } as never)
     const contextText = renderContextSections(assembled).map(s => s.text).join('\n')
-    expect(contextText).toContain('情景记忆与生活流')
+    expect(contextText).not.toContain('与当前话题相关的历史情景与传授原话')
     expect(attestedRequests.some(req =>
-      req.messages.some(m => m.content.some(b => b.type === 'text' && b.text.includes('情景记忆与生活流'))),
+      req.messages.some(m =>
+        m.source?.kind === 'ray-episodic'
+        && m.content.some(b => b.type === 'text' && b.text.includes('情景记忆与生活流'))),
     )).toBe(true)
 
     // 4. Verify append-only turns.jsonl + episodes.sqlite verbatim integrity & multi-episode segmentation

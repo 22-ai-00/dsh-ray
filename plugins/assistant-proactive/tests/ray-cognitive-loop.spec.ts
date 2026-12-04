@@ -101,7 +101,6 @@ describe('RayCognitiveLoopRuntime M3.2 scheduler, human-message filter, LLM expl
       autoExplore: false,
     })
 
-    const mentionsCtx = promptContexts.find(p => p.name === 'ray:proactive-mentions')!
     const agent = {
       id: 'lead',
       session: {
@@ -127,8 +126,24 @@ describe('RayCognitiveLoopRuntime M3.2 scheduler, human-message filter, LLM expl
       },
     } as unknown as Agent
 
-    const injected = mentionsCtx.text({ agent })
+    const injected = loop.renderNaturalMentionsContext(agent)
     expect(injected).toContain('rust-io-uring 注册缓冲对比')
+    const decision = await (ctx.waterfall as (ev: string, p: unknown, fn: () => unknown) => Promise<{
+      messages: Array<{ source?: { kind?: string; form?: string }; content: Array<{ type: string; text?: string }> }>
+    }>)(
+      'agent/pre-step',
+      {
+        agent,
+        messages: [],
+        turn: 1,
+        step: 1,
+        signal: new AbortController().signal,
+      },
+      () => ({ kind: 'enter', messages: [] }),
+    )
+    const proactiveMsg = decision.messages.find(m => m.source?.kind === 'assistant-proactive' && m.source?.form === 'notice')
+    expect(proactiveMsg).toBeDefined()
+    expect(proactiveMsg!.content.map(b => b.text ?? '').join('\n')).toContain('rust-io-uring 注册缓冲对比')
   })
 
   test('scheduler anchors on bootedAt (no t=0 catchup), runs turn/end aftertaste, drains LLM tasks, reconciles weekly outcomes, and skips on windDown', async () => {

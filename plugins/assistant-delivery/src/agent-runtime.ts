@@ -24,6 +24,7 @@ import {
   ReasoningEffortId,
   type ContentBlock,
   type LlmRuntime,
+  type UserMessage,
 } from '@deepseek-ai/dsh-llm'
 import type { PermissionPresetService } from '@deepseek-ai/dsh-permission-presets'
 import type {} from '@deepseek-ai/dsh-tool-todo'
@@ -148,6 +149,7 @@ import type {
   PermissionPickerLevel,
 } from './types.js'
 import {
+  isHumanUserMessage,
   wrapQuarantinedData,
   type TaintSourceKind,
   type TrustTier,
@@ -2682,16 +2684,39 @@ export class DshDeliveryRuntime implements DeliveryInboundRuntime {
       : this.options.ownsSession?.(String(agent.session.id)) ?? true
     if (workerTickets !== undefined && isOwnerFront && !workerTickets.ownsWorkerSession(String(agent.session.id))) {
       let pendingToMark: readonly string[] = []
-      agentCtx.inject(['systemPrompt'], promptCtx => promptCtx.systemPrompt.context({
-        name: 'ray:worker-tickets',
-        order: 242,
-        text: () => {
-          if (this.options.isOwnerSessionAgent && !this.options.isOwnerSessionAgent(agent)) return ''
-          if (this.options.ownsSession && !this.options.ownsSession(String(agent.session.id))) return ''
-          pendingToMark = workerTickets.pendingFrontNarrationIds()
-          return workerTickets.renderFrontPromptContext(String(agent.session.id))
-        },
-      }))
+      agentCtx.on('agent/pre-step', async (payload, next) => {
+        const decision = await next()
+        if (decision.kind === 'reject' || payload.signal.aborted || payload.step !== 1) return decision
+        if (this.options.isOwnerSessionAgent && !this.options.isOwnerSessionAgent(agent)) return decision
+        if (this.options.ownsSession && !this.options.ownsSession(String(agent.session.id))) return decision
+        const narration = workerTickets.renderPendingFrontNarrationContext()
+        if (narration === undefined || narration.text === '' || narration.ticketIds.length === 0) {
+          pendingToMark = []
+          return decision
+        }
+        pendingToMark = narration.ticketIds
+        const noticeMsg = createUserMessage({
+          content: [{ type: 'text', text: narration.text }],
+          source: {
+            kind: 'ray-worker',
+            form: 'notice',
+            summary: `待转述 Worker 结果（${narration.ticketIds.length} 项）`,
+            ticketIds: [...narration.ticketIds],
+            ...(narration.hasTainted
+              ? {
+                  tainted: true,
+                  taintSource: 'worker-tainted' as const,
+                  trustTier: 'untrusted-external' as const,
+                }
+              : {}),
+          },
+        })
+        const firstHumanIdx = decision.messages.findIndex(m => isHumanUserMessage(m as never))
+        const messages: UserMessage[] = firstHumanIdx < 0
+          ? [noticeMsg, ...decision.messages]
+          : [...decision.messages.slice(0, firstHumanIdx), noticeMsg, ...decision.messages.slice(firstHumanIdx)]
+        return { ...decision, messages }
+      }, { prepend: true })
       agentCtx.on('session/event', (eventSession, event) => {
         if (eventSession !== agent.session || event.type !== 'turn/end') return
         const reason = event.data.reason as { kind?: unknown } | undefined

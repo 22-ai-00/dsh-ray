@@ -271,7 +271,7 @@ describe('Ray P2 end-to-end: front consciousness + persistent recoverable worker
         }
 
         // Front consciousness path
-        const userMessages = options.messages.filter(m => m.role === 'user' && m.source?.kind !== 'runtime-context')
+        const userMessages = options.messages.filter(m => m.role === 'user' && !['runtime-context', 'ray-status-meter', 'ray-episodic', 'assistant-proactive', 'ray-worker'].includes(String(m.source?.kind ?? '')))
         const lastUserText = userMessages[userMessages.length - 1]?.content
           .flatMap(b => (b.type === 'text' ? [b.text] : [])).join('') ?? ''
 

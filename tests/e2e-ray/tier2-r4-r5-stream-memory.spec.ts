@@ -185,8 +185,16 @@ function larkInbound(
   }
 }
 
+const NON_HUMAN_SOURCE_KINDS = new Set([
+  'runtime-context',
+  'ray-status-meter',
+  'ray-episodic',
+  'assistant-proactive',
+  'ray-worker',
+])
+
 function lastOwnerTurnText(messages: GenerateOptions['messages']): string {
-  const userMessages = messages.filter(m => m.role === 'user' && String(m.source?.kind) !== 'runtime-context')
+  const userMessages = messages.filter(m => m.role === 'user' && !NON_HUMAN_SOURCE_KINDS.has(String(m.source?.kind ?? '')))
   const last = userMessages.at(-1)
   return last ? flattenMessagesText([last]) : ''
 }
@@ -500,12 +508,20 @@ describe('Tier 2 — F15: Unified Single-Live Session Boundaries & Negative Case
 
     const gen2Handle = await harness.ctx.agents.resume({ resumeSessionId: SessionId(gen2Sid) })
     try {
+      const syntheticPromptKinds = new Set([
+        'system-prompt',
+        'runtime-context',
+        'ray-episodic',
+        'assistant-proactive',
+        'ray-worker',
+        'ray-status-meter',
+      ])
       const conversationMsgs = gen2Handle.agent.session
         .deriveMessages()
         .filter(
           m =>
             m.role === 'assistant' ||
-            (m.role === 'user' && m.source?.kind !== 'system-prompt' && String(m.source?.kind) !== 'runtime-context'),
+            (m.role === 'user' && !syntheticPromptKinds.has(String(m.source?.kind))),
         )
       const gen2Text = flattenMessagesText(conversationMsgs)
       expect(gen2Text).toContain('GEN2_NEW_CANARY')
@@ -1634,6 +1650,7 @@ describe('Tier 2 — F18: Semantic Auto-Recall & Taught Consumption Boundaries',
         } as never)
         const promptText = systemPromptPkg.renderContextSections(assembled).map(s => s.text).join('\n')
         expect(promptText).not.toContain('OWNER_PRIVATE_EPISODE_SECRET_888')
+        expect(harness.personalMemory!.episodicRuntime()!.isSessionEligible(blocked)).toBe(false)
       }
     } finally {
       await subHandle.dispose()

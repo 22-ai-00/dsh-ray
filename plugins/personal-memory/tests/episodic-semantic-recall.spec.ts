@@ -143,28 +143,47 @@ describe('RayEpisodicRuntime Feature 18 semantic auto-recall & taught artifact s
     const evilRes = epRt.recall({ query: '"unclosed OR 1=1; -- \' * ( ) [ ]' })
     expect(Array.isArray(evilRes.turns)).toBe(true)
 
-    // Verify ray:episodic-recall with {{not_a_variable}} does not throw during renderContextSections (interpolate: false)
+    // Verify separate-channel ray:episodic-recall via agent/pre-step (offloaded from runtime-context) with {{not_a_variable}} literal preserved
     const active = makeAgent('owner-query-live', workspace)
-    ctx.emit('agent/inbox/claimed', {
-      agent: active.agent,
-      message: createUserMessage({
-        content: [{ type: 'text', text: '帮我确认一下之前的 AZURE_KEY_741 和 {{not_a_variable}}' }],
-        source: { kind: 'user' },
-      }),
-      turn: 1,
+    const userMsg = createUserMessage({
+      content: [{ type: 'text', text: '帮我确认一下之前的 AZURE_KEY_741 和 {{not_a_variable}}' }],
+      source: { kind: 'user' },
     })
-    const assembled = await ctx.systemPrompt.assemble({
-      scope: active.agent as never,
-      agent: active.agent,
-    } as never)
-    const rendered = renderContextSections(assembled).map(s => s.text).join('\n')
+    const step1Decision = await (ctx.waterfall as (ev: string, p: unknown, fn: () => unknown) => Promise<{
+      kind: string
+      messages: Array<{ source?: { kind?: string; form?: string }; content: Array<{ type: string; text?: string }> }>
+    }>)(
+      'agent/pre-step',
+      {
+        agent: active.agent,
+        messages: [userMsg],
+        turn: 1,
+        step: 1,
+        signal: new AbortController().signal,
+        modelSelection: { provider: 'mock', model: 'ray-fast' },
+      },
+      () => ({ kind: 'enter', messages: [userMsg] }),
+    )
+    expect(step1Decision.kind).toBe('enter')
+    const recallInjected = step1Decision.messages.find(m => m.source?.kind === 'ray-episodic' && m.source?.form === 'recall')
+    expect(recallInjected).toBeDefined()
+    const rendered = recallInjected!.content.map(b => b.text ?? '').join('\n')
     expect(rendered).toContain('AZURE_KEY_741 -> vault-west-09')
     expect(rendered).toContain('{{not_a_variable}}')
     // Self-echo exclusion: active query itself is not duplicated when historical matches exist
     expect(rendered).not.toContain('帮我确认一下之前的 AZURE_KEY_741 和 {{not_a_variable}}')
+    // Base runtime-context no longer carries episodic-recall payload
+    const assembled = await ctx.systemPrompt.assemble({
+      scope: active.agent as never,
+      agent: active.agent,
+    } as never)
+    expect(renderContextSections(assembled).map(s => s.text).join('\n')).not.toContain('vault-west-09')
 
-    // Step 2 of tool loop (pre-step with empty messages) preserves Turn 1 query until turn/end clears it
-    await (ctx.waterfall as (ev: string, p: unknown, fn: () => unknown) => Promise<unknown>)(
+    // Step 2 of tool loop (pre-step with empty messages) preserves activeTurnQueries until turn/end clears it
+    const step2Decision = await (ctx.waterfall as (ev: string, p: unknown, fn: () => unknown) => Promise<{
+      kind: string
+      messages: Array<{ source?: { kind?: string }; content: Array<{ type: string; text?: string }> }>
+    }>)(
       'agent/pre-step',
       {
         agent: active.agent,
@@ -176,20 +195,47 @@ describe('RayEpisodicRuntime Feature 18 semantic auto-recall & taught artifact s
       },
       () => ({ kind: 'enter', messages: [] }),
     )
-    const step2Assembled = await ctx.systemPrompt.assemble({
-      scope: active.agent as never,
+    expect(step2Decision.messages.some(m => m.source?.kind === 'ray-episodic')).toBe(false)
+    expect(epRt.renderTopicRecallPrompt({
+      query: 'AZURE_KEY_741',
       agent: active.agent,
-    } as never)
-    expect(renderContextSections(step2Assembled).map(s => s.text).join('\n')).toContain('vault-west-09')
+      session: active.agent.session,
+    })?.text).toContain('vault-west-09')
 
-    // Non-owner / subagent / memory-extract isolation
+    // Non-owner / subagent / memory-extract isolation on agent/pre-step
     const sub = makeAgent('sub-rec', workspace, { origin: 'subagent' })
-    const subAssembled = await ctx.systemPrompt.assemble({ scope: sub.agent as never, agent: sub.agent } as never)
-    expect(renderContextSections(subAssembled).map(s => s.text).join('\n')).not.toContain('vault-west-09')
+    const subDecision = await (ctx.waterfall as (ev: string, p: unknown, fn: () => unknown) => Promise<{
+      messages: Array<{ content: Array<{ text?: string }> }>
+    }>)(
+      'agent/pre-step',
+      {
+        agent: sub.agent,
+        messages: [userMsg],
+        turn: 1,
+        step: 1,
+        signal: new AbortController().signal,
+        modelSelection: { provider: 'mock', model: 'ray-fast' },
+      },
+      () => ({ kind: 'enter', messages: [userMsg] }),
+    )
+    expect(subDecision.messages.flatMap(m => m.content.map(b => b.text ?? '')).join('\n')).not.toContain('vault-west-09')
 
     const memExt = makeAgent('memory-extract-99', workspace)
-    const memExtAssembled = await ctx.systemPrompt.assemble({ scope: memExt.agent as never, agent: memExt.agent } as never)
-    expect(renderContextSections(memExtAssembled).map(s => s.text).join('\n')).not.toContain('vault-west-09')
+    const memExtDecision = await (ctx.waterfall as (ev: string, p: unknown, fn: () => unknown) => Promise<{
+      messages: Array<{ content: Array<{ text?: string }> }>
+    }>)(
+      'agent/pre-step',
+      {
+        agent: memExt.agent,
+        messages: [userMsg],
+        turn: 1,
+        step: 1,
+        signal: new AbortController().signal,
+        modelSelection: { provider: 'mock', model: 'ray-fast' },
+      },
+      () => ({ kind: 'enter', messages: [userMsg] }),
+    )
+    expect(memExtDecision.messages.flatMap(m => m.content.map(b => b.text ?? '')).join('\n')).not.toContain('vault-west-09')
   })
 
   test('syncTaughtArtifacts is a strict no-op without taught JSONL files and skips corrupt lines when present', async () => {
@@ -390,7 +436,7 @@ describe('RayEpisodicRuntime Feature 18 semantic auto-recall & taught artifact s
     const directRendered = epRt.renderPromptContext({ query: '短暗语：ALPHA_ECHO_ONLY' })
     expect(directRendered).toContain('- [session | user | 短暗语：ALPHA_ECHO_ONLY] 短暗语：ALPHA_ECHO_ONLY')
 
-    // Post-turn/end assembly on a live session excludes ONLY the current session's just-persisted turnId,
+    // Post-turn/end recall on a live session excludes ONLY the current session's just-persisted turnId,
     // preserving historical turns with identical text from earlier sessions or episodes
     const live = makeAgent('owner-live-echo', workspace)
     appendTurn(live.session, 1, '短暗语：ALPHA_ECHO_ONLY', '当前会话确认收到。', 1_700_000_500_000)
@@ -400,18 +446,21 @@ describe('RayEpisodicRuntime Feature 18 semantic auto-recall & taught artifact s
       scope: live.agent as never,
       agent: live.agent,
     } as never)
-    const rendered = renderContextSections(assembled).map(s => s.text).join('\n')
+    expect(renderContextSections(assembled).map(s => s.text).join('\n')).not.toContain('<episodic_recall>')
+    const rendered = epRt.renderTopicRecallPrompt({
+      query: '短暗语：ALPHA_ECHO_ONLY',
+      agent: live.agent,
+    })?.text ?? ''
     // Historical turn from hist.session is still surfaced despite identical text
     expect(rendered).toContain('- [session | user | 短暗语：ALPHA_ECHO_ONLY] 短暗语：ALPHA_ECHO_ONLY')
     // Post-turn/end self-echo from live.session is excluded when unique to current turn
     const liveOnly = makeAgent('owner-live-unique', workspace)
     appendTurn(liveOnly.session, 1, '独特自回声：UNIQUE_CURRENT_TURN_99', '对应历史关键词：AZURE_KEY_741', 1_700_000_600_000)
     epRt.captureSessionTurns(liveOnly.session)
-    const liveOnlyAssembled = await ctx.systemPrompt.assemble({
-      scope: liveOnly.agent as never,
+    const liveOnlyRendered = epRt.renderTopicRecallPrompt({
+      query: '独特自回声：UNIQUE_CURRENT_TURN_99',
       agent: liveOnly.agent,
-    } as never)
-    const liveOnlyRendered = renderContextSections(liveOnlyAssembled).map(s => s.text).join('\n')
+    })?.text ?? ''
     expect(liveOnlyRendered).toContain('对应历史关键词：AZURE_KEY_741')
     expect(liveOnlyRendered).not.toContain('- [session | user |')
   })

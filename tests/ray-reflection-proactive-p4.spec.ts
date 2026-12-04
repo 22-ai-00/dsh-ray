@@ -217,8 +217,26 @@ describe('Ray P4 end-to-end: Kernel energy ledger, 4-cadence reflection, aspirat
     const fakeAgent = { id: 'lead', session: fakeSession }
     const assembled = await ctx.systemPrompt.assemble({ scope: fakeAgent as never, agent: fakeAgent as never } as never)
     const contextText = renderContextSections(assembled).map(s => s.text).join('\n')
-    expect(contextText).toContain('可顺口提及的联想点子')
-    expect(contextText).toContain('idea-rust-bench')
+    expect(contextText).not.toContain('可顺口提及的联想点子')
+    const mentionContext = ctx.assistantProactive.rayCognitiveRuntime()!.renderNaturalMentionsContext(fakeAgent as never)
+    expect(mentionContext).toContain('可顺口提及的联想点子')
+    expect(mentionContext).toContain('idea-rust-bench')
+    const preStepDecision = await (ctx.waterfall as (ev: string, p: unknown, fn: () => unknown) => Promise<{
+      messages: Array<{ source?: { kind?: string; form?: string }; content: Array<{ type: string; text?: string }> }>
+    }>)(
+      'agent/pre-step',
+      {
+        agent: fakeAgent,
+        messages: [],
+        turn: 1,
+        step: 1,
+        signal: new AbortController().signal,
+      },
+      () => ({ kind: 'enter', messages: [] }),
+    )
+    const proactiveMsg = preStepDecision.messages.find(m => m.source?.kind === 'assistant-proactive' && m.source?.form === 'notice')
+    expect(proactiveMsg).toBeDefined()
+    expect(proactiveMsg!.content.map(b => b.text ?? '').join('\n')).toContain('idea-rust-bench')
 
     const surfaced = ctx.assistantProactive.raySurfaceNaturalMention('Rust 异步运行时性能', 'idea-rust-bench')!
     expect(surfaced.surfaced).toBe(true)

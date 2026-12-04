@@ -440,6 +440,25 @@ describe('RayEpisodicRuntime owner isolation', () => {
       }).importedTurns).toBe(0)
       const assembled = await ctx2.systemPrompt.assemble({ scope: { id: resumedLike.session.id, session: resumedLike.session } as never })
       expect(renderContextSections(assembled).map(s => s.text).join('\n')).not.toContain('ray:episodic-recall')
+      const probeMsg = createUserMessage({
+        content: [{ type: 'text', text: `POST_RESTART_LEAK_${sid}` }],
+        source: { kind: 'user' },
+      })
+      const preStepRes = await (ctx2.waterfall as (ev: string, p: unknown, fn: () => unknown) => Promise<{
+        messages: Array<{ source?: { kind?: string } }>
+      }>)(
+        'agent/pre-step',
+        {
+          agent: resumedLike.agent,
+          messages: [probeMsg],
+          turn: 1,
+          step: 1,
+          signal: new AbortController().signal,
+          modelSelection: { provider: 'mock', model: 'ray-fast' },
+        },
+        () => ({ kind: 'enter', messages: [probeMsg] }),
+      )
+      expect(preStepRes.messages.some(m => m.source?.kind === 'ray-episodic')).toBe(false)
     }
     const postRestartTurns = existsSync(ep2.turnsFilePath) ? readFileSync(ep2.turnsFilePath, 'utf8') : ''
     expect(postRestartTurns).not.toContain('POST_RESTART_LEAK_')

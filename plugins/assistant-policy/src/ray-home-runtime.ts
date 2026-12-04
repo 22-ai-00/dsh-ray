@@ -16,7 +16,15 @@ import {
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import type { Context } from '@deepseek-ai/cordis'
+import { createUserMessage, type ContextFormed, type UserMessage } from '@deepseek-ai/dsh-llm'
+import type { Session, SessionSeq } from '@deepseek-ai/dsh-session'
 import { defineTool, type ToolExecution } from '@deepseek-ai/dsh-tools'
+
+declare module '@deepseek-ai/dsh-llm' {
+  interface MessageSourceMap {
+    'ray-status-meter': { kind: 'ray-status-meter' } & ContextFormed
+  }
+}
 import { runOsIsolatedTeachingPluginTrial } from './isolated-plugin-trial.js'
 import {
   RayEnergyRuntime,
@@ -535,6 +543,24 @@ function defaultStageGoals(now: number): RayStageGoal[] {
   ]
 }
 
+function rewritePersonaPrefixWithoutModel(text: string): string {
+  const standardPattern = /You are a coding agent powered by the \{\{model\}\} model\.?/iu
+  const poweredByPattern = /\s*powered by (?:the )?\{\{model\}\}(?: model)?\.?/giu
+  let result = text
+  if (standardPattern.test(result)) {
+    result = result.replace(standardPattern, 'You are a coding agent.')
+  } else {
+    const withoutPoweredBy = result.replace(poweredByPattern, '.').replace(/\.\.+/gu, '.').trim()
+    if (withoutPoweredBy !== result) {
+      result = withoutPoweredBy
+    }
+  }
+  if (result.includes('{{model}}')) {
+    result = result.replace(/\{\{model\}\}/gu, 'the active model')
+  }
+  return result
+}
+
 function collectStringValues(value: unknown, out: string[], depth = 0): void {
   if (depth > 8 || value === null || value === undefined) return
   if (typeof value === 'string') {
@@ -595,6 +621,7 @@ export class RayHomeRuntime {
       context: this.host.context,
     })
     this.installPromptIntegration()
+    this.installPreStepStatusMeter()
     this.installToolsIntegration()
   }
 
@@ -1213,23 +1240,45 @@ export class RayHomeRuntime {
     const workspace = typeof rec.session?.header?.cwd === 'string' ? rec.session.header.cwd : ''
     const activeGoals = this.selfModel.stageGoals.filter(g => g.status === 'active')
     const goalsText = activeGoals.length > 0
-      ? activeGoals.map((g, i) => `${i + 1}. [${g.id}] ${g.title}（完成标准：${g.completionCriteria}）`).join('\n')
+      ? activeGoals.map((g, i) => `${i + 1}. [${g.id}] ${g.title}`).join('\n')
       : '暂无活跃阶段目标。'
     const topInterests = [...this.selfModel.interests]
       .sort((a, b) => b.weight - a.weight)
       .slice(0, 3)
-      .map(item => `${item.topic}(${item.weight.toFixed(2)})`)
+      .map(item => item.topic)
       .join('、')
     const sessionId = typeof rec.session?.id === 'string' ? rec.session.id : ''
     const role = sessionId === '' ? 'front-consciousness' : this.getSessionRole(sessionId)
+    const rawSummary = this.selfModel.selfSummary.trim()
+    const boundedSummary = rawSummary.length > 240 ? `${rawSummary.slice(0, 239)}…` : rawSummary
+    let activeWorkersLine = ''
+    if (role !== 'worker' && role !== 'worker-free') {
+      try {
+        const delivery = this.host.context.get('assistantDelivery' as never) as {
+          workerTicketsRuntime?: () => {
+            listTickets?: (filter?: { status?: string; limit?: number }) => readonly {
+              ticketId: string
+              title: string
+              status: string
+            }[]
+          } | undefined
+        } | undefined
+        const running = delivery?.workerTicketsRuntime?.()?.listTickets?.({ status: 'running', limit: 6 }) ?? []
+        if (running.length > 0) {
+          activeWorkersLine = `活跃Worker：${running.map(t => `[${t.ticketId}] ${t.title} (${t.status})`).join('；')}`
+        }
+      } catch { /* ignore */ }
+    }
     return [
       `Ray Home：${this.rayHome}`,
-      `当前身份：${this.selfModel.name}（${this.selfModel.aliases.join(' / ')}）｜版本 v${this.selfModel.version}｜会话角色：${role}`,
-      `当前自述：${this.selfModel.selfSummary}`,
+      `当前身份：${this.selfModel.name}（${this.selfModel.aliases.join(' / ')}）｜会话角色：${role}`,
+      `当前自述：${boundedSummary}`,
       `当下阶段目标：\n${goalsText}`,
       ...(topInterests ? [`当下兴趣焦点：${topInterests}`] : []),
+      ...(activeWorkersLine ? [activeWorkersLine] : []),
       ...(workspace ? [`当前工作区：${workspace}`] : []),
       `精力规则：每日总上限 ${this.kernel.energy.dailyTokenCap} tokens，自由时间占比 ${(this.kernel.energy.freeEnergyRatioBp / 100).toFixed(0)}%，owner 任务永远优先。`,
+      '按需索引：ray_read_self / episode_recall / ticket_list / ticket_dispatch / ticket_followup / ray_reflect / ray_idea_pool / assoc_read / memory_search',
     ].join('\n')
   }
 
@@ -1252,15 +1301,58 @@ export class RayHomeRuntime {
   private installPromptIntegration(): void {
     try {
       const handle = this.host.context.inject(['systemPrompt' as never], (promptCtx: unknown) => {
-        const sp = (promptCtx as {
+        const typedPromptCtx = promptCtx as {
           systemPrompt?: {
             section?: (def: unknown) => () => void
             context?: (def: unknown) => () => void
           }
-          on?: (event: string, listener: () => void) => void
-        }).systemPrompt
+          on?: (
+            event: 'system-prompt/assemble',
+            listener: (
+              assembly: {
+                sections: Array<{ name: string; text: string; interpolate?: boolean }>
+                contexts: unknown[]
+                variables: Record<string, string | undefined>
+              },
+              context: { agent?: unknown; scope?: unknown },
+              next: () => Promise<{
+                sections: Array<{ name: string; text: string; interpolate?: boolean }>
+                contexts: unknown[]
+                variables: Record<string, string | undefined>
+              }>,
+            ) => Promise<{
+              sections: Array<{ name: string; text: string; interpolate?: boolean }>
+              contexts: unknown[]
+              variables: Record<string, string | undefined>
+            }>,
+          ) => (() => void) | undefined
+        }
+        const sp = typedPromptCtx.systemPrompt
         if (sp === undefined) return
         const innerDisposers: Array<() => void> = []
+        if (typeof typedPromptCtx.on === 'function') {
+          const d = typedPromptCtx.on('system-prompt/assemble', async (_assembly, context, next) => {
+            const nextAssembly = await next()
+            const targetAgent = context?.agent ?? context?.scope
+            if (!this.active || !this.isRayOwnedSession(targetAgent)) return nextAssembly
+            const prefixIdx = nextAssembly.sections.findIndex(s => s.name === 'deployment:persona-prefix')
+            if (prefixIdx < 0) return nextAssembly
+            const prefixSection = nextAssembly.sections[prefixIdx]!
+            if (prefixSection.interpolate === false || !prefixSection.text.includes('{{model}}')) {
+              return nextAssembly
+            }
+            const rewrittenPrefix = rewritePersonaPrefixWithoutModel(prefixSection.text)
+            const sections = nextAssembly.sections
+              .map((section, idx) => (idx === prefixIdx ? { ...section, text: rewrittenPrefix } : section))
+              .filter(section => section.name !== 'ray:model-identity-tail')
+            sections.push({
+              name: 'ray:model-identity-tail',
+              text: 'Current runtime model: {{model}}.',
+            })
+            return { ...nextAssembly, sections }
+          })
+          if (typeof d === 'function') innerDisposers.push(d)
+        }
         if (typeof sp.section === 'function') {
           const d = sp.section({
             name: 'ray:self-persona',
@@ -1297,6 +1389,184 @@ export class RayHomeRuntime {
       this.trackInjectHandle(handle)
     } catch {
       // Ignore if test Context stub lacks inject(); Host runtime always supplies it.
+    }
+  }
+
+  private installPreStepStatusMeter(): void {
+    try {
+      const on = (this.host.context as unknown as {
+        on?: (
+          event: 'agent/pre-step',
+          listener: (
+            payload: {
+              agent?: {
+                session?: Session
+                options?: { provider?: string; model?: string }
+                model?: { current?: () => { provider?: string; model?: string } | undefined }
+              }
+              messages?: readonly UserMessage[]
+              turn?: number
+              step?: number
+              signal?: AbortSignal
+              modelSelection?: { provider?: string; model?: string }
+            },
+            next: () => Promise<{ kind: 'enter'; messages: readonly UserMessage[] } | { kind: 'reject' }>,
+          ) => Promise<{ kind: 'enter'; messages: readonly UserMessage[] } | { kind: 'reject' }>,
+          options?: { prepend?: boolean },
+        ) => (() => void) | undefined
+      }).on
+      if (typeof on !== 'function') return
+      const unsub = on('agent/pre-step', async (payload, next) => {
+        const decision = await next()
+        if (decision.kind === 'reject' || payload.signal?.aborted) return decision
+        if (!this.active) return decision
+        const agentsSvc = this.host.context.get('agents' as never) as {
+          currentInitiator?: () => {
+            session?: Session
+            options?: { provider?: string; model?: string }
+            model?: { current?: () => { provider?: string; model?: string } | undefined }
+          } | undefined
+        } | undefined
+        const agent = payload.agent ?? agentsSvc?.currentInitiator?.()
+        if (agent === undefined || !this.isRayOwnedSession(agent)) return decision
+
+        const stepNum = typeof payload.step === 'number' ? payload.step : 1
+        const claimedCount = Array.isArray(payload.messages) ? payload.messages.length : 0
+        const shouldEmit = stepNum > 1
+          ? (decision.messages.length > 0 || claimedCount === 0)
+          : decision.messages.length > 0
+        if (!shouldEmit) return decision
+
+        const session = agent.session
+        if (
+          session !== undefined
+          && Array.isArray(session.surface?.nodes)
+          && typeof session.eventAt === 'function'
+          && typeof session.append === 'function'
+        ) {
+          const nodes = [...session.surface.nodes]
+          const priorMeterSeqs: SessionSeq[] = []
+          for (let i = 1; i < nodes.length; i += 1) {
+            const seq = nodes[i]!
+            const ev = session.eventAt(seq)
+            if (ev?.type !== 'user/message') continue
+            const data = ev.data as { source?: { kind?: unknown }; content?: unknown } | undefined
+            if (data?.source?.kind === 'ray-status-meter' && Array.isArray(data.content) && data.content.length > 0) {
+              priorMeterSeqs.push(seq)
+            }
+          }
+          for (const oldSeq of priorMeterSeqs) {
+            session.append(
+              'user/message',
+              createUserMessage({
+                content: [],
+                source: { kind: 'ray-status-meter', form: 'snapshot', sections: [] },
+              }),
+              {
+                surfaceOp: { op: 'replace', startSeq: oldSeq, endSeq: oldSeq },
+                sourceEventSeqs: [oldSeq],
+              },
+            )
+          }
+        }
+
+        const pctText = await this.resolveStatusMeterContextPercent(agent, payload.modelSelection, payload.signal)
+        const freeRemaining = this.energySnapshot().freeRemainingTokens
+        const elapsedText = this.resolveStatusMeterElapsed(session)
+        const statusText = `[status ctx=${pctText} free=${freeRemaining}t elapsed=${elapsedText}]`
+        const statusMessage = createUserMessage({
+          content: [{ type: 'text', text: statusText }],
+          source: {
+            kind: 'ray-status-meter',
+            form: 'snapshot',
+            sections: [{ name: 'ray:status-meter', text: statusText }],
+          },
+        })
+        return {
+          ...decision,
+          messages: [...decision.messages, statusMessage],
+        }
+      }, { prepend: true })
+      if (typeof unsub === 'function') this.disposers.push(unsub)
+    } catch {
+      // Ignore if test Context stub lacks agent/pre-step.
+    }
+  }
+
+  private async resolveStatusMeterContextPercent(
+    agent: {
+      session?: Session
+      options?: { provider?: string; model?: string }
+      model?: { current?: () => { provider?: string; model?: string } | undefined }
+    },
+    modelSelection?: { provider?: string; model?: string },
+    signal?: AbortSignal,
+  ): Promise<string> {
+    const session = agent.session
+    if (session === undefined) return 'n/a'
+    try {
+      const tokenMeter = this.host.context.get('tokenMeter' as never) as {
+        contextPressure?: (s: Session) => { pressureTokens?: number; contextWindow?: number }
+        measure?: (s: Session) => { totalTokens?: number }
+      } | undefined
+      const pressure = tokenMeter?.contextPressure?.(session)
+      if (
+        typeof pressure?.pressureTokens === 'number'
+        && Number.isFinite(pressure.pressureTokens)
+        && typeof pressure?.contextWindow === 'number'
+        && pressure.contextWindow > 0
+      ) {
+        return `${Math.min(999, Math.max(0, Math.round((pressure.pressureTokens / pressure.contextWindow) * 100)))}%`
+      }
+      const measured = tokenMeter?.measure?.(session)
+      if (typeof measured?.totalTokens === 'number' && Number.isFinite(measured.totalTokens)) {
+        let contextWindow = typeof pressure?.contextWindow === 'number' && pressure.contextWindow > 0
+          ? pressure.contextWindow
+          : session.requestContext?.()?.contextWindow
+        if ((contextWindow === undefined || contextWindow <= 0)) {
+          const selected = modelSelection ?? agent.model?.current?.() ?? agent.options
+          const provider = typeof selected?.provider === 'string' ? selected.provider.trim() : ''
+          const model = typeof selected?.model === 'string' ? selected.model.trim() : ''
+          if (provider !== '' && model !== '') {
+            const llm = this.host.context.get('llm' as never) as {
+              resolveModelInfo?: (p: string, m: string, sig?: AbortSignal) => Promise<{ context?: { contextWindow?: number } } | undefined>
+            } | undefined
+            if (typeof llm?.resolveModelInfo === 'function') {
+              const info = await llm.resolveModelInfo(provider, model, signal)
+              contextWindow = info?.context?.contextWindow
+            }
+          }
+        }
+        if (typeof contextWindow === 'number' && contextWindow > 0) {
+          return `${Math.min(999, Math.max(0, Math.round((measured.totalTokens / contextWindow) * 100)))}%`
+        }
+      }
+    } catch {
+      // Fallback cleanly to n/a if meter/model metadata is unavailable.
+    }
+    return 'n/a'
+  }
+
+  private resolveStatusMeterElapsed(session: Session | undefined): string {
+    if (session === undefined || typeof session.snapshotEvents !== 'function') return '0s'
+    try {
+      const events = session.snapshotEvents()
+      let turnStartTime: number | undefined
+      for (let i = events.length - 1; i >= 0; i -= 1) {
+        const ev = events[i]!
+        if (ev.type === 'turn/end') break
+        if (ev.type === 'turn/start' && typeof ev.time === 'number' && Number.isFinite(ev.time)) {
+          turnStartTime = ev.time
+          break
+        }
+      }
+      if (turnStartTime === undefined) return '0s'
+      const elapsedMs = Math.max(0, this.now() - turnStartTime)
+      if (elapsedMs < 60_000) return `${Math.floor(elapsedMs / 1000)}s`
+      if (elapsedMs < 3_600_000) return `${Math.floor(elapsedMs / 60_000)}m`
+      return `${Math.floor(elapsedMs / 3_600_000)}h`
+    } catch {
+      return '0s'
     }
   }
 

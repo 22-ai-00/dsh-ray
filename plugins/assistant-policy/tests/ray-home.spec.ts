@@ -1024,4 +1024,51 @@ describe('RayHomeRuntime & Body Kernel', () => {
 
     await ctx.fiber.dispose()
   })
+
+  test('FH2 rewritePersonaPrefixWithoutModel strips all {{model}} occurrences from deployment:persona-prefix when multiple appear', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'ray-home-multi-model-'))
+    tempDirs.push(root)
+    const rayHome = join(root, 'ray-home')
+    const workspace = join(root, 'workspace')
+
+    for (const prefix of [
+      'You are a coding agent powered by the {{model}} model. Secondary {{model}} mention.',
+      'Custom assistant powered by {{model}}. Fallback {{model}}.',
+    ]) {
+      const ctx = new Context()
+      const sp = new SystemPrompt(ctx, { personaPrefix: prefix })
+      sp.variable('model', (arg: unknown) => {
+        const rec = arg as { modelSelection?: { model?: string } } | undefined
+        return rec?.modelSelection?.model
+      })
+      await ctx.plugin(ToolRuntime)
+      await ctx.plugin(NativeToolExecutor)
+      await ctx.plugin(ApprovalService, { policy: 'never' })
+      const service = new AssistantPolicyService(ctx, {
+        databasePath: join(root, `policy-${Math.random().toString(36).slice(2)}.sqlite`),
+        rayHome,
+        proposalMaintenanceIntervalMs: 0,
+      })
+      await service.raySelf!.whenReady()
+      service.raySelf!.setSessionRole('ray-multi-model', 'front-consciousness')
+
+      const agent = makeAgent(ctx, 'ray-multi-model', workspace)
+      const assembly = await ctx.systemPrompt.assemble({
+        scope: agent,
+        agent,
+        modelSelection: { provider: 'mock', model: 'm-alpha' },
+      } as never)
+      const prefixSection = assembly.sections.find(s => s.name === 'deployment:persona-prefix')
+      expect(prefixSection).toBeDefined()
+      expect(prefixSection!.text).not.toContain('{{model}}')
+      expect(prefixSection!.text).toContain('the active model')
+      const rendered = renderPrompt(assembly)
+      expect(rendered).not.toContain('{{model}}')
+      const firstLine = rendered.split('\n')[0]!
+      expect(firstLine).not.toContain('m-alpha')
+      expect(rendered.endsWith('Current runtime model: m-alpha.')).toBe(true)
+
+      await ctx.fiber.dispose()
+    }
+  })
 })

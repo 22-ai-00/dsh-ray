@@ -659,7 +659,7 @@ describe('Tier 4 Real-World Multi-Feature Workload Scenarios (Scenarios #1–#9)
         frontWokeHandback = true
       }
 
-      const userMsgs = options.messages.filter(m => m.role === 'user' && String(m.source?.kind ?? '') !== 'runtime-context')
+      const userMsgs = options.messages.filter(m => m.role === 'user' && !['runtime-context', 'ray-status-meter', 'ray-episodic', 'assistant-proactive', 'ray-worker'].includes(String(m.source?.kind ?? '')))
       const lastUser = userMsgs[userMsgs.length - 1]?.content.flatMap(b => (b.type === 'text' ? [b.text] : [])).join('') ?? ''
 
       if (lastUser.includes('并行调研 Rust') && !dispatchedBoth) {

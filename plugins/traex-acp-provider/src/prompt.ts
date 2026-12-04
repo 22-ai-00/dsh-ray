@@ -480,13 +480,20 @@ function compactSkillCatalogsInRequest(
   return changed ? { ...request, conversation: nextConversation } : request
 }
 
+function isStatusMeterMessage(message: RequestMessage): boolean {
+  return message.role === 'user' && (message.source as { kind?: unknown } | undefined)?.kind === 'ray-status-meter'
+}
+
 /**
  * Each ACP invocation runs in a fresh stateless process without cross-step KV cache, so drop
- * superseded `runtime-context` snapshots and replaced `skill-catalog` messages before serializing.
+ * superseded `runtime-context` snapshots, replaced `skill-catalog` messages, and empty/superseded
+ * `ray-status-meter` tombstones before serializing.
  */
 function effectiveMessages(messages: readonly RequestMessage[]): readonly RequestMessage[] {
   let newestRuntimeContext = -1
   let newestCatalog = -1
+  let newestStatusMeter = -1
+  let hasStatusMeter = false
   for (let index = messages.length - 1; index >= 0; index -= 1) {
     const message = messages[index]!
     if (newestRuntimeContext < 0 && isRuntimeContextSnapshot(message)) {
@@ -495,16 +502,25 @@ function effectiveMessages(messages: readonly RequestMessage[]): readonly Reques
     if (newestCatalog < 0 && skillCatalogSource(message) !== undefined) {
       newestCatalog = index
     }
-    if (newestRuntimeContext >= 0 && newestCatalog >= 0) break
+    if (isStatusMeterMessage(message)) {
+      hasStatusMeter = true
+      if (newestStatusMeter < 0 && message.content.length > 0) {
+        newestStatusMeter = index
+      }
+    }
+    if (newestRuntimeContext >= 0 && newestCatalog >= 0 && newestStatusMeter >= 0) break
   }
   const dropOlderCatalogs = newestCatalog >= 0 && skillCatalogSource(messages[newestCatalog]!)?.update === true
-  if (newestRuntimeContext < 0 && !dropOlderCatalogs) return messages
+  if (newestRuntimeContext < 0 && !dropOlderCatalogs && !hasStatusMeter) return messages
   return messages.filter((message, index) => {
     if (newestRuntimeContext >= 0 && index < newestRuntimeContext && isRuntimeContextSnapshot(message)) {
       return false
     }
     if (dropOlderCatalogs && index !== newestCatalog && skillCatalogSource(message) !== undefined) {
       return false
+    }
+    if (isStatusMeterMessage(message)) {
+      return message.content.length > 0 && index === newestStatusMeter
     }
     return true
   })

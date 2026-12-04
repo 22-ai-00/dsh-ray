@@ -230,8 +230,16 @@ function pairOwnerAndLinkWeb(delivery: AssistantDeliveryService): void {
   }
 }
 
+const NON_HUMAN_SOURCE_KINDS = new Set([
+  'runtime-context',
+  'ray-status-meter',
+  'ray-episodic',
+  'assistant-proactive',
+  'ray-worker',
+])
+
 function lastOwnerTurnText(messages: GenerateOptions['messages']): string {
-  const userMessages = messages.filter(m => m.role === 'user' && String(m.source?.kind) !== 'runtime-context')
+  const userMessages = messages.filter(m => m.role === 'user' && !NON_HUMAN_SOURCE_KINDS.has(String(m.source?.kind ?? '')))
   const last = userMessages.at(-1)
   return last ? flattenMessagesText([last]) : ''
 }
@@ -1962,11 +1970,14 @@ describe('Tier 1 — F18: Semantic Auto-Recall & Taught Consumption', () => {
       } as never)
       const sections = systemPromptPkg.renderContextSections(assembled)
       const renderedText = sections.map(s => s.text).join('\n')
-      expect(renderedText).toContain('AZURE_KEY_741')
-      expect(renderedText).toContain('vault-west-09')
+      expect(renderedText).not.toContain('vault-west-09')
 
       const lastReq = capturedRequests.at(-1)
       expect(lastReq).toBeDefined()
+      const recallMsgs = lastReq!.messages.filter(m => m.source?.kind === 'ray-episodic')
+      expect(recallMsgs.length).toBeGreaterThanOrEqual(1)
+      expect(flattenMessagesText(recallMsgs)).toContain('AZURE_KEY_741')
+      expect(flattenMessagesText(recallMsgs)).toContain('vault-west-09')
       expect(flattenMessagesText(lastReq!.messages)).toContain('vault-west-09')
     } finally {
       await activeHandle.dispose()
@@ -2191,7 +2202,11 @@ describe('Tier 1 — F18: Semantic Auto-Recall & Taught Consumption', () => {
         agent: handle.agent,
       } as never)
       const promptText = systemPromptPkg.renderContextSections(assembled).map(s => s.text).join('\n')
-      expect(promptText).toContain('TEACHER_REFL_CANARY')
+      expect(promptText).not.toContain('TEACHER_REFL_CANARY')
+
+      const recalledSurfaceMsgs = handle.agent.session.deriveMessages().filter(m => m.source?.kind === 'ray-episodic')
+      expect(recalledSurfaceMsgs.length).toBeGreaterThanOrEqual(1)
+      expect(flattenMessagesText(recalledSurfaceMsgs)).toContain('TEACHER_REFL_CANARY')
     } finally {
       await handle.dispose()
     }

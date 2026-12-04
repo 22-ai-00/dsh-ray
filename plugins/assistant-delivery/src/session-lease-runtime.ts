@@ -52,6 +52,7 @@ const RESERVED_NON_NATIVE_INPUT_SOURCES = new Set([
   'memory',
   'personal-memory',
   'ray-episodic',
+  'ray-status-meter',
   'ray-worker',
   'ray-worker-handback',
   'ray-dreaming',

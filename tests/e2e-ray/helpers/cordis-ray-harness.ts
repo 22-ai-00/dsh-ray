@@ -126,6 +126,7 @@ export interface RayCordisHarnessOptions {
   workspace?: RayTempWorkspace
   profileName?: string
   workingDirectory?: boolean
+  personaPrefix?: string
   toolsMode?: 'native' | 'ptc'
   approvalPolicy?: 'ask' | 'never'
   approvalAnswerer?: false | ((req: ApprovalRequest) => Promise<ApprovalOutcome> | ApprovalOutcome)
@@ -624,7 +625,7 @@ export async function createRayCordisHarness(
     await ctx.plugin(Loader, { baseUrl: import.meta.url })
     await mountAgentLoopTestDependencies(ctx, {
       ...(options.workingDirectory !== undefined ? { workingDirectory: options.workingDirectory } : {}),
-      systemPrompt: { personaPrefix: '' },
+      systemPrompt: { personaPrefix: options.personaPrefix ?? '' },
       tools: { mode: options.toolsMode ?? 'native' },
     })
 

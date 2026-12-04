@@ -16,11 +16,18 @@ import type { ConversationBinding, ConversationRef, ModelRouteRef } from './type
 
 declare module '@deepseek-ai/dsh-llm' {
   interface MessageSourceMap {
-    'ray-worker': {
-      kind: 'ray-worker'
-      ticketId: string
-      action: 'dispatch' | 'followup' | 'steer' | 'resume'
-    }
+    'ray-worker':
+      | {
+        kind: 'ray-worker'
+        ticketId: string
+        action: 'dispatch' | 'followup' | 'steer' | 'resume'
+      }
+      | {
+        kind: 'ray-worker'
+        form: 'notice'
+        summary: string
+        ticketIds?: readonly string[]
+      }
     'ray-worker-handback': {
       kind: 'ray-worker-handback'
       ticketId: string
@@ -810,7 +817,7 @@ export class RayWorkerTicketRuntime {
           `- title: ${latest.title}`,
           `- objective: ${latest.objective}`,
           `- scope: ${latest.scopeSummary}`,
-          ...(latest.tokenBudget === undefined ? [] : [`- tokenBudget: ${latest.tokenBudget} (used ${latest.usedTokens})`]),
+          ...(latest.tokenBudget === undefined ? [] : [`- tokenBudget: ${latest.tokenBudget}`]),
           '- instructions: You are an independent persistent background worker for Ray running concurrently with the front consciousness. Focus strictly on your ticket objective and scope. If the owner sends a steering/follow-up note, adapt in place without discarding progress. If requirements grow out of scope or hit an unresolvable blocker requiring owner coordination, call `ticket_handback` with a clear `reason` and `summary`.',
         ].join('\n')
       },
@@ -1565,6 +1572,40 @@ export class RayWorkerTicketRuntime {
       ORDER BY updated_at ASC LIMIT 10
     `).all() as unknown as { ticket_id: string }[]
     return rows.map(row => row.ticket_id)
+  }
+
+  renderPendingFrontNarrationContext(): {
+    text: string
+    ticketIds: readonly string[]
+    hasTainted: boolean
+  } | undefined {
+    if (this.closed || this.db === undefined) return undefined
+    const pendingNarration = this.db.prepare(`
+      SELECT * FROM ray_tickets
+      WHERE status IN ('completed', 'handed_back', 'failed') AND front_narrated = 0
+      ORDER BY updated_at DESC LIMIT 6
+    `).all() as unknown as RayWorkerTicketRow[]
+
+    if (pendingNarration.length === 0) return undefined
+    const hasTainted = pendingNarration.some(row => row.tainted === 1)
+    const ticketIds: string[] = []
+    const lines = [
+      '### 待自然转述给主人的 Worker 结果（请在本轮回复中用自然语言主动同步关键结果，不要直接贴原始 JSON）',
+    ]
+    for (const row of pendingNarration) {
+      const snap = rowToSnapshot(row)
+      ticketIds.push(snap.ticketId)
+      const rawSummary = snap.narrationText ?? snap.resultSummary ?? snap.handbackReason ?? snap.errorMessage ?? ''
+      const formattedSummary = snap.tainted && rawSummary !== ''
+        ? wrapQuarantinedData('untrusted', { kind: 'worker-result', ticket_id: snap.ticketId }, rawSummary)
+        : rawSummary
+      lines.push(`- ${snap.ticketId} | ${snap.title} | ${snap.status}: ${formattedSummary}`)
+    }
+    return {
+      text: lines.join('\n'),
+      ticketIds,
+      hasTainted,
+    }
   }
 
   renderFrontPromptContext(frontSessionId?: string): string {

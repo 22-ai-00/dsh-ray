@@ -69,6 +69,7 @@ export interface RetainedAssociationItem {
 export interface StepMemoEntry {
   readonly epochKey: string
   readonly renderedBlock: string
+  readonly hasLowTrust: boolean
 }
 
 export interface StepOutcomeRecord {
@@ -120,6 +121,7 @@ export interface AgentAssocState {
   retainedDirty: boolean
   readonly overflowDroppedIds: Set<string>
   lastEvaluatedNonce: number
+  lastEvaluatedTurn: number
   lastMetricNonce: number
   lastStepOutcome: StepOutcomeRecord | undefined
   memo: StepMemoEntry | undefined
@@ -144,6 +146,7 @@ export function createAgentAssocState(): AgentAssocState {
     retainedDirty: false,
     overflowDroppedIds: new Set(),
     lastEvaluatedNonce: -1,
+    lastEvaluatedTurn: -1,
     lastMetricNonce: -1,
     lastStepOutcome: undefined,
     memo: undefined,
@@ -186,6 +189,7 @@ export function wipeStateOnOwnerRotation(
     state.overflowDroppedIds.clear()
     state.memo = undefined
     state.lastEvaluatedNonce = -1
+    state.lastEvaluatedTurn = -1
     state.lastMetricNonce = -1
     state.lastStepOutcome = undefined
     state.recordedTaskIds.clear()
@@ -890,6 +894,21 @@ export function resolveTaskId(
     turnNumber,
     goalContext,
   }
+}
+
+export function extractAssocQueryText(agent: Agent, state: AgentAssocState): string {
+  const derivedMessages = agent.session.deriveMessages()
+  const derivedLatest = derivedMessages.findLast(isHumanOrTaskMessage)
+  if (state.claimedUserMessage !== undefined) {
+    if (derivedLatest !== undefined && String(derivedLatest.id) === state.claimedUserMessage.messageId) {
+      return extractTextBounded(derivedLatest.content, MAX_CUE_TEXT_CHARS)
+    }
+    return state.claimedUserMessage.text
+  }
+  if (derivedLatest !== undefined) {
+    return extractTextBounded(derivedLatest.content, MAX_CUE_TEXT_CHARS)
+  }
+  return ''
 }
 
 export function assembleStepCues(input: {

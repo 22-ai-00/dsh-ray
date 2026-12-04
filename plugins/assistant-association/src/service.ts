@@ -56,6 +56,7 @@ import {
   assembleStepCues,
   consumeSessionTurnToolNames,
   evictNodesFromAgentState,
+  extractAssocQueryText,
   foldStepSessionActivation,
   getOrCreateAgentAssocState,
   handleAgentStatus,
@@ -76,7 +77,7 @@ import {
 } from './hebbian.js'
 import { resolveHoldoutSeedKey, evaluateHoldout } from './holdout.js'
 import { runHotPathQuery } from './hot-path.js'
-import { applyHysteresisAndFormat } from './hysteresis.js'
+import { applyHysteresisAndFormat, isRetainedItemStillValid } from './hysteresis.js'
 import {
   buildMemoryIndex,
   rebuildMemoryIndexEdges,
@@ -163,6 +164,18 @@ export class AssistantAssociationService extends Service {
   private readonly activeAgents = new Set<Agent>()
   private readonly headlessPrincipals = new WeakMap<Agent, string>()
   private readonly toolNamesBySessionTurn = new Map<string, string[]>()
+  private readonly sessionQueryCache = new Map<string, {
+    readonly ownerScopeKey: string
+    readonly turnNumber: number
+    readonly agentRef: WeakRef<Agent>
+    readonly queryText: string
+    readonly goalKey: string
+    readonly profileVersion: number
+    readonly invalidationGeneration: number
+    readonly retainedIds: readonly string[]
+    readonly hasLowTrust: boolean
+    readonly renderedBlock: string
+  }>()
   private readonly lastActivityByScope = new Map<string, number>()
   private readonly pendingTasks = new Set<Promise<void>>()
   private readonly inFlightWebLearningScopes = new Set<string>()
@@ -691,6 +704,7 @@ export class AssistantAssociationService extends Service {
     this.activeAgents.add(agent)
     const state = getOrCreateAgentAssocState(this.agentStates, agent)
     if (wipeStateOnOwnerRotation(state, ownerScope.ownerScopeKey)) {
+      this.sessionQueryCache.delete(String(agent.session.id))
       this.sourceManager?.registerScope(ownerScope)
     }
 
@@ -749,15 +763,59 @@ export class AssistantAssociationService extends Service {
 
     const epochKey = `${state.inputNonce}:${state.invalidationNonce}:${ownerScope.ownerScopeKey}:${taskId}:${goalKey}:${activeIndex.buildEpoch}:${this.invalidationGeneration}:${profileVersion}`
     if (state.memo !== undefined && state.memo.epochKey === epochKey) {
-      const hasLowTrustInMemo = [...state.retainedItems.values()].some(
-        entry => entry.item.trust === 'low' || entry.item.id.startsWith('a:web-'),
-      )
-      this.policy.setRuntimeContextTaint?.(String(agent.session.id), 'web-learning', hasLowTrustInMemo)
+      this.policy.setRuntimeContextTaint?.(String(agent.session.id), 'web-learning', state.memo.hasLowTrust)
       return state.memo.renderedBlock
+    }
+
+    const sessionIdKey = String(agent.session.id)
+    const hasTurnToolEntity = [...state.toolEntities.values()].some(cue => cue.turn === turnNumber)
+    const currentQueryText = extractAssocQueryText(agent, state).trim()
+    if (
+      state.lastEvaluatedTurn !== turnNumber
+      && !state.hasNewToolEntity
+      && !hasTurnToolEntity
+      && currentQueryText !== ''
+    ) {
+      const cached = this.sessionQueryCache.get(sessionIdKey)
+      if (
+        cached !== undefined
+        && (cached.turnNumber !== turnNumber || cached.agentRef.deref() !== agent)
+        && cached.ownerScopeKey === ownerScope.ownerScopeKey
+        && cached.queryText === currentQueryText
+        && cached.goalKey === goalKey
+        && cached.profileVersion === profileVersion
+        && cached.invalidationGeneration === this.invalidationGeneration
+        && cached.retainedIds.every(id => isRetainedItemStillValid(
+          activeIndex,
+          id,
+          ownerScope,
+          this.assocConfig.allowLowTrust,
+          this.assocConfig.allowSensitive,
+          nowMs,
+        ))
+        && Array.isArray(agent.session.surface?.nodes)
+        && typeof agent.session.eventAt === 'function'
+        && agent.session.surface.nodes.some(seq => {
+          const ev = agent.session.eventAt(seq)
+          return ev?.type === 'user/message'
+            && (ev.data.source as { kind?: unknown } | undefined)?.kind === 'runtime-context'
+        })
+      ) {
+        state.lastEvaluatedTurn = turnNumber
+        state.lastStepOutcome = { nonce: state.inputNonce, taskId, outcome: 'injected' }
+        state.memo = {
+          epochKey,
+          renderedBlock: cached.renderedBlock,
+          hasLowTrust: cached.hasLowTrust,
+        }
+        this.policy.setRuntimeContextTaint?.(sessionIdKey, 'web-learning', cached.hasLowTrust)
+        return cached.renderedBlock
+      }
     }
 
     const shouldDecaySession = state.lastEvaluatedNonce !== state.inputNonce
     state.lastEvaluatedNonce = state.inputNonce
+    state.lastEvaluatedTurn = turnNumber
 
     const { cues, sessionActivations } = assembleStepCues({
       agent,
@@ -771,7 +829,7 @@ export class AssistantAssociationService extends Service {
 
     if (cues.length === 0 && sessionActivations.length === 0 && state.retainedItems.size === 0) {
       state.lastStepOutcome = { nonce: state.inputNonce, taskId, outcome: 'injected' }
-      state.memo = { epochKey, renderedBlock: '' }
+      state.memo = { epochKey, renderedBlock: '', hasLowTrust: false }
       this.policy.setRuntimeContextTaint?.(String(agent.session.id), 'web-learning', false)
       return ''
     }
@@ -818,7 +876,7 @@ export class AssistantAssociationService extends Service {
           String(agent.session.id),
         )
       }
-      state.memo = { epochKey, renderedBlock: '' }
+      state.memo = { epochKey, renderedBlock: '', hasLowTrust: false }
       this.policy.setRuntimeContextTaint?.(String(agent.session.id), 'web-learning', false)
       return ''
     }
@@ -889,10 +947,34 @@ export class AssistantAssociationService extends Service {
       }
     }
 
-    state.memo = { epochKey, renderedBlock: formatted.block }
     const hasLowTrustInjected = formatted.injectedItems.some(
       item => item.trust === 'low' || item.id.startsWith('a:web-'),
     )
+    state.memo = {
+      epochKey,
+      renderedBlock: formatted.block,
+      hasLowTrust: hasLowTrustInjected,
+    }
+    if (formatted.block !== '' && currentQueryText !== '' && !hasTurnToolEntity) {
+      this.sessionQueryCache.delete(sessionIdKey)
+      this.sessionQueryCache.set(sessionIdKey, {
+        ownerScopeKey: ownerScope.ownerScopeKey,
+        turnNumber,
+        agentRef: new WeakRef(agent),
+        queryText: currentQueryText,
+        goalKey,
+        profileVersion,
+        invalidationGeneration: this.invalidationGeneration,
+        retainedIds: formatted.injectedItems.map(item => item.id),
+        hasLowTrust: hasLowTrustInjected,
+        renderedBlock: formatted.block,
+      })
+      while (this.sessionQueryCache.size > 64) {
+        const oldest = this.sessionQueryCache.keys().next().value
+        if (oldest === undefined) break
+        this.sessionQueryCache.delete(oldest)
+      }
+    }
     this.policy.setRuntimeContextTaint?.(String(agent.session.id), 'web-learning', hasLowTrustInjected)
     return formatted.block
   }

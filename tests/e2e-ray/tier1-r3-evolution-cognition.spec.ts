@@ -1093,6 +1093,7 @@ describe('Tier 1 R3: Open-Ended Autonomous Evolution, Cognition & 11-Metric Tele
       } as never)
       const rendered = promptMod.renderContextSections(assembled).map(s => s.text).join('\n')
       expect(rendered).not.toContain('可顺口提及的联想点子')
+      expect(proactive.rayCognitiveRuntime()!.renderNaturalMentionsContext(fakeAgent as never)).toBe('')
     })
 
     it('T1-F13-03: owner reaction closed-loop tuning clamps bounds and persists tuning.json', async () => {

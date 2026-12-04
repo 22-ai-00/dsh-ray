@@ -611,4 +611,159 @@ describe('SM2 assistant-delivery ingress hardening, worker taint, and cross-surf
     })
     expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining('failed to dispatch Lark approval card'))
   })
+
+  test('retains surface taint across clean Turn 2 while tainted ray-worker notice remains on surface and clears when pruned', async () => {
+    const { ctx, service, policy, llm, createdAgents } = await mountSm2DeliveryHarness()
+    const store = (service as unknown as { deliveryStore: DeliveryStore }).deliveryStore
+
+    // Establish a clean owner DM session.
+    await service.acceptInbound({
+      channel: 'lark',
+      account: 'bot-1',
+      eventId: 'ev-worker-notice-init',
+      occurredAt: Date.now(),
+      principal: ownerPrincipal,
+      conversation: dmConversation,
+      kind: 'text',
+      text: 'Hello clean front session',
+    })
+    await drive(service)
+    const initInbox = store.getInboxByProviderEvent('lark', 'bot-1', 'ev-worker-notice-init')!
+    const ownerBinding = store.getBinding(initInbox.bindingId!)!
+    const frontSessionId = ownerBinding.sessionId
+    expect(policy.resolveTurnIsolationScope(frontSessionId)?.tainted ?? false).toBe(false)
+
+    const runtime = service.workerTicketsRuntime()!
+    const frontAgent = createdAgents.get(frontSessionId)!
+
+    // Gate Worker 2's LLM completion until after Turn 1 narrates tainted Worker 1,
+    // while dispatching both from a CLEAN front session so Worker 2 itself stays untainted.
+    let tk1SessionId = ''
+    let tk2SessionId = ''
+    let workerDispatchCount = 0
+    let releaseTk2!: () => void
+    const tk2Gate = new Promise<void>(resolve => {
+      releaseTk2 = resolve
+    })
+    const origStream = llm.stream.bind(llm)
+    vi.spyOn(llm, 'stream').mockImplementation(async function* (options) {
+      if (tk2SessionId !== '' && String(options.sessionId) === tk2SessionId) {
+        await tk2Gate
+      }
+      yield* origStream(options)
+    })
+    const stopCreatedHook = ctx.on('agent/created', ({ agent }) => {
+      const sid = String(agent.session.id)
+      if (!sid.startsWith('ray-worker-') && !sid.startsWith('ray_worker_')) return
+      workerDispatchCount += 1
+      if (workerDispatchCount === 1) {
+        tk1SessionId = sid
+        policy.markSessionTaint(sid, { source: 'web-fetch', seq: 1 })
+      } else if (workerDispatchCount === 2) {
+        tk2SessionId = sid
+      }
+    })
+
+    const tk1 = await runtime.dispatchTicket(frontAgent, {
+      title: 'Tainted worker completion',
+      objective: 'Fetch external info',
+      scopeSummary: 'Read-only',
+    })
+    const tk2 = await runtime.dispatchTicket(frontAgent, {
+      title: 'Clean worker completion',
+      objective: 'Compute local math',
+      scopeSummary: 'Local only',
+    })
+    stopCreatedHook()
+    expect(tk1SessionId).toBe(tk1.sessionId)
+    expect(tk2SessionId).toBe(tk2.sessionId)
+    expect(tk2.tainted).toBe(false)
+
+    await createdAgents.get(tk1.sessionId)!.whenIdle()
+    await vi.waitFor(() => {
+      const ticket = runtime.getTicket(tk1.ticketId)
+      expect(ticket?.status).toBe('completed')
+      expect(ticket?.tainted).toBe(true)
+    })
+
+    // Turn 1 on front session narrates Worker 1 -> ray-worker notice is appended with tainted metadata.
+    await service.acceptInbound({
+      channel: 'lark',
+      account: 'bot-1',
+      eventId: 'ev-worker-notice-t1',
+      occurredAt: Date.now(),
+      principal: ownerPrincipal,
+      conversation: dmConversation,
+      kind: 'text',
+      text: 'Check progress',
+    })
+    await drive(service)
+    const t1FrontSession = createdAgents.get(frontSessionId)!.session
+    const t1NoticeEvents = t1FrontSession.snapshotEvents().filter(ev => {
+      if (ev.type !== 'user/message') return false
+      const src = (ev.data as { source?: { kind?: unknown; form?: unknown } }).source
+      return src?.kind === 'ray-worker' && src?.form === 'notice'
+    })
+    expect(t1NoticeEvents).toHaveLength(1)
+    const t1NoticeSrc = (t1NoticeEvents[0]!.data as { source?: { tainted?: unknown; taintSource?: unknown } }).source!
+    expect(t1NoticeSrc.tainted).toBe(true)
+    expect(t1NoticeSrc.taintSource).toBe('worker-tainted')
+    expect(policy.resolveTurnIsolationScope(frontSessionId)?.tainted).toBe(true)
+    expect(policy.resolveTurnIsolationScope(frontSessionId)?.taintSources).toContain('worker-tainted')
+
+    // Now let clean Worker 2 finish, then run Turn 2 on front session.
+    releaseTk2()
+    await createdAgents.get(tk2.sessionId)!.whenIdle()
+    await vi.waitFor(() => {
+      const ticket = runtime.getTicket(tk2.ticketId)
+      expect(ticket?.status).toBe('completed')
+      expect(ticket?.tainted).toBe(false)
+    })
+
+    await service.acceptInbound({
+      channel: 'lark',
+      account: 'bot-1',
+      eventId: 'ev-worker-notice-t2',
+      occurredAt: Date.now(),
+      principal: ownerPrincipal,
+      conversation: dmConversation,
+      kind: 'text',
+      text: 'How about the second task?',
+    })
+    await drive(service)
+
+    // Turn 2's LLM request STILL carries Turn 1's <untrusted kind="worker-result"> notice and taint MUST remain true!
+    const t2ReqText = llm.requests.at(-1)!.messages
+      .filter(m => m.role === 'user')
+      .flatMap(m => m.content)
+      .map(b => (b.type === 'text' ? b.text : ''))
+      .join('\n')
+    expect(t2ReqText).toContain('<untrusted kind="worker-result"')
+    const scopeTurn2 = policy.resolveTurnIsolationScope(frontSessionId)
+    expect(scopeTurn2?.tainted).toBe(true)
+    expect(scopeTurn2?.taintSources).toContain('worker-tainted')
+    expect((scopeTurn2?.taintSeqs ?? []).length).toBeGreaterThan(0)
+
+    // Prune Turn 1's tainted ray-worker notice from session.surface.nodes -> taint clears cleanly.
+    const startSeq = scopeTurn2!.taintSeqs![0]!
+    const endSeq = scopeTurn2!.taintSeqs!.at(-1)!
+    const handle = await ctx.agents.resume({
+      resumeSessionId: SessionId(frontSessionId),
+      agentOptions: { provider: 'deepseek', model: 'deepseek-chat' },
+      signal: new AbortController().signal,
+    })
+    try {
+      ;(handle.agent.session.append as unknown as (type: string, data: unknown, meta?: unknown) => SessionEvent)(
+        'user/message',
+        createUserMessage({
+          content: [{ type: 'text', text: 'prune-worker-notice' }],
+          source: { kind: 'ray-episodic', episodeIds: ['ep-worker-notice'] } as never,
+        }),
+        { surfaceOp: { op: 'replace', startSeq, endSeq }, sourceEventSeqs: [...scopeTurn2!.taintSeqs!] },
+      )
+    } finally {
+      await handle.dispose()
+    }
+    expect(policy.resolveTurnIsolationScope(frontSessionId)?.tainted ?? false).toBe(false)
+  })
 })

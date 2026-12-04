@@ -2351,7 +2351,7 @@ describe('Tier 3 Cross-Feature Pairwise E2E Suite (F1–F18)', () => {
           frontWokenOnHandback = true
         }
 
-        const userMsgs = options.messages.filter(m => m.role === 'user' && String(m.source?.kind ?? '') !== 'runtime-context')
+        const userMsgs = options.messages.filter(m => m.role === 'user' && !['runtime-context', 'ray-status-meter', 'ray-episodic', 'assistant-proactive', 'ray-worker'].includes(String(m.source?.kind ?? '')))
         const lastUser = userMsgs[userMsgs.length - 1]?.content.flatMap(b => (b.type === 'text' ? [b.text] : [])).join('') ?? ''
 
         if (lastUser.includes('派发并行调研任务') && !dispatchedAB) {

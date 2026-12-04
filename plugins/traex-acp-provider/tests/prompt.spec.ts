@@ -1243,4 +1243,50 @@ describe('DSH request serialization', () => {
     expect(catalogOut).toContain('skill-119')
     expect(userOut).toBe('USER_PROMPT_MUST_SURVIVE_INTACT')
   })
+
+  it('drops empty ray-status-meter tombstones and retains only the newest non-empty status meter', () => {
+    const options = request()
+    options.messages = [
+      createMessage({
+        role: 'system',
+        source: { kind: 'system-prompt' } as never,
+        content: [{ type: 'text', text: 'System base prompt' }],
+      }),
+      createMessage({
+        role: 'user',
+        source: { kind: 'ray-status-meter', form: 'snapshot', sections: [] } as never,
+        content: [],
+      }),
+      createMessage({
+        role: 'user',
+        source: { kind: 'user' },
+        content: [{ type: 'text', text: 'First turn question' }],
+      }),
+      createMessage({
+        role: 'user',
+        source: { kind: 'ray-status-meter', form: 'snapshot', sections: [{ name: 'ray:status-meter', text: '[status ctx=10% free=180000t elapsed=0s]' }] } as never,
+        content: [{ type: 'text', text: '[status ctx=10% free=180000t elapsed=0s]' }],
+      }),
+      createMessage({
+        role: 'user',
+        source: { kind: 'ray-status-meter', form: 'snapshot', sections: [] } as never,
+        content: [],
+      }),
+      createMessage({
+        role: 'user',
+        source: { kind: 'ray-status-meter', form: 'snapshot', sections: [{ name: 'ray:status-meter', text: '[status ctx=12% free=179500t elapsed=2s]' }] } as never,
+        content: [{ type: 'text', text: '[status ctx=12% free=179500t elapsed=2s]' }],
+      }),
+    ]
+    const prompt = buildPrompt(options, 184_320, 'Antigravity')
+    const payload = JSON.parse(prompt.slice(prompt.indexOf('{'))) as {
+      conversation: Array<{ role: string; content: Array<{ text?: string }> }>
+    }
+    const statusLines = payload.conversation.filter(m =>
+      m.role === 'user' && m.content.some(b => (b.text ?? '').includes('[status ')),
+    )
+    expect(statusLines).toHaveLength(1)
+    expect(statusLines[0]!.content[0]!.text).toBe('[status ctx=12% free=179500t elapsed=2s]')
+    expect(payload.conversation.some(m => m.content.length === 0)).toBe(false)
+  })
 })

@@ -23,7 +23,7 @@ import { BlockAssembler, createUserMessage, type LlmRuntime, type StreamChunk } 
 
 declare module '@deepseek-ai/dsh-llm' {
   interface MessageSourceMap {
-    'assistant-proactive': { kind: 'assistant-proactive' }
+    'assistant-proactive': { kind: 'assistant-proactive' } & import('@deepseek-ai/dsh-llm').ContextFormed
   }
 }
 

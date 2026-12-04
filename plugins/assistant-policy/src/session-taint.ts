@@ -75,8 +75,22 @@ function classifyUserMessageTaintSource(
 ): TaintSourceKind | undefined {
   if (source === undefined) return undefined
   const kind = typeof source.kind === 'string' ? source.kind : ''
-  if (kind === 'ray-episodic' || kind === 'compaction' || kind === 'runtime-context') {
+  if (kind === 'compaction' || kind === 'runtime-context' || kind === 'ray-status-meter') {
     return undefined
+  }
+  if (kind === 'ray-episodic') {
+    if (source.tainted !== true && source.taintSource === undefined) {
+      return undefined
+    }
+    if (isTaintSourceKind(source.taintSource)) return source.taintSource
+    return source.tainted === true ? 'recalled-episode' : undefined
+  }
+  if (kind === 'ray-worker') {
+    if (source.tainted !== true && source.taintSource === undefined) {
+      return undefined
+    }
+    if (isTaintSourceKind(source.taintSource)) return source.taintSource
+    return source.tainted === true ? 'worker-tainted' : undefined
   }
   if (kind === 'event-triggers') return 'event-trigger'
   if (kind === 'ray-worker-handback') {

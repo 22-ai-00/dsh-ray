@@ -71,9 +71,6 @@ describe('RayCognitiveLoopRuntime owner isolation', () => {
     })
     expect(ingested.idea.tier).toBe('natural_mention')
 
-    const mentionsCtx = promptContexts.find(p => p.name === 'ray:proactive-mentions')
-    expect(mentionsCtx).toBeDefined()
-
     const makeAgent = (id: string, meta: Record<string, unknown> = {}): Agent => {
       const session = {
         id,
@@ -88,9 +85,9 @@ describe('RayCognitiveLoopRuntime owner isolation', () => {
     }
 
     const owner = makeAgent('owner-main')
-    expect(mentionsCtx!.text({ agent: owner })).toContain('性能优化架构思路')
+    expect(loop.renderNaturalMentionsContext(owner)).toContain('性能优化架构思路')
     const resumedOwner = makeAgent('owner-main', { delegationDepth: 0 })
-    expect(mentionsCtx!.text({ agent: resumedOwner })).toContain('性能优化架构思路')
+    expect(loop.renderNaturalMentionsContext(resumedOwner)).toContain('性能优化架构思路')
 
     ctx.assistantPolicy.raySelf!.setSessionRole('worker-free-1', 'worker-free')
     for (const blocked of [
@@ -106,8 +103,9 @@ describe('RayCognitiveLoopRuntime owner isolation', () => {
       makeAgent('del-1', { delegationDepth: 1 }),
       makeAgent('unhydrated-free-worker', { delegationDepth: 0 }),
     ]) {
-      expect(mentionsCtx!.text({ agent: blocked })).toBe('')
-      expect(mentionsCtx!.text({ scope: { session: blocked.session } })).toBe('')
+      expect(loop.renderNaturalMentionsContext(blocked)).toBe('')
+      expect(loop.renderNaturalMentionsContext({ id: String(blocked.session.id), session: blocked.session } as unknown as Agent)).toBe('')
     }
+    expect(promptContexts.find(p => p.name === 'ray:proactive-mentions')).toBeUndefined()
   })
 })

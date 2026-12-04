@@ -5,7 +5,7 @@ import { dirname, join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import { BlockAssembler, createUserMessage, type LlmRuntime } from '@deepseek-ai/dsh-llm'
+import { BlockAssembler, createUserMessage, type LlmRuntime, type UserMessage } from '@deepseek-ai/dsh-llm'
 import { defineTool, type ToolExecution } from '@deepseek-ai/dsh-tools'
 import type {
   AssistantPolicyService,
@@ -746,40 +746,83 @@ export class RayCognitiveLoopRuntime {
     }
   }
 
+  renderNaturalMentionsContext(
+    agent: Agent | undefined,
+    incomingMessages?: readonly {
+      role?: unknown
+      source?: { kind?: unknown; form?: unknown } | null | undefined
+      content?: unknown
+      surfaceOp?: unknown
+    }[],
+  ): string {
+    const session = agent?.session
+    if (this.closed || agent === undefined || session === undefined) return ''
+    if (!this.isEligibleSession(agent)) return ''
+    let query = ''
+    if (Array.isArray(incomingMessages)) {
+      const latestIncoming = [...incomingMessages].reverse().find(isHumanUserMessage)
+      query = extractPlainTextFromContent(latestIncoming?.content).trim()
+    }
+    if (query === '' && typeof session.deriveMessages === 'function') {
+      const msgs = session.deriveMessages()
+      const latestUser = [...msgs].reverse().find(isHumanUserMessage)
+      query = extractPlainTextFromContent(latestUser?.content).trim()
+    }
+    if (query === '') return ''
+    const matches = this.findRelevantNaturalMentions(query, 2)
+    if (matches.length === 0) return ''
+    return [
+      '## 可顺口提及的联想点子（受每日打扰配额约束）',
+      '- 仅当确实与当前话题紧密相关时顺口带出一句，若主人未响应或嫌烦，调用 `ray_idea_pool({ action: "react", idea_id, reaction })` 调节阈值：',
+      ...matches.map(m => `- [${m.ideaId}] ${m.title}（${m.summary.slice(0, 100)}）`),
+    ].join('\n')
+  }
+
   private installPromptIntegration(): void {
     try {
-      const inject = this.ctx.inject as unknown as (
-        deps: readonly string[],
-        cb: (c: {
-          systemPrompt: {
-            context(options: { name: string; order: number; text: (input: { agent?: Agent }) => string }): () => void
-          }
-        }) => unknown,
-      ) => { dispose(): void | Promise<void> }
-      const handle = inject(['systemPrompt'], promptCtx => promptCtx.systemPrompt.context({
-        name: 'ray:proactive-mentions',
-        order: 244,
-        text: ({ agent, scope }: { agent?: Agent; scope?: { session?: Agent['session'] } }) => {
-          const session = agent?.session ?? scope?.session
-          if (this.closed || session === undefined) return ''
-          const targetAgent = agent ?? ({ id: String(session.id), session } as unknown as Agent)
-          if (!this.isEligibleSession(targetAgent)) return ''
-          const msgs = session.deriveMessages()
-          const latestUser = [...msgs].reverse().find(isHumanUserMessage)
-          const query = extractPlainTextFromContent(latestUser?.content).trim()
-          if (query === '') return ''
-          const matches = this.findRelevantNaturalMentions(query, 2)
-          if (matches.length === 0) return ''
-          return [
-            '## 可顺口提及的联想点子（受每日打扰配额约束）',
-            '- 仅当确实与当前话题紧密相关时顺口带出一句，若主人未响应或嫌烦，调用 `ray_idea_pool({ action: "react", idea_id, reaction })` 调节阈值：',
-            ...matches.map(m => `- [${m.ideaId}] ${m.title}（${m.summary.slice(0, 100)}）`),
-          ].join('\n')
-        },
-      }))
-      this.disposers.push(() => { void handle.dispose() })
+      const on = (this.ctx as unknown as {
+        on?: (
+          event: 'agent/pre-step',
+          listener: (
+            payload: {
+              agent?: Agent
+              messages?: readonly UserMessage[]
+              turn?: number
+              step?: number
+              signal?: AbortSignal
+            },
+            next: () => Promise<{ kind: 'enter'; messages: readonly UserMessage[] } | { kind: 'reject' }>,
+          ) => Promise<{ kind: 'enter'; messages: readonly UserMessage[] } | { kind: 'reject' }>,
+          options?: { prepend?: boolean },
+        ) => (() => void) | undefined
+      }).on
+      if (typeof on !== 'function') return
+      const unsub = on('agent/pre-step', async (payload, next) => {
+        const decision = await next()
+        if (decision.kind === 'reject' || payload.signal?.aborted || this.closed || payload.step !== 1) {
+          return decision
+        }
+        const agent = payload.agent
+          ?? (this.ctx.get('agents' as never) as { currentInitiator?: () => Agent | undefined } | undefined)?.currentInitiator?.()
+        const text = this.renderNaturalMentionsContext(agent, decision.messages)
+        if (text === '') return decision
+        const mentionMsg = createUserMessage({
+          content: [{ type: 'text', text }],
+          source: {
+            kind: 'assistant-proactive',
+            form: 'notice',
+            summary: '可顺口提及的联想点子',
+          },
+        })
+        const firstHumanIdx = decision.messages.findIndex(m => isHumanUserMessage(m as never))
+        const messages = firstHumanIdx < 0
+          ? [mentionMsg, ...decision.messages]
+          : [...decision.messages.slice(0, firstHumanIdx), mentionMsg, ...decision.messages.slice(firstHumanIdx)]
+        return { ...decision, messages }
+      }, { prepend: true })
+      if (typeof unsub === 'function') this.disposers.push(unsub)
     } catch {
-      // Ignore if systemPrompt is absent.
+      // Ignore if agent/pre-step is absent in minimal test Context stubs.
     }
   }
 
