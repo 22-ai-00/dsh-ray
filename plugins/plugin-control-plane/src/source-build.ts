@@ -4,9 +4,9 @@ import { isAbsolute, join, resolve, sep } from 'node:path'
 import { ControlPlaneCliError } from './errors.js'
 import { verifyRevisedPluginWorkspace, type SourceRevisionBinding } from './source-revision.js'
 import type { CreationCapabilitySourceSnapshot } from './creation-capability-source.js'
-import type { PluginCreationVerificationCertificate } from '@dsh-ray/assistant-growth-contract'
+import { stripInheritedGitEnv, type PluginCreationVerificationCertificate } from '@dsh-ray/assistant-growth-contract'
 import { verifyCreatedPluginWorkspace, type SourceCreationBinding } from './source-creation.js'
-import { runLocalCommand } from './source-workspace.js'
+import { localGitNeutralizationFlags, runLocalCommand } from './source-workspace.js'
 import type { SourcePreparedEvidence } from './types.js'
 import type { LinuxRuntime, LinuxCgroupRoots, LinuxRunnerStateSeal, LinuxSystemSnapshot, LinuxUserNamespaceMapping, NativeMacRuntime } from '@dsh-ray/assistant-isolation'
 
@@ -664,10 +664,12 @@ export function validateSourceBuildConfig(config: SourceBuildConfig): void {
 export async function sourceTree(worktree: string, baseCommit: string, scope: readonly string[], environment: NodeJS.ProcessEnv, signal?: AbortSignal): Promise<{ tree: string; temporary: string; cleanup: () => Promise<void> }> {
   const temporary = await mkdtemp(join(tmpdir(), 'dsh-source-build-index-'))
   try {
-    const env = { ...environment, GIT_INDEX_FILE: join(temporary, 'index') }
-    await runLocalCommand('git', ['read-tree', baseCommit], worktree, env, signal ? { signal } : {})
-    await runLocalCommand('git', ['--literal-pathspecs', 'add', '--all', '--', ...scope], worktree, env, signal ? { signal } : {})
-    const tree = (await runLocalCommand('git', ['write-tree'], worktree, env, { capture: true, ...(signal ? { signal } : {}) })).trim()
+    const cleanEnv = stripInheritedGitEnv(environment)
+    const neutral = await localGitNeutralizationFlags(worktree, cleanEnv, signal)
+    const gitEnv = { GIT_INDEX_FILE: join(temporary, 'index') }
+    await runLocalCommand('git', ['read-tree', baseCommit], worktree, cleanEnv, { gitEnv, ...(signal ? { signal } : {}) })
+    await runLocalCommand('git', ['-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', '-c', 'protocol.allow=never', ...neutral, '--literal-pathspecs', 'add', '--all', '--', ...scope], worktree, cleanEnv, { gitEnv, ...(signal ? { signal } : {}) })
+    const tree = (await runLocalCommand('git', ['-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', '-c', 'protocol.allow=never', ...neutral, 'write-tree'], worktree, cleanEnv, { capture: true, gitEnv, ...(signal ? { signal } : {}) })).trim()
     if (!/^[a-f0-9]{40}$/u.test(tree)) throw new ControlPlaneCliError('SOURCE_BOUNDARY', 'temporary source tree is invalid')
     return { tree, temporary, cleanup: async () => { await rm(temporary, { recursive: true, force: true }) } }
   } catch (error) { await rm(temporary, { recursive: true, force: true }); throw error }

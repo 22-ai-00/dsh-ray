@@ -4,6 +4,7 @@ import { constants } from 'node:fs'
 import { lstat, open, readdir, realpath } from 'node:fs/promises'
 import { dirname, isAbsolute, join, resolve, sep } from 'node:path'
 import { isMap, isScalar, parseDocument } from 'yaml'
+import { buildGitConfigNeutralizationArgs, buildSanitizedGitEnv } from '@dsh-ray/assistant-growth-contract'
 import { PurgeError } from './purge.ts'
 
 const profilePattern = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/u
@@ -16,11 +17,98 @@ export interface ProgramUpdatePorts {
   scriptRoot?: string
 }
 
-const defaultPorts: ProgramUpdatePorts = {
+const GIT_HARDENING_FLAGS = [
+  '--no-pager',
+  '-c', 'core.hooksPath=/dev/null',
+  '-c', 'core.fsmonitor=false',
+  '-c', 'protocol.allow=never',
+  '-c', 'protocol.https.allow=always',
+  '-c', 'protocol.ssh.allow=always',
+] as const
+
+export const defaultPorts: ProgramUpdatePorts = {
   run(command, args, cwd, capture = true) {
-    const result = spawnSync(command, [...args], {
+    const isGit = command === 'git'
+    const env = isGit
+      ? buildSanitizedGitEnv(
+          { ...process.env, CI: 'true' },
+          {
+            includeHardenedDefaults: false,
+            allowlistOverrides: {
+              GIT_SSL_CAINFO: process.env.GIT_SSL_CAINFO,
+              GIT_SSL_CAPATH: process.env.GIT_SSL_CAPATH,
+            },
+          },
+        )
+      : { ...process.env, CI: 'true' }
+    let neutralArgs: string[] = []
+    if (isGit && cwd !== undefined) {
+      const probeRegexp = '^(core\\.(sshcommand|askpass)$|credential\\.(.*\\.)?helper$|filter\\.|diff\\.)'
+      const probe = spawnSync(
+        command,
+        [...GIT_HARDENING_FLAGS, 'config', '--local', '--includes', '--null', '--get-regexp', probeRegexp],
+        {
+          cwd,
+          env,
+          encoding: 'utf8',
+          stdio: ['ignore', 'pipe', 'pipe'],
+        },
+      )
+      if (probe.error) fail(`git config --local 探测失败：${probe.error.message}`)
+      if (probe.status !== 0 && probe.status !== 1) {
+        fail(`git config --local 探测失败（退出码 ${probe.status ?? 'signal'}）`)
+      }
+      const probeOutputs: string[] = []
+      if (probe.status === 0 && probe.stdout) {
+        probeOutputs.push(probe.stdout)
+      }
+      const worktreeEnabledProbe = spawnSync(
+        command,
+        [...GIT_HARDENING_FLAGS, 'config', '--local', '--includes', '--get', '--bool', 'extensions.worktreeConfig'],
+        {
+          cwd,
+          env,
+          encoding: 'utf8',
+          stdio: ['ignore', 'pipe', 'pipe'],
+        },
+      )
+      if (worktreeEnabledProbe.error) fail(`git config extensions.worktreeConfig 探测失败：${worktreeEnabledProbe.error.message}`)
+      if (worktreeEnabledProbe.status !== 0 && worktreeEnabledProbe.status !== 1) {
+        fail(`git config extensions.worktreeConfig 探测失败（退出码 ${worktreeEnabledProbe.status ?? 'signal'}）`)
+      }
+      if (worktreeEnabledProbe.status === 0 && worktreeEnabledProbe.stdout.trim() === 'true') {
+        const worktreeProbe = spawnSync(
+          command,
+          [...GIT_HARDENING_FLAGS, 'config', '--worktree', '--includes', '--null', '--get-regexp', probeRegexp],
+          {
+            cwd,
+            env,
+            encoding: 'utf8',
+            stdio: ['ignore', 'pipe', 'pipe'],
+          },
+        )
+        if (worktreeProbe.error) fail(`git config --worktree 探测失败：${worktreeProbe.error.message}`)
+        if (worktreeProbe.status !== 0 && worktreeProbe.status !== 1) {
+          fail(`git config --worktree 探测失败（退出码 ${worktreeProbe.status ?? 'signal'}）`)
+        }
+        if (worktreeProbe.status === 0 && worktreeProbe.stdout) {
+          probeOutputs.push(worktreeProbe.stdout)
+        }
+      }
+      if (probeOutputs.length > 0) {
+        try {
+          neutralArgs = buildGitConfigNeutralizationArgs(probeOutputs.join('\0'), {
+            rejectLocalKeys: ['core.sshcommand', 'core.askpass', 'credential.helper'],
+          })
+        } catch (error) {
+          fail(error instanceof Error ? error.message : String(error))
+        }
+      }
+    }
+    const effectiveArgs = isGit ? [...GIT_HARDENING_FLAGS, ...neutralArgs, ...args] : [...args]
+    const result = spawnSync(command, effectiveArgs, {
       cwd,
-      env: { ...process.env, CI: 'true' },
+      env,
       encoding: 'utf8',
       stdio: capture ? ['inherit', 'pipe', 'inherit'] : 'inherit',
     })

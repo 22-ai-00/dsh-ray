@@ -20,7 +20,7 @@ import { ControlPlaneStore, ControlPlaneStoreError, controlPlaneDigest, expected
 import { ControlPlaneCliError } from './errors.js'
 import { validateSourceCreationFiles } from './source-creation.js'
 import { ControlledProcessError, executeControlledProcess } from './adapter-process.js'
-import { changedSourcePaths, checkedSourceSnapshot, gcPreparedModifyWorktrees, readScopedPluginFiles, runLocalCommand, sourcePathAllowed, verifyPreparedSourceWorktree } from './source-workspace.js'
+import { changedSourcePaths, checkedSourceSnapshot, gcPreparedModifyWorktrees, localGitNeutralizationFlags, readScopedPluginFiles, runLocalCommand, sourcePathAllowed, verifyPreparedSourceWorktree } from './source-workspace.js'
 import { inheritedEnvironment, loadTrustConfig, openTrustedExecutable, resolveTrustKey, verifyOpenTrustedExecutable,
   type OpenTrustedExecutable, type PluginControlTrustConfig } from './trust.js'
 import type { ActivationRetractionAuthority, ActivationRetractionReceipt, ApprovalReceipt, HostAttestationReceipt,
@@ -1162,10 +1162,11 @@ async function sourcePlan(argv: readonly string[]): Promise<void> {
     const repository = await realpath(resolve(option(argv, '--repository'))); const worktree = await realpath(resolve(option(argv, '--worktree')))
     const name = option(argv, '--name'); if (!pluginPattern.test(name)) throw new ControlPlaneCliError('INVALID_ARGUMENT', 'plugin name is invalid')
     const environment = inheritedEnvironment(trust)
-    const worktrees = (await runLocalCommand('git', ['worktree', 'list', '--porcelain'], repository, environment, { capture: true })).split('\n')
+    const gitHardeningFlags = ['-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', '-c', 'protocol.allow=never'] as const
+    const worktrees = (await runLocalCommand('git', [...gitHardeningFlags, 'worktree', 'list', '--porcelain'], repository, environment, { capture: true })).split('\n')
       .filter(line => line.startsWith('worktree ')).map(line => resolve(line.slice('worktree '.length)))
     if (worktrees.length < 2 || worktrees[0] === worktree || !worktrees.includes(worktree)) throw new ControlPlaneCliError('SOURCE_BOUNDARY', 'source plan requires a linked non-primary worktree')
-    const baseCommit = (await runLocalCommand('git', ['rev-parse', 'HEAD'], worktree, environment, { capture: true })).trim()
+    const baseCommit = (await runLocalCommand('git', [...gitHardeningFlags, 'rev-parse', 'HEAD'], worktree, environment, { capture: true })).trim()
     const generator = join(repository, 'scripts', 'create-plugin.mjs'); const generatorDigest = createHash('sha256').update(await readSafeFile(generator, 1_048_576)).digest('hex')
     const output = store.createSourcePlan({ gapId: option(argv, '--gap-id'), repository, worktree, baseCommit, name,
       generatorDigest, scope: sourceScope(name), ttlMs: 900_000, idempotencyKey: option(argv, '--idempotency-key') })
@@ -1185,9 +1186,11 @@ async function scaffold(argv: readonly string[]): Promise<void> {
     assertExactSourceScope(plan)
     if (await realpath(plan.repository) !== plan.repository || await realpath(plan.worktree) !== plan.worktree) throw new ControlPlaneCliError('SOURCE_BOUNDARY', 'source paths changed')
     const environment = inheritedEnvironment(trust)
-    if ((await runLocalCommand('git', ['rev-parse', 'HEAD'], plan.worktree, environment, { capture: true })).trim() !== plan.baseCommit
+    const gitHardeningFlags = ['-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', '-c', 'protocol.allow=never'] as const
+    const neutral = await localGitNeutralizationFlags(plan.worktree, environment)
+    if ((await runLocalCommand('git', [...gitHardeningFlags, 'rev-parse', 'HEAD'], plan.worktree, environment, { capture: true })).trim() !== plan.baseCommit
       || createHash('sha256').update(await readSafeFile(join(plan.repository, 'scripts', 'create-plugin.mjs'), 1_048_576)).digest('hex') !== plan.generatorDigest
-      || (await runLocalCommand('git', ['status', '--porcelain'], plan.worktree, environment, { capture: true })).trim() !== '') throw new ControlPlaneCliError('SOURCE_BOUNDARY', 'source plan base, generator or clean-worktree binding changed')
+      || (await runLocalCommand('git', [...gitHardeningFlags, ...neutral, 'status', '--porcelain'], plan.worktree, environment, { capture: true })).trim() !== '') throw new ControlPlaneCliError('SOURCE_BOUNDARY', 'source plan base, generator or clean-worktree binding changed')
     plan = store.beginSourceChecks({ planId: plan.id, expectedRevision: plan.revision })
     try {
       // Uncaptured commands: stdout is drained and discarded without a byte

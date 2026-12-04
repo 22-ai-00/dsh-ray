@@ -32,7 +32,7 @@ const COMMAND_TAIL_BYTES = 4_096
  * pending plan。命中即拒绝，不进入 worktree 流程。名单的唯一事实来源是
  * @dsh-ray/assistant-growth-contract（模型提案边界 23 项 / owner 修复边界 12 项）。
  */
-import { MODEL_PROPOSAL_PROTECTED_PLUGINS, OWNER_REPAIR_PROTECTED_PLUGINS } from '@dsh-ray/assistant-growth-contract'
+import { buildGitConfigNeutralizationArgs, buildSanitizedGitEnv, MODEL_PROPOSAL_PROTECTED_PLUGINS, OWNER_REPAIR_PROTECTED_PLUGINS, stripInheritedGitEnv } from '@dsh-ray/assistant-growth-contract'
 export const PROTECTED_PLUGIN_DENYLIST = MODEL_PROPOSAL_PROTECTED_PLUGINS
 export const OWNER_REPAIR_PROTECTED_PLUGIN_DENYLIST = OWNER_REPAIR_PROTECTED_PLUGINS
 export { assertProtectedSetsConsistent as assertProtectedPluginSetsConsistent } from '@dsh-ray/assistant-growth-contract'
@@ -77,6 +77,8 @@ export interface RunLocalOptions {
   maximumOutput?: number
   timeoutMs?: number
   signal?: AbortSignal
+  gitEnv?: Readonly<Record<string, string | undefined>> | undefined
+  allowedExitCodes?: readonly number[] | undefined
 }
 
 export interface RunLocalResult {
@@ -90,12 +92,15 @@ export interface RunLocalResult {
 async function runLocalBounded(command: 'git' | 'pnpm', args: readonly string[], cwd: string,
   environment: NodeJS.ProcessEnv, options: RunLocalOptions = {}): Promise<RunLocalResult> {
   const executable = await resolveLocalExecutable(command, environment)
+  const spawnEnvironment = command === 'git'
+    ? buildSanitizedGitEnv(environment, { allowlistOverrides: options.gitEnv })
+    : environment
   const capture = options.capture ?? false
   const maximumOutput = options.maximumOutput ?? DEFAULT_COMMAND_OUTPUT_BYTES
   const timeoutMs = options.timeoutMs ?? DEFAULT_COMMAND_TIMEOUT_MS
   return new Promise((resolvePromise, reject) => {
     options.signal?.throwIfAborted()
-    const child = spawn(executable, args, { cwd, env: environment, stdio: ['ignore', 'pipe', 'pipe'], shell: false })
+    const child = spawn(executable, args, { cwd, env: spawnEnvironment, stdio: ['ignore', 'pipe', 'pipe'], shell: false })
     const stdout: Buffer[] = []
     const stderrChunks: Buffer[] = []
     let stdoutBytes = 0; let stderrBytes = 0; let outputLimit = false; let timedOut = false
@@ -133,7 +138,8 @@ async function runLocalBounded(command: 'git' | 'pnpm', args: readonly string[],
         reject(new ControlPlaneCliError('EXECUTOR_OUTPUT_LIMIT', `local ${command} ${JSON.stringify(args[0] ?? '')} exceeded the ${maximumOutput}-byte output bound (log ${logDigest})`))
         return
       }
-      if (code !== 0) {
+      const allowedExitCodes = options.allowedExitCodes ?? [0]
+      if (!allowedExitCodes.includes(code ?? -1)) {
         reject(new ControlPlaneCliError('EXECUTOR_FAILED',
           `local ${command} ${JSON.stringify(args[0] ?? '')} exited ${code} (log ${logDigest})${stderrTail === '' ? '' : `: ${stderrTail.trimEnd()}`}`))
         return
@@ -154,10 +160,42 @@ export async function runLocalCommand(command: 'git' | 'pnpm', args: readonly st
   return options.capture === true ? result.stdout : ''
 }
 
+const GIT_HARDENING_FLAGS = [
+  '-c', 'core.hooksPath=/dev/null',
+  '-c', 'core.fsmonitor=false',
+  '-c', 'protocol.allow=never',
+] as const
+
+export async function localGitNeutralizationFlags(
+  cwd: string,
+  environment: NodeJS.ProcessEnv,
+  signal?: AbortSignal,
+): Promise<readonly string[]> {
+  const probe = await runLocalBounded(
+    'git',
+    [...GIT_HARDENING_FLAGS, 'config', '--includes', '--null', '--get-regexp', '^(filter|diff)\\.'],
+    cwd,
+    stripInheritedGitEnv(environment),
+    {
+      capture: true,
+      maximumOutput: MAX_COMMAND_OUTPUT_BYTES,
+      allowedExitCodes: [0, 1],
+      ...(signal ? { signal } : {}),
+    },
+  )
+  try {
+    return buildGitConfigNeutralizationArgs(probe.stdout)
+  } catch (error) {
+    throw new ControlPlaneCliError('SOURCE_BOUNDARY', error instanceof Error ? error.message : String(error))
+  }
+}
+
 export async function changedSourcePaths(worktree: string, baseCommit: string, environment: NodeJS.ProcessEnv, signal?: AbortSignal): Promise<readonly string[]> {
-  const tracked = await runLocalCommand('git', ['--literal-pathspecs', '-c', 'core.quotepath=false', 'diff', '--no-renames',
-    '--name-only', '-z', baseCommit, '--'], worktree, environment, { capture: true, maximumOutput: MAX_COMMAND_OUTPUT_BYTES, ...(signal ? { signal } : {}) })
-  const untracked = await runLocalCommand('git', ['--literal-pathspecs', '-c', 'core.quotepath=false', 'ls-files', '--others',
+  const neutral = await localGitNeutralizationFlags(worktree, environment, signal)
+  const tracked = await runLocalCommand('git', [...GIT_HARDENING_FLAGS, ...neutral, '--literal-pathspecs', '-c', 'core.quotepath=false',
+    '-c', 'diff.external=', 'diff', '--no-ext-diff', '--no-textconv', '--no-renames', '--name-only', '-z', baseCommit, '--'],
+    worktree, environment, { capture: true, maximumOutput: MAX_COMMAND_OUTPUT_BYTES, ...(signal ? { signal } : {}) })
+  const untracked = await runLocalCommand('git', [...GIT_HARDENING_FLAGS, ...neutral, '--literal-pathspecs', '-c', 'core.quotepath=false', 'ls-files', '--others',
     '--exclude-standard', '-z'], worktree, environment, { capture: true, maximumOutput: MAX_COMMAND_OUTPUT_BYTES, ...(signal ? { signal } : {}) })
   return [...new Set(`${tracked}${untracked}`.split('\0').filter(Boolean))].sort()
 }
@@ -175,14 +213,16 @@ export async function checkedSourceSnapshot(worktree: string, baseCommit: string
   try {
     const scope = [...new Set(scopeInput.map(value => value.normalize('NFC').trim()))].sort()
     if (scope.length === 0 || scope.some(value => value === '')) throw new ControlPlaneCliError('SOURCE_BOUNDARY', 'checked source scope is invalid')
-    const snapshotEnvironment = { ...environment, GIT_INDEX_FILE: join(temporary, 'index') }
-    await runLocalCommand('git', ['read-tree', preparedTree ?? baseCommit], worktree, snapshotEnvironment, signal ? { signal } : {})
-    if (preparedTree === undefined) await runLocalCommand('git', ['--literal-pathspecs', 'add', '--all', '--', ...scope], worktree, snapshotEnvironment, signal ? { signal } : {})
-    const tree = await runLocalCommand('git', ['--literal-pathspecs', '-c', 'core.quotepath=false', 'ls-files', '--stage', '-z',
-      '--', ...scope], worktree, snapshotEnvironment, { capture: true, maximumOutput: MAX_COMMAND_OUTPUT_BYTES, ...(signal ? { signal } : {}) })
-    const patch = await runLocalCommand('git', ['--literal-pathspecs', '-c', 'core.quotepath=false', 'diff', '--cached', '--binary',
-      '--full-index', '--no-color', baseCommit, '--', ...scope], worktree, snapshotEnvironment,
-      { capture: true, maximumOutput: MAX_COMMAND_OUTPUT_BYTES, ...(signal ? { signal } : {}) })
+    const snapshotEnvironment = stripInheritedGitEnv(environment)
+    const neutral = await localGitNeutralizationFlags(worktree, snapshotEnvironment, signal)
+    const gitEnv = { GIT_INDEX_FILE: join(temporary, 'index') }
+    await runLocalCommand('git', [...GIT_HARDENING_FLAGS, ...neutral, 'read-tree', preparedTree ?? baseCommit], worktree, snapshotEnvironment, { gitEnv, ...(signal ? { signal } : {}) })
+    if (preparedTree === undefined) await runLocalCommand('git', [...GIT_HARDENING_FLAGS, ...neutral, '--literal-pathspecs', 'add', '--all', '--', ...scope], worktree, snapshotEnvironment, { gitEnv, ...(signal ? { signal } : {}) })
+    const tree = await runLocalCommand('git', [...GIT_HARDENING_FLAGS, ...neutral, '--literal-pathspecs', '-c', 'core.quotepath=false', 'ls-files', '--stage', '-z',
+      '--', ...scope], worktree, snapshotEnvironment, { capture: true, maximumOutput: MAX_COMMAND_OUTPUT_BYTES, gitEnv, ...(signal ? { signal } : {}) })
+    const patch = await runLocalCommand('git', [...GIT_HARDENING_FLAGS, ...neutral, '--literal-pathspecs', '-c', 'core.quotepath=false', '-c', 'diff.external=',
+      'diff', '--no-ext-diff', '--no-textconv', '--cached', '--binary', '--full-index', '--no-color', baseCommit, '--', ...scope], worktree, snapshotEnvironment,
+      { capture: true, maximumOutput: MAX_COMMAND_OUTPUT_BYTES, gitEnv, ...(signal ? { signal } : {}) })
     const binding = `${baseCommit}\0${JSON.stringify(scope)}\0`
     return {
       checkedTreeDigest: createHash('sha256').update('dsh-source-tree-v2\0').update(binding).update(tree).digest('hex'),
@@ -199,7 +239,7 @@ export async function verifyPreparedSourceWorktree(plan: PluginSourcePlan, envir
     || await realpath(plan.repository) !== plan.repository || await realpath(plan.worktree) !== plan.worktree) {
     throw new ControlPlaneCliError('SOURCE_BOUNDARY', 'prepared source paths or scope changed')
   }
-  if ((await runLocalCommand('git', ['rev-parse', 'HEAD'], plan.worktree, environment, { capture: true, ...(signal ? { signal } : {}) })).trim() !== plan.baseCommit) {
+  if ((await runLocalCommand('git', [...GIT_HARDENING_FLAGS, 'rev-parse', 'HEAD'], plan.worktree, environment, { capture: true, ...(signal ? { signal } : {}) })).trim() !== plan.baseCommit) {
     throw new ControlPlaneCliError('SOURCE_BOUNDARY', 'prepared worktree HEAD changed')
   }
   const changes = await changedSourcePaths(plan.worktree, plan.baseCommit, environment, signal)
@@ -223,7 +263,7 @@ export async function inspectPreparedCreationPatch(plan: PluginSourcePlan, envir
     || plan.scope.join('\0') !== [`plugins/README.md`, `plugins/${plan.name}`, 'pnpm-lock.yaml'].join('\0')) {
     throw new ControlPlaneCliError('SOURCE_BOUNDARY', 'prepared creation paths or scope changed')
   }
-  if ((await runLocalCommand('git', ['rev-parse', 'HEAD'], plan.worktree, environment, { capture: true, signal })).trim() !== plan.baseCommit) {
+  if ((await runLocalCommand('git', [...GIT_HARDENING_FLAGS, 'rev-parse', 'HEAD'], plan.worktree, environment, { capture: true, signal })).trim() !== plan.baseCommit) {
     throw new ControlPlaneCliError('SOURCE_BOUNDARY', 'prepared creation worktree HEAD changed')
   }
   const changedPaths = [...await changedSourcePaths(plan.worktree, plan.baseCommit, environment, signal)]
@@ -237,12 +277,14 @@ export async function inspectPreparedCreationPatch(plan: PluginSourcePlan, envir
   const temporary = await mkdtemp(join(tmpdir(), 'dsh-plugin-creation-review-'))
   try {
     const scope = [...new Set(plan.scope.map(value => value.normalize('NFC').trim()))].sort()
-    const reviewEnvironment = { ...environment, GIT_INDEX_FILE: join(temporary, 'index') }
-    await runLocalCommand('git', ['read-tree', plan.baseCommit], plan.worktree, reviewEnvironment, { signal })
-    await runLocalCommand('git', ['--literal-pathspecs', 'add', '--all', '--', ...scope], plan.worktree, reviewEnvironment, { signal })
-    const patch = await runLocalCommand('git', ['--literal-pathspecs', '-c', 'core.quotepath=false', 'diff', '--cached', '--binary', '--full-index',
-      '--no-color', plan.baseCommit, '--', ...scope], plan.worktree, reviewEnvironment,
-      { capture: true, maximumOutput: MAX_COMMAND_OUTPUT_BYTES, signal })
+    const reviewEnvironment = stripInheritedGitEnv(environment)
+    const neutral = await localGitNeutralizationFlags(plan.worktree, reviewEnvironment, signal)
+    const gitEnv = { GIT_INDEX_FILE: join(temporary, 'index') }
+    await runLocalCommand('git', [...GIT_HARDENING_FLAGS, ...neutral, 'read-tree', plan.baseCommit], plan.worktree, reviewEnvironment, { signal, gitEnv })
+    await runLocalCommand('git', [...GIT_HARDENING_FLAGS, ...neutral, '--literal-pathspecs', 'add', '--all', '--', ...scope], plan.worktree, reviewEnvironment, { signal, gitEnv })
+    const patch = await runLocalCommand('git', [...GIT_HARDENING_FLAGS, ...neutral, '--literal-pathspecs', '-c', 'core.quotepath=false', '-c', 'diff.external=',
+      'diff', '--no-ext-diff', '--no-textconv', '--cached', '--binary', '--full-index', '--no-color', plan.baseCommit, '--', ...scope], plan.worktree, reviewEnvironment,
+      { capture: true, maximumOutput: MAX_COMMAND_OUTPUT_BYTES, signal, gitEnv })
     signal.throwIfAborted()
     const binding = `${plan.baseCommit}\0${JSON.stringify(scope)}\0`
     const patchDigest = createHash('sha256').update('dsh-source-patch-v2\0').update(binding).update(patch).digest('hex')
@@ -278,7 +320,7 @@ export async function createIsolatedWorktree(input: {
   await assertOwnerDirectory(input.stateRoot)
   const repository = await realpath(input.repository)
   if (resolve(repository) !== repository) throw new ControlPlaneCliError('SOURCE_BOUNDARY', 'repository path must be canonical')
-  const verified = (await runLocalCommand('git', ['rev-parse', '--verify', `${input.baseCommit}^{commit}`], repository,
+  const verified = (await runLocalCommand('git', [...GIT_HARDENING_FLAGS, 'rev-parse', '--verify', `${input.baseCommit}^{commit}`], repository,
     input.environment, { capture: true })).trim()
   if (verified !== input.baseCommit) throw new ControlPlaneCliError('SOURCE_BOUNDARY', 'base commit did not resolve to itself')
   if (input.worktreeName !== undefined && !/^worktree-job-[a-f0-9]{64}$/u.test(input.worktreeName)) throw new ControlPlaneCliError('SOURCE_BOUNDARY', 'invalid durable worktree name')
@@ -286,8 +328,9 @@ export async function createIsolatedWorktree(input: {
     ? await mkdtemp(join(input.stateRoot, 'worktree-')) : join(input.stateRoot, input.worktreeName)
   // Exclusive creation: a crash residue never becomes a fresh build workspace.
   if (input.worktreeName !== undefined) await mkdir(worktree, { mode: 0o700 })
+  const neutral = await localGitNeutralizationFlags(repository, input.environment)
   try {
-    await runLocalCommand('git', ['worktree', 'add', '--detach', worktree, input.baseCommit], repository, input.environment)
+    await runLocalCommand('git', [...GIT_HARDENING_FLAGS, ...neutral, 'worktree', 'add', '--detach', worktree, input.baseCommit], repository, input.environment)
   } catch (error) {
     if (input.worktreeName === undefined) await rm(worktree, { recursive: true, force: true })
     // Durable acquisition failures retain ambiguous residue for explicit
@@ -304,11 +347,11 @@ export async function createIsolatedWorktree(input: {
     }
     removed = true
     try {
-      await runLocalCommand('git', ['worktree', 'remove', '--force', worktree], repository, input.environment)
-      await runLocalCommand('git', ['worktree', 'prune'], repository, input.environment).catch(() => undefined)
+      await runLocalCommand('git', [...GIT_HARDENING_FLAGS, 'worktree', 'remove', '--force', worktree], repository, input.environment)
+      await runLocalCommand('git', [...GIT_HARDENING_FLAGS, 'worktree', 'prune'], repository, input.environment).catch(() => undefined)
     } catch {
       await rm(worktree, { recursive: true, force: true })
-      await runLocalCommand('git', ['worktree', 'prune'], repository, input.environment).catch(() => undefined)
+      await runLocalCommand('git', [...GIT_HARDENING_FLAGS, 'worktree', 'prune'], repository, input.environment).catch(() => undefined)
     }
   }
   return { worktree: await realpath(worktree), remove }
@@ -330,20 +373,20 @@ export async function removeSourceJobWorktree(input: {
   })
   if (metadata !== undefined) {
     await assertOwnerDirectory(input.worktree)
-    const listing = await runLocalCommand('git', ['worktree', 'list', '--porcelain', '-z'], input.repository, input.environment, { capture: true })
+    const listing = await runLocalCommand('git', [...GIT_HARDENING_FLAGS, 'worktree', 'list', '--porcelain', '-z'], input.repository, input.environment, { capture: true })
     const registration = listing.split('\0\0').find(entry => entry.split('\0')[0] === `worktree ${input.worktree}`)
     if (registration === undefined) {
       throw new ControlPlaneCliError('SOURCE_BOUNDARY', 'durable worktree registration is unproven; operator inspection required')
     } else {
       if (!registration.split('\0').includes(`HEAD ${input.baseCommit}`)) throw new ControlPlaneCliError('SOURCE_BOUNDARY', 'durable worktree base identity changed')
-      const common = async (cwd: string): Promise<string> => (await runLocalCommand('git', ['rev-parse', '--path-format=absolute', '--git-common-dir'], cwd, input.environment, { capture: true })).trim()
-      const top = (await runLocalCommand('git', ['rev-parse', '--show-toplevel'], input.worktree, input.environment, { capture: true })).trim()
+      const common = async (cwd: string): Promise<string> => (await runLocalCommand('git', [...GIT_HARDENING_FLAGS, 'rev-parse', '--path-format=absolute', '--git-common-dir'], cwd, input.environment, { capture: true })).trim()
+      const top = (await runLocalCommand('git', [...GIT_HARDENING_FLAGS, 'rev-parse', '--show-toplevel'], input.worktree, input.environment, { capture: true })).trim()
       if (top !== input.worktree || await common(input.worktree) !== await common(input.repository)) throw new ControlPlaneCliError('SOURCE_BOUNDARY', 'durable worktree repository identity changed')
-      await runLocalCommand('git', ['worktree', 'remove', '--force', input.worktree], input.repository, input.environment)
+      await runLocalCommand('git', [...GIT_HARDENING_FLAGS, 'worktree', 'remove', '--force', input.worktree], input.repository, input.environment)
     }
   }
-  await runLocalCommand('git', ['worktree', 'prune'], input.repository, input.environment)
-  const listing = await runLocalCommand('git', ['worktree', 'list', '--porcelain', '-z'], input.repository, input.environment, { capture: true })
+  await runLocalCommand('git', [...GIT_HARDENING_FLAGS, 'worktree', 'prune'], input.repository, input.environment)
+  const listing = await runLocalCommand('git', [...GIT_HARDENING_FLAGS, 'worktree', 'list', '--porcelain', '-z'], input.repository, input.environment, { capture: true })
   const remains = await lstat(input.worktree).then(() => true, (error: NodeJS.ErrnoException) => {
     if (error.code === 'ENOENT') return false
     throw error
@@ -511,7 +554,7 @@ now: number): boolean {
 
 /** Parse `git worktree list --porcelain` into canonical linked-worktree paths. */
 export async function linkedWorktrees(repository: string, environment: NodeJS.ProcessEnv): Promise<readonly string[]> {
-  const porcelain = await runLocalCommand('git', ['worktree', 'list', '--porcelain'], repository,
+  const porcelain = await runLocalCommand('git', [...GIT_HARDENING_FLAGS, 'worktree', 'list', '--porcelain'], repository,
     environment, { capture: true, maximumOutput: MAX_COMMAND_OUTPUT_BYTES })
   return porcelain.split('\n').filter(line => line.startsWith('worktree ')).map(line => resolve(line.slice('worktree '.length)))
 }
@@ -526,11 +569,11 @@ export async function pruneRegisteredWorktree(input: {
   repository: string; worktree: string; environment: NodeJS.ProcessEnv
 }): Promise<void> {
   try {
-    await runLocalCommand('git', ['worktree', 'remove', '--force', input.worktree], input.repository, input.environment)
+    await runLocalCommand('git', [...GIT_HARDENING_FLAGS, 'worktree', 'remove', '--force', input.worktree], input.repository, input.environment)
   } catch {
     await rm(input.worktree, { recursive: true, force: true })
   }
-  await runLocalCommand('git', ['worktree', 'prune'], input.repository, input.environment).catch(() => undefined)
+  await runLocalCommand('git', [...GIT_HARDENING_FLAGS, 'worktree', 'prune'], input.repository, input.environment).catch(() => undefined)
 }
 
 /**

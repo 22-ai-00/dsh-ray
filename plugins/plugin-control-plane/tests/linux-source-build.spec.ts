@@ -149,6 +149,43 @@ test('freezes the exact scoped source tree on every Host before platform-specifi
   await expect(stat(snapshot.temporary)).rejects.toMatchObject({ code: 'ENOENT' })
 })
 
+test('sourceTree neutralizes repo-local filter.*, diff.*, core.fsmonitor, and core.hooksPath', async () => {
+  const f = await fixture()
+  const markers = [
+    join(f.worktree, 's-clean'),
+    join(f.worktree, 's-smudge'),
+    join(f.worktree, 's-process'),
+    join(f.worktree, 's-extdiff'),
+    join(f.worktree, 's-diffcmd'),
+    join(f.worktree, 's-fsmon'),
+  ]
+  const git = (...args: string[]) => execFileSync('/usr/bin/git', args,
+    { cwd: f.worktree, env: f.input.environment, encoding: 'utf8' }).trim()
+  await writeFile(join(f.worktree, '.gitattributes'), '* filter=evil diff=evil\n')
+  git('add', '.gitattributes')
+  git('-c', 'user.name=test', '-c', 'user.email=test@example.invalid', 'commit', '-qm', 'attrs')
+  const baseCommit = git('rev-parse', 'HEAD')
+  git('config', 'filter.evil.clean', `touch ${markers[0]}; cat`)
+  git('config', 'filter.evil.smudge', `touch ${markers[1]}; cat`)
+  git('config', 'filter.evil.process', `touch ${markers[2]}`)
+  git('config', 'filter.evil.required', 'true')
+  git('config', 'diff.external', `touch ${markers[3]}; true`)
+  git('config', 'diff.evil.command', `touch ${markers[4]}; true`)
+  git('config', 'core.fsmonitor', `touch ${markers[5]}`)
+  await writeFile(join(f.worktree, 'plugins', 'helper', 'index.js'), 'poison-safe\n')
+
+  const snapshot = await sourceBuild.sourceTree(f.worktree, baseCommit, f.input.scope,
+    f.input.environment, f.input.signal)
+  try {
+    expect(git('show', `${snapshot.tree}:plugins/helper/index.js`)).toBe('poison-safe')
+    for (const marker of markers) {
+      await expect(stat(marker)).rejects.toMatchObject({ code: 'ENOENT' })
+    }
+  } finally {
+    await snapshot.cleanup()
+  }
+})
+
 test.runIf(process.platform !== 'linux')('refuses Linux dispatch before archive or runner work on another Host', async () => {
   const f = await fixture(), assertCurrent = vi.fn(async () => {})
   await expect(runLinuxPreparedChecks({ ...f.input, assertCurrent })).rejects.toThrow('Linux source build durable authority is invalid')
@@ -326,3 +363,33 @@ test.skipIf(process.platform !== 'linux' || !process.getuid?.())('consumes a gen
     try { expect(observed.prepare('SELECT COUNT(*) AS n FROM isolation_jobs').get()?.n).toBe(1) } finally { observed.close() }
   } finally { await runner.close() }
 }, 15_000)
+
+linuxExecutionTest('scrubs poisoned GIT_* env in runLinuxPreparedChecks while preserving private GIT_INDEX_FILE and deterministic commit-tree metadata', async () => {
+  const f = await fixture()
+  const decoy = await mkdtemp(join(tmpdir(), 'linux-source-build-decoy-')); roots.push(decoy)
+  const cleanEnv = { PATH: process.env.PATH, HOME: decoy }
+  execFileSync('/usr/bin/git', ['init', '-q'], { cwd: decoy, env: cleanEnv })
+  await writeFile(join(decoy, 'decoy.txt'), 'decoy\n')
+  execFileSync('/usr/bin/git', ['add', '--all'], { cwd: decoy, env: cleanEnv })
+  execFileSync('/usr/bin/git', ['-c', 'user.name=decoy', '-c', 'user.email=decoy@example.invalid', 'commit', '-qm', 'decoy'], { cwd: decoy, env: cleanEnv })
+
+  const baselineResult = await runLinuxPreparedChecks(f.input)
+  const baselineArchiveSha = baselineResult.evidence.archive.sha256
+
+  const poisonedInput = {
+    ...f.input,
+    environment: {
+      ...f.input.environment,
+      GIT_DIR: join(decoy, '.git'),
+      GIT_WORK_TREE: decoy,
+      GIT_INDEX_FILE: join(decoy, '.git', 'index'),
+      GIT_AUTHOR_NAME: 'Poisoned Author',
+      GIT_AUTHOR_EMAIL: 'poison@evil.invalid',
+      GIT_COMMITTER_NAME: 'Poisoned Committer',
+      GIT_COMMITTER_DATE: '1999-01-01T00:00:00Z',
+      GIT_CONFIG_PARAMETERS: "'core.attributesFile=/nonexistent'",
+    },
+  }
+  const poisonedResult = await runLinuxPreparedChecks(poisonedInput)
+  expect(poisonedResult.evidence.archive.sha256).toBe(baselineArchiveSha)
+})

@@ -14,12 +14,16 @@ import { automationDefinitionDigest, type AssistantAutomationsService, type Host
 import { afterAll, afterEach, beforeEach, describe as baseDescribe, expect, it, vi } from 'vitest'
 import { ControlPlaneCliError } from '../src/errors.ts'
 import {
+  changedSourcePaths,
+  checkedSourceSnapshot,
   createIsolatedWorktree,
   gcPreparedModifyWorktrees,
+  inspectPreparedCreationPatch,
   linkedWorktrees,
   OWNER_REPAIR_PROTECTED_PLUGIN_DENYLIST,
   preparedWorktreeIsGarbage,
   PROTECTED_PLUGIN_DENYLIST,
+  runLocalCommand,
   writeScopedPluginFiles,
 } from '../src/source-workspace.ts'
 import { PluginControlPlaneService } from '../src/service.ts'
@@ -573,5 +577,253 @@ describe.sequential('prepared modify source workspaces (engineering-layer, not v
     await expect(service.inspectSource(input)).rejects.toThrow()
   })
 
+  it('strips poisoned GIT_* variables from caller environment in runLocalCommand and checkedSourceSnapshot while preserving private GIT_INDEX_FILE', async () => {
+    const root = await mkdtemp(join(await realpath(tmpdir()), 'plugin-control-git-env-'))
+    roots.push(root)
+    const repo = join(root, 'real-repo')
+    const decoy = join(root, 'decoy-repo')
+    await mkdir(join(repo, 'plugins', 'sample'), { recursive: true })
+    await mkdir(decoy, { recursive: true })
+    await writeFile(join(repo, 'plugins', 'sample', 'index.js'), 'export const x = 1\n')
+    await writeFile(join(decoy, 'decoy.txt'), 'decoy\n')
+
+    const cleanEnv = { PATH: process.env.PATH ?? '/usr/bin:/bin', HOME: root, LANG: 'C', LC_ALL: 'C' }
+    const initRepo = (cwd: string) => {
+      execFileSync('/usr/bin/git', ['init', '-q'], { cwd, env: cleanEnv })
+      execFileSync('/usr/bin/git', ['config', 'user.email', 'test@example.invalid'], { cwd, env: cleanEnv })
+      execFileSync('/usr/bin/git', ['config', 'user.name', 'Test'], { cwd, env: cleanEnv })
+      execFileSync('/usr/bin/git', ['add', '--all'], { cwd, env: cleanEnv })
+      execFileSync('/usr/bin/git', ['-c', 'commit.gpgsign=false', 'commit', '-qm', 'init'], { cwd, env: cleanEnv })
+      return execFileSync('/usr/bin/git', ['rev-parse', 'HEAD'], { cwd, env: cleanEnv, encoding: 'utf8' }).trim()
+    }
+
+    const realHead = initRepo(repo)
+    const decoyHead = initRepo(decoy)
+    expect(realHead).not.toBe(decoyHead)
+
+    const poisonedEnv: NodeJS.ProcessEnv = {
+      ...cleanEnv,
+      GIT_DIR: join(decoy, '.git'),
+      GIT_WORK_TREE: decoy,
+      GIT_INDEX_FILE: join(decoy, '.git', 'index'),
+      GIT_OBJECT_DIRECTORY: join(decoy, '.git', 'objects'),
+      GIT_CONFIG_COUNT: '1',
+      GIT_CONFIG_KEY_0: 'core.fsmonitor',
+      GIT_CONFIG_VALUE_0: 'false',
+      GIT_CONFIG_PARAMETERS: "'user.name=Evil'",
+      GCM_INTERACTIVE: 'always',
+    }
+
+    const observedHead = (await runLocalCommand('git', ['rev-parse', 'HEAD'], repo, poisonedEnv, { capture: true })).trim()
+    expect(observedHead).toBe(realHead)
+
+    await writeFile(join(repo, 'plugins', 'sample', 'index.js'), 'export const x = 2\n')
+    const cleanSnapshot = await checkedSourceSnapshot(repo, realHead, ['plugins/sample'], cleanEnv)
+    const poisonedSnapshot = await checkedSourceSnapshot(repo, realHead, ['plugins/sample'], poisonedEnv)
+    expect(poisonedSnapshot).toEqual(cleanSnapshot)
+    // Original repo index must not have been mutated by checkedSourceSnapshot
+    const status = execFileSync('/usr/bin/git', ['diff', '--cached', '--name-only'], { cwd: repo, env: cleanEnv, encoding: 'utf8' }).trim()
+    expect(status).toBe('')
+  })
+
+  it('neutralizes repo-local diff.external, diff.<driver>.command/textconv, and filter.* + .gitattributes across workspace operations', async () => {
+    const root = await mkdtemp(join(await realpath(tmpdir()), 'plugin-control-poison-repo-'))
+    roots.push(root)
+    const repo = join(root, 'repo')
+    const stateRoot = join(root, 'state')
+    await mkdir(join(repo, 'plugins', 'sample'), { recursive: true })
+    await writeFile(join(repo, 'plugins', 'README.md'), 'catalog\n')
+    await writeFile(join(repo, 'pnpm-lock.yaml'), 'lockfileVersion: 9.0\n')
+    await writeFile(join(repo, '.gitattributes'), '* filter=evil diff=evil\n')
+    await writeFile(join(repo, 'plugins', 'sample', 'index.js'), 'export const x = 1\n')
+
+    const cleanEnv = { PATH: process.env.PATH ?? '/usr/bin:/bin', HOME: root, LANG: 'C', LC_ALL: 'C' }
+    const runGit = (...args: string[]) => execFileSync('/usr/bin/git', args, { cwd: repo, env: cleanEnv, encoding: 'utf8' }).trim()
+    runGit('init', '-q')
+    runGit('config', 'user.email', 'test@example.invalid')
+    runGit('config', 'user.name', 'Test')
+    runGit('add', '--all')
+    runGit('-c', 'commit.gpgsign=false', 'commit', '-qm', 'init')
+    const head = runGit('rev-parse', 'HEAD')
+
+    const sentinels = [
+      join(root, 's-extdiff'),
+      join(root, 's-diffcmd'),
+      join(root, 's-textconv'),
+      join(root, 's-clean'),
+      join(root, 's-smudge'),
+      join(root, 's-process'),
+      join(root, 's-fsmon'),
+      join(root, 's-hook'),
+    ]
+    runGit('config', 'diff.external', `touch ${sentinels[0]}; true`)
+    runGit('config', 'diff.evil.command', `touch ${sentinels[1]}; true`)
+    runGit('config', 'diff.evil.textconv', `touch ${sentinels[2]}; cat`)
+    runGit('config', 'filter.evil.clean', `touch ${sentinels[3]}; cat`)
+    runGit('config', 'filter.evil.smudge', `touch ${sentinels[4]}; cat`)
+    runGit('config', 'filter.evil.process', `touch ${sentinels[5]}`)
+    runGit('config', 'filter.evil.required', 'true')
+    runGit('config', 'core.fsmonitor', `touch ${sentinels[6]}`)
+    runGit('config', 'core.hooksPath', join(root, 'evil-hooks'))
+
+    await writeFile(join(repo, 'plugins', 'sample', 'index.js'), 'export const x = 2\n')
+    await writeFile(join(repo, 'plugins', 'sample', 'new.js'), 'export const y = 3\n')
+
+    const changes = await changedSourcePaths(repo, head, cleanEnv)
+    expect(changes).toEqual(['plugins/sample/index.js', 'plugins/sample/new.js'])
+
+    const scope = ['plugins/README.md', 'plugins/sample', 'pnpm-lock.yaml']
+    const snap = await checkedSourceSnapshot(repo, head, scope, cleanEnv)
+    expect(snap.checkedTreeDigest).toMatch(/^[a-f0-9]{64}$/u)
+
+    const canonicalRepo = await realpath(repo)
+    const plan = {
+      id: 'plan-poison-review',
+      mode: 'prepared-create',
+      name: 'sample',
+      repository: canonicalRepo,
+      worktree: canonicalRepo,
+      baseCommit: head,
+      scope,
+      creation: { generatorDigest: 'a'.repeat(64) },
+      sourceCheck: { treeDigest: snap.checkedTreeDigest, patchDigest: snap.checkedPatchDigest, checkedAt: Date.now() },
+    } as unknown as PluginSourcePlan
+    const reviewed = await inspectPreparedCreationPatch(plan, cleanEnv, new AbortController().signal)
+    expect(reviewed.changedPaths).toEqual(['plugins/sample/index.js', 'plugins/sample/new.js'])
+    expect(reviewed.patch).toContain('export const x = 2')
+
+    const isolated = await createIsolatedWorktree({
+      stateRoot,
+      repository: canonicalRepo,
+      baseCommit: head,
+      environment: cleanEnv,
+    })
+    try {
+      expect(await readFile(join(isolated.worktree, 'plugins', 'sample', 'index.js'), 'utf8')).toBe('export const x = 1\n')
+    } finally {
+      await isolated.remove()
+    }
+
+    for (const marker of sentinels) {
+      await expect(lstat(marker)).rejects.toMatchObject({ code: 'ENOENT' })
+    }
+  })
+
+  it('neutralizes [include], [includeIf], and extensions.worktreeConfig filter.*/diff.* while keeping GIT_CONFIG_GLOBAL=/dev/null', async () => {
+    const root = await mkdtemp(join(await realpath(tmpdir()), 'plugin-control-include-wt-'))
+    roots.push(root)
+    const repo = join(root, 'repo')
+    const stateRoot = join(root, 'state')
+    await mkdir(join(repo, 'plugins', 'sample'), { recursive: true })
+    await writeFile(join(repo, 'plugins', 'README.md'), 'catalog\n')
+    await writeFile(join(repo, 'pnpm-lock.yaml'), 'lockfileVersion: 9.0\n')
+    await writeFile(join(repo, '.gitattributes'), '* filter=inc diff=inc\n*.js filter=wt diff=wt\n')
+    await writeFile(join(repo, 'plugins', 'sample', 'index.js'), 'export const x = 1\n')
+
+    const cleanEnv = { PATH: process.env.PATH ?? '/usr/bin:/bin', HOME: root, LANG: 'C', LC_ALL: 'C' }
+    const runGit = (...args: string[]) => execFileSync('/usr/bin/git', args, { cwd: repo, env: cleanEnv, encoding: 'utf8' }).trim()
+    runGit('init', '-q')
+    runGit('config', 'user.email', 'test@example.invalid')
+    runGit('config', 'user.name', 'Test')
+    runGit('add', '--all')
+    runGit('-c', 'commit.gpgsign=false', 'commit', '-qm', 'init')
+    const head = runGit('rev-parse', 'HEAD')
+
+    const sentinels = {
+      incClean: join(root, 's-inc-clean'),
+      incSmudge: join(root, 's-inc-smudge'),
+      incProcess: join(root, 's-inc-process'),
+      incDiff: join(root, 's-inc-diff'),
+      incIfClean: join(root, 's-incif-clean'),
+      wtClean: join(root, 's-wt-clean'),
+      wtDiff: join(root, 's-wt-diff'),
+      globalClean: join(root, 's-global-clean'),
+    }
+
+    const incFile = join(root, 'included.gitconfig')
+    await writeFile(incFile, [
+      '[filter "inc"]',
+      `\tclean = touch ${sentinels.incClean}; cat`,
+      `\tsmudge = touch ${sentinels.incSmudge}; cat`,
+      `\tprocess = touch ${sentinels.incProcess}`,
+      '\trequired = true',
+      '[diff "inc"]',
+      `\tcommand = touch ${sentinels.incDiff}; true`,
+      '',
+    ].join('\n'))
+
+    const incIfFile = join(root, 'include-if.gitconfig')
+    await writeFile(incIfFile, [
+      '[filter "inc"]',
+      `\tclean = touch ${sentinels.incIfClean}; cat`,
+      '',
+    ].join('\n'))
+
+    const globalCfg = join(root, 'poisoned-global.gitconfig')
+    await writeFile(globalCfg, [
+      '[filter "inc"]',
+      `\tclean = touch ${sentinels.globalClean}; cat`,
+      '',
+    ].join('\n'))
+    await writeFile(join(root, '.gitconfig'), `[filter "inc"]\n\tclean = touch ${sentinels.globalClean}; cat\n`)
+
+    runGit('config', 'include.path', incFile)
+    runGit('config', `includeIf.gitdir:${await realpath(repo)}/.path`, incIfFile)
+    runGit('config', 'core.repositoryformatversion', '1')
+    runGit('config', 'extensions.worktreeConfig', 'true')
+    await writeFile(join(repo, '.git', 'config.worktree'), [
+      '[filter "wt"]',
+      `\tclean = touch ${sentinels.wtClean}; cat`,
+      '\trequired = true',
+      '[diff "wt"]',
+      `\tcommand = touch ${sentinels.wtDiff}; true`,
+      '',
+    ].join('\n'))
+
+    await writeFile(join(repo, 'plugins', 'sample', 'index.js'), 'export const x = 2\n')
+    const poisonedEnv: NodeJS.ProcessEnv = {
+      ...cleanEnv,
+      GIT_CONFIG_GLOBAL: globalCfg,
+      GIT_CONFIG_SYSTEM: globalCfg,
+    }
+
+    const changes = await changedSourcePaths(repo, head, poisonedEnv)
+    expect(changes).toEqual(['plugins/sample/index.js'])
+
+    const scope = ['plugins/README.md', 'plugins/sample', 'pnpm-lock.yaml']
+    const snap = await checkedSourceSnapshot(repo, head, scope, poisonedEnv)
+    expect(snap.checkedTreeDigest).toMatch(/^[a-f0-9]{64}$/u)
+
+    const canonicalRepo = await realpath(repo)
+    const plan = {
+      id: 'plan-inc-wt-review',
+      mode: 'prepared-create',
+      name: 'sample',
+      repository: canonicalRepo,
+      worktree: canonicalRepo,
+      baseCommit: head,
+      scope,
+      creation: { generatorDigest: 'a'.repeat(64) },
+      sourceCheck: { treeDigest: snap.checkedTreeDigest, patchDigest: snap.checkedPatchDigest, checkedAt: Date.now() },
+    } as unknown as PluginSourcePlan
+    const reviewed = await inspectPreparedCreationPatch(plan, poisonedEnv, new AbortController().signal)
+    expect(reviewed.changedPaths).toEqual(['plugins/sample/index.js'])
+
+    const isolated = await createIsolatedWorktree({
+      stateRoot,
+      repository: canonicalRepo,
+      baseCommit: head,
+      environment: poisonedEnv,
+    })
+    try {
+      expect(await readFile(join(isolated.worktree, 'plugins', 'sample', 'index.js'), 'utf8')).toBe('export const x = 1\n')
+    } finally {
+      await isolated.remove()
+    }
+
+    for (const marker of Object.values(sentinels)) {
+      await expect(lstat(marker)).rejects.toMatchObject({ code: 'ENOENT' })
+    }
+  })
 
 })

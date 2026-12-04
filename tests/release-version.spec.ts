@@ -1504,4 +1504,42 @@ describe('release version workflow', () => {
     expect(recorded.status, recorded.stderr).toBe(0)
     expect((await readJson(join(root, 'release-manifest.json'))).current.version).toBe('0.1.1')
   })
+
+  test('prepare strips inherited GIT_OBJECT_DIRECTORY, GIT_CONFIG_COUNT, GIT_EXEC_PATH, and GCM_INTERACTIVE', async () => {
+    const devRoot = await createRepository('0.1.0')
+    initGitRepository(devRoot, 'dev')
+    const mainRoot = await createRepository('0.1.0')
+    initGitRepository(mainRoot, 'main')
+
+    const poisonedEnv = {
+      ...process.env,
+      GIT_DIR: join(mainRoot, '.git'),
+      GIT_WORK_TREE: mainRoot,
+      GIT_OBJECT_DIRECTORY: '/nonexistent/git-objects',
+      GIT_EXEC_PATH: '/nonexistent/git-exec',
+      GIT_CONFIG_COUNT: '1',
+      GIT_CONFIG_KEY_0: 'core.fsmonitor',
+      GIT_CONFIG_VALUE_0: 'false',
+      GIT_CONFIG_PARAMETERS: "'core.hooksPath=/nonexistent/hooks'",
+      GCM_INTERACTIVE: 'always',
+    }
+
+    const devPrepared = spawnSync(process.execPath, [releaseScript, 'prepare', '--root', devRoot], {
+      encoding: 'utf8',
+      env: poisonedEnv,
+    })
+    expect(devPrepared.status, devPrepared.stderr).toBe(0)
+    expect(devPrepared.stdout).toContain('Prepared release 0.1.1')
+
+    const mainRejected = spawnSync(process.execPath, [releaseScript, 'prepare', '--root', mainRoot], {
+      encoding: 'utf8',
+      env: {
+        ...poisonedEnv,
+        GIT_DIR: join(devRoot, '.git'),
+        GIT_WORK_TREE: devRoot,
+      },
+    })
+    expect(mainRejected.status).toBe(1)
+    expect(mainRejected.stderr).toContain("Release prepare must run on branch 'dev', got 'main'")
+  })
 })

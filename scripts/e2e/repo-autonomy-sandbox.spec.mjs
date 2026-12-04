@@ -18,6 +18,7 @@ import { inspectLinuxPeerCredentials } from '../../plugins/assistant-actions/lib
 import { commitOnGitHub, createPullRequestOnGitHub, inspectGitHub } from '../../plugins/assistant-actions/lib/github.js'
 import { EventTriggersService } from '../../plugins/event-triggers/lib/index.js'
 import { readGitHubRepositoryObservation } from '../../plugins/event-triggers/lib/github-sensor.js'
+import { buildSanitizedGitEnv } from '../../packages/assistant-growth-contract/lib/index.js'
 
 const execFileAsync = promisify(execFile)
 const root = fileURLToPath(new URL('../../', import.meta.url))
@@ -38,7 +39,11 @@ const FIXED_SUMMARIZE = [
 ].join('\n') + '\n'
 
 async function git(repoPath, args) {
-  const { stdout } = await execFileAsync('git', ['--git-dir', repoPath, ...args], { encoding: 'utf8' })
+  const { stdout } = await execFileAsync(
+    'git',
+    ['-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', '-c', 'protocol.allow=never', '--git-dir', repoPath, ...args],
+    { encoding: 'utf8', env: buildSanitizedGitEnv(process.env) },
+  )
   return stdout.trim()
 }
 

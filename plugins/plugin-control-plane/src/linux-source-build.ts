@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto'
 import { spawn } from 'node:child_process'
 import { join } from 'node:path'
+import { buildSanitizedGitEnv, stripInheritedGitEnv } from '@dsh-ray/assistant-growth-contract'
 import { consumeLinuxRepositoryAdmissionRefusal, verifyLinuxRuntime, linuxRuntimeDigest } from '@dsh-ray/assistant-isolation'
 import type { LinuxRepositoryRunner } from '@dsh-ray/assistant-isolation'
 import { ControlPlaneCliError } from './errors.js'
@@ -41,18 +42,28 @@ export interface LinuxSourceBuildInput {
 }
 function fail(message: string): never { throw new ControlPlaneCliError('SOURCE_BOUNDARY', `Linux source build ${message}`) }
 
-function archiveEnvironment(input: LinuxSourceBuildInput): NodeJS.ProcessEnv {
-  return { ...input.environment, GIT_ATTR_NOSYSTEM: '1', GIT_CONFIG_NOSYSTEM: '1',
-    GIT_CONFIG_SYSTEM: '/dev/null', GIT_CONFIG_GLOBAL: '/dev/null' }
+const GIT_HARDENING_FLAGS = [
+  '-c', 'core.hooksPath=/dev/null',
+  '-c', 'core.fsmonitor=false',
+  '-c', 'protocol.allow=never',
+] as const
+
+function archiveEnvironment(input: LinuxSourceBuildInput, gitIndexFile?: string): NodeJS.ProcessEnv {
+  return buildSanitizedGitEnv(
+    input.environment,
+    gitIndexFile === undefined ? {} : { allowlistOverrides: { GIT_INDEX_FILE: gitIndexFile } },
+  )
 }
 
 /** Commit archives enable export-subst, unlike tree archives. Reject active
  * substitutions through Git's parser so the archive retains exact tree bytes. */
 async function rejectArchiveSubstitutions(input: LinuxSourceBuildInput, temporary: string): Promise<void> {
-  const environment = { ...archiveEnvironment(input), GIT_INDEX_FILE: join(temporary, 'index') }
-  const paths = await runLocalBuffer('git', ['-c', 'core.attributesFile=/dev/null', 'ls-files', '-z'],
-    input.worktree, environment, { maximumOutput: 8 * 1024 ** 2, signal: input.signal })
-  const git = spawn('/usr/bin/git', ['-c', 'core.attributesFile=/dev/null', 'check-attr', '--cached', '-z', 'export-subst', '--stdin'],
+  const gitIndexFile = join(temporary, 'index')
+  const cleanEnvironment = stripInheritedGitEnv(input.environment)
+  const environment = archiveEnvironment(input, gitIndexFile)
+  const paths = await runLocalBuffer('git', [...GIT_HARDENING_FLAGS, '-c', 'core.attributesFile=/dev/null', 'ls-files', '-z'],
+    input.worktree, cleanEnvironment, { maximumOutput: 8 * 1024 ** 2, signal: input.signal, gitEnv: { GIT_INDEX_FILE: gitIndexFile } })
+  const git = spawn('/usr/bin/git', [...GIT_HARDENING_FLAGS, '-c', 'core.attributesFile=/dev/null', 'check-attr', '--cached', '-z', 'export-subst', '--stdin'],
     { cwd: input.worktree, env: environment, stdio: ['pipe', 'pipe', 'pipe'], shell: false })
   const closed = new Promise<number | null>(resolve => {
     git.once('error', () => resolve(null)); git.once('close', resolve)
@@ -86,7 +97,7 @@ async function rejectArchiveSubstitutions(input: LinuxSourceBuildInput, temporar
 /** First pass keeps only a digest; only the admitted factory retains archive bytes. */
 async function archive(input: LinuxSourceBuildInput, commit: string, collect: boolean): Promise<{ sizeBytes: number; sha256: string; bytes?: Buffer }> {
   input.signal.throwIfAborted()
-  const git = spawn('/usr/bin/git', ['-c', 'core.attributesFile=/dev/null', 'archive', '--format=tar', commit], {
+  const git = spawn('/usr/bin/git', [...GIT_HARDENING_FLAGS, '-c', 'core.attributesFile=/dev/null', 'archive', '--format=tar', commit], {
     cwd: input.worktree, env: archiveEnvironment(input), stdio: ['ignore', 'pipe', 'pipe'], shell: false,
   })
   let diagnostic = ''
@@ -157,7 +168,7 @@ async function runLinuxPreparedChecksOwned(provided: LinuxSourceBuildInput,
   attempt.cleanupFailed = true
   const authorized = await checkedSourceSnapshot(input.worktree, input.baseCommit, input.scope, input.environment, undefined, input.signal)
   attempt.cleanupFailed = false
-  const baseLock = input.creation || input.revision ? await runLocalBuffer('git', ['show', `${input.baseCommit}:pnpm-lock.yaml`],
+  const baseLock = input.creation || input.revision ? await runLocalBuffer('git', [...GIT_HARDENING_FLAGS, 'show', `${input.baseCommit}:pnpm-lock.yaml`],
     input.worktree, input.environment, { maximumOutput: 8_388_608, signal: input.signal }) : undefined
   attempt.cleanupFailed = true
   const snapshot = await sourceTree(input.worktree, input.baseCommit, input.scope, input.environment, input.signal)
@@ -170,18 +181,28 @@ async function runLinuxPreparedChecksOwned(provided: LinuxSourceBuildInput,
     attempt.cleanupFailed = true
     await verifySourcePreparation(input)
     attempt.cleanupFailed = false
-    const packageJson = JSON.parse(await runLocalCommand('git', ['show', `${snapshot.tree}:plugins/${input.name}/package.json`],
+    const packageJson = JSON.parse(await runLocalCommand('git', [...GIT_HARDENING_FLAGS, 'show', `${snapshot.tree}:plugins/${input.name}/package.json`],
       input.worktree, input.environment, { capture: true, maximumOutput: 65536, signal: input.signal })) as { version?: unknown }
     if (typeof packageJson.version !== 'string' || !/^[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/u.test(packageJson.version)) fail('package version is invalid')
     await rejectArchiveSubstitutions(input, snapshot.temporary)
     // A tree archive otherwise uses the current time. A fixed, unreferenced
     // commit gives both archive passes identical metadata without changing HEAD.
-    const commit = (await runLocalCommand('git', ['-c', 'commit.gpgSign=false', '-c', 'core.hooksPath=/dev/null',
+    const commit = (await runLocalCommand('git', [...GIT_HARDENING_FLAGS, '-c', 'commit.gpgSign=false',
       'commit-tree', snapshot.tree, '-m', 'DSH immutable source archive'], input.worktree,
-    { ...input.environment, GIT_AUTHOR_NAME: 'DSH', GIT_AUTHOR_EMAIL: 'source@dsh.invalid',
-      GIT_COMMITTER_NAME: 'DSH', GIT_COMMITTER_EMAIL: 'source@dsh.invalid',
-      GIT_AUTHOR_DATE: '2000-01-01T00:00:00Z', GIT_COMMITTER_DATE: '2000-01-01T00:00:00Z' },
-    { capture: true, maximumOutput: 128, signal: input.signal })).trim()
+    stripInheritedGitEnv(input.environment),
+    {
+      capture: true,
+      maximumOutput: 128,
+      signal: input.signal,
+      gitEnv: {
+        GIT_AUTHOR_NAME: 'DSH',
+        GIT_AUTHOR_EMAIL: 'source@dsh.invalid',
+        GIT_COMMITTER_NAME: 'DSH',
+        GIT_COMMITTER_EMAIL: 'source@dsh.invalid',
+        GIT_AUTHOR_DATE: '2000-01-01T00:00:00Z',
+        GIT_COMMITTER_DATE: '2000-01-01T00:00:00Z',
+      },
+    })).trim()
     if (!/^[a-f0-9]{40}$/u.test(commit)) fail('archive commit is invalid')
     const declared = await archive(input, commit, false)
     const env = ['PATH=/runtime/0/bin:/runtime/0/pnpm-native:/usr/bin:/bin', 'HOME=/tmp', 'CI=true',

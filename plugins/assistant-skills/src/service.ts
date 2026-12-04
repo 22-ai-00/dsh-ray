@@ -3,7 +3,7 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import { ToolCallId } from '@deepseek-ai/dsh-llm/brand'
 import type { ToolExecution, ToolRunContext } from '@deepseek-ai/dsh-tools'
 import { defineTool } from '@deepseek-ai/dsh-tools'
-import { registerCatalogAwareTool } from '@dsh-ray/assistant-growth-contract'
+import { buildGitConfigNeutralizationArgs, buildSanitizedGitEnv, registerCatalogAwareTool } from '@dsh-ray/assistant-growth-contract'
 import { executeNestedTool } from './tool-batch.js'
 import type { SkillProviderControl } from '@deepseek-ai/dsh-skill'
 import type { AssistantDeliveryService } from '@dsh-ray/assistant-delivery'
@@ -2862,28 +2862,47 @@ export class AssistantSkillsService extends Service {
       try {
         const wsStat = await lstat(scope.workspace)
         if (wsStat.isDirectory() && !wsStat.isSymbolicLink()) {
+          const gitEnv = buildSanitizedGitEnv(
+            {
+              PATH: process.env['PATH'] ?? '/usr/bin:/bin',
+              HOME: '/nonexistent',
+            },
+            { allowlistOverrides: { GIT_ALLOW_PROTOCOL: '' } },
+          )
+          const baseFlags = [
+            '--no-optional-locks',
+            '-c', 'core.hooksPath=/dev/null',
+            '-c', 'core.fsmonitor=false',
+            '-c', 'core.attributesFile=/dev/null',
+            '-c', 'protocol.allow=never',
+          ] as const
+          let neutral: string[] = []
+          try {
+            const { stdout: cfgOut } = await execFileAsync(
+              'git',
+              [...baseFlags, 'config', '--includes', '--null', '--get-regexp', '^(filter|diff)\\.'],
+              {
+                cwd: scope.workspace,
+                env: gitEnv,
+                shell: false,
+                timeout: 5000,
+              },
+            )
+            neutral = buildGitConfigNeutralizationArgs(cfgOut)
+          } catch (cfgErr: unknown) {
+            if ((cfgErr as { code?: unknown } | null)?.code !== 1) throw cfgErr
+          }
           const { stdout } = await execFileAsync(
             'git',
             [
-              '--no-optional-locks',
-              '-c', 'core.hooksPath=/dev/null',
-              '-c', 'core.fsmonitor=false',
-              '-c', 'core.attributesFile=/dev/null',
-              '-c', 'protocol.file.allow=user',
+              ...baseFlags,
+              ...neutral,
               'status',
               '--porcelain',
             ],
             {
               cwd: scope.workspace,
-              env: {
-                PATH: process.env['PATH'] ?? '/usr/bin:/bin',
-                LANG: 'C',
-                LC_ALL: 'C',
-                HOME: '/nonexistent',
-                GIT_CONFIG_NOSYSTEM: '1',
-                GIT_CONFIG_GLOBAL: '/dev/null',
-                GIT_TERMINAL_PROMPT: '0',
-              },
+              env: gitEnv,
               shell: false,
               timeout: 5000,
             },

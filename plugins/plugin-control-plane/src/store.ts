@@ -19,7 +19,7 @@ import { validateCreationCapabilitySource, type CreationCapabilitySourceSnapshot
 import { validateSourceRevisionBinding, type SourceRevisionBinding } from './source-revision.js'
 import { validateSourceCreationFiles, validateSourceCreationGrant, normalizeSourceCreationGrant,
   type CandidatePluginKind, type SourceCreationBinding } from './source-creation.js'
-import { anySourceGrowthRunDigest as sourceGrowthRunDigest, growthObjectDigest, isSourceOwnerContinuation, isPluginRevisionTaskSource, validateAnySourceGrowthRunBinding, validatePluginRevisionRegressionCertificate, validatePluginRevisionVerificationCertificate, validatePluginCreationVerificationCertificate, validateRevisionAcceptanceAuthorityRef,
+import { anySourceGrowthRunDigest as sourceGrowthRunDigest, buildSanitizedGitEnv, growthObjectDigest, isSourceOwnerContinuation, isPluginRevisionTaskSource, validateAnySourceGrowthRunBinding, validatePluginRevisionRegressionCertificate, validatePluginRevisionVerificationCertificate, validatePluginCreationVerificationCertificate, validateRevisionAcceptanceAuthorityRef,
   type PluginCreationVerificationCertificate, type PluginRevisionRegressionCertificate, type PluginRevisionVerificationCertificate, type RevisionAcceptanceAuthorityRef } from '@dsh-ray/assistant-growth-contract'
 import { validateAdoptionHandoffTerms, type AdoptionHandoffRecord, type AdoptionHandoffTerms } from './adoption-handoff.js'
 import type { OwnerInstructionReviewBudget, OwnerInstructionReviewFreeze, OwnerInstructionReviewWindow,
@@ -130,11 +130,12 @@ export class ControlPlaneStoreError extends Error {
 }
 
 function sourceMaintenanceGit(cwd: string, args: readonly string[]): string {
-  const result = spawnSync('git', ['-c','core.hooksPath=/dev/null','-c','protocol.allow=never',
-    '-c','gc.auto=0',...args], { cwd, encoding: 'utf8', timeout: 30_000, maxBuffer: 16384,
-    env: { LANG: 'C', LC_ALL: 'C', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null',
-      GIT_CONFIG_SYSTEM: '/dev/null', GIT_CONFIG_COUNT: '0', GIT_ALLOW_PROTOCOL: 'file',
-      GIT_NO_REPLACE_OBJECTS: '1', GIT_TERMINAL_PROMPT: '0', GIT_NO_LAZY_FETCH: '1' } })
+  const result = spawnSync('git', ['-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', '-c', 'protocol.allow=never',
+    '-c', 'gc.auto=0', ...args], { cwd, encoding: 'utf8', timeout: 30_000, maxBuffer: 16384,
+    env: buildSanitizedGitEnv(
+      { PATH: process.env.PATH ?? '/usr/bin:/bin', HOME: '/nonexistent' },
+      { allowlistOverrides: { GIT_ALLOW_PROTOCOL: 'file' } },
+    ) })
   if (result.error || result.status !== 0 || result.signal || typeof result.stdout !== 'string') {
     throw new ControlPlaneStoreError('conflict', 'source maintenance Git evidence failed')
   }

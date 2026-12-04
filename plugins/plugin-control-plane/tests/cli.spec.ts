@@ -1278,13 +1278,18 @@ describe.sequential('trusted staged CLI', () => {
       .rejects.not.toThrow('TOP-SECRET-STDERR')
   })
 
-  test('rejects secret-bearing environment allowlist entries in the owner trust file', async () => {
+  test('rejects secret-bearing and git execution-control environment allowlist entries in the owner trust file', async () => {
     const value = await fixture(); const invalid = { ...value.trust, executor: { ...value.trust.executor, environmentAllowlist: ['PATH', 'API_TOKEN'] } }
     await writeFile(value.trustPath, JSON.stringify(invalid), { mode: 0o600 }); await chmod(value.trustPath, 0o600)
     await expect(loadTrustConfig(value.trustPath)).rejects.toThrow('secret-bearing')
     await writeFile(value.trustPath, JSON.stringify({ ...value.trust,
       hostAttestor: { ...value.trust.hostAttestor, environmentAllowlist: ['NODE_OPTIONS'] } }), { mode: 0o600 })
     await expect(loadTrustConfig(value.trustPath)).rejects.toThrow('invalid or secret-bearing')
+    for (const forbiddenGitVar of ['GIT_DIR', 'GIT_INDEX_FILE', 'GCM_INTERACTIVE']) {
+      await writeFile(value.trustPath, JSON.stringify({ ...value.trust,
+        executor: { ...value.trust.executor, environmentAllowlist: ['PATH', forbiddenGitVar] } }), { mode: 0o600 })
+      await expect(loadTrustConfig(value.trustPath)).rejects.toThrow('invalid or secret-bearing')
+    }
     await writeFile(value.trustPath, JSON.stringify({ ...value.trust,
       hostAttestor: { ...value.trust.hostAttestor, interpreter: null } }), { mode: 0o600 })
     await expect(loadTrustConfig(value.trustPath)).rejects.toThrow('interpreter')

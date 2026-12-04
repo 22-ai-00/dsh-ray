@@ -55,8 +55,27 @@ async function candidateFiles(option) {
 }
 
 function committedSources(repository, requestedBase) {
-  const git = (...argv) => execFileSync('/usr/bin/git', argv, { cwd: repository, maxBuffer: 16 * 1024 * 1024,
-    env: { PATH: process.env.PATH, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null' } })
+  const gitEnv = {
+    PATH: process.env.PATH ?? '/usr/bin:/bin',
+    LANG: 'C',
+    LC_ALL: 'C',
+    GIT_CONFIG_NOSYSTEM: '1',
+    GIT_CONFIG_GLOBAL: '/dev/null',
+    GIT_CONFIG_SYSTEM: '/dev/null',
+    GIT_CONFIG_COUNT: '0',
+    GIT_ATTR_NOSYSTEM: '1',
+    GIT_NO_REPLACE_OBJECTS: '1',
+    GIT_NO_LAZY_FETCH: '1',
+    GIT_LFS_SKIP_SMUDGE: '1',
+    GIT_TERMINAL_PROMPT: '0',
+    GCM_INTERACTIVE: 'never',
+    GIT_OPTIONAL_LOCKS: '0',
+  }
+  const git = (...argv) => execFileSync('/usr/bin/git', ['-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', '-c', 'protocol.allow=never', ...argv], {
+    cwd: repository,
+    maxBuffer: 16 * 1024 * 1024,
+    env: gitEnv,
+  })
   const baseCommit = requestedBase ?? git('rev-parse', 'HEAD').toString().trim()
   if (!/^[a-f0-9]{40}$/.test(baseCommit)) die('expected a full immutable base commit')
   if (git('rev-parse', '--verify', `${baseCommit}^{commit}`).toString().trim() !== baseCommit) die('invalid base commit')

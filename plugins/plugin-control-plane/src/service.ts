@@ -3459,7 +3459,7 @@ export class PluginControlPlaneService extends Service {
     const environment = inheritedEnvironment(trust)
     const baseline = this.config.sourceJobs?.repository === repository ? this.config.sourceJobs.baseline : undefined
     const baseCommit = baseline === undefined
-      ? (await runLocalCommand('git', ['rev-parse', 'HEAD'], repository, environment, { capture: true })).trim()
+      ? (await runLocalCommand('git', ['-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', '-c', 'protocol.allow=never', 'rev-parse', 'HEAD'], repository, environment, { capture: true })).trim()
       : await resolveSourceBaseline({ repository, config: baseline, environment, signal, assertCurrent, trust,
         readHistory: () => this.store.getSourceBaselineHistory(repository),
         readMaintenance: () => this.store.getSourceMaintenanceRecords(repository) })

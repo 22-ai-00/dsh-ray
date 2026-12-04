@@ -1,6 +1,7 @@
+import { execFileSync } from 'node:child_process'
 import { chmod, cp, link, mkdir, readFile, rename, rm, stat, symlink, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
-import { afterEach, describe, expect, test } from 'vitest'
+import { afterEach, describe, expect, test, vi } from 'vitest'
 import { prepareRsiLocalCohort, readRsiLocalCohort, verifyRsiLocalInstalledPackages, rsiLocalPeerOverrides,
   readRsiLocalArtifactManifest, type RsiLocalCohortPorts } from '../src/rsi-local-cohort.js'
 import { localCohortFixture, installFixture } from './fixtures/rsi-local-cohort.js'
@@ -125,6 +126,36 @@ describe('frozen local tarball cohort', () => {
     await rm(outside)
     expect((await stat(receipt)).nlink).toBe(1)
     await expect(readRsiLocalCohort({ dshHome: f.home, profile: f.profile, source: f.source })).resolves.toEqual(cohort)
+  })
+
+  test('prepareRsiLocalCohort ignores poisoned GIT_* environment variables and repo core.fsmonitor', async () => {
+    const f = await fixture()
+    const decoy = join(f.root, 'decoy')
+    const fsmonitorMarker = join(f.root, 'cohort-fsmonitor-ran')
+    await mkdir(decoy, { recursive: true })
+    const cleanEnv = { PATH: process.env.PATH ?? '/usr/bin:/bin', HOME: f.root, LANG: 'C', LC_ALL: 'C' }
+    execFileSync('/usr/bin/git', ['init', '-q'], { cwd: decoy, env: cleanEnv })
+    await writeFile(join(decoy, 'decoy.txt'), 'decoy\n')
+    execFileSync('/usr/bin/git', ['add', '.'], { cwd: decoy, env: cleanEnv })
+    execFileSync('/usr/bin/git', ['-c', 'user.name=Decoy', '-c', 'user.email=decoy@example.invalid', '-c', 'commit.gpgsign=false', 'commit', '-qm', 'decoy'], { cwd: decoy, env: cleanEnv })
+    execFileSync('/usr/bin/git', ['config', 'core.fsmonitor', `touch ${fsmonitorMarker}`], { cwd: f.sourceRepository, env: cleanEnv })
+
+    try {
+      vi.stubEnv('GIT_DIR', join(decoy, '.git'))
+      vi.stubEnv('GIT_WORK_TREE', decoy)
+      vi.stubEnv('GIT_INDEX_FILE', join(decoy, '.git', 'index'))
+      vi.stubEnv('GIT_CONFIG_COUNT', '1')
+      vi.stubEnv('GIT_CONFIG_KEY_0', 'core.fsmonitor')
+      vi.stubEnv('GIT_CONFIG_VALUE_0', `touch ${fsmonitorMarker}`)
+      vi.stubEnv('GIT_CONFIG_PARAMETERS', `'core.fsmonitor=touch ${fsmonitorMarker}'`)
+      vi.stubEnv('GCM_INTERACTIVE', 'always')
+
+      const cohort = await prepareRsiLocalCohort({ dshHome: f.home, profile: f.profile, source: f.source, bundles: ['target'] }, f.ports)
+      expect(cohort.sourceCommit).toBe(f.source.sourceCommit)
+      await expect(stat(fsmonitorMarker)).rejects.toMatchObject({ code: 'ENOENT' })
+    } finally {
+      vi.unstubAllEnvs()
+    }
   })
 })
 

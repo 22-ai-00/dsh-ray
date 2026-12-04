@@ -514,7 +514,65 @@ function runPinnedNodeModule(interpreter, module, source, cwd, input, hooks = {}
     try { hooks.afterFinally?.() } finally { closePinnedFile(script); closePinnedFile(node) }
   }
 }
-const SAFE_GIT_CONFIG = ['-c', 'core.hooksPath=/dev/null', '-c', 'core.attributesFile=/dev/null']
+const SAFE_GIT_CONFIG = [
+  '-c', 'core.hooksPath=/dev/null',
+  '-c', 'core.fsmonitor=false',
+  '-c', 'core.attributesFile=/dev/null',
+  '-c', 'protocol.allow=never',
+]
+const HARDENED_GIT_ENV = Object.freeze({
+  GIT_CONFIG_NOSYSTEM: '1',
+  GIT_CONFIG_GLOBAL: '/dev/null',
+  GIT_CONFIG_SYSTEM: '/dev/null',
+  GIT_CONFIG_COUNT: '0',
+  GIT_ATTR_NOSYSTEM: '1',
+  GIT_NO_REPLACE_OBJECTS: '1',
+  GIT_NO_LAZY_FETCH: '1',
+  GIT_LFS_SKIP_SMUDGE: '1',
+  GIT_TERMINAL_PROMPT: '0',
+  GCM_INTERACTIVE: 'never',
+  GIT_OPTIONAL_LOCKS: '0',
+  ...(process.platform === 'win32' ? {} : { GIT_ASKPASS: '/bin/false' }),
+})
+function buildGitConfigNeutralizationArgs(nullDelimitedOutput) {
+  const neutralizedKeys = new Set()
+  const filterNames = new Set()
+  const args = []
+  const assertSafeConfigKey = key => {
+    if (!key || key.includes('=') || key.includes('\0') || key.includes('\r') || key.includes('\n')) {
+      fail(`unsafe local Git config key cannot be safely neutralized: ${JSON.stringify(key)}`)
+    }
+  }
+  for (const record of nullDelimitedOutput.split('\0')) {
+    if (record === '') continue
+    const newline = record.indexOf('\n')
+    const key = newline === -1 ? record : record.slice(0, newline)
+    if (!key) continue
+    const firstDot = key.indexOf('.')
+    const lastDot = key.lastIndexOf('.')
+    if (firstDot <= 0) continue
+    const section = key.slice(0, firstDot).toLowerCase()
+    const variable = key.slice(lastDot + 1).toLowerCase()
+    if (section === 'diff' && firstDot === lastDot && variable === 'external') {
+      assertSafeConfigKey(key)
+      if (!neutralizedKeys.has('diff.external')) { neutralizedKeys.add('diff.external'); args.push('-c', 'diff.external=') }
+    } else if (section === 'diff' && firstDot < lastDot && (variable === 'command' || variable === 'textconv')) {
+      assertSafeConfigKey(key)
+      if (!neutralizedKeys.has(key)) { neutralizedKeys.add(key); args.push('-c', `${key}=`) }
+    } else if (section === 'filter' && firstDot < lastDot
+      && (variable === 'clean' || variable === 'smudge' || variable === 'process' || variable === 'required')) {
+      assertSafeConfigKey(key)
+      filterNames.add(key.slice(firstDot + 1, lastDot))
+      if (variable !== 'required' && !neutralizedKeys.has(key)) { neutralizedKeys.add(key); args.push('-c', `${key}=`) }
+    }
+  }
+  for (const filterName of filterNames) {
+    const requiredKey = `filter.${filterName}.required`
+    assertSafeConfigKey(requiredKey)
+    if (!neutralizedKeys.has(requiredKey)) { neutralizedKeys.add(requiredKey); args.push('-c', `${requiredKey}=false`) }
+  }
+  return args
+}
 function openSandboxContext(build, workspace, output, runRoot) {
   const storeProjects = join(runRoot, 'store-projects')
   if (!existsSync(storeProjects)) mkdirSync(storeProjects, { mode: 0o700 })
@@ -629,22 +687,26 @@ export function buildLocalUpdateCohort(value) {
 }
 function git(gitValue, args, cwd, environment = {}, hooks = {}) {
   return command(gitValue.executable, [...SAFE_GIT_CONFIG, ...args], cwd,
-    { GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', ...environment }, undefined, [],
-    { beforeSpawn: hooks.beforeGitSpawn, afterSpawn: hooks.afterGitSpawn, afterFinally: hooks.afterGitFinally })
+    { ...HARDENED_GIT_ENV, ...environment }, undefined, [],
+    { beforeSpawn: hooks.beforeGitSpawn, afterSpawn: hooks.afterGitSpawn, afterFinally: hooks.afterGitFinally, allowedStatuses: hooks.allowedStatuses })
 }
 function remoteRef(gitValue, ref, hooks = {}) {
-  const output = command(gitValue.executable, ['--git-dir', gitValue.remote, 'show-ref', '--verify', '--hash', ref], gitValue.remote, {}, undefined, [], {
-    beforeSpawn: hooks.beforeGitSpawn, afterSpawn: hooks.afterGitSpawn, afterFinally: hooks.afterGitFinally, allowedStatuses: [1, 128],
-  }).toString('utf8').trim()
+  const output = command(gitValue.executable, [...SAFE_GIT_CONFIG, '--git-dir', gitValue.remote, 'show-ref', '--verify', '--hash', ref], gitValue.remote,
+    HARDENED_GIT_ENV, undefined, [], {
+      beforeSpawn: hooks.beforeGitSpawn, afterSpawn: hooks.afterGitSpawn, afterFinally: hooks.afterGitFinally, allowedStatuses: [1, 128],
+    }).toString('utf8').trim()
   return output === '' ? undefined : output
 }
 function commitEnvironment(config, requestedAt) {
   const date = new Date(requestedAt).toISOString()
   return {
-    GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null',
     GIT_AUTHOR_NAME: config.authorName, GIT_AUTHOR_EMAIL: config.authorEmail, GIT_AUTHOR_DATE: date,
     GIT_COMMITTER_NAME: config.authorName, GIT_COMMITTER_EMAIL: config.authorEmail, GIT_COMMITTER_DATE: date,
   }
+}
+function localGitNeutralizationArgs(gitValue, cwd) {
+  const output = git(gitValue, ['config', '--includes', '--null', '--get-regexp', '^(filter|diff)\\.'], cwd, {}, { allowedStatuses: [0, 1] })
+  return buildGitConfigNeutralizationArgs(output.toString('utf8'))
 }
 function safeScope(value) {
   if (!Array.isArray(value) || value.length === 0 || value.length > 64) fail('source scope is invalid')
@@ -652,9 +714,10 @@ function safeScope(value) {
   return scope
 }
 function changedPaths(gitValue, worktree, baseCommit) {
-  const tracked = git(gitValue, ['--literal-pathspecs', 'diff', '--no-renames', '--name-only', '-z', baseCommit, '--'], worktree)
+  const neutral = localGitNeutralizationArgs(gitValue, worktree)
+  const tracked = git(gitValue, [...neutral, '--literal-pathspecs', '-c', 'diff.external=', 'diff', '--no-ext-diff', '--no-textconv', '--no-renames', '--name-only', '-z', baseCommit, '--'], worktree)
     .toString('utf8').split('\0').filter(Boolean)
-  const untracked = git(gitValue, ['--literal-pathspecs', 'ls-files', '--others', '--exclude-standard', '-z'], worktree)
+  const untracked = git(gitValue, [...neutral, '--literal-pathspecs', 'ls-files', '--others', '--exclude-standard', '-z'], worktree)
     .toString('utf8').split('\0').filter(Boolean)
   return [...new Set([...tracked, ...untracked])].sort()
 }
@@ -665,12 +728,13 @@ function pathAllowed(path, scope) {
 function sourceDigests(gitValue, worktree, baseCommit, scope, operationDirectory) {
   const indexPath = join(operationDirectory, 'source.index')
   rmSync(indexPath, { force: true })
-  const environment = { GIT_INDEX_FILE: indexPath, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null' }
-  git(gitValue, ['read-tree', baseCommit], worktree, environment)
-  git(gitValue, ['--literal-pathspecs', 'add', '--all', '--', ...scope], worktree, environment)
-  const tree = git(gitValue, ['write-tree'], worktree, environment).toString('utf8').trim()
-  const treeListing = git(gitValue, ['--literal-pathspecs', '-c', 'core.quotepath=false', 'ls-files', '--stage', '-z', '--', ...scope], worktree, environment)
-  const patch = git(gitValue, ['--literal-pathspecs', '-c', 'core.quotepath=false', 'diff', '--cached', '--binary', '--full-index', '--no-color',
+  const neutral = localGitNeutralizationArgs(gitValue, worktree)
+  const environment = { GIT_INDEX_FILE: indexPath }
+  git(gitValue, [...neutral, 'read-tree', baseCommit], worktree, environment)
+  git(gitValue, [...neutral, '--literal-pathspecs', 'add', '--all', '--', ...scope], worktree, environment)
+  const tree = git(gitValue, [...neutral, 'write-tree'], worktree, environment).toString('utf8').trim()
+  const treeListing = git(gitValue, [...neutral, '--literal-pathspecs', '-c', 'core.quotepath=false', 'ls-files', '--stage', '-z', '--', ...scope], worktree, environment)
+  const patch = git(gitValue, [...neutral, '--literal-pathspecs', '-c', 'core.quotepath=false', '-c', 'diff.external=', 'diff', '--no-ext-diff', '--no-textconv', '--cached', '--binary', '--full-index', '--no-color',
     baseCommit, '--', ...scope], worktree, environment)
   if (!COMMIT.test(tree) || patch.length === 0) fail('source change is empty')
   const binding = Buffer.from(`${baseCommit}\0${JSON.stringify(scope)}\0`)
@@ -1009,7 +1073,7 @@ function prPhase(request, config, context, authorization) {
   const prId = `pr-${sha256Bytes(request.operationId).slice(0, 32)}`; const ref = `refs/dsh-release/pulls/${prId}/head`
   const prior = remoteRef(gitValue, ref)
   assertUnexpired(request, 'PR creation')
-  if (prior === undefined) git(gitValue, ['push', '--force-with-lease=' + ref + ':', gitValue.remote, `${headCommit}:${ref}`], worktree)
+  if (prior === undefined) git(gitValue, ['-c', 'protocol.file.allow=always', 'push', '--force-with-lease=' + ref + ':', gitValue.remote, `${headCommit}:${ref}`], worktree, { GIT_ALLOW_PROTOCOL: 'file' })
   else if (prior !== headCommit) fail('PR ref already exists with a different head')
   if (remoteRef(gitValue, ref) !== headCommit) fail('PR ref did not become durable')
   return { kind: 'pr', prId, baseCommit, headCommit,
@@ -1286,7 +1350,7 @@ function unpackPackage(build, tarball, staging, runRoot, hooks) {
 function runIsolatedBuild(request, context, runNumber, gitValue, build, packagePath, sourceBundle, hooks) {
   const runRoot = join(context.directory, `build-${runNumber}`); rmSync(runRoot, { recursive: true, force: true }); mkdirSync(runRoot, { mode: 0o700 })
   const checkout = join(runRoot, 'checkout'); mkdirSync(checkout, { mode: 0o700 }); git(gitValue, ['init'], checkout, {}, hooks)
-  git(gitValue, ['fetch', sourceBundle, temporaryBuildRef(request)], checkout, {}, hooks); git(gitValue, ['checkout', '--detach', 'FETCH_HEAD'], checkout, {}, hooks)
+  git(gitValue, ['-c', 'protocol.file.allow=always', 'fetch', sourceBundle, temporaryBuildRef(request)], checkout, { GIT_ALLOW_PROTOCOL: 'file' }, hooks); git(gitValue, ['checkout', '--detach', 'FETCH_HEAD'], checkout, {}, hooks)
   if (git(gitValue, ['rev-parse', 'HEAD'], checkout).toString('utf8').trim() !== request.input.mergeCommit
     || git(gitValue, ['status', '--porcelain=v1', '--untracked-files=all'], checkout).length !== 0) fail('exact build checkout is not clean')
   const workspace = join(runRoot, 'workspace'); copyBuildWorkspace(checkout, workspace)

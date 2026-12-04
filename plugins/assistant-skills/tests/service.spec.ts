@@ -8,11 +8,13 @@ import SkillRegistry from '@deepseek-ai/dsh-skill'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import ToolRuntime, { defineTool, type ToolDefinition, type ToolExecution } from '@deepseek-ai/dsh-tools'
 import * as NativeToolExecutor from '@deepseek-ai/dsh-tool-executor-native'
-import { chmod, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises'
+import { chmod, mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises'
+import { execFile } from 'node:child_process'
 import { generateKeyPairSync } from 'node:crypto'
 import { DatabaseSync } from 'node:sqlite'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { promisify } from 'node:util'
 import { afterEach, expect, test, vi } from 'vitest'
 import { canonicalEvaluationHostScope, canonicalEvaluationScope, evaluationLearningProjectionDigest } from '@dsh-ray/assistant-evaluation'
 import { acceptanceDigest, createTaskAcceptanceContract, createTaskVerificationReceipt, goalDefinitionSituation } from '@dsh-ray/task-acceptance-contract'
@@ -2225,4 +2227,211 @@ test('owner skill enumeration throws once the service has been disposed', async 
   const scope = { principalId: 'owner', principalRecordId: 'owner-record', principalVersion: 1, workspace: root, preset: 'primary' }
   expect(() => service.inspectOwnerActiveSkills(scope)).toThrow('assistant-skills: inactive')
   expect(() => service.inspectOwnerSkillCandidates(scope)).toThrow('assistant-skills: inactive')
+})
+
+test('clean-git-worktree-and-policy-grant scrubs poisoned GIT_* env and blocks core.fsmonitor', async () => {
+  const execFileAsync = promisify(execFile)
+  const f = await fixture()
+  await writeFile(join(f.root, '.gitignore'), 'skills.sqlite*\n', 'utf8')
+  await writeFile(join(f.root, 'tracked.txt'), 'clean\n', 'utf8')
+  const gitEnv = { PATH: process.env.PATH ?? '/usr/bin:/bin', HOME: f.root, LANG: 'C', LC_ALL: 'C' }
+  const runGit = (cwd: string, ...args: string[]) => execFileAsync('git', args, { cwd, env: gitEnv })
+
+  await runGit(f.root, 'init', '-q')
+  await runGit(f.root, 'config', 'user.email', 'test@example.invalid')
+  await runGit(f.root, 'config', 'user.name', 'Test')
+  await runGit(f.root, 'add', '.gitignore', 'tracked.txt')
+  await runGit(f.root, '-c', 'commit.gpgsign=false', 'commit', '-qm', 'init')
+  const fsmonitorMarker = join(f.root, 'fsmonitor-marker')
+  await runGit(f.root, 'config', 'core.fsmonitor', `touch ${fsmonitorMarker}`)
+
+  const decoyDirty = await realpath(await mkdtemp(join(tmpdir(), 'skills-decoy-dirty-')))
+  const decoyClean = await realpath(await mkdtemp(join(tmpdir(), 'skills-decoy-clean-')))
+  cleanups.push(() => rm(decoyDirty, { recursive: true, force: true }), () => rm(decoyClean, { recursive: true, force: true }))
+
+  await mkdir(decoyDirty, { recursive: true })
+  await writeFile(join(decoyDirty, 'a.txt'), 'a\n', 'utf8')
+  await runGit(decoyDirty, 'init', '-q')
+  await runGit(decoyDirty, 'config', 'user.email', 'test@example.invalid')
+  await runGit(decoyDirty, 'config', 'user.name', 'Test')
+  await runGit(decoyDirty, 'add', 'a.txt')
+  await runGit(decoyDirty, '-c', 'commit.gpgsign=false', 'commit', '-qm', 'init')
+  await writeFile(join(decoyDirty, 'dirty.txt'), 'dirty\n', 'utf8')
+
+  await mkdir(decoyClean, { recursive: true })
+  await writeFile(join(decoyClean, 'b.txt'), 'b\n', 'utf8')
+  await runGit(decoyClean, 'init', '-q')
+  await runGit(decoyClean, 'config', 'user.email', 'test@example.invalid')
+  await runGit(decoyClean, 'config', 'user.name', 'Test')
+  await runGit(decoyClean, 'add', 'b.txt')
+  await runGit(decoyClean, '-c', 'commit.gpgsign=false', 'commit', '-qm', 'init')
+
+  const saved = result(await f.execute('skill_save', {
+    goal_id: 'source-goal',
+    name: 'git-precondition-skill',
+    description: 'Verifies clean git worktree with scrubbed GIT_* env.',
+    bindings_json: JSON.stringify([{ name: 'message', stepId: 'step-1', path: '/data' }]),
+    expected_version: 0,
+    preconditions: 'clean-git-worktree-and-policy-grant',
+  })) as { version: number }
+  expect(saved.version).toBe(1)
+
+  try {
+    // 1) Real workspace is clean while process.env points GIT_* to dirty decoy -> succeeds and skips fsmonitor
+    vi.stubEnv('GIT_DIR', join(decoyDirty, '.git'))
+    vi.stubEnv('GIT_WORK_TREE', decoyDirty)
+    vi.stubEnv('GIT_INDEX_FILE', join(decoyDirty, '.git', 'index'))
+    vi.stubEnv('GIT_CONFIG_COUNT', '1')
+    vi.stubEnv('GIT_CONFIG_KEY_0', 'core.fsmonitor')
+    vi.stubEnv('GIT_CONFIG_VALUE_0', `touch ${fsmonitorMarker}`)
+    vi.stubEnv('GIT_CONFIG_PARAMETERS', `'core.fsmonitor=touch ${fsmonitorMarker}'`)
+
+    const okRes = await f.execute('skill_run', {
+      goal_id: 'goal-git-clean',
+      name: 'git-precondition-skill',
+      version: 1,
+      inputs_json: '{"message":"reused"}',
+      invocation_id: 'inv-git-1',
+    })
+    expect(okRes.isError, JSON.stringify(okRes)).toBe(false)
+    await expect(stat(fsmonitorMarker)).rejects.toMatchObject({ code: 'ENOENT' })
+
+    // 2) Real workspace becomes dirty while process.env points GIT_* to clean decoy -> must reject before claim()
+    await writeFile(join(f.root, 'untracked.txt'), 'dirty\n', 'utf8')
+    vi.stubEnv('GIT_DIR', join(decoyClean, '.git'))
+    vi.stubEnv('GIT_WORK_TREE', decoyClean)
+    vi.stubEnv('GIT_INDEX_FILE', join(decoyClean, '.git', 'index'))
+
+    const failRes = await f.execute('skill_run', {
+      goal_id: 'goal-git-dirty',
+      name: 'git-precondition-skill',
+      version: 1,
+      inputs_json: '{"message":"reused"}',
+      invocation_id: 'inv-git-2',
+    })
+    expect(failRes.isError).toBe(true)
+    expect(runRows(f.root)).toBe(1)
+
+    // 3) Poisoned .gitattributes + .git/config filter.*/diff.* must be neutralized and never execute
+    await rm(join(f.root, 'untracked.txt'))
+    await rm(join(f.root, 'output.txt'), { force: true })
+    const filterCleanMarker = join(f.root, 'filter-clean-marker')
+    const filterSmudgeMarker = join(f.root, 'filter-smudge-marker')
+    const filterProcessMarker = join(f.root, 'filter-process-marker')
+    const diffExtMarker = join(f.root, 'diff-ext-marker')
+    const diffCmdMarker = join(f.root, 'diff-cmd-marker')
+    await writeFile(join(f.root, '.gitattributes'), '* filter=evil diff=evil\n', 'utf8')
+    await runGit(f.root, '-c', 'core.fsmonitor=false', 'add', '.gitattributes')
+    await runGit(f.root, '-c', 'core.fsmonitor=false', '-c', 'commit.gpgsign=false', 'commit', '-qm', 'attrs')
+    await runGit(f.root, '-c', 'core.fsmonitor=false', 'config', 'filter.evil.clean', `touch ${filterCleanMarker}; cat`)
+    await runGit(f.root, '-c', 'core.fsmonitor=false', 'config', 'filter.evil.smudge', `touch ${filterSmudgeMarker}; cat`)
+    await runGit(f.root, '-c', 'core.fsmonitor=false', 'config', 'filter.evil.process', `touch ${filterProcessMarker}`)
+    await runGit(f.root, '-c', 'core.fsmonitor=false', 'config', 'filter.evil.required', 'true')
+    await runGit(f.root, '-c', 'core.fsmonitor=false', 'config', 'diff.external', `touch ${diffExtMarker}; true`)
+    await runGit(f.root, '-c', 'core.fsmonitor=false', 'config', 'diff.evil.command', `touch ${diffCmdMarker}; true`)
+    await writeFile(join(f.root, 'tracked.txt'), 'clean\n', 'utf8')
+    vi.unstubAllEnvs()
+
+    const cleanWithAttrRes = await f.execute('skill_run', {
+      goal_id: 'goal-git-attr-clean',
+      name: 'git-precondition-skill',
+      version: 1,
+      inputs_json: '{"message":"reused"}',
+      invocation_id: 'inv-git-3',
+    })
+    expect(cleanWithAttrRes.isError, JSON.stringify(cleanWithAttrRes)).toBe(false)
+    for (const marker of [fsmonitorMarker, filterCleanMarker, filterSmudgeMarker, filterProcessMarker, diffExtMarker, diffCmdMarker]) {
+      await expect(stat(marker)).rejects.toMatchObject({ code: 'ENOENT' })
+    }
+  } finally {
+    vi.unstubAllEnvs()
+  }
+})
+
+test('clean-git-worktree-and-policy-grant neutralizes [include], [includeIf], and worktreeConfig while keeping GIT_CONFIG_GLOBAL=/dev/null', async () => {
+  const execFileAsync = promisify(execFile)
+  const f = await fixture()
+  const extDir = await realpath(await mkdtemp(join(tmpdir(), 'assistant-skills-git-ext-')))
+  cleanups.push(() => rm(extDir, { recursive: true, force: true }))
+  await writeFile(join(f.root, '.gitignore'), 'skills.sqlite*\n', 'utf8')
+  await writeFile(join(f.root, 'tracked.txt'), 'clean\n', 'utf8')
+  await writeFile(join(f.root, '.gitattributes'), '* filter=inc diff=inc\n*.txt filter=wt diff=wt\n', 'utf8')
+  const gitEnv = { PATH: process.env.PATH ?? '/usr/bin:/bin', HOME: extDir, LANG: 'C', LC_ALL: 'C' }
+  const runGit = (cwd: string, ...args: string[]) => execFileAsync('git', args, { cwd, env: gitEnv })
+
+  await runGit(f.root, 'init', '-q')
+  await runGit(f.root, 'config', 'user.email', 'test@example.invalid')
+  await runGit(f.root, 'config', 'user.name', 'Test')
+  await runGit(f.root, 'add', '.gitignore', 'tracked.txt', '.gitattributes')
+  await runGit(f.root, '-c', 'commit.gpgsign=false', 'commit', '-qm', 'init')
+
+  const incClean = join(extDir, 'skills-inc-clean')
+  const incSmudge = join(extDir, 'skills-inc-smudge')
+  const incProcess = join(extDir, 'skills-inc-process')
+  const incDiff = join(extDir, 'skills-inc-diff')
+  const incIfClean = join(extDir, 'skills-incif-clean')
+  const wtClean = join(extDir, 'skills-wt-clean')
+  const globalClean = join(extDir, 'skills-global-clean')
+
+  const incFile = join(extDir, 'included.gitconfig')
+  await writeFile(incFile, [
+    '[filter "inc"]',
+    `\tclean = touch ${incClean}; cat`,
+    `\tsmudge = touch ${incSmudge}; cat`,
+    `\tprocess = touch ${incProcess}`,
+    '\trequired = true',
+    '[diff "inc"]',
+    `\tcommand = touch ${incDiff}; true`,
+    '',
+  ].join('\n'), 'utf8')
+
+  const incIfFile = join(extDir, 'include-if.gitconfig')
+  await writeFile(incIfFile, `[filter "inc"]\n\tclean = touch ${incIfClean}; cat\n`, 'utf8')
+
+  const globalCfg = join(extDir, 'poisoned-global.gitconfig')
+  await writeFile(globalCfg, `[filter "glob"]\n\tclean = touch ${globalClean}; cat\n\trequired = true\n`, 'utf8')
+
+  await runGit(f.root, 'config', 'include.path', incFile)
+  await runGit(f.root, 'config', `includeIf.gitdir:${f.root}/.path`, incIfFile)
+  await runGit(f.root, 'config', 'core.repositoryformatversion', '1')
+  await runGit(f.root, 'config', 'extensions.worktreeConfig', 'true')
+  await writeFile(join(f.root, '.git', 'config.worktree'), [
+    '[filter "wt"]',
+    `\tclean = touch ${wtClean}; cat`,
+    '\trequired = true',
+    '[diff "wt"]',
+    `\tcommand = touch ${incDiff}; true`,
+    '',
+  ].join('\n'), 'utf8')
+
+  const saved = result(await f.execute('skill_save', {
+    goal_id: 'source-goal-inc',
+    name: 'git-include-precondition-skill',
+    description: 'Verifies include/worktreeConfig neutralization.',
+    bindings_json: JSON.stringify([{ name: 'message', stepId: 'step-1', path: '/data' }]),
+    expected_version: 0,
+    preconditions: 'clean-git-worktree-and-policy-grant',
+  })) as { version: number }
+  expect(saved.version).toBe(1)
+
+  try {
+    vi.stubEnv('GIT_CONFIG_GLOBAL', globalCfg)
+    vi.stubEnv('GIT_CONFIG_SYSTEM', globalCfg)
+    vi.stubEnv('HOME', extDir)
+
+    await writeFile(join(f.root, 'tracked.txt'), 'clean\n', 'utf8')
+    const okRes = await f.execute('skill_run', {
+      goal_id: 'goal-git-inc-clean',
+      name: 'git-include-precondition-skill',
+      version: 1,
+      inputs_json: '{"message":"ok"}',
+      invocation_id: 'inv-git-inc-1',
+    })
+    expect(okRes.isError, JSON.stringify(okRes)).toBe(false)
+    for (const marker of [incClean, incSmudge, incProcess, incDiff, incIfClean, wtClean, globalClean]) {
+      await expect(stat(marker)).rejects.toMatchObject({ code: 'ENOENT' })
+    }
+  } finally {
+    vi.unstubAllEnvs()
+  }
 })

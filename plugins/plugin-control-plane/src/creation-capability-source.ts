@@ -2,9 +2,9 @@ import { createHash } from 'node:crypto'
 import { lstat, mkdtemp, readdir, realpath, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
-import { canonicalGrowthJson, type PluginCreationVerificationCertificate } from '@dsh-ray/assistant-growth-contract'
+import { canonicalGrowthJson, stripInheritedGitEnv, type PluginCreationVerificationCertificate } from '@dsh-ray/assistant-growth-contract'
 import { ControlPlaneCliError } from './errors.js'
-import { runLocalBuffer, runLocalCommand } from './source-workspace.js'
+import { localGitNeutralizationFlags, runLocalBuffer, runLocalCommand } from './source-workspace.js'
 
 const PROTOCOL = 'dsh-created-capability-source/v1' as const
 const DOMAIN = 'dsh-created-capability-source-v1\0'
@@ -258,18 +258,21 @@ export async function captureCreationCapabilitySource(input: {
   const root = `plugins/${plan.name}`
   const temporary = await mkdtemp(join(tmpdir(), 'dsh-created-source-index-'))
   try {
-    const environment = { ...input.environment, GIT_INDEX_FILE: join(temporary, 'index') }
-    const run = (args: readonly string[], maximumOutput: number) => runLocalBuffer('git', args, input.worktree, environment,
-      { maximumOutput, ...(input.signal ? { signal: input.signal } : {}) })
+    const environment = stripInheritedGitEnv(input.environment)
+    const neutral = await localGitNeutralizationFlags(input.worktree, environment, input.signal)
+    const gitEnv = { GIT_INDEX_FILE: join(temporary, 'index') }
+    const hardeningFlags = ['-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', '-c', 'protocol.allow=never', ...neutral] as const
+    const run = (args: readonly string[], maximumOutput: number) => runLocalBuffer('git', [...hardeningFlags, ...args], input.worktree, environment,
+      { maximumOutput, gitEnv, ...(input.signal ? { signal: input.signal } : {}) })
     const head = (await run(['rev-parse', '--verify', 'HEAD^{commit}'], 128)).toString('utf8').trim()
     if (head !== input.baseCommit) invalid('worktree HEAD drift')
     const stage = async () => {
-      await runLocalCommand('git', ['read-tree', input.baseCommit], input.worktree, environment,
-        input.signal ? { signal: input.signal } : {})
-      await runLocalCommand('git', ['--literal-pathspecs', 'add', '--all', '--', ...scope], input.worktree, environment,
-        input.signal ? { signal: input.signal } : {})
+      await runLocalCommand('git', [...hardeningFlags, 'read-tree', input.baseCommit], input.worktree, environment,
+        { gitEnv, ...(input.signal ? { signal: input.signal } : {}) })
+      await runLocalCommand('git', [...hardeningFlags, '--literal-pathspecs', 'add', '--all', '--', ...scope], input.worktree, environment,
+        { gitEnv, ...(input.signal ? { signal: input.signal } : {}) })
       const index = await run(['--literal-pathspecs', '-c', 'core.quotepath=false', 'ls-files', '--stage', '-z', '--', ...scope], MAX_INDEX_BYTES)
-      const patch = await run(['--literal-pathspecs', '-c', 'core.quotepath=false', 'diff', '--cached', '--binary',
+      const patch = await run(['--literal-pathspecs', '-c', 'core.quotepath=false', '-c', 'diff.external=', 'diff', '--no-ext-diff', '--no-textconv', '--cached', '--binary',
         '--full-index', '--no-color', input.baseCommit, '--', ...scope], MAX_PATCH_BYTES)
       return { index, patch }
     }

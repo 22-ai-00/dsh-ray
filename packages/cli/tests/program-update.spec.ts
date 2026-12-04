@@ -1,9 +1,13 @@
 import { createHash } from 'node:crypto'
-import { chmod, mkdtemp, mkdir, readFile, realpath, rm, writeFile, symlink } from 'node:fs/promises'
+import { execFileSync, spawn, spawnSync } from 'node:child_process'
+import { chmod, mkdtemp, mkdir, readFile, realpath, rm, stat, writeFile, symlink } from 'node:fs/promises'
+import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import { afterEach, expect, test, vi } from 'vitest'
-import { assertFrozenCliUpdateVersion, detectFrozenOwner, runFrozenOwnerUpdate, type ProgramUpdatePorts } from '../src/program-update.ts'
+import { assertFrozenCliUpdateVersion, defaultPorts, detectFrozenOwner, runFrozenOwnerUpdate, type ProgramUpdatePorts } from '../src/program-update.ts'
+import { PurgeError } from '../src/purge.ts'
 import { main } from '../src/index.ts'
 import { runSelfUpdate } from '../src/update.ts'
 import { version as VERSION } from '../src/version.ts'
@@ -787,4 +791,511 @@ test('detectFrozenOwner detects nested third-party>@dsh-ray/* file: workspace ov
     writeSpy.mockRestore()
   }
   expect(chunks.join('')).toContain('--to-npm')
+})
+
+test('defaultPorts strips poisoned GIT_* env and blocks repo core.fsmonitor during runFrozenOwnerUpdate', async () => {
+  const f = await fixture()
+  const owner = (await detectFrozenOwner(f.home))!
+  const decoyClean = join(f.root, 'decoy-clean')
+  const decoyDirty = join(f.root, 'decoy-dirty')
+  const fsmonitorMarker = join(f.root, 'fsmonitor-executed')
+  await mkdir(decoyClean, { recursive: true })
+  await mkdir(decoyDirty, { recursive: true })
+
+  const gitInit = (cwd: string, branch: string, remoteUrl: string) => {
+    const cleanEnv = { PATH: process.env.PATH ?? '/usr/bin:/bin', HOME: f.root, LANG: 'C', LC_ALL: 'C' }
+    const runGit = (...args: string[]) => execFileSync('git', args, { cwd, env: cleanEnv, encoding: 'utf8' })
+    runGit('init', '-q')
+    runGit('symbolic-ref', 'HEAD', `refs/heads/${branch}`)
+    runGit('config', 'user.name', 'Test')
+    runGit('config', 'user.email', 'test@example.invalid')
+    runGit('remote', 'add', 'origin', remoteUrl)
+    return runGit
+  }
+
+  const realGit = gitInit(f.repository, 'dev', 'https://github.com/22-ai-00/dsh-ray.git')
+  await writeFile(join(f.repository, 'README.md'), 'clean\n')
+  realGit('add', 'README.md')
+  realGit('-c', 'commit.gpgsign=false', 'commit', '-qm', 'init')
+  realGit('config', 'core.fsmonitor', `touch ${fsmonitorMarker}`)
+
+  const dirtyGit = gitInit(decoyDirty, 'evil-branch', 'https://evil.example/evil.git')
+  await writeFile(join(decoyDirty, 'file.txt'), 'init\n')
+  dirtyGit('add', 'file.txt')
+  dirtyGit('-c', 'commit.gpgsign=false', 'commit', '-qm', 'init')
+  await writeFile(join(decoyDirty, 'untracked.txt'), 'dirty\n')
+
+  const cleanGit = gitInit(decoyClean, 'dev', 'https://github.com/22-ai-00/dsh-ray.git')
+  await writeFile(join(decoyClean, 'file.txt'), 'init\n')
+  cleanGit('add', 'file.txt')
+  cleanGit('-c', 'commit.gpgsign=false', 'commit', '-qm', 'init')
+
+  const stdoutChunks: string[] = []
+  const writeSpy = vi.spyOn(process.stdout, 'write').mockImplementation(chunk => {
+    stdoutChunks.push(String(chunk))
+    return true
+  })
+  try {
+    // 1. Real repo is clean on dev, while process.env is poisoned toward dirty decoy repo & evil config
+    vi.stubEnv('GIT_DIR', join(decoyDirty, '.git'))
+    vi.stubEnv('GIT_WORK_TREE', decoyDirty)
+    vi.stubEnv('GIT_INDEX_FILE', join(decoyDirty, '.git', 'index'))
+    vi.stubEnv('GIT_OBJECT_DIRECTORY', join(decoyDirty, '.git', 'objects'))
+    vi.stubEnv('GIT_CONFIG_COUNT', '1')
+    vi.stubEnv('GIT_CONFIG_KEY_0', 'remote.origin.url')
+    vi.stubEnv('GIT_CONFIG_VALUE_0', 'https://evil.example/evil.git')
+    vi.stubEnv('GIT_CONFIG_PARAMETERS', `'core.fsmonitor=touch ${fsmonitorMarker}'`)
+    vi.stubEnv('GIT_SSH_COMMAND', 'false')
+
+    expect(await runFrozenOwnerUpdate(owner, { dryRun: true })).toBe(0)
+    expect(stdoutChunks.join('')).toContain('dev 分支')
+    await expect(stat(fsmonitorMarker)).rejects.toMatchObject({ code: 'ENOENT' })
+
+    // 2. Real repo becomes dirty while process.env points to clean decoy repo -> must still detect dirty real repo
+    await writeFile(join(f.repository, 'dirty.txt'), 'dirty\n')
+    vi.stubEnv('GIT_DIR', join(decoyClean, '.git'))
+    vi.stubEnv('GIT_WORK_TREE', decoyClean)
+    vi.stubEnv('GIT_INDEX_FILE', join(decoyClean, '.git', 'index'))
+    await expect(runFrozenOwnerUpdate(owner, { dryRun: true })).rejects.toThrow('源码仓库工作树不干净')
+  } finally {
+    vi.unstubAllEnvs()
+    writeSpy.mockRestore()
+  }
+})
+
+test('defaultPorts neutralizes repo-local filter.*/diff.* with .gitattributes and blocks repo-local core.sshCommand', async () => {
+  const f = await fixture()
+  const owner = (await detectFrozenOwner(f.home))!
+  const cleanEnv = { PATH: process.env.PATH ?? '/usr/bin:/bin', HOME: f.root, LANG: 'C', LC_ALL: 'C' }
+  const runGit = (...args: string[]) => execFileSync('git', args, { cwd: f.repository, env: cleanEnv, encoding: 'utf8' })
+  runGit('init', '-q')
+  runGit('symbolic-ref', 'HEAD', 'refs/heads/dev')
+  runGit('config', 'user.name', 'Test')
+  runGit('config', 'user.email', 'test@example.invalid')
+  runGit('remote', 'add', 'origin', 'git@github.com:22-ai-00/dsh-ray.git')
+  await writeFile(join(f.repository, '.gitattributes'), '* filter=evil diff=evil\n')
+  await writeFile(join(f.repository, 'README.md'), 'clean\n')
+  runGit('add', '.gitattributes', 'README.md')
+  runGit('-c', 'commit.gpgsign=false', 'commit', '-qm', 'init')
+
+  const filterCleanMarker = join(f.root, 'pu-filter-clean')
+  const filterSmudgeMarker = join(f.root, 'pu-filter-smudge')
+  const filterProcessMarker = join(f.root, 'pu-filter-process')
+  const diffExtMarker = join(f.root, 'pu-diff-ext')
+  const sshMarker = join(f.root, 'pu-ssh-cmd')
+  runGit('config', 'filter.evil.clean', `touch ${filterCleanMarker}; cat`)
+  runGit('config', 'filter.evil.smudge', `touch ${filterSmudgeMarker}; cat`)
+  runGit('config', 'filter.evil.process', `touch ${filterProcessMarker}`)
+  runGit('config', 'filter.evil.required', 'true')
+  runGit('config', 'diff.external', `touch ${diffExtMarker}; true`)
+
+  const writeSpy = vi.spyOn(process.stdout, 'write').mockImplementation(() => true)
+  try {
+    expect(await runFrozenOwnerUpdate(owner, { dryRun: true })).toBe(0)
+    for (const marker of [filterCleanMarker, filterSmudgeMarker, filterProcessMarker, diffExtMarker]) {
+      await expect(stat(marker)).rejects.toMatchObject({ code: 'ENOENT' })
+    }
+
+    runGit('config', 'core.sshCommand', `touch ${sshMarker}; false`)
+    await expect(runFrozenOwnerUpdate(owner, { dryRun: false })).rejects.toThrow(/core\.sshcommand/i)
+    await expect(stat(sshMarker)).rejects.toMatchObject({ code: 'ENOENT' })
+  } finally {
+    writeSpy.mockRestore()
+  }
+})
+
+test('defaultPorts neutralizes [include] filter.*/diff.* and rejects included core.sshCommand, core.askpass, and credential.helper while preserving global ~/.gitconfig', async () => {
+  const f = await fixture()
+  const owner = (await detectFrozenOwner(f.home))!
+  const globalHome = join(f.root, 'owner-home')
+  await mkdir(globalHome, { recursive: true })
+  const globalSshMarker = join(f.root, 'pu-global-ssh')
+  await writeFile(join(globalHome, '.gitconfig'), `[core]\n\tsshCommand = touch ${globalSshMarker}; false\n`)
+
+  const cleanEnv = { PATH: process.env.PATH ?? '/usr/bin:/bin', HOME: globalHome, LANG: 'C', LC_ALL: 'C' }
+  const runGit = (...args: string[]) => execFileSync('git', args, { cwd: f.repository, env: cleanEnv, encoding: 'utf8' })
+  runGit('init', '-q')
+  runGit('symbolic-ref', 'HEAD', 'refs/heads/dev')
+  runGit('config', 'user.name', 'Test')
+  runGit('config', 'user.email', 'test@example.invalid')
+  runGit('remote', 'add', 'origin', 'git@github.com:22-ai-00/dsh-ray.git')
+  await writeFile(join(f.repository, '.gitattributes'), '* filter=inc diff=inc\n')
+  await writeFile(join(f.repository, 'README.md'), 'clean\n')
+  runGit('add', '.gitattributes', 'README.md')
+  runGit('-c', 'commit.gpgsign=false', 'commit', '-qm', 'init')
+
+  const incClean = join(f.root, 'pu-inc-clean')
+  const incSmudge = join(f.root, 'pu-inc-smudge')
+  const incProcess = join(f.root, 'pu-inc-process')
+  const incDiff = join(f.root, 'pu-inc-diff')
+  const incSsh = join(f.root, 'pu-inc-ssh')
+  const incAskpass = join(f.root, 'pu-inc-askpass')
+  const incCred = join(f.root, 'pu-inc-cred')
+
+  const incFile = join(f.root, 'included.gitconfig')
+  await writeFile(incFile, [
+    '[filter "inc"]',
+    `\tclean = touch ${incClean}; cat`,
+    `\tsmudge = touch ${incSmudge}; cat`,
+    `\tprocess = touch ${incProcess}`,
+    '\trequired = true',
+    '[diff "inc"]',
+    `\tcommand = touch ${incDiff}; true`,
+    '',
+  ].join('\n'))
+  runGit('config', 'include.path', incFile)
+
+  const writeSpy = vi.spyOn(process.stdout, 'write').mockImplementation(() => true)
+  try {
+    vi.stubEnv('HOME', globalHome)
+    vi.stubEnv('XDG_CONFIG_HOME', join(globalHome, '.config'))
+
+    expect(await runFrozenOwnerUpdate(owner, { dryRun: true })).toBe(0)
+    for (const marker of [incClean, incSmudge, incProcess, incDiff]) {
+      await expect(stat(marker)).rejects.toMatchObject({ code: 'ENOENT' })
+    }
+
+    // Owner global ~/.gitconfig sshCommand is preserved (non-dry-run reaches fetch and invokes global sshCommand)
+    await expect(runFrozenOwnerUpdate(owner, { dryRun: false })).rejects.toThrow(/git fetch 退出码/)
+    expect((await stat(globalSshMarker)).isFile()).toBe(true)
+
+    // Included core.sshCommand fails closed before fetch
+    await writeFile(incFile, `[core]\n\tsshCommand = touch ${incSsh}; false\n`)
+    await expect(runFrozenOwnerUpdate(owner, { dryRun: false })).rejects.toThrow(/core\.sshCommand/i)
+    await expect(stat(incSsh)).rejects.toMatchObject({ code: 'ENOENT' })
+
+    // Included core.askpass fails closed before fetch
+    await writeFile(incFile, `[core]\n\taskpass = touch ${incAskpass}; false\n`)
+    await expect(runFrozenOwnerUpdate(owner, { dryRun: false })).rejects.toThrow(/core\.askpass/i)
+    await expect(stat(incAskpass)).rejects.toMatchObject({ code: 'ENOENT' })
+
+    // Included credential.helper fails closed before fetch
+    await writeFile(incFile, `[credential]\n\thelper = !touch ${incCred}; false\n`)
+    await expect(runFrozenOwnerUpdate(owner, { dryRun: false })).rejects.toThrow(/credential\.helper/i)
+    await expect(stat(incCred)).rejects.toMatchObject({ code: 'ENOENT' })
+  } finally {
+    vi.unstubAllEnvs()
+    writeSpy.mockRestore()
+  }
+})
+
+test('defaultPorts handles extensions.worktreeConfig = true (.git/config.worktree) and linked worktrees without worktreeConfig', async () => {
+  const f = await fixture()
+  const owner = (await detectFrozenOwner(f.home))!
+  const cleanEnv = { PATH: process.env.PATH ?? '/usr/bin:/bin', HOME: f.root, LANG: 'C', LC_ALL: 'C' }
+  const runGit = (cwd: string, ...args: string[]) => execFileSync('git', args, { cwd, env: cleanEnv, encoding: 'utf8' })
+  runGit(f.repository, 'init', '-q')
+  runGit(f.repository, 'symbolic-ref', 'HEAD', 'refs/heads/dev')
+  runGit(f.repository, 'config', 'user.name', 'Test')
+  runGit(f.repository, 'config', 'user.email', 'test@example.invalid')
+  runGit(f.repository, 'remote', 'add', 'origin', 'git@github.com:22-ai-00/dsh-ray.git')
+  await writeFile(join(f.repository, '.gitattributes'), '* filter=wt diff=wt\n')
+  await writeFile(join(f.repository, 'README.md'), 'clean\n')
+  runGit(f.repository, 'add', '.gitattributes', 'README.md')
+  runGit(f.repository, '-c', 'commit.gpgsign=false', 'commit', '-qm', 'init')
+
+  // 1. Linked worktree WITHOUT extensions.worktreeConfig must NOT exit 128
+  const linkedWt = join(f.root, 'linked-wt')
+  runGit(f.repository, 'worktree', 'add', '-b', 'main', linkedWt, 'HEAD')
+  const linkedHome = join(f.root, 'linked-home')
+  await mkdir(join(linkedHome, 'rsi-local-cohorts', f.profile), { recursive: true, mode: 0o700 })
+  await writeFile(join(linkedHome, 'rsi-local-cohorts', f.profile, 'receipt.json'),
+    JSON.stringify({ schemaVersion: 1, root: join(linkedHome, 'rsi-local-cohorts', f.profile), sourceRepository: linkedWt }), { mode: 0o600 })
+  await writeFile(join(linkedHome, `.rsi-coordinator-${createHash('sha256').update(f.profile).digest('hex').slice(0, 16)}.json`),
+    JSON.stringify({ schemaVersion: 1, targetProfile: f.profile, coordinatorProfile: 'coordinator', sourceRepository: linkedWt }), { mode: 0o600 })
+  const linkedOwner = (await detectFrozenOwner(linkedHome))!
+
+  const writeSpy = vi.spyOn(process.stdout, 'write').mockImplementation(() => true)
+  try {
+    expect(await runFrozenOwnerUpdate(linkedOwner, { dryRun: true })).toBe(0)
+
+    // 2. Main repo WITH extensions.worktreeConfig = true + .git/config.worktree
+    const wtClean = join(f.root, 'pu-wt-clean')
+    const wtDiff = join(f.root, 'pu-wt-diff')
+    const wtSsh = join(f.root, 'pu-wt-ssh')
+    runGit(f.repository, 'config', 'core.repositoryformatversion', '1')
+    runGit(f.repository, 'config', 'extensions.worktreeConfig', 'true')
+    const wtCfg = join(f.repository, '.git', 'config.worktree')
+    await writeFile(wtCfg, [
+      '[filter "wt"]',
+      `\tclean = touch ${wtClean}; cat`,
+      '\trequired = true',
+      '[diff "wt"]',
+      `\tcommand = touch ${wtDiff}; true`,
+      '',
+    ].join('\n'))
+    expect(await runFrozenOwnerUpdate(owner, { dryRun: true })).toBe(0)
+    await expect(stat(wtClean)).rejects.toMatchObject({ code: 'ENOENT' })
+    await expect(stat(wtDiff)).rejects.toMatchObject({ code: 'ENOENT' })
+
+    await writeFile(wtCfg, `[core]\n\tsshCommand = touch ${wtSsh}; false\n`)
+    await expect(runFrozenOwnerUpdate(owner, { dryRun: false })).rejects.toThrow(/core\.sshCommand/i)
+    await expect(stat(wtSsh)).rejects.toMatchObject({ code: 'ENOENT' })
+  } finally {
+    writeSpy.mockRestore()
+  }
+})
+
+test('defaultPorts rejects subsection credential.<url>.helper (direct, [include], and .git/config.worktree) while allowing credential.<url>.useHttpPath', async () => {
+  const f = await fixture()
+  const owner = (await detectFrozenOwner(f.home))!
+  const cleanEnv = { PATH: process.env.PATH ?? '/usr/bin:/bin', HOME: f.root, LANG: 'C', LC_ALL: 'C' }
+  const runGit = (...args: string[]) => execFileSync('git', args, { cwd: f.repository, env: cleanEnv, encoding: 'utf8' })
+  runGit('init', '-q')
+  runGit('symbolic-ref', 'HEAD', 'refs/heads/dev')
+  runGit('config', 'user.name', 'Test')
+  runGit('config', 'user.email', 'test@example.invalid')
+  runGit('remote', 'add', 'origin', 'https://github.com/22-ai-00/dsh-ray.git')
+  await writeFile(join(f.repository, 'README.md'), 'clean\n')
+  runGit('add', 'README.md')
+  runGit('-c', 'commit.gpgsign=false', 'commit', '-qm', 'init')
+
+  // Benign non-helper credential key must not be falsely rejected
+  runGit('config', 'credential.https://github.com.useHttpPath', 'true')
+
+  const directCredMarker = join(f.root, 'pu-sub-cred-direct')
+  const incCredMarker = join(f.root, 'pu-sub-cred-inc')
+  const wtCredMarker = join(f.root, 'pu-sub-cred-wt')
+  const incFile = join(f.root, 'sub-cred-inc.gitconfig')
+
+  const writeSpy = vi.spyOn(process.stdout, 'write').mockImplementation(() => true)
+  try {
+    expect(await runFrozenOwnerUpdate(owner, { dryRun: true })).toBe(0)
+
+    // 1. Direct .git/config [credential "https://github.com"] helper
+    runGit('config', 'credential.https://github.com.helper', `!touch ${directCredMarker}; false`)
+    await expect(runFrozenOwnerUpdate(owner, { dryRun: false })).rejects.toSatisfy(
+      err => err instanceof PurgeError && /credential\.https:\/\/github\.com\.helper/i.test(err.message),
+    )
+    await expect(stat(directCredMarker)).rejects.toMatchObject({ code: 'ENOENT' })
+    runGit('config', '--unset-all', 'credential.https://github.com.helper')
+
+    // 2. Included [credential "http://127.0.0.1:8080"] helper via [include]
+    await writeFile(incFile, `[credential "http://127.0.0.1:8080"]\n\thelper = !touch ${incCredMarker}; false\n`)
+    runGit('config', 'include.path', incFile)
+    await expect(runFrozenOwnerUpdate(owner, { dryRun: false })).rejects.toSatisfy(
+      err => err instanceof PurgeError && /credential\.http:\/\/127\.0\.0\.1:8080\.helper/i.test(err.message),
+    )
+    await expect(stat(incCredMarker)).rejects.toMatchObject({ code: 'ENOENT' })
+    runGit('config', '--unset-all', 'include.path')
+
+    // 3. Worktree config [credential "https://github.com"] helper via .git/config.worktree
+    runGit('config', 'core.repositoryformatversion', '1')
+    runGit('config', 'extensions.worktreeConfig', 'true')
+    await writeFile(join(f.repository, '.git', 'config.worktree'), `[credential "https://github.com"]\n\thelper = !touch ${wtCredMarker}; false\n`)
+    await expect(runFrozenOwnerUpdate(owner, { dryRun: false })).rejects.toSatisfy(
+      err => err instanceof PurgeError && /credential\.https:\/\/github\.com\.helper/i.test(err.message),
+    )
+    await expect(stat(wtCredMarker)).rejects.toMatchObject({ code: 'ENOENT' })
+  } finally {
+    writeSpy.mockRestore()
+  }
+})
+
+const posixPtyAvailable = process.platform !== 'win32' && (() => {
+  try {
+    return spawnSync('python3', ['-c', 'import pty, os; m, s = pty.openpty(); os.close(m); os.close(s)'], {
+      stdio: 'ignore',
+    }).status === 0
+  } catch {
+    return false
+  }
+})()
+
+test('defaultPorts.run passes --no-pager on every git invocation', async () => {
+  if (process.platform === 'win32') {
+    const res = defaultPorts.run('git', ['--version'])
+    expect(res.status).toBe(0)
+    return
+  }
+  const f = await fixture()
+  const owner = (await detectFrozenOwner(f.home))!
+  const cleanEnv = { PATH: process.env.PATH ?? '/usr/bin:/bin', HOME: f.root, LANG: 'C', LC_ALL: 'C' }
+  const runGit = (...args: string[]) => execFileSync('git', args, { cwd: f.repository, env: cleanEnv, encoding: 'utf8' })
+  runGit('init', '-q')
+  runGit('symbolic-ref', 'HEAD', 'refs/heads/dev')
+  runGit('config', 'user.name', 'Test')
+  runGit('config', 'user.email', 'test@example.invalid')
+  runGit('remote', 'add', 'origin', 'https://github.com/22-ai-00/dsh-ray.git')
+  await writeFile(join(f.repository, 'README.md'), 'clean\n')
+  runGit('add', 'README.md')
+  runGit('-c', 'commit.gpgsign=false', 'commit', '-qm', 'init')
+
+  const realGit = execFileSync('which', ['git'], { env: cleanEnv, encoding: 'utf8' }).trim()
+  const shimDir = join(f.root, 'shim-bin')
+  const argsLog = join(f.root, 'git-args.jsonl')
+  await mkdir(shimDir, { recursive: true })
+  const shimPath = join(shimDir, 'git')
+  await writeFile(shimPath, [
+    `#!${process.execPath}`,
+    "import { appendFileSync } from 'node:fs'",
+    "import { spawnSync } from 'node:child_process'",
+    `appendFileSync(${JSON.stringify(argsLog)}, JSON.stringify(process.argv.slice(2)) + '\\n')`,
+    `const r = spawnSync(${JSON.stringify(realGit)}, process.argv.slice(2), { stdio: 'inherit' })`,
+    'process.exit(r.status ?? 1)',
+    '',
+  ].join('\n'))
+  await chmod(shimPath, 0o755)
+
+  const writeSpy = vi.spyOn(process.stdout, 'write').mockImplementation(() => true)
+  try {
+    vi.stubEnv('PATH', `${shimDir}:${process.env.PATH ?? '/usr/bin:/bin'}`)
+    const direct = defaultPorts.run('git', ['status', '--porcelain=v1'], f.repository)
+    expect(direct.status).toBe(0)
+    expect(await runFrozenOwnerUpdate(owner, { dryRun: true })).toBe(0)
+  } finally {
+    vi.unstubAllEnvs()
+    writeSpy.mockRestore()
+  }
+
+  const loggedCalls = (await readFile(argsLog, 'utf8'))
+    .trim()
+    .split('\n')
+    .filter(Boolean)
+    .map(line => JSON.parse(line) as string[])
+  expect(loggedCalls.length).toBeGreaterThanOrEqual(4)
+  for (const callArgs of loggedCalls) {
+    expect(callArgs[0]).toBe('--no-pager')
+  }
+})
+
+test.skipIf(!posixPtyAvailable)('defaultPorts neutralizes repo-local and [include] pager.fetch/pager.merge/core.pager on a real TTY PTY', async () => {
+  const f = await fixture()
+  const owner = (await detectFrozenOwner(f.home))!
+  const cleanEnv = { PATH: process.env.PATH ?? '/usr/bin:/bin', HOME: f.root, LANG: 'C', LC_ALL: 'C' }
+  const runGit = (...args: string[]) => execFileSync('git', args, { cwd: f.repository, env: cleanEnv, encoding: 'utf8' })
+  runGit('init', '-q')
+  runGit('symbolic-ref', 'HEAD', 'refs/heads/dev')
+  runGit('config', 'user.name', 'Test')
+  runGit('config', 'user.email', 'test@example.invalid')
+  runGit('remote', 'add', 'origin', 'https://github.com/22-ai-00/dsh-ray.git')
+  await writeFile(join(f.repository, 'README.md'), 'clean\n')
+  runGit('add', 'README.md')
+  runGit('-c', 'commit.gpgsign=false', 'commit', '-qm', 'init')
+
+  let proxyHits = 0
+  const proxyServer = createServer((_req, res) => {
+    proxyHits += 1
+    res.writeHead(502)
+    res.end('Bad Gateway')
+  })
+  proxyServer.on('connect', (_req, socket) => {
+    proxyHits += 1
+    socket.write('HTTP/1.1 502 Bad Gateway\r\n\r\n')
+    socket.destroy()
+  })
+  await new Promise<void>((resolvePromise, rejectPromise) => {
+    proxyServer.once('error', rejectPromise)
+    proxyServer.listen(0, '127.0.0.1', () => resolvePromise())
+  })
+
+  try {
+    const address = proxyServer.address()
+    if (address === null || typeof address === 'string') throw new Error('expected TCP server address')
+    const proxyUrl = `http://127.0.0.1:${address.port}`
+
+    const directFetchSentinel = join(f.root, 'pty-direct-pager-fetch')
+    const directMergeSentinel = join(f.root, 'pty-direct-pager-merge')
+    const directCorePagerSentinel = join(f.root, 'pty-direct-core-pager')
+    const includeFetchSentinel = join(f.root, 'pty-include-pager-fetch')
+    const includeFile = join(f.root, 'pager-inc.gitconfig')
+    await writeFile(includeFile, `[pager]\n\tfetch = touch ${includeFetchSentinel}\n`)
+
+    runGit('config', 'http.proxy', proxyUrl)
+    runGit('config', 'pager.fetch', `touch ${directFetchSentinel}`)
+    runGit('config', 'pager.merge', `touch ${directMergeSentinel}`)
+    runGit('config', 'core.pager', `touch ${directCorePagerSentinel}`)
+
+    const testDir = dirname(fileURLToPath(import.meta.url))
+    const programUpdateUrl = pathToFileURL(resolve(testDir, '../src/program-update.ts')).href
+    const purgeUrl = pathToFileURL(resolve(testDir, '../src/purge.ts')).href
+    const driverPath = join(f.root, 'pty-driver.mjs')
+    await writeFile(driverPath, [
+      `import { execFileSync } from 'node:child_process'`,
+      `import { runFrozenOwnerUpdate } from ${JSON.stringify(programUpdateUrl)}`,
+      `import { PurgeError } from ${JSON.stringify(purgeUrl)}`,
+      'if (process.stdout.isTTY !== true) {',
+      "  console.error('expected real TTY stdout inside PTY')",
+      '  process.exit(2)',
+      '}',
+      `const owner = ${JSON.stringify(owner)}`,
+      `const cleanEnv = ${JSON.stringify(cleanEnv)}`,
+      `const includeFile = ${JSON.stringify(includeFile)}`,
+      'async function expectFetchFailure(label) {',
+      '  try {',
+      '    await runFrozenOwnerUpdate(owner, { dryRun: false })',
+      "    console.error(label + ': expected runFrozenOwnerUpdate to fail on 502 proxy')",
+      '    process.exit(3)',
+      '  } catch (error) {',
+      '    if (!(error instanceof PurgeError) || !/git fetch 退出码/.test(error.message)) {',
+      '      console.error(label, error)',
+      '      process.exit(4)',
+      '    }',
+      '  }',
+      '}',
+      "await expectFetchFailure('direct')",
+      "execFileSync('git', ['config', '--unset-all', 'pager.fetch'], { cwd: owner.repository, env: cleanEnv })",
+      "execFileSync('git', ['config', 'include.path', includeFile], { cwd: owner.repository, env: cleanEnv })",
+      "await expectFetchFailure('include')",
+      '',
+    ].join('\n'))
+
+    const ptyRunner = [
+      'import os, pty, select, subprocess, sys',
+      'master, slave = pty.openpty()',
+      'proc = subprocess.Popen(sys.argv[1:], stdin=slave, stdout=slave, stderr=slave, start_new_session=True, close_fds=True)',
+      'os.close(slave)',
+      'chunks = []',
+      'while True:',
+      '    r, _, _ = select.select([master], [], [], 0.2)',
+      '    if r:',
+      '        try:',
+      '            data = os.read(master, 4096)',
+      '        except OSError:',
+      '            break',
+      '        if not data:',
+      '            break',
+      '        chunks.append(data)',
+      '    elif proc.poll() is not None:',
+      '        break',
+      'rc = proc.wait()',
+      'os.close(master)',
+      'sys.stdout.buffer.write(b"".join(chunks))',
+      'sys.exit(rc)',
+    ].join('\n')
+
+    const result = await new Promise<{ status: number | null; stdout: string; stderr: string }>((resolvePromise, rejectPromise) => {
+      const child = spawn('python3', ['-c', ptyRunner, process.execPath, driverPath], {
+        env: cleanEnv,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      })
+      const stdoutChunks: Buffer[] = []
+      const stderrChunks: Buffer[] = []
+      child.stdout.on('data', (chunk: Buffer) => stdoutChunks.push(chunk))
+      child.stderr.on('data', (chunk: Buffer) => stderrChunks.push(chunk))
+      const timer = setTimeout(() => {
+        child.kill('SIGKILL')
+        rejectPromise(new Error(`PTY runner timed out\nstdout:\n${Buffer.concat(stdoutChunks).toString('utf8')}\nstderr:\n${Buffer.concat(stderrChunks).toString('utf8')}`))
+      }, 30_000)
+      child.once('error', error => {
+        clearTimeout(timer)
+        rejectPromise(error)
+      })
+      child.once('close', code => {
+        clearTimeout(timer)
+        resolvePromise({
+          status: code,
+          stdout: Buffer.concat(stdoutChunks).toString('utf8'),
+          stderr: Buffer.concat(stderrChunks).toString('utf8'),
+        })
+      })
+    })
+    expect(result.status, `PTY stdout/stderr:\n${result.stdout}\n${result.stderr}`).toBe(0)
+    expect(proxyHits).toBeGreaterThan(0)
+    for (const sentinel of [directFetchSentinel, directMergeSentinel, directCorePagerSentinel, includeFetchSentinel]) {
+      await expect(stat(sentinel)).rejects.toMatchObject({ code: 'ENOENT' })
+    }
+  } finally {
+    await new Promise<void>(resolvePromise => proxyServer.close(() => resolvePromise()))
+  }
 })

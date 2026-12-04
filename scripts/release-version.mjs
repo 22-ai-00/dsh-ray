@@ -409,6 +409,38 @@ async function validatePendingRelease(root, operation = 'verify') {
   return { ledger, ledgerPath, pendingVersion }
 }
 
+function stripInheritedGitEnv(baseEnv = process.env) {
+  const clean = {}
+  for (const [key, value] of Object.entries(baseEnv)) {
+    if (!key || key.includes('=') || key.includes('\0')) continue
+    if (typeof value !== 'string' || value.includes('\0')) continue
+    const upper = key.toUpperCase()
+    if (upper.startsWith('GIT_') || upper === 'GCM_INTERACTIVE') continue
+    clean[key] = value
+  }
+  return clean
+}
+
+function sanitizedGitEnv(baseEnv = process.env) {
+  return {
+    ...stripInheritedGitEnv(baseEnv),
+    LANG: 'C',
+    LC_ALL: 'C',
+    GIT_CONFIG_NOSYSTEM: '1',
+    GIT_CONFIG_GLOBAL: '/dev/null',
+    GIT_CONFIG_SYSTEM: '/dev/null',
+    GIT_CONFIG_COUNT: '0',
+    GIT_ATTR_NOSYSTEM: '1',
+    GIT_NO_REPLACE_OBJECTS: '1',
+    GIT_NO_LAZY_FETCH: '1',
+    GIT_LFS_SKIP_SMUDGE: '1',
+    GIT_TERMINAL_PROMPT: '0',
+    GCM_INTERACTIVE: 'never',
+    GIT_OPTIONAL_LOCKS: '0',
+    ...(process.platform === 'win32' ? {} : { GIT_ASKPASS: '/bin/false' }),
+  }
+}
+
 async function assertDevBranchForPrepare(root, command) {
   try {
     await lstat(join(root, '.git'))
@@ -424,16 +456,24 @@ async function assertDevBranchForPrepare(root, command) {
 
   let branch
   try {
-    const env = { ...process.env }
-    delete env.GIT_DIR
-    delete env.GIT_WORK_TREE
-    delete env.GIT_INDEX_FILE
-    delete env.GIT_COMMON_DIR
-    branch = execFileSync('git', ['-C', root, 'symbolic-ref', '--quiet', '--short', 'HEAD'], {
-      encoding: 'utf8',
-      stdio: ['ignore', 'pipe', 'pipe'],
-      env,
-    }).trim()
+    branch = execFileSync(
+      'git',
+      [
+        '-c', 'core.hooksPath=/dev/null',
+        '-c', 'core.fsmonitor=false',
+        '-c', 'protocol.allow=never',
+        '-C', root,
+        'symbolic-ref',
+        '--quiet',
+        '--short',
+        'HEAD',
+      ],
+      {
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'pipe'],
+        env: sanitizedGitEnv(process.env),
+      },
+    ).trim()
   } catch (error) {
     const stderr = typeof error?.stderr === 'string' ? error.stderr.trim() : ''
     const detail = stderr || 'detached HEAD or invalid git repository'

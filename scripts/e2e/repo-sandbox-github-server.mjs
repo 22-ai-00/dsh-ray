@@ -5,7 +5,19 @@ import { execFile } from 'node:child_process'
 
 const GIT_ENV = {
   PATH: process.env.PATH ?? '/usr/bin:/bin',
+  LANG: 'C',
+  LC_ALL: 'C',
+  GIT_CONFIG_NOSYSTEM: '1',
+  GIT_CONFIG_GLOBAL: '/dev/null',
+  GIT_CONFIG_SYSTEM: '/dev/null',
+  GIT_CONFIG_COUNT: '0',
+  GIT_ATTR_NOSYSTEM: '1',
+  GIT_NO_REPLACE_OBJECTS: '1',
+  GIT_NO_LAZY_FETCH: '1',
+  GIT_LFS_SKIP_SMUDGE: '1',
   GIT_TERMINAL_PROMPT: '0',
+  GCM_INTERACTIVE: 'never',
+  GIT_OPTIONAL_LOCKS: '0',
   GIT_AUTHOR_NAME: 'Sandbox Bot',
   GIT_AUTHOR_EMAIL: 'sandbox@example.invalid',
   GIT_COMMITTER_NAME: 'Sandbox Bot',
@@ -16,7 +28,7 @@ async function runGit(repoPath, args, stdinText) {
   return await new Promise((resolvePromise, rejectPromise) => {
     const child = execFile(
       'git',
-      ['--git-dir', repoPath, ...args],
+      ['-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', '-c', 'protocol.allow=never', '--git-dir', repoPath, ...args],
       { env: GIT_ENV, maxBuffer: 8 * 1024 * 1024, encoding: 'utf8' },
       (error, stdout, stderr) => {
         if (error) {

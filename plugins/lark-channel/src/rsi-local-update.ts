@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto'
 import { lstat, mkdir, readdir, realpath } from 'node:fs/promises'
 import { dirname, isAbsolute, join, resolve } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
+import { buildSanitizedGitEnv } from '@dsh-ray/assistant-growth-contract'
 import { rsiBuildResources as io } from './rsi-build.js'
 import { readRsiReleaseBuildEnvironment } from './rsi-release-build.js'
 import { prepareRsiLocalCohort, readRsiLocalCohort, verifyRsiLocalInstalledPackages,
@@ -115,11 +116,10 @@ async function exists(path: string): Promise<boolean> {
   catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false; throw error }
 }
 async function commit(repository: string, ref: string, signal: AbortSignal): Promise<string> {
-  const value = await io.command('/usr/bin/git', ['-c', 'core.hooksPath=/dev/null', '-c', 'protocol.allow=never',
+  const value = await io.command('/usr/bin/git', ['-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', '-c', 'protocol.allow=never',
     '-C', repository, 'rev-parse', '--verify', `${ref}^{commit}`],
-  { PATH: '/usr/bin:/bin', HOME: '/nonexistent', LANG: 'C', LC_ALL: 'C', GIT_CONFIG_NOSYSTEM: '1',
-    GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_SYSTEM: '/dev/null', GIT_CONFIG_COUNT: '0', GIT_NO_REPLACE_OBJECTS: '1',
-    GIT_NO_LAZY_FETCH: '1', GIT_TERMINAL_PROMPT: '0' }, signal, 15_000, 1024)
+  buildSanitizedGitEnv({ PATH: '/usr/bin:/bin', HOME: '/nonexistent' }, { allowlistOverrides: { GIT_ALLOW_PROTOCOL: '' } }),
+  signal, 15_000, 1024)
   if (!/^[a-f0-9]{40}$/u.test(value)) fail('source ref is not an exact commit')
   return value
 }

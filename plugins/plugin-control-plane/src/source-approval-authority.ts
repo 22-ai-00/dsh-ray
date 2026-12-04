@@ -9,6 +9,7 @@ import { createHash, createPrivateKey, sign } from 'node:crypto'
 import { constants as fsConstants, closeSync, fstatSync, lstatSync, openSync, readFileSync, realpathSync } from 'node:fs'
 import { dirname, isAbsolute, relative, resolve, sep } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
+import { buildSanitizedGitEnv } from '@dsh-ray/assistant-growth-contract'
 import { approvalSigningPayload, parseApprovalReceipt } from './approval.js'
 import { PREPARED_SOURCE_BUILD_SCRIPT } from './source-build.js'
 import { controlPlaneDigest, readOwnerPreparedSourcePlan } from './store.js'
@@ -138,8 +139,7 @@ function equivalentOwner(left: SourceJobOwnerReceipt, right: SourceApprovalAutho
 export function sourceAuthorityEnvironment(): NodeJS.ProcessEnv {
   const path = process.env.PATH
   if (path === undefined || path === '') fail()
-  return Object.freeze({ PATH: path, LANG: 'C', LC_ALL: 'C', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null',
-    GIT_OPTIONAL_LOCKS: '0', GIT_TERMINAL_PROMPT: '0', HOME: '/nonexistent' })
+  return Object.freeze(buildSanitizedGitEnv({ PATH: path, HOME: '/nonexistent' }, { allowlistOverrides: { GIT_ALLOW_PROTOCOL: '' } }))
 }
 
 function validateRequest(value: unknown): SourceApprovalRequest {
@@ -212,10 +212,11 @@ export async function sourceAuthorityValidateWorktree(plan: PluginSourcePlan, gr
   const worktreeRelative = relative(worktreeRoot, worktree)
   if (plan.repository !== repository || worktreeRelative === '' || worktreeRelative === '..' || worktreeRelative.startsWith(`..${sep}`) || isAbsolute(worktreeRelative)) fail()
   const environment = sourceAuthorityEnvironment()
-  const head = (await runLocalCommand('git', ['rev-parse', '--verify', 'HEAD^{commit}'], worktree, environment, { capture: true })).trim()
+  const gitHardeningFlags = ['-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', '-c', 'protocol.allow=never'] as const
+  const head = (await runLocalCommand('git', [...gitHardeningFlags, 'rev-parse', '--verify', 'HEAD^{commit}'], worktree, environment, { capture: true })).trim()
   if (head !== plan.baseCommit) fail()
-  const repositoryCommon = (await runLocalCommand('git', ['rev-parse', '--path-format=absolute', '--git-common-dir'], repository, environment, { capture: true })).trim()
-  const worktreeCommon = (await runLocalCommand('git', ['rev-parse', '--path-format=absolute', '--git-common-dir'], worktree, environment, { capture: true })).trim()
+  const repositoryCommon = (await runLocalCommand('git', [...gitHardeningFlags, 'rev-parse', '--path-format=absolute', '--git-common-dir'], repository, environment, { capture: true })).trim()
+  const worktreeCommon = (await runLocalCommand('git', [...gitHardeningFlags, 'rev-parse', '--path-format=absolute', '--git-common-dir'], worktree, environment, { capture: true })).trim()
   if (!isAbsolute(repositoryCommon) || !isAbsolute(worktreeCommon) || realpathSync(repositoryCommon) !== realpathSync(worktreeCommon)) fail()
   const paths = await changedSourcePaths(worktree, plan.baseCommit, environment)
   if (paths.length === 0 || paths.length > grant.maxChangedFiles) fail()

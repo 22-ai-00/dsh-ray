@@ -13,10 +13,21 @@ if (args.length !== 2 || args[0] !== '--output') throw new Error('Usage: npm-reg
 const root = fileURLToPath(new URL('../../', import.meta.url))
 const output = resolve(args[1])
 const sha256 = value => createHash('sha256').update(value).digest('hex')
-const git = (...argv) => execFileSync('git', argv, { cwd: root, encoding: 'utf8' }).trim()
+const sanitizedGitEnv = () => {
+  const clean = {}
+  for (const [k, v] of Object.entries(process.env)) {
+    if (!k || k.includes('=') || k.includes('\0') || typeof v !== 'string' || v.includes('\0')) continue
+    const u = k.toUpperCase()
+    if (u.startsWith('GIT_') || u === 'GCM_INTERACTIVE') continue
+    clean[k] = v
+  }
+  return { ...clean, LANG: 'C', LC_ALL: 'C', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_SYSTEM: '/dev/null', GIT_CONFIG_COUNT: '0', GIT_ATTR_NOSYSTEM: '1', GIT_NO_REPLACE_OBJECTS: '1', GIT_NO_LAZY_FETCH: '1', GIT_LFS_SKIP_SMUDGE: '1', GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never', GIT_OPTIONAL_LOCKS: '0' }
+}
+const gitHardening = ['-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', '-c', 'protocol.allow=never']
+const git = (...argv) => execFileSync('git', [...gitHardening, ...argv], { cwd: root, env: sanitizedGitEnv(), encoding: 'utf8' }).trim()
 const baseCommit = git('rev-parse', 'HEAD')
 const baselinePath = 'scripts/e2e/fixtures/npm-release-0.1.32.json'
-const baselineBytes = execFileSync('git', ['show', `${baseCommit}:${baselinePath}`], { cwd: root })
+const baselineBytes = execFileSync('git', [...gitHardening, 'show', `${baseCommit}:${baselinePath}`], { cwd: root, env: sanitizedGitEnv() })
 const baseline = JSON.parse(baselineBytes)
 const paths = ['plugins/plugin-control-plane/src/registry-fetch.ts', 'plugins/plugin-control-plane/lib/registry-fetch.js',
   'scripts/e2e/npm-registry-readback.mjs']

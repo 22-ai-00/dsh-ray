@@ -632,10 +632,12 @@ async function checked<T>(signal: AbortSignal, assertCurrent: () => void | Promi
   return result
 }
 
+const GIT_HARDENING_FLAGS = ['-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', '-c', 'protocol.allow=never'] as const
+
 async function canonicalGitRoot(path: string, environment: NodeJS.ProcessEnv, signal: AbortSignal): Promise<string> {
   const repository = await realpath(path)
   if (repository !== resolve(path)) throw new ControlPlaneCliError('SOURCE_BOUNDARY', 'source repository must be canonical')
-  const top = (await runLocalCommand('git', ['rev-parse', '--show-toplevel'], repository, environment,
+  const top = (await runLocalCommand('git', [...GIT_HARDENING_FLAGS, 'rev-parse', '--show-toplevel'], repository, environment,
     { capture: true, maximumOutput: 4_096, timeoutMs: 15_000, signal })).trim()
   if (top !== repository) throw new ControlPlaneCliError('SOURCE_BOUNDARY', 'source repository must be a Git top-level')
   return repository
@@ -650,14 +652,14 @@ async function baseAssets(input: { repository: string; baseCommit?: string; base
     throw new ControlPlaneCliError('SOURCE_BOUNDARY', 'source creation base commit is invalid')
   }
   const baseCommit = (await checked(input.signal, input.assertCurrent,
-    () => runLocalCommand('git', ['rev-parse', '--verify', `${input.baselineCommit ?? 'HEAD'}^{commit}`], repository,
+    () => runLocalCommand('git', [...GIT_HARDENING_FLAGS, 'rev-parse', '--verify', `${input.baselineCommit ?? 'HEAD'}^{commit}`], repository,
       input.environment, { capture: true, maximumOutput: 4_096, timeoutMs: 15_000, signal: input.signal }))).trim()
   if (!COMMIT.test(baseCommit) || input.baseCommit !== undefined && input.baseCommit !== baseCommit
     || input.baselineCommit !== undefined && input.baselineCommit !== baseCommit) {
     throw new ControlPlaneCliError('SOURCE_BOUNDARY', 'source creation base commit changed')
   }
   const listed = await checked(input.signal, input.assertCurrent,
-    () => runLocalCommand('git', ['--literal-pathspecs', 'ls-tree', '-r', '-l', '-z', baseCommit, '--',
+    () => runLocalCommand('git', [...GIT_HARDENING_FLAGS, '--literal-pathspecs', 'ls-tree', '-r', '-l', '-z', baseCommit, '--',
       ...HOST_INPUTS, 'templates/plugin'], repository, input.environment,
     { capture: true, maximumOutput: 65_536, timeoutMs: 15_000, signal: input.signal }))
   const blobs = new Map<string, BaseBlob>()
@@ -685,7 +687,7 @@ async function baseAssets(input: { repository: string; baseCommit?: string; base
 }
 
 async function gitBlob(repository: string, blob: BaseBlob, environment: NodeJS.ProcessEnv, signal: AbortSignal): Promise<Buffer> {
-  const bytes = await runLocalBuffer('git', ['cat-file', 'blob', blob.hash], repository, environment,
+  const bytes = await runLocalBuffer('git', [...GIT_HARDENING_FLAGS, 'cat-file', 'blob', blob.hash], repository, environment,
     { maximumOutput: blob.bytes + 1, timeoutMs: 15_000, signal })
   if (bytes.length !== blob.bytes) throw new ControlPlaneCliError('SOURCE_BOUNDARY', 'source creation base blob changed')
   return bytes
@@ -725,7 +727,7 @@ async function assertBaseFiles(worktree: string, assets: BaseAssets, environment
 
 async function assertCleanBase(worktree: string, assets: BaseAssets, environment: NodeJS.ProcessEnv, signal: AbortSignal): Promise<void> {
   const root = await canonicalGitRoot(worktree, environment, signal)
-  if (root !== worktree || (await runLocalCommand('git', ['rev-parse', 'HEAD'], worktree, environment,
+  if (root !== worktree || (await runLocalCommand('git', [...GIT_HARDENING_FLAGS, 'rev-parse', 'HEAD'], worktree, environment,
     { capture: true, maximumOutput: 4_096, timeoutMs: 15_000, signal })).trim() !== assets.baseCommit
     || (await changedSourcePaths(worktree, assets.baseCommit, environment, signal)).length !== 0) {
     throw new ControlPlaneCliError('SOURCE_BOUNDARY', 'source creation worktree is not clean at the exact base')
@@ -734,7 +736,7 @@ async function assertCleanBase(worktree: string, assets: BaseAssets, environment
 }
 
 async function assertFreshName(assets: BaseAssets, name: string, environment: NodeJS.ProcessEnv, signal: AbortSignal): Promise<void> {
-  const listed = await runLocalCommand('git', ['--literal-pathspecs', 'ls-tree', '-r', '-l', '-z', assets.baseCommit,
+  const listed = await runLocalCommand('git', [...GIT_HARDENING_FLAGS, '--literal-pathspecs', 'ls-tree', '-r', '-l', '-z', assets.baseCommit,
     '--', `plugins/${name}`, `packages/${name}`], assets.repository, environment,
   { capture: true, maximumOutput: 4_096, timeoutMs: 15_000, signal })
   if (listed !== '') throw new ControlPlaneCliError('SOURCE_BOUNDARY', 'new plugin name already exists at base')
@@ -744,7 +746,7 @@ async function assertFreshName(assets: BaseAssets, name: string, environment: No
   }
   // A published package can retain its identity after its directory is renamed.
   // Check the pinned tree rather than relying on the directory or catalog alone.
-  const tree = await runLocalCommand('git', ['--literal-pathspecs', 'ls-tree', '-r', '-l', '-z', assets.baseCommit,
+  const tree = await runLocalCommand('git', [...GIT_HARDENING_FLAGS, '--literal-pathspecs', 'ls-tree', '-r', '-l', '-z', assets.baseCommit,
     '--', 'plugins', 'packages'], assets.repository, environment,
   { capture: true, maximumOutput: 1_048_576, timeoutMs: 15_000, signal })
   for (const entry of tree.split('\0').filter(Boolean)) {

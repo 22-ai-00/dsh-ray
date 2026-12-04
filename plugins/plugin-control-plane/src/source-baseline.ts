@@ -1,5 +1,6 @@
 import { lstat, realpath } from 'node:fs/promises'
 import { isAbsolute, join, resolve } from 'node:path'
+import { buildSanitizedGitEnv } from '@dsh-ray/assistant-growth-contract'
 import { Ed25519SourceReleaseAuthority } from './release.js'
 import { runLocalCommand } from './source-workspace.js'
 import { controlPlaneDigest } from './store.js'
@@ -11,7 +12,7 @@ import type { PluginSourcePlan, SourceReleaseOperation } from './types.js'
 const COMMIT = /^[a-f0-9]{40}$/u
 const NAME = /^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/u
 const ZERO = '0'.repeat(40)
-const gitOptions = ['-c', 'core.hooksPath=/dev/null', '-c', 'protocol.allow=never', '-c', 'protocol.file.allow=always',
+const gitOptions = ['-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', '-c', 'protocol.allow=never', '-c', 'protocol.file.allow=always',
   '-c', 'gc.auto=0', '-c', 'fetch.writeCommitGraph=false'] as const
 
 export interface SourceBaselineConfig {
@@ -37,16 +38,13 @@ export function validateSourceBaselineConfig(value: unknown): asserts value is S
 function gitEnvironment(_environment: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   // Do not inherit GIT_CONFIG_*, Git directory/worktree overrides, hooks,
   // URL/protocol helpers, or credential variables from the caller.
-  return { LANG: 'C', LC_ALL: 'C', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null',
-    GIT_CONFIG_SYSTEM: '/dev/null', GIT_CONFIG_COUNT: '0', GIT_ALLOW_PROTOCOL: 'file',
-    GIT_NO_REPLACE_OBJECTS: '1', GIT_TERMINAL_PROMPT: '0', GIT_NO_LAZY_FETCH: '1',
-    GIT_LFS_SKIP_SMUDGE: '1' }
+  return buildSanitizedGitEnv({}, { allowlistOverrides: { GIT_ALLOW_PROTOCOL: 'file' } })
 }
 
 async function git(args: readonly string[], cwd: string, environment: NodeJS.ProcessEnv, signal: AbortSignal): Promise<string> {
   signal.throwIfAborted()
   return (await runLocalCommand('git', [...gitOptions, ...args], cwd, environment,
-    { capture: true, maximumOutput: 16_384, timeoutMs: 30_000, signal })).trimEnd()
+    { capture: true, maximumOutput: 16_384, timeoutMs: 30_000, signal, gitEnv: { GIT_ALLOW_PROTOCOL: 'file' } })).trimEnd()
 }
 
 async function directRef(cwd: string, ref: string, environment: NodeJS.ProcessEnv, signal: AbortSignal): Promise<string | undefined> {

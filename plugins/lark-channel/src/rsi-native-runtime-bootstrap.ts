@@ -5,6 +5,7 @@ import { chmod, lstat, mkdir, mkdtemp, open, readFile, readdir, realpath, rename
 import { request } from 'node:https'
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { isDeepStrictEqual, TextDecoder } from 'node:util'
+import { buildSanitizedGitEnv } from '@dsh-ray/assistant-growth-contract'
 import { hashNativeMacRuntimeTree, verifyNativeMacRuntime, type NativeMacRuntime } from '@dsh-ray/assistant-isolation'
 import { parse as parseYaml } from 'yaml'
 import { readRsiSourceWorkspace, type RsiSourceWorkspace } from './rsi-source.js'
@@ -81,11 +82,11 @@ async function syncDirectory(path: string): Promise<void> {
   try { await fd.sync() } finally { await fd.close() }
 }
 function git(repository: string, args: string[]): Buffer {
-  const result = spawnSync('/usr/bin/git', ['-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', ...args], {
-    cwd: repository, env: { PATH: '/usr/bin:/bin', HOME: '/nonexistent', LANG: 'C', LC_ALL: 'C',
-      GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_SYSTEM: '/dev/null',
-      GIT_TERMINAL_PROMPT: '0', GIT_NO_LAZY_FETCH: '1', GIT_NO_REPLACE_OBJECTS: '1', GIT_ALLOW_PROTOCOL: 'file' },
-    maxBuffer: MAX_GIT_OUTPUT, timeout: 30_000,
+  const result = spawnSync('/usr/bin/git', ['-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', '-c', 'protocol.allow=never', '-c', 'protocol.file.allow=always', ...args], {
+    cwd: repository,
+    env: buildSanitizedGitEnv({ PATH: '/usr/bin:/bin', HOME: '/nonexistent' }, { allowlistOverrides: { GIT_ALLOW_PROTOCOL: 'file' } }),
+    maxBuffer: MAX_GIT_OUTPUT,
+    timeout: 30_000,
   })
   if (result.status !== 0 || result.error) fail('frozen Git object is unavailable')
   return result.stdout

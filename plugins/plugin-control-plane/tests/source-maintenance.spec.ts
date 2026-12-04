@@ -1,6 +1,6 @@
 import { createHash, generateKeyPairSync, sign } from 'node:crypto'
 import { execFileSync } from 'node:child_process'
-import { chmod, mkdtemp, mkdir, readFile, realpath, rm, writeFile } from 'node:fs/promises'
+import { chmod, lstat, mkdtemp, mkdir, readFile, realpath, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -324,3 +324,55 @@ test('maintains a successor deployment while retaining a superseded activated pl
   try { expect(unproved.readSourceMaintenanceActivationState(root)).toEqual({ kind: 'unsettled' }) }
   finally { unproved.close() }
 }, 60_000)
+
+test('sourceMaintenanceGit blocks poisoned repo core.fsmonitor and inherited GIT_* env vars', async () => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'dsh-source-maintenance-fsmon-'))); roots.push(root)
+  const repository = join(root, 'source'), remote = join(root, 'remote.git')
+  git(root, 'init', '-q', '-b', 'main', repository)
+  git(repository, 'config', 'user.email', 'fixture@example.invalid'); git(repository, 'config', 'user.name', 'Fixture')
+  await mkdir(join(repository, 'plugins/health-helper/src'), { recursive: true })
+  await writeFile(join(repository, 'plugins/health-helper/src/index.ts'), 'export const version = 0\n')
+  git(repository, 'add', '.'); git(repository, 'commit', '-qm', 'initial')
+  const initial = git(repository, 'rev-parse', 'HEAD')
+  await writeFile(join(repository, 'plugins/health-helper/src/index.ts'), 'export const version = 1\n')
+  git(repository, 'add', '.'); git(repository, 'commit', '-qm', 'release')
+  const releaseOne = git(repository, 'rev-parse', 'HEAD')
+  await writeFile(join(repository, 'plugins/health-helper/src/index.ts'), 'export const version = 2\n')
+  git(repository, 'add', '.'); git(repository, 'commit', '-qm', 'maintenance')
+  const maintenanceOne = git(repository, 'rev-parse', 'HEAD')
+  git(root, 'init', '-q', '--bare', remote); await chmod(remote, 0o700)
+  const fixture = await sourceBaselineRelease({ repository, baseCommit: initial, mergeCommit: releaseOne })
+  const keys = generateKeyPairSync('ed25519')
+  const hostIdentity = { authority: 'source-maintenance-host', keyId: 'host-1',
+    publicKeyPem: keys.publicKey.export({ type: 'spki', format: 'pem' }).toString() }
+  const trustPath = join(fixture.root, 'maintenance-trust.json')
+  const rawTrust = JSON.parse(await readFile(join(fixture.root, 'trust.json'), 'utf8')) as PluginControlTrustConfig
+  await writeFile(trustPath, JSON.stringify({ ...rawTrust, dshHome: root, hostAttestationKeys: [hostIdentity] }), { mode: 0o600 })
+  const trust = await loadTrustConfig(trustPath)
+  const baseline = { ref: 'refs/dsh-source/repairs', remote, targetBranch: 'repairs', initialCommit: initial }
+  const fsmonMarker = join(root, 'store-fsmonitor-marker')
+  git(repository, 'config', 'core.fsmonitor', `touch ${fsmonMarker}`)
+  const prevGitDir = process.env.GIT_DIR
+  const prevCfgCount = process.env.GIT_CONFIG_COUNT
+  process.env.GIT_DIR = join(root, 'nonexistent.git')
+  process.env.GIT_CONFIG_COUNT = '1'
+  try {
+    const record = signSourceMaintenanceRecord({
+      schemaVersion: 1, kind: 'dsh-source-maintenance', transactionId: 'fsmonitor-guard',
+      installationId: trust.installationId, ledger: trust.ledger, repository, baseline,
+      sequence: 1, previousDigest: null, previousTip: releaseOne, candidateTip: maintenanceOne, upstreamCommit: maintenanceOne,
+      sourceTree: git(repository, 'rev-parse', `${maintenanceOne}^{tree}`), preparationReceiptDigest: sha('p'), originalBootstrapDigest: sha('b'),
+      before: { sourceCommit: initial, version: '0.1.0', cohortDigest: sha('before') },
+      after: { sourceCommit: maintenanceOne, version: '0.1.1', cohortDigest: sha('after') },
+      host: null, issuedAt: Date.now(), authority: hostIdentity.authority, keyId: hostIdentity.keyId,
+    }, keys.privateKey.export({ type: 'pkcs8', format: 'pem' }).toString())
+    await expect(fixture.store.appendSourceMaintenance(record, { trust, baseline })).rejects.toThrow(/source maintenance/i)
+    await expect(lstat(fsmonMarker)).rejects.toMatchObject({ code: 'ENOENT' })
+  } finally {
+    if (prevGitDir === undefined) delete process.env.GIT_DIR
+    else process.env.GIT_DIR = prevGitDir
+    if (prevCfgCount === undefined) delete process.env.GIT_CONFIG_COUNT
+    else process.env.GIT_CONFIG_COUNT = prevCfgCount
+    fixture.close()
+  }
+}, 30_000)

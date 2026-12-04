@@ -7,6 +7,7 @@ import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { gunzipSync } from 'node:zlib'
 import { isMap, isScalar, parseDocument } from 'yaml'
+import { buildSanitizedGitEnv } from '@dsh-ray/assistant-growth-contract'
 import { rsiBuildResources as io } from './rsi-build.js'
 import type { RsiSourceWorkspace } from './rsi-source.js'
 
@@ -371,9 +372,17 @@ export async function prepareRsiLocalCohort(input: { dshHome: string; profile: s
   try {
     const workspace = join(stage, 'workspace'), output = join(stage, 'output')
     await mkdir(workspace, { mode: 0o700 }); await mkdir(output, { mode: 0o700 })
-    const env = { PATH: '/usr/bin:/bin', LANG: 'C', LC_ALL: 'C', HOME: stage,
-      GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_TERMINAL_PROMPT: '0', GIT_NO_LAZY_FETCH: '1' }
-    const git = (args: string[]) => io.command('/usr/bin/git', args, env, signal, 60_000)
+    const env = buildSanitizedGitEnv(
+      { PATH: '/usr/bin:/bin', HOME: stage },
+      { allowlistOverrides: { GIT_ALLOW_PROTOCOL: 'file' } },
+    )
+    const git = (args: string[]) => io.command(
+      '/usr/bin/git',
+      ['-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', '-c', 'protocol.allow=never', '-c', 'protocol.file.allow=always', ...args],
+      env,
+      signal,
+      60_000,
+    )
     await git(['-C', workspace, 'init', '--object-format=sha1', '.'])
     await git(['-C', workspace, 'fetch', '--no-tags', '--no-recurse-submodules', input.source.repository,
       `+${input.source.sourceCommit}:refs/dsh-local-cohort/source`])
@@ -389,8 +398,8 @@ export async function prepareRsiLocalCohort(input: { dshHome: string; profile: s
     await ports.build(workspace, output, packages.map(item => item.path), signal)
     signal.throwIfAborted()
     if (await git(['-C', workspace, 'rev-parse', 'HEAD']) !== input.source.sourceCommit
-      || await git(['-C', workspace, 'diff', '--name-only']) !== ''
-      || await git(['-C', workspace, 'diff', '--cached', '--name-only']) !== '') fail('tracked build input changed')
+      || await git(['-C', workspace, '-c', 'diff.external=', 'diff', '--no-ext-diff', '--no-textconv', '--name-only']) !== ''
+      || await git(['-C', workspace, '-c', 'diff.external=', 'diff', '--no-ext-diff', '--no-textconv', '--cached', '--name-only']) !== '') fail('tracked build input changed')
     await mkdir(final, { mode: 0o700 })
     const identity = await stat(final); claimed = { dev: identity.dev, ino: identity.ino }
     const artifacts = join(final, 'artifacts')

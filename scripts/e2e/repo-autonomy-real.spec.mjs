@@ -17,8 +17,10 @@ import { prepareRepositoryFixture } from './repo-verified-delivery-fixture.mjs'
 import { prepareExternalRepositoryFixture } from './repo-external-delivery-fixture.mjs'
 import { loadLiveRepositoryInput, mergeLiveCredentialHandles } from './repo-live-input.mjs'
 import { prepareSandboxLlmRoute } from './repo-sandbox-llm-server.mjs'
+import { buildSanitizedGitEnv } from '../../packages/assistant-growth-contract/lib/index.js'
 
 const execFileAsync = promisify(execFile)
+const gitHardening = ['-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', '-c', 'protocol.allow=never']
 
 async function readSessionTitle(page) {
   const nav = page.getByRole('navigation', { name: 'Session hierarchy' })
@@ -705,13 +707,14 @@ test(setupOnly ? 'formal autonomy install discovers an idle owner session withou
       let sandboxGitProof
       if (env.DSH_REPO_SANDBOX_GIT_DIR) {
         const gitDir = env.DSH_REPO_SANDBOX_GIT_DIR
-        const { stdout: refHeadOut } = await execFileAsync('git', ['--git-dir', gitDir, 'rev-parse', 'refs/heads/automation/fix'])
+        const gitEnv = buildSanitizedGitEnv(process.env)
+        const { stdout: refHeadOut } = await execFileAsync('git', [...gitHardening, '--git-dir', gitDir, 'rev-parse', 'refs/heads/automation/fix'], { env: gitEnv })
         expect(refHeadOut.trim()).toBe(commit.commitOid)
-        const { stdout: commitObjectOut } = await execFileAsync('git', ['--git-dir', gitDir, 'cat-file', '-p', commit.commitOid])
+        const { stdout: commitObjectOut } = await execFileAsync('git', [...gitHardening, '--git-dir', gitDir, 'cat-file', '-p', commit.commitOid], { env: gitEnv })
         expect(commitObjectOut).toContain(`parent ${env.DSH_REPO_SANDBOX_INITIAL_OID}`)
-        const { stdout: committedFileOut } = await execFileAsync('git', ['--git-dir', gitDir, 'show', `${commit.commitOid}:summarize.mjs`])
+        const { stdout: committedFileOut } = await execFileAsync('git', [...gitHardening, '--git-dir', gitDir, 'show', `${commit.commitOid}:summarize.mjs`], { env: gitEnv })
         expect(createHash('sha256').update(committedFileOut).digest('hex')).toBe(digest)
-        const { stdout: revCountOut } = await execFileAsync('git', ['--git-dir', gitDir, 'rev-list', '--count', `${env.DSH_REPO_SANDBOX_INITIAL_OID}..refs/heads/automation/fix`])
+        const { stdout: revCountOut } = await execFileAsync('git', [...gitHardening, '--git-dir', gitDir, 'rev-list', '--count', `${env.DSH_REPO_SANDBOX_INITIAL_OID}..refs/heads/automation/fix`], { env: gitEnv })
         expect(revCountOut.trim()).toBe('1')
         expect(committedFileOut).not.toContain('fixture-broker-only-token')
         sandboxGitProof = { branchHead: refHeadOut.trim(), initialOid: env.DSH_REPO_SANDBOX_INITIAL_OID, commitCount: Number(revCountOut.trim()), fileSha256: digest }
@@ -854,7 +857,7 @@ test(setupOnly ? 'formal autonomy install discovers an idle owner session withou
       expect(query(join(home, 'assistant-actions/web/verified-delivery.sqlite'), 'SELECT id,state,result FROM deliveries')).toEqual(repositoryDelivery.state)
       expect((await readFile(env.DSH_REPO_DELIVERY_FIXTURE_LOG, 'utf8')).trim().split('\n')).toHaveLength(directFixture ? 1 : 2)
       if (env.DSH_REPO_SANDBOX_GIT_DIR) {
-        const { stdout: finalBranchHead } = await execFileAsync('git', ['--git-dir', env.DSH_REPO_SANDBOX_GIT_DIR, 'rev-parse', 'refs/heads/automation/fix'])
+        const { stdout: finalBranchHead } = await execFileAsync('git', [...gitHardening, '--git-dir', env.DSH_REPO_SANDBOX_GIT_DIR, 'rev-parse', 'refs/heads/automation/fix'], { env: buildSanitizedGitEnv(process.env) })
         expect(finalBranchHead.trim()).toBe(repositoryDelivery.sandboxGit.branchHead)
       }
       await expect(activePage.getByLabel('主动提醒', { exact: true })).toContainText(repositoryDelivery.noticeText)

@@ -106,6 +106,8 @@ async function readCurrentRegularFile(worktree: string, path: string): Promise<B
   } finally { await handle.close() }
 }
 
+const GIT_HARDENING_FLAGS = ['-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', '-c', 'protocol.allow=never'] as const
+
 async function readBaseFiles(input: ManagedPatchVersionInput): Promise<{ baseManifest: Record<string, unknown>; baseVersion: string; versionSource: string }> {
   const name = inputName(input.name)
   if (!COMMIT.test(input.baseCommit)) throw new ControlPlaneCliError('INVALID_ARGUMENT', 'managed version base commit is invalid')
@@ -115,15 +117,15 @@ async function readBaseFiles(input: ManagedPatchVersionInput): Promise<{ baseMan
   const worktree = await realpath(input.worktree)
   if (worktree !== resolve(input.worktree)) throw new ControlPlaneCliError('SOURCE_BOUNDARY', 'managed version worktree must be canonical')
   await check()
-  const root = (await runLocalCommand('git', ['rev-parse', '--show-toplevel'], worktree, input.environment,
+  const root = (await runLocalCommand('git', [...GIT_HARDENING_FLAGS, 'rev-parse', '--show-toplevel'], worktree, input.environment,
     { capture: true, maximumOutput: 4_096, timeoutMs: 15_000, signal })).trim()
   if (root !== worktree) throw new ControlPlaneCliError('SOURCE_BOUNDARY', 'managed version worktree must be the Git top-level')
-  const verified = (await runLocalCommand('git', ['rev-parse', '--verify', `${input.baseCommit}^{commit}`], worktree, input.environment,
+  const verified = (await runLocalCommand('git', [...GIT_HARDENING_FLAGS, 'rev-parse', '--verify', `${input.baseCommit}^{commit}`], worktree, input.environment,
     { capture: true, maximumOutput: 4_096, timeoutMs: 15_000, signal })).trim()
   if (verified !== input.baseCommit) throw new ControlPlaneCliError('SOURCE_BOUNDARY', 'managed version base commit did not resolve exactly')
   const paths = [`plugins/${name}/package.json`, `plugins/${name}/src/version.ts`]
   await check()
-  const listed = await runLocalCommand('git', ['--literal-pathspecs', 'ls-tree', '-l', '-z', input.baseCommit, '--', ...paths], worktree,
+  const listed = await runLocalCommand('git', [...GIT_HARDENING_FLAGS, '--literal-pathspecs', 'ls-tree', '-l', '-z', input.baseCommit, '--', ...paths], worktree,
     input.environment, { capture: true, maximumOutput: 8_192, timeoutMs: 15_000, signal })
   const entries = new Map<string, { hash: string; bytes: number }>()
   for (const record of listed.split('\0').filter(Boolean)) {
@@ -137,7 +139,7 @@ async function readBaseFiles(input: ManagedPatchVersionInput): Promise<{ baseMan
   const read = async (path: string): Promise<Buffer> => {
     const entry = entries.get(path)!
     await check()
-    const bytes = await runLocalBuffer('git', ['cat-file', 'blob', entry.hash], worktree, input.environment,
+    const bytes = await runLocalBuffer('git', [...GIT_HARDENING_FLAGS, 'cat-file', 'blob', entry.hash], worktree, input.environment,
       { maximumOutput: MAX_FILE_BYTES, timeoutMs: 15_000, signal })
     if (bytes.length !== entry.bytes) throw new ControlPlaneCliError('SOURCE_BOUNDARY', 'managed version base blob changed while being read')
     return bytes

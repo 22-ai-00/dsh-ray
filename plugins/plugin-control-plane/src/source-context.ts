@@ -43,15 +43,17 @@ function parseTree(value: string, root: string): Map<string, { mode: string; typ
   return entries
 }
 
+const GIT_HARDENING_FLAGS = ['-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', '-c', 'protocol.allow=never'] as const
+
 async function resolveSourceCommit(input: {
   repository: string; baseCommit?: string; baselineCommit?: string; environment: NodeJS.ProcessEnv; signal: AbortSignal
 }): Promise<{ repository: string; head: string }> {
   const repository = await realpath(resolve(input.repository))
   if (repository !== resolve(input.repository)) throw new ControlPlaneCliError('SOURCE_BOUNDARY', 'repository path must be canonical')
-  const top = (await runLocalCommand('git', ['rev-parse', '--show-toplevel'], repository, input.environment, { capture: true, timeoutMs: 15_000, signal: input.signal })).trim()
+  const top = (await runLocalCommand('git', [...GIT_HARDENING_FLAGS, 'rev-parse', '--show-toplevel'], repository, input.environment, { capture: true, timeoutMs: 15_000, signal: input.signal })).trim()
   if (top !== repository) throw new ControlPlaneCliError('SOURCE_BOUNDARY', 'repository must be the canonical Git top-level')
   if (input.baselineCommit !== undefined && !/^[a-f0-9]{40}$/u.test(input.baselineCommit)) throw new ControlPlaneCliError('SOURCE_BOUNDARY', 'managed source baseline is invalid')
-  const head = (await runLocalCommand('git', ['rev-parse', '--verify', `${input.baselineCommit ?? 'HEAD'}^{commit}`], repository, input.environment, { capture: true, timeoutMs: 15_000, signal: input.signal })).trim()
+  const head = (await runLocalCommand('git', [...GIT_HARDENING_FLAGS, 'rev-parse', '--verify', `${input.baselineCommit ?? 'HEAD'}^{commit}`], repository, input.environment, { capture: true, timeoutMs: 15_000, signal: input.signal })).trim()
   if (input.baselineCommit !== undefined && head !== input.baselineCommit) throw new ControlPlaneCliError('SOURCE_BOUNDARY', 'managed source baseline changed')
   if (!/^[a-f0-9]{40}$/u.test(head) || (input.baseCommit !== undefined && input.baseCommit !== head)) {
     throw new ControlPlaneCliError('SOURCE_BOUNDARY', 'source context base commit is stale or invalid')
@@ -69,7 +71,7 @@ export async function inspectSourceTargetsContext(input: {
   await check()
   const { repository, head } = await resolveSourceCommit({ ...input, signal })
   await check()
-  const listed = await runLocalCommand('git', ['--literal-pathspecs', 'ls-tree', '-r', '-l', '-z', head, '--', 'plugins'], repository, input.environment,
+  const listed = await runLocalCommand('git', [...GIT_HARDENING_FLAGS, '--literal-pathspecs', 'ls-tree', '-r', '-l', '-z', head, '--', 'plugins'], repository, input.environment,
     { capture: true, maximumOutput: MAX_TARGET_TREE_BYTES, timeoutMs: 15_000, signal })
   const manifests = new Map<string, { hash: string; bytes: number }>()
   for (const record of listed.split('\0').filter(Boolean)) {
@@ -91,7 +93,7 @@ export async function inspectSourceTargetsContext(input: {
   for (const [name, manifest] of [...manifests].sort(([a], [b]) => a.localeCompare(b))) {
     if ((total += manifest.bytes) > MAX_TARGET_MANIFEST_TOTAL_BYTES) throw new ControlPlaneCliError('SOURCE_BOUNDARY', 'plugin target manifests exceed their aggregate bound')
     await check()
-    const raw = await runLocalBuffer('git', ['cat-file', 'blob', manifest.hash], repository, input.environment,
+    const raw = await runLocalBuffer('git', [...GIT_HARDENING_FLAGS, 'cat-file', 'blob', manifest.hash], repository, input.environment,
       { maximumOutput: MAX_TARGET_MANIFEST_BYTES, timeoutMs: 15_000, signal })
     if (raw.length !== manifest.bytes || raw.includes(0)) throw new ControlPlaneCliError('SOURCE_BOUNDARY', 'plugin target manifest bytes are invalid')
     let parsed: unknown
@@ -130,7 +132,7 @@ export async function inspectSourceContext(input: {
   const { repository, head } = await resolveSourceCommit({ ...input, signal })
   await check()
   const root = `plugins/${name}`
-  const listed = await runLocalCommand('git', ['--literal-pathspecs', 'ls-tree', '-r', '-l', '-z', head, '--', root], repository, input.environment,
+  const listed = await runLocalCommand('git', [...GIT_HARDENING_FLAGS, '--literal-pathspecs', 'ls-tree', '-r', '-l', '-z', head, '--', root], repository, input.environment,
     { capture: true, maximumOutput: 1_048_576, timeoutMs: 15_000, signal })
   const tree = parseTree(listed, root)
   if (tree.size === 0 || tree.size > MAX_FILES) throw new ControlPlaneCliError('SOURCE_BOUNDARY', 'plugin source manifest is unavailable or exceeds its bound')
@@ -143,7 +145,7 @@ export async function inspectSourceContext(input: {
     if (!entry || entry.type !== 'blob' || (entry.mode !== '100644' && entry.mode !== '100755') || !TEXT.test(path)) throw new ControlPlaneCliError('SOURCE_BOUNDARY', `requested source path is unavailable: ${JSON.stringify(path)}`)
     if (entry.bytes > MAX_FILE_BYTES || total + entry.bytes > MAX_TOTAL_BYTES) throw new ControlPlaneCliError('SOURCE_BOUNDARY', 'requested source content exceeds its bound')
     await check()
-    const raw = await runLocalBuffer('git', ['cat-file', 'blob', entry.hash], repository, input.environment,
+    const raw = await runLocalBuffer('git', [...GIT_HARDENING_FLAGS, 'cat-file', 'blob', entry.hash], repository, input.environment,
       { maximumOutput: MAX_FILE_BYTES, timeoutMs: 15_000, signal })
     let content: string
     try { content = new TextDecoder('utf-8', { fatal: true }).decode(raw) }

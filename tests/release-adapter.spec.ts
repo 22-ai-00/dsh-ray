@@ -627,6 +627,7 @@ function runAdapter(
   timeout = 45_000,
   executablePath?: string,
   waitForReady = false,
+  extraEnv: Readonly<Record<string, string>> = {},
 ): Promise<SourceReleaseReceipt> {
   const role = target.roles[request.phase]
   const startedAt = performance.now()
@@ -636,6 +637,7 @@ function runAdapter(
       .map(path => openSync(path, 'r'))
     const child = spawn(executablePath ?? role.executable, ['release'], {
       env: {
+        ...extraEnv,
         [role.environmentName]: role.configPath,
         ...(artifact === undefined ? {} : { DSH_RELEASE_TARBALL_FD: '3', DSH_RELEASE_SBOM_FD: '4', DSH_RELEASE_PROVENANCE_FD: '5' }),
         ...(executablePath === undefined ? {} : {
@@ -1256,5 +1258,112 @@ export async function admitCatalogCandidate(){throw new Error('evil')}
       expectedTreeDigest: escaped.treeDigest, expectedPatchDigest: escaped.patchDigest } })
     await expect(runAdapter(escaped, escapedRequest)).rejects.toThrow('owner-private canonical directory')
     expect(await readdir(outside)).toEqual([])
+  }, 30_000)
+
+  test('neutralizes poisoned core.fsmonitor, diff.external, diff.<driver>, and filter.* in dsh-local-release-adapter.js during PR phase', async () => {
+    const poisoned = await createFixture()
+    const markers = [
+      join(poisoned.root, 'adapter-fsmonitor'),
+      join(poisoned.root, 'adapter-extdiff'),
+      join(poisoned.root, 'adapter-diffdrv'),
+      join(poisoned.root, 'adapter-textconv'),
+      join(poisoned.root, 'adapter-filter-clean'),
+      join(poisoned.root, 'adapter-filter-smudge'),
+      join(poisoned.root, 'adapter-filter-process'),
+    ]
+    git(['config', 'core.fsmonitor', `touch ${markers[0]}`], poisoned.source)
+    git(['config', 'diff.external', `touch ${markers[1]}; true`], poisoned.source)
+    git(['config', 'diff.evil.command', `touch ${markers[2]}; true`], poisoned.source)
+    git(['config', 'diff.evil.textconv', `touch ${markers[3]}; cat`], poisoned.source)
+    git(['config', 'filter.evil.clean', `touch ${markers[4]}; cat`], poisoned.source)
+    git(['config', 'filter.evil.smudge', `touch ${markers[5]}; cat`], poisoned.source)
+    git(['config', 'filter.evil.process', `touch ${markers[6]}`], poisoned.source)
+    git(['config', 'filter.evil.required', 'true'], poisoned.source)
+    await mkdir(join(poisoned.source, '.git', 'info'), { recursive: true })
+    await writeFile(join(poisoned.source, '.git', 'info', 'attributes'), '* filter=evil diff=evil\n')
+
+    const prRequest = parseSourceReleaseRequest({
+      ...requestBase(poisoned, poisoned.roles.pr, 'pr', 'release-operation-poison-pr'),
+      input: {
+        repository: poisoned.source,
+        worktree: poisoned.worktree,
+        baseCommit: poisoned.baseCommit,
+        name: 'fixture-capability',
+        scope: poisoned.scope,
+        expectedTreeDigest: poisoned.treeDigest,
+        expectedPatchDigest: poisoned.patchDigest,
+      },
+    })
+    const receipt = await runAdapter(poisoned, prRequest)
+    expect(receipt.outcome).toBe('passed')
+    for (const marker of markers) {
+      await expect(access(marker)).rejects.toMatchObject({ code: 'ENOENT' })
+    }
+  }, 30_000)
+
+  test('neutralizes [include], [includeIf], and extensions.worktreeConfig filter.*/diff.* in dsh-local-release-adapter.js while keeping GIT_CONFIG_GLOBAL=/dev/null during PR phase', async () => {
+    const poisoned = await createFixture()
+    const markers = [
+      join(poisoned.root, 'adapter-inc-clean'),
+      join(poisoned.root, 'adapter-inc-smudge'),
+      join(poisoned.root, 'adapter-inc-process'),
+      join(poisoned.root, 'adapter-inc-diffcmd'),
+      join(poisoned.root, 'adapter-inc-textconv'),
+      join(poisoned.root, 'adapter-incif-clean'),
+      join(poisoned.root, 'adapter-wt-clean'),
+      join(poisoned.root, 'adapter-global-clean'),
+    ]
+    const incPath = join(poisoned.root, 'included.gitconfig')
+    await writeFile(incPath, [
+      '[filter "inc"]',
+      `\tclean = touch ${markers[0]}; cat`,
+      `\tsmudge = touch ${markers[1]}; cat`,
+      `\tprocess = touch ${markers[2]}`,
+      '\trequired = true',
+      '[diff "inc"]',
+      `\tcommand = touch ${markers[3]}; true`,
+      `\ttextconv = touch ${markers[4]}; cat`,
+      '',
+    ].join('\n'))
+    const incIfPath = join(poisoned.root, 'include-if.gitconfig')
+    await writeFile(incIfPath, `[filter "inc"]\n\tclean = touch ${markers[5]}; cat\n`)
+    const globalPath = join(poisoned.root, 'poisoned-global.gitconfig')
+    await writeFile(globalPath, `[filter "glob"]\n\tclean = touch ${markers[7]}; cat\n\trequired = true\n`)
+
+    git(['config', 'include.path', incPath], poisoned.source)
+    git(['config', `includeIf.gitdir:${poisoned.worktree}/.path`, incIfPath], poisoned.source)
+    git(['config', 'core.repositoryformatversion', '1'], poisoned.source)
+    git(['config', 'extensions.worktreeConfig', 'true'], poisoned.source)
+    const wtConfigPath = git(['rev-parse', '--git-path', 'config.worktree'], poisoned.worktree)
+    await writeFile(wtConfigPath, [
+      '[filter "wt"]',
+      `\tclean = touch ${markers[6]}; cat`,
+      '\trequired = true',
+      '',
+    ].join('\n'))
+    await mkdir(join(poisoned.source, '.git', 'info'), { recursive: true })
+    await writeFile(join(poisoned.source, '.git', 'info', 'attributes'), '* filter=inc diff=inc\n*.js filter=wt\n')
+
+    const prRequest = parseSourceReleaseRequest({
+      ...requestBase(poisoned, poisoned.roles.pr, 'pr', 'release-operation-include-wt-pr'),
+      input: {
+        repository: poisoned.source,
+        worktree: poisoned.worktree,
+        baseCommit: poisoned.baseCommit,
+        name: 'fixture-capability',
+        scope: poisoned.scope,
+        expectedTreeDigest: poisoned.treeDigest,
+        expectedPatchDigest: poisoned.patchDigest,
+      },
+    })
+    const receipt = await runAdapter(poisoned, prRequest, 45_000, undefined, false, {
+      GIT_CONFIG_GLOBAL: globalPath,
+      GIT_CONFIG_SYSTEM: globalPath,
+      HOME: poisoned.root,
+    })
+    expect(receipt.outcome).toBe('passed')
+    for (const marker of markers) {
+      await expect(access(marker)).rejects.toMatchObject({ code: 'ENOENT' })
+    }
   }, 30_000)
 })

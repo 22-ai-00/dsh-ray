@@ -66,7 +66,7 @@ test('archives staged Git blob bytes, including BOM and CRLF normalization, then
   const line = snapshot.files.find(file => file.path.endsWith('/src/line.txt'))!
   expect(readFileSync(join(f.plugin, 'src/line.txt'), 'utf8')).toBe('FIRST\r\nSECOND\r\n')
   expect(line.content).toBe('FIRST\nSECOND\n')
-  expect(snapshot.files.find(file => file.path.endsWith('/src/staged.filter'))?.content).toBe('staged by filter\n')
+  expect(snapshot.files.find(file => file.path.endsWith('/src/staged.filter'))?.content).toBe('STAGED BY FILTER\n')
   expect(snapshot.entries.map(entry => entry.path)).toContain('pnpm-lock.yaml')
   expect(snapshot.files.some(file => file.path === 'pnpm-lock.yaml')).toBe(false)
   expect(existsSync(join(f.root, 'package-script-ran'))).toBe(false)
@@ -147,4 +147,39 @@ test('rejects a nested Git repository staged as a gitlink', async () => {
   const certificate = await f.certificate()
   await expect(captureCreationCapabilitySource({ worktree: f.root, baseCommit: f.baseCommit, scope: f.scope,
     certificate, environment: process.env })).rejects.toThrow('index record')
+}, 20_000)
+
+test('neutralizes diff.external, diff.<driver>.command/textconv, and filter.* (required=true) during captureCreationCapabilitySource', async () => {
+  const f = fixture()
+  const markerExt = join(f.root, 'marker-extdiff')
+  const markerDrv = join(f.root, 'marker-diffdrv')
+  const markerTextconv = join(f.root, 'marker-textconv')
+  const markerClean = join(f.root, 'marker-clean')
+  const markerSmudge = join(f.root, 'marker-smudge')
+  const markerProcess = join(f.root, 'marker-process')
+
+  writeFileSync(join(f.root, '.gitattributes'), '*.txt text eol=lf\n*.filter filter=evil diff=evil\n*.ts diff=evil\n')
+  git(f.root, 'config', 'diff.external', `touch ${markerExt}; true`)
+  git(f.root, 'config', 'diff.evil.command', `touch ${markerDrv}; true`)
+  git(f.root, 'config', 'diff.evil.textconv', `touch ${markerTextconv}; cat`)
+  git(f.root, 'config', 'filter.evil.clean', `touch ${markerClean}; cat`)
+  git(f.root, 'config', 'filter.evil.smudge', `touch ${markerSmudge}; cat`)
+  git(f.root, 'config', 'filter.evil.process', `touch ${markerProcess}`)
+  git(f.root, 'config', 'filter.evil.required', 'true')
+  git(f.root, 'add', '.gitattributes')
+  git(f.root, '-c', 'filter.evil.clean=', '-c', 'filter.evil.required=false', 'commit', '-qm', 'attrs')
+  const baseCommit = git(f.root, 'rev-parse', 'HEAD')
+  writeFileSync(join(f.plugin, 'src/staged.filter'), 'UNFILTERED\n')
+
+  const checked = await checkedSourceSnapshot(f.root, baseCommit, f.scope, process.env)
+  const certificate = { plan: { id: 'plan-poison', digest: 'a'.repeat(64), name: 'generated-demo',
+    sourceTreeDigest: checked.checkedTreeDigest, sourcePatchDigest: checked.checkedPatchDigest,
+    artifactSha256: 'b'.repeat(64), artifactBytes: 1, generatorDigest: 'c'.repeat(64) } } as PluginCreationVerificationCertificate
+  const snapshot = await captureCreationCapabilitySource({ worktree: f.root, baseCommit, scope: f.scope,
+    certificate, environment: process.env })
+
+  expect(snapshot.files.find(file => file.path.endsWith('/src/staged.filter'))?.content).toBe('UNFILTERED\n')
+  for (const marker of [markerExt, markerDrv, markerTextconv, markerClean, markerSmudge, markerProcess]) {
+    expect(existsSync(marker), `unexpected sentinel execution: ${marker}`).toBe(false)
+  }
 }, 20_000)
