@@ -33,7 +33,7 @@ export function assertSafeSeedFile(path: string): void {
   if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1) {
     throw new HoldoutSeedError('unsafe-file', 'holdout seed must be one regular, unlinked file')
   }
-  if ((stat.mode & 0o077) !== 0) {
+  if (process.platform !== 'win32' && (stat.mode & 0o077) !== 0) {
     throw new HoldoutSeedError('unsafe-file', 'holdout seed permissions must not allow group or other access')
   }
   const uid = process.getuid?.()

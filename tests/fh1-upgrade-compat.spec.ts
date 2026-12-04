@@ -34,15 +34,32 @@ import { afterEach, describe, expect, test } from 'vitest'
 
 const tempRoots: string[] = []
 const contexts: Context[] = []
+const disposables: Array<{ dispose(): void }> = []
 
 afterEach(async () => {
   clearLinuxBwrapUsernsProbeCacheForTests()
+  for (const item of disposables.splice(0).reverse()) {
+    try { item.dispose() } catch {}
+  }
   await Promise.all(contexts.splice(0).map(ctx => ctx.fiber.dispose()))
   await Promise.all(tempRoots.splice(0).map(dir => rm(dir, { recursive: true, force: true })))
 })
 
+function bwrapFixtureParent(): string {
+  const value = tmpdir()
+  if (process.platform === 'linux' && (value === '/tmp' || value.startsWith('/tmp/'))) {
+    try {
+      accessSync('/var/tmp', constants.W_OK | constants.X_OK)
+      return '/var/tmp'
+    } catch {
+      return value
+    }
+  }
+  return value
+}
+
 async function makeTempDir(prefix: string): Promise<string> {
-  const dir = await realpath(await mkdtemp(join(tmpdir(), prefix)))
+  const dir = await realpath(await mkdtemp(join(bwrapFixtureParent(), prefix)))
   await chmod(dir, 0o700)
   tempRoots.push(dir)
   return dir
@@ -537,6 +554,7 @@ describe('FH1 upgrade compatibility from existing v0.3.5 ~/.ray & danger-full-ac
     }
 
     const episodic = new RayEpisodicRuntime(ctx, { rayHome, policy, resolveChannel: () => 'lark' })
+    disposables.push(episodic)
     const wiki = new PersonalWikiService(ctx, {
       vaultRoot: join(rayHome, 'state', 'personal-wiki', 'vault'),
       databasePath: wikiDbPath,
@@ -556,6 +574,7 @@ describe('FH1 upgrade compatibility from existing v0.3.5 ~/.ray & danger-full-ac
     const hotplug = new RayStatefulHotplugService(ctx, policy.raySelf!, { autoMountOnBoot: false })
     await hotplug.whenReady()
     const cognitive = new RayCognitiveLoopRuntime(ctx, policy, policy.raySelf!, { schedulerEnabled: false })
+    disposables.push(cognitive)
 
     // 4. Verify zero data loss & clean schema migrations
     const upgradedPolicyDb = new DatabaseSync(policyDbPath, { readOnly: true })

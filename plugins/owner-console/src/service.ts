@@ -292,24 +292,7 @@ export class OwnerConsoleService extends TypertRemoteService {
           when: (activation: { agent?: unknown }) => this.isAuthorizedOwnerAgent(activation.agent),
         })
         if (typeof disposeTool === 'function') disposers.push(disposeTool)
-        const policy = (toolCtx as {
-          assistantPolicy?: {
-            registerPreauthorizedTool?: (ctx: unknown, def: unknown, predicate: (exec: { agent?: unknown }) => boolean, opts?: unknown) => () => void
-          }
-        }).assistantPolicy
-        if (typeof policy?.registerPreauthorizedTool === 'function') {
-          try {
-            const disposePolicy = policy.registerPreauthorizedTool(
-              toolCtx,
-              toolDef,
-              (execution: { agent?: unknown }) => this.isAuthorizedOwnerAgent(execution.agent),
-              { denialReason: 'owner-console: self-iteration control requires an authorized owner session' },
-            )
-            if (typeof disposePolicy === 'function') disposers.push(disposePolicy)
-          } catch {
-            // assistantPolicy preauthorization is optional when policy service is absent.
-          }
-        }
+        this.bindOptionalPolicyPreauth(toolCtx, toolDef, 'owner-console: self-iteration control requires an authorized owner session', disposers)
         return () => {
           for (const dispose of disposers.splice(0).reverse()) {
             try { dispose() } catch { /* ignore */ }
@@ -366,24 +349,7 @@ export class OwnerConsoleService extends TypertRemoteService {
           when: (activation: { agent?: unknown }) => this.isAuthorizedOwnerAgent(activation.agent),
         })
         if (typeof disposeTool === 'function') disposers.push(disposeTool)
-        const policy = (toolCtx as {
-          assistantPolicy?: {
-            registerPreauthorizedTool?: (ctx: unknown, def: unknown, predicate: (exec: { agent?: unknown }) => boolean, opts?: unknown) => () => void
-          }
-        }).assistantPolicy
-        if (typeof policy?.registerPreauthorizedTool === 'function') {
-          try {
-            const disposePolicy = policy.registerPreauthorizedTool(
-              toolCtx,
-              toolDef,
-              (execution: { agent?: unknown }) => this.isAuthorizedOwnerAgent(execution.agent),
-              { denialReason: 'owner-console: version info requires an authorized owner session' },
-            )
-            if (typeof disposePolicy === 'function') disposers.push(disposePolicy)
-          } catch {
-            // assistantPolicy preauthorization is optional when policy service is absent.
-          }
-        }
+        this.bindOptionalPolicyPreauth(toolCtx, toolDef, 'owner-console: version info requires an authorized owner session', disposers)
         return () => {
           for (const dispose of disposers.splice(0).reverse()) {
             try { dispose() } catch { /* ignore */ }
@@ -392,6 +358,70 @@ export class OwnerConsoleService extends TypertRemoteService {
       })
     } catch {
       // Ignore if test Context stub lacks inject(); Host runtime always supplies it.
+    }
+  }
+
+  private bindOptionalPolicyPreauth(
+    toolCtx: unknown,
+    toolDef: unknown,
+    denialReason: string,
+    disposers: Array<() => void>,
+  ): void {
+    type PolicyLike = {
+      registerPreauthorizedTool?: (ctx: unknown, def: unknown, predicate: (exec: { agent?: unknown }) => boolean, opts?: unknown) => () => void
+    }
+    const attach = (targetCtx: unknown, policy: PolicyLike | undefined): (() => void) | undefined => {
+      if (typeof policy?.registerPreauthorizedTool !== 'function') return undefined
+      try {
+        const disposePolicy = policy.registerPreauthorizedTool(
+          targetCtx,
+          toolDef,
+          (execution: { agent?: unknown }) => this.isAuthorizedOwnerAgent(execution.agent),
+          { denialReason },
+        )
+        return typeof disposePolicy === 'function' ? disposePolicy : undefined
+      } catch {
+        return undefined
+      }
+    }
+
+    const existingPolicy = typeof (toolCtx as { get?: (key: string) => unknown }).get === 'function'
+      ? ((toolCtx as { get: (key: string) => unknown }).get('assistantPolicy') as PolicyLike | undefined)
+      : undefined
+    let activeSyncDisposer = attach(toolCtx, existingPolicy)
+    if (activeSyncDisposer !== undefined) {
+      disposers.push(() => {
+        const d = activeSyncDisposer
+        activeSyncDisposer = undefined
+        if (d) d()
+      })
+    }
+
+    if (typeof (toolCtx as { inject?: unknown }).inject === 'function') {
+      try {
+        let consumeSyncDisposer = activeSyncDisposer !== undefined
+        const stopInject = (toolCtx as Context).inject(['assistantPolicy' as never], (policyCtx: unknown) => {
+          if (consumeSyncDisposer) {
+            consumeSyncDisposer = false
+            return () => {
+              const d = activeSyncDisposer
+              activeSyncDisposer = undefined
+              if (d) {
+                try { d() } catch { /* ignore */ }
+              }
+            }
+          }
+          const policy = (policyCtx as { assistantPolicy?: PolicyLike }).assistantPolicy
+          return attach(policyCtx, policy) ?? (() => {})
+        })
+        if (typeof stopInject === 'function') {
+          disposers.push(stopInject)
+        } else if (typeof (stopInject as { dispose?: () => void } | undefined)?.dispose === 'function') {
+          disposers.push(() => (stopInject as { dispose: () => void }).dispose())
+        }
+      } catch {
+        // Ignore if assistantPolicy injection is unavailable in a stub context.
+      }
     }
   }
 

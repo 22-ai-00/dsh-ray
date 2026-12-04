@@ -76,7 +76,7 @@ export function assertSafePrivateFile(path: string): void {
       'association database must be one regular, unlinked file',
     )
   }
-  if ((stat.mode & 0o077) !== 0) {
+  if (process.platform !== 'win32' && (stat.mode & 0o077) !== 0) {
     throw new AssociationDatabaseError(
       'unsafe-file',
       'association database permissions must not allow group or other access',

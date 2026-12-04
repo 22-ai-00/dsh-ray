@@ -168,8 +168,10 @@ describe('100k nodes / 1M edges hot-path benchmark', () => {
       ],
     ]
 
-    // Warmup V8 JIT before measuring with the strict 4.5ms budget
-    const warmupProfile = { ...profile, budgetMs: 50 }
+    // Warmup V8 JIT before measuring with the strict 4.5ms budget.
+    // Use a generous warmup budget so cold-JIT/GC/shared-runner CPU contention
+    // never aborts warmup before measuring the strict p99 <= 5.0ms gate below.
+    const warmupProfile = { ...profile, budgetMs: 500 }
     for (let w = 0; w < 50; w += 1) {
       const res = runHotPathQuery(
         index,

@@ -68,7 +68,7 @@ function collectReferencedRepoPaths(steps: WorkflowStep[] | undefined, packageDi
         expect(packageDir, `Unknown workspace package ${packageName} in command: ${trimmed}`).toBeDefined()
         const specMatches = trimmed.match(/tests\/[^\s'"]+\.spec\.ts/gu) ?? []
         for (const specPath of specMatches) {
-          referenced.add(join(packageDir!, specPath))
+          referenced.add(`${packageDir!.replaceAll('\\', '/')}/${specPath}`)
         }
         continue
       }
@@ -230,37 +230,37 @@ describe('CI and Release workflows', () => {
     expect(windowsPaths.length).toBeGreaterThan(20)
 
     const excludedWindowsPosixSpecs = [
-      join('plugins', 'assistant-isolation', 'tests', 'linux-ledger.spec.ts'),
-      join('plugins', 'assistant-actions', 'tests', 'index.spec.ts'),
-      join('plugins', 'assistant-actions', 'tests', 'ledger.spec.ts'),
-      join('plugins', 'assistant-actions', 'tests', 'verified-delivery-service.spec.ts'),
-      join('plugins', 'assistant-actions', 'tests', 'workflow-service.spec.ts'),
+      'plugins/assistant-isolation/tests/linux-ledger.spec.ts',
+      'plugins/assistant-actions/tests/index.spec.ts',
+      'plugins/assistant-actions/tests/ledger.spec.ts',
+      'plugins/assistant-actions/tests/verified-delivery-service.spec.ts',
+      'plugins/assistant-actions/tests/workflow-service.spec.ts',
     ]
     for (const excludedPath of excludedWindowsPosixSpecs) {
       expect(windowsPaths).not.toContain(excludedPath)
     }
 
     const requiredMacosSpecs = [
-      join('plugins', 'assistant-isolation', 'tests', 'macos-seatbelt-backend.spec.ts'),
-      join('plugins', 'assistant-isolation', 'tests', 'cross-platform-config.spec.ts'),
-      join('plugins', 'assistant-isolation', 'tests', 'isolated-subprocess.spec.ts'),
-      join('tests', 'fh1-penetration.spec.ts'),
-      join('tests', 'fh1-upgrade-compat.spec.ts'),
+      'plugins/assistant-isolation/tests/macos-seatbelt-backend.spec.ts',
+      'plugins/assistant-isolation/tests/cross-platform-config.spec.ts',
+      'plugins/assistant-isolation/tests/isolated-subprocess.spec.ts',
+      'tests/fh1-penetration.spec.ts',
+      'tests/fh1-upgrade-compat.spec.ts',
     ]
     for (const requiredPath of requiredMacosSpecs) {
       expect(macosPaths).toContain(requiredPath)
     }
 
     const requiredWindowsSpecs = [
-      join('packages', 'cli', 'tests', 'index.spec.ts'),
-      join('plugins', 'assistant-isolation', 'tests', 'cross-platform-config.spec.ts'),
-      join('plugins', 'assistant-isolation', 'tests', 'windows-job-backend.spec.ts'),
-      join('plugins', 'assistant-actions', 'tests', 'broker-protocol-v2.spec.ts'),
-      join('plugins', 'assistant-actions', 'tests', 'broker-policy-wp08.spec.ts'),
-      join('plugins', 'assistant-actions', 'tests', 'broker-peer-cross-platform.spec.ts'),
-      join('plugins', 'assistant-actions', 'tests', 'broker-transport.spec.ts'),
-      join('tests', 'fh1-penetration.spec.ts'),
-      join('tests', 'fh1-upgrade-compat.spec.ts'),
+      'packages/cli/tests/index.spec.ts',
+      'plugins/assistant-isolation/tests/cross-platform-config.spec.ts',
+      'plugins/assistant-isolation/tests/windows-job-backend.spec.ts',
+      'plugins/assistant-actions/tests/broker-protocol-v2.spec.ts',
+      'plugins/assistant-actions/tests/broker-policy-wp08.spec.ts',
+      'plugins/assistant-actions/tests/broker-peer-cross-platform.spec.ts',
+      'plugins/assistant-actions/tests/broker-transport.spec.ts',
+      'tests/fh1-penetration.spec.ts',
+      'tests/fh1-upgrade-compat.spec.ts',
     ]
     for (const requiredPath of requiredWindowsSpecs) {
       expect(windowsPaths).toContain(requiredPath)

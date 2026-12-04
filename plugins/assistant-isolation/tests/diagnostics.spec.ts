@@ -1,4 +1,4 @@
-import { chmodSync, existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { DatabaseSync } from 'node:sqlite'
@@ -132,6 +132,17 @@ describe('read-only isolation grant diagnostics', () => {
     expect(diag.denyPaths).toContain(join(dshHome, '.credentials.yaml'))
     expect(diag.denyPaths).toContain(join(rayHome, 'kernel'))
 
+    const crossPlatform = process.platform === 'darwin' ? 'linux' : 'darwin'
+    const crossDiag = inspectHostIsolationDiagnostics({
+      cwd: ws,
+      rayHome,
+      dshHome,
+      homeDir: base,
+      platform: crossPlatform,
+    })
+    expect(crossDiag.platform).toBe(crossPlatform)
+    expect(crossDiag.writableRoots).toContain(ws)
+
     const winDiag = inspectHostIsolationDiagnostics({
       cwd: 'C:\\Users\\ray\\ws',
       dshHome: 'C:\\Users\\ray\\.dsh',
@@ -140,5 +151,21 @@ describe('read-only isolation grant diagnostics', () => {
     })
     expect(winDiag.backend).toBe('windows-job')
     expect(winDiag.windowsJob?.note).toMatch(/without Linux\/macOS filesystem path masking/iu)
+
+    if (process.platform !== 'win32') {
+      const symParent = root()
+      const realHome = join(symParent, 'real-base')
+      const linkHome = join(symParent, 'link-base')
+      const realWs = join(realHome, 'workspace')
+      mkdirSync(realHome, { recursive: true })
+      symlinkSync(realHome, linkHome, 'dir')
+      const symDiag = inspectHostIsolationDiagnostics({
+        cwd: join(linkHome, 'workspace'),
+        rayHome: join(linkHome, 'ray-home'),
+        dshHome: join(linkHome, 'dsh-home'),
+        homeDir: linkHome,
+      })
+      expect(symDiag.writableRoots).toContain(realWs)
+    }
   })
 })

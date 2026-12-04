@@ -254,7 +254,7 @@ export function resolveHostIsolationScope(
   }
   if (!defaultWorkspace) {
     const fallbackWorkspace = (platform === 'win32' ? win32 : posix).join(dshHome, 'assistant-workspace')
-    if (platform !== process.platform || existsSync(fallbackWorkspace)) {
+    if (existsSync(fallbackWorkspace)) {
       defaultWorkspace = fallbackWorkspace
     }
   }
@@ -645,6 +645,15 @@ export function wrapHostArgvWithOsIsolation(input: {
       '--tmpfs', '/dev/shm',
       '--tmpfs', '/tmp',
     ]
+
+    if (
+      chdirTarget !== '/tmp'
+      && isPathWithinOrEqual(chdirTarget, '/tmp', 'linux')
+      && !writableRoots.some(w => isPathWithinOrEqual(chdirTarget, w, 'linux'))
+      && (process.platform !== 'linux' || existsSync(chdirTarget))
+    ) {
+      args.push('--dir', chdirTarget, '--ro-bind', chdirTarget, chdirTarget)
+    }
 
     for (const w of writableRoots) {
       args.push('--dir', w, '--bind', w, w)

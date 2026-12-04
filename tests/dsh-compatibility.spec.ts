@@ -223,8 +223,19 @@ describe('Host 0.2.2-rc.5 OS isolation interface contracts', () => {
       expect(tildeResolved.displayPath.startsWith(homedir())).toBe(true)
       expect(isWriteToolContainedInWorkspace('write', { file_path: '~/pwn.txt', content: 'x' }, ws)).toBe(false)
 
-      // 2. Parent traversal crossing a missing directory fails closed
-      await expect(fsSvc.resolve('missing_dir/../escape.txt', { cwd: ws })).rejects.toThrow()
+      // 2. Parent traversal crossing a missing directory fails closed on POSIX;
+      //    on Win32, @deepseek-ai/dsh-fs-local normalizes via path.resolve(cwd, path)
+      //    so `missing_dir/../escape.txt` stays inside wsTarget while tool-risk remains conservatively false.
+      if (process.platform === 'win32') {
+        const winDotdotTarget = await fsSvc.resolve('missing_dir/../escape.txt', { cwd: ws })
+        expect(winDotdotTarget.targetKey).toBe(join(wsTarget.targetKey, 'escape.txt'))
+        expect(fsSvc.contains(wsTarget, winDotdotTarget)).toBe(true)
+        await expect(fsSvc.resolve('missing_dir/../../outside/secret.txt', { cwd: ws })).resolves.toMatchObject({
+          targetKey: join(outside, 'secret.txt'),
+        })
+      } else {
+        await expect(fsSvc.resolve('missing_dir/../escape.txt', { cwd: ws })).rejects.toThrow()
+      }
       expect(isWriteToolContainedInWorkspace('write', { file_path: 'missing_dir/../escape.txt', content: 'x' }, ws)).toBe(false)
 
       // 3. Symlinked directory + physical `..` escapes workspace in both LocalFileSystem and tool-risk

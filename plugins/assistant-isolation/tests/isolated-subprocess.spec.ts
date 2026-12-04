@@ -23,8 +23,21 @@ afterEach(async () => {
   for (const dir of roots.splice(0)) await rm(dir, { recursive: true, force: true })
 })
 
+function bwrapFixtureParent(): string {
+  const value = tmpdir()
+  if (process.platform === 'linux' && (value === '/tmp' || value.startsWith('/tmp/'))) {
+    try {
+      accessSync('/var/tmp', constants.W_OK | constants.X_OK)
+      return '/var/tmp'
+    } catch {
+      return value
+    }
+  }
+  return value
+}
+
 async function makeTempDir(prefix: string): Promise<string> {
-  const dir = await realpath(await mkdtemp(join(tmpdir(), prefix)))
+  const dir = await realpath(await mkdtemp(join(bwrapFixtureParent(), prefix)))
   await chmod(dir, 0o700)
   roots.push(dir)
   return dir

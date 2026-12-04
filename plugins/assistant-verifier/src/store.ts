@@ -74,8 +74,8 @@ function privateDatabase(path: string, existing: boolean): void {
   const stat = lstatSync(path)
   const uid = process.getuid?.()
   if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1 || (uid !== undefined && stat.uid !== uid)) fail('corrupt', 'database path is not a private regular file')
-  if (existing && (stat.mode & 0o077) !== 0) fail('corrupt', 'database permissions are not private')
-  if (!existing) chmodSync(path, 0o600)
+  if (process.platform !== 'win32' && existing && (stat.mode & 0o077) !== 0) fail('corrupt', 'database permissions are not private')
+  if (process.platform !== 'win32' && !existing) chmodSync(path, 0o600)
 }
 function identifier(value: string): string { return `"${value.replaceAll('"', '""')}"` }
 function schemaColumns(database: DatabaseSync, table: string): readonly string[] {

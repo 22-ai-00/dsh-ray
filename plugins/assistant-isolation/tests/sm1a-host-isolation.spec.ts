@@ -24,8 +24,21 @@ afterEach(async () => {
   }
 })
 
+function bwrapFixtureParent(): string {
+  const value = tmpdir()
+  if (process.platform === 'linux' && (value === '/tmp' || value.startsWith('/tmp/'))) {
+    try {
+      accessSync('/var/tmp', constants.W_OK | constants.X_OK)
+      return '/var/tmp'
+    } catch {
+      return value
+    }
+  }
+  return value
+}
+
 async function makeTempDir(prefix: string): Promise<string> {
-  const dir = await realpath(await mkdtemp(join(tmpdir(), prefix)))
+  const dir = await realpath(await mkdtemp(join(bwrapFixtureParent(), prefix)))
   await chmod(dir, 0o700)
   roots.push(dir)
   return dir
@@ -1021,5 +1034,58 @@ describe.skipIf(!linuxBwrapReady())('SM1a real Linux bwrap enforcement penetrati
     const res = runWrappedCommand(wrapped, ws)
     expect(res.status).toBe(0)
     expect(res.stdout.trim()).toMatch(/^ERR:(?:EACCES|ENOENT|EPERM)$/u)
+  })
+
+  test('preserves host /tmp isolation via --tmpfs /tmp while allowing read-only /tmp cwd without EROFS bypass', async () => {
+    if (!linuxBwrapReady()) return
+    const tmpHostRoot = await realpath(await mkdtemp(join('/tmp', 'sm1a-ro-tmp-cwd-')))
+    const hostCanary = join(tmpHostRoot, 'host-canary.txt')
+    roots.push(tmpHostRoot)
+    await chmod(tmpHostRoot, 0o755)
+    await writeFile(hostCanary, 'HOST_TMP_CANARY', { mode: 0o600 })
+
+    const root = await makeTempDir('sm1a-tmp-isol-')
+    const ws = join(root, 'ws')
+    const dshHome = join(root, 'dsh-home')
+    await mkdir(ws, { recursive: true, mode: 0o700 })
+    await mkdir(dshHome, { recursive: true, mode: 0o700 })
+    await writeFile(join(dshHome, '.credentials.yaml'), 'key: s', { mode: 0o600 })
+
+    const denyPaths = resolveUnifiedDenyPaths({ dshHome, homeDir: root, platform: 'linux' }).denyPaths
+
+    // 1. From normal workspace, host /tmp files outside cwd are hidden by --tmpfs /tmp.
+    const isoWrapped = wrapHostArgvWithOsIsolation({
+      argv: [
+        process.execPath,
+        '-e',
+        `const fs = require("node:fs"); try { fs.readFileSync(${JSON.stringify(hostCanary)}, "utf8"); console.log("LEAK"); } catch (e) { console.log("ERR:" + e.code); }`,
+      ],
+      cwd: ws,
+      denyPaths,
+      writableRoots: [ws],
+      sandboxCacheDirs: resolveSandboxCacheDirs(dshHome),
+      options: { backend: 'linux-native', platform: 'linux', dshHome, homeDir: root },
+    })
+    const isoRes = runWrappedCommand(isoWrapped, ws)
+    expect(isoRes.status, isoRes.stderr).toBe(0)
+    expect(isoRes.stdout.trim()).toBe('ERR:ENOENT')
+
+    // 2. When cwd itself is under /tmp and NOT in writableRoots, bwrap --chdir succeeds and cwd stays read-only (EROFS).
+    const roCwdWrapped = wrapHostArgvWithOsIsolation({
+      argv: [
+        process.execPath,
+        '-e',
+        `const fs = require("node:fs"); try { fs.writeFileSync(${JSON.stringify(join(tmpHostRoot, 'pwn.txt'))}, "PWN"); console.log("WROTE"); } catch (e) { console.log("ERR:" + e.code); }`,
+      ],
+      cwd: tmpHostRoot,
+      denyPaths,
+      writableRoots: [ws],
+      sandboxCacheDirs: resolveSandboxCacheDirs(dshHome),
+      options: { backend: 'linux-native', platform: 'linux', dshHome, homeDir: root },
+    })
+    const roCwdRes = runWrappedCommand(roCwdWrapped, tmpHostRoot)
+    expect(roCwdRes.status, roCwdRes.stderr).toBe(0)
+    expect(roCwdRes.stdout.trim()).toBe('ERR:EROFS')
+    expect(existsSync(join(tmpHostRoot, 'pwn.txt'))).toBe(false)
   })
 })

@@ -458,8 +458,19 @@ export function buildIsolatedSubprocessPlan(
       '--new-session',
       '--clearenv',
     ]
+    const chdirTarget = checkLocalFs && (fullHostAccess || request.allowOwnedSharedCwd)
+      ? resolvePathAllowMissingLeaf(request.cwd, 'linux')
+      : request.cwd
     if (fullHostAccess) {
       args.push('--ro-bind', '/', '/', '--proc', '/proc', '--dev', '/dev', '--tmpfs', '/dev/shm', '--tmpfs', '/tmp')
+      if (
+        chdirTarget !== '/tmp'
+        && isPathWithinOrEqual(chdirTarget, '/tmp', 'linux')
+        && !writablePaths.some(entry => isPathWithinOrEqual(chdirTarget, entry, 'linux'))
+        && (!checkLocalFs || existsSync(chdirTarget))
+      ) {
+        args.push('--dir', chdirTarget, '--ro-bind', chdirTarget, chdirTarget)
+      }
       for (const entry of writablePaths) {
         args.push('--dir', entry, '--bind', entry, entry)
       }
@@ -473,9 +484,6 @@ export function buildIsolatedSubprocessPlan(
         args.push('--dir', entry, '--bind', entry, entry)
       }
     }
-    const chdirTarget = checkLocalFs && (fullHostAccess || request.allowOwnedSharedCwd)
-      ? resolvePathAllowMissingLeaf(request.cwd, 'linux')
-      : request.cwd
     const createdPlaceholders: Array<{ path: string; kind: 'file' | 'dir' }> = []
     if (denyInfo.expanded.length > 0) {
       const hasExplicitMaskDir = options.maskDirPath !== undefined

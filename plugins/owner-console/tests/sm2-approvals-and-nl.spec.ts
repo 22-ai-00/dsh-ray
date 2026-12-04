@@ -109,4 +109,34 @@ describe('SM2 Owner Console tool.execute approval presentation and NL control ha
     const afterSettle = await consoleSvc.pendingApprovals()
     expect(afterSettle.items).toHaveLength(0)
   })
+
+  test('registers tools cleanly without throwing un-injected assistantPolicy error when assistantPolicy is absent or loads later', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'sm2-oc-no-policy-'))
+    roots.push(root)
+    const ctx = new Context()
+    contexts.push(ctx)
+    const errors: unknown[] = []
+    ctx.on('internal/error' as never, ((err: unknown) => { errors.push(err) }) as never)
+    const registered: string[] = []
+    ctx.provide('tools' as never, {
+      register(def: { name: string }) {
+        registered.push(def.name)
+        return () => {}
+      },
+    } as never)
+    await ctx.plugin(TypertRegistry)
+    new OwnerConsoleService(ctx, { feishuAppId: '', showProcessLogs: false })
+    await new Promise(resolve => setTimeout(resolve, 20))
+    expect(errors).toEqual([])
+    expect(registered).toEqual(expect.arrayContaining(['owner_console_self_iteration_control', 'owner_console_version_info']))
+
+    await ctx.plugin(AssistantPolicyService, {
+      databasePath: join(root, 'policy.sqlite'),
+      rayHome: false,
+      proposalMaintenanceIntervalMs: 0,
+      rules: [],
+    })
+    await new Promise(resolve => setTimeout(resolve, 20))
+    expect(errors).toEqual([])
+  })
 })

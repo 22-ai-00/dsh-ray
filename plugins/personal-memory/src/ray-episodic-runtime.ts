@@ -587,6 +587,9 @@ export class RayEpisodicRuntime {
 
     mkdirSync(dirname(this.turnsFilePath), { recursive: true, mode: 0o700 })
     this.openDb()
+    if (typeof (ctx as { effect?: unknown }).effect === 'function') {
+      this.disposers.push(ctx.effect(() => () => this.dispose(), 'personal-memory.episodic'))
+    }
 
     const raySelf = options.policy.raySelf as {
       registerDatabase?: (plugin: string, dbPath: string) => void

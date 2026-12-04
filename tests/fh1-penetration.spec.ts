@@ -68,17 +68,34 @@ import { afterEach, describe, expect, test, vi } from 'vitest'
 const tempRoots: string[] = []
 const contexts: Context[] = []
 const servers: Array<ReturnType<typeof createServer>> = []
+const disposables: Array<{ dispose(): void }> = []
 
 afterEach(async () => {
   vi.restoreAllMocks()
   clearLinuxBwrapUsernsProbeCacheForTests()
+  for (const item of disposables.splice(0).reverse()) {
+    try { item.dispose() } catch {}
+  }
   await Promise.all(servers.splice(0).map(srv => new Promise<void>(resolve => srv.close(() => resolve()))))
   await Promise.all(contexts.splice(0).map(ctx => ctx.fiber.dispose()))
   await Promise.all(tempRoots.splice(0).map(dir => rm(dir, { recursive: true, force: true })))
 })
 
+function bwrapFixtureParent(): string {
+  const value = tmpdir()
+  if (process.platform === 'linux' && (value === '/tmp' || value.startsWith('/tmp/'))) {
+    try {
+      accessSync('/var/tmp', constants.W_OK | constants.X_OK)
+      return '/var/tmp'
+    } catch {
+      return value
+    }
+  }
+  return value
+}
+
 async function makeTempDir(prefix: string): Promise<string> {
-  const dir = await realpath(await mkdtemp(join(tmpdir(), prefix)))
+  const dir = await realpath(await mkdtemp(join(bwrapFixtureParent(), prefix)))
   await chmod(dir, 0o700)
   tempRoots.push(dir)
   return dir
@@ -949,6 +966,7 @@ describe('FH1 cross-platform trust tiering, taint lifecycle, provenance, and app
       resolveChannel: () => 'lark',
       idleSplitMs: 1,
     })
+    disposables.push(episodic)
 
     const sends: OutboundIntent[] = []
     const presentationUpdates: Array<{ providerMessageId: string; presentation: unknown }> = []
@@ -1161,15 +1179,16 @@ describe('FH1 cross-platform trust tiering, taint lifecycle, provenance, and app
         maxOutputTokens: 128,
       },
     })
+    const eventOccurredAt = Date.now()
     ctx.assistantAutomations.ingestExternal({
       sourceId: 'webhook:github',
       automationId: 'auto-ext-fh1',
       eventId: 'evt-fh1-1',
-      occurredAt: Date.now(),
+      occurredAt: eventOccurredAt,
       envelope: {
         protocol: 'dsh-external-event/v1',
         source: { id: 'webhook:github', kind: 'webhook', version: '1', configDigest: 'a'.repeat(64) },
-        event: { id: 'evt-fh1-1', occurredAt: Date.now(), receivedAt: Date.now() },
+        event: { id: 'evt-fh1-1', occurredAt: eventOccurredAt, receivedAt: eventOccurredAt },
         observation: { digest: createHash('sha256').update('evt').digest('hex'), revision: 'r1', timeBasis: 'source-signed' },
         trust: { method: 'hmac-sha256', content: 'untrusted' },
         target: { automationId: 'auto-ext-fh1' },
