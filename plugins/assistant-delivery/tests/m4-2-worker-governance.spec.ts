@@ -505,77 +505,90 @@ describe('M4.2 persistent worker governance, rollup, wakeup and sync mirrors', (
     })
     const requestsBeforeHandback = llm.requests.length
 
+    const activeWebHandle = await webAccess.resume({
+      resumeSessionId: canonSid,
+      agentOptions: { provider: 'mock', model: 'delivery-model' },
+    })
     const webPromptPromise = webAccess.prompt({
       sessionId: canonSid,
       requestId: 'web-open-holder',
       text: 'keep web session open',
       content: [{ type: 'text', text: 'keep web session open' }],
     }, async () => {
-      frontHandle.agent.followup({
+      activeWebHandle.agent.followup({
         role: 'user',
         content: [{ type: 'text', text: 'keep web session open' }],
         source: { kind: 'user', rpcId: 'web-open-holder' },
       } as never)
-      await frontHandle.agent.whenIdle()
+      await activeWebHandle.agent.whenIdle()
       return { accepted: true }
     }, new AbortController().signal)
+    try {
+      await Promise.race([
+        webStarted,
+        webPromptPromise.then(() => {
+          throw new Error('webAccess.prompt resolved before llm stream started')
+        }),
+      ])
 
-    await webStarted
+      const workerHandle = getWorkerHandle(ticket.ticketId)!
+      llm.replyPrefix = 'front-handback-summary'
+      await workers.handbackTicket(workerHandle.agent, {
+        reason: 'Scope clarification required for deploy flag',
+        summary: 'Implemented core changes; awaiting deploy preference',
+      })
 
-    const workerHandle = getWorkerHandle(ticket.ticketId)!
-    llm.replyPrefix = 'front-handback-summary'
-    await workers.handbackTicket(workerHandle.agent, {
-      reason: 'Scope clarification required for deploy flag',
-      summary: 'Implemented core changes; awaiting deploy preference',
-    })
+      releaseWebTurn!()
+      const webResult = await webPromptPromise
+      expect(webResult).toEqual({ accepted: true })
 
-    releaseWebTurn!()
-    const webResult = await webPromptPromise
-    expect(webResult).toEqual({ accepted: true })
+      await service.whenIdle()
+      await service.tick()
 
-    await service.whenIdle()
-    await service.tick()
+      // Front consciousness received a wakeup turn containing ticketId, title, handed_back, reason, summary without worker header
+      const wakeupRequests = llm.requests.slice(requestsBeforeHandback).filter(reqOpt =>
+        reqOpt.messages.some(m =>
+          m.role === 'user'
+          && Array.isArray(m.content)
+          && m.content.some(b => b.type === 'text' && b.text.includes(ticket.ticketId)),
+        ),
+      )
+      expect(wakeupRequests.length).toBeGreaterThanOrEqual(1)
+      const wakeupUserText = wakeupRequests[0]!.messages
+        .filter(m => m.role === 'user')
+        .flatMap(m => (Array.isArray(m.content) ? m.content : []))
+        .filter((b): b is { type: 'text'; text: string } => b.type === 'text')
+        .map(b => b.text)
+        .join('\n')
+      expect(wakeupUserText).toContain(ticket.ticketId)
+      expect(wakeupUserText).toContain('Handback Wake Target')
+      expect(wakeupUserText).toContain('handed_back')
+      expect(wakeupUserText).toContain('Scope clarification required for deploy flag')
+      expect(wakeupUserText).toContain('Implemented core changes; awaiting deploy preference')
+      expect(wakeupUserText).not.toContain('[Ray Persistent Worker Ticket]')
 
-    // Front consciousness received a wakeup turn containing ticketId, title, handed_back, reason, summary without worker header
-    const wakeupRequests = llm.requests.slice(requestsBeforeHandback).filter(reqOpt =>
-      reqOpt.messages.some(m =>
-        m.role === 'user'
-        && Array.isArray(m.content)
-        && m.content.some(b => b.type === 'text' && b.text.includes(ticket.ticketId)),
-      ),
-    )
-    expect(wakeupRequests.length).toBeGreaterThanOrEqual(1)
-    const wakeupUserText = wakeupRequests[0]!.messages
-      .filter(m => m.role === 'user')
-      .flatMap(m => (Array.isArray(m.content) ? m.content : []))
-      .filter((b): b is { type: 'text'; text: string } => b.type === 'text')
-      .map(b => b.text)
-      .join('\n')
-    expect(wakeupUserText).toContain(ticket.ticketId)
-    expect(wakeupUserText).toContain('Handback Wake Target')
-    expect(wakeupUserText).toContain('handed_back')
-    expect(wakeupUserText).toContain('Scope clarification required for deploy flag')
-    expect(wakeupUserText).toContain('Implemented core changes; awaiting deploy preference')
-    expect(wakeupUserText).not.toContain('[Ray Persistent Worker Ticket]')
+      // Handback reply settled into canonical outbox/Lark cleanly
+      expect(sent.length).toBeGreaterThanOrEqual(1)
+      expect(larkBinding.id).toBeTruthy()
 
-    // Handback reply settled into canonical outbox/Lark cleanly
-    expect(sent.length).toBeGreaterThanOrEqual(1)
-    expect(larkBinding.id).toBeTruthy()
+      // Both mirrors received the handed_back update
+      expect(workItemSyncs.some(t => t.ticketId === ticket.ticketId && t.status === 'handed_back')).toBe(true)
+      expect(goalSyncs.some(t => t.ticketId === ticket.ticketId && t.status === 'handed_back')).toBe(true)
 
-    // Both mirrors received the handed_back update
-    expect(workItemSyncs.some(t => t.ticketId === ticket.ticketId && t.status === 'handed_back')).toBe(true)
-    expect(goalSyncs.some(t => t.ticketId === ticket.ticketId && t.status === 'handed_back')).toBe(true)
-
-    // Duplicate handback wakeup trigger at same updatedAt must dedup
-    const countAfterFirst = llm.requests.length
-    const handedTicket = workers.getTicket(ticket.ticketId)!
-    ;(service as unknown as {
-      scheduleHandbackFrontWake: (t: typeof handedTicket) => void
-    }).scheduleHandbackFrontWake(handedTicket)
-    await service.whenIdle()
-    expect(llm.requests.length).toBe(countAfterFirst)
-
-    await frontHandle.dispose()
+      // Duplicate handback wakeup trigger at same updatedAt must dedup
+      const countAfterFirst = llm.requests.length
+      const handedTicket = workers.getTicket(ticket.ticketId)!
+      ;(service as unknown as {
+        scheduleHandbackFrontWake: (t: typeof handedTicket) => void
+      }).scheduleHandbackFrontWake(handedTicket)
+      await service.whenIdle()
+      expect(llm.requests.length).toBe(countAfterFirst)
+    } finally {
+      releaseWebTurn?.()
+      await webPromptPromise.catch(() => {})
+      await activeWebHandle.dispose()
+      await frontHandle.dispose()
+    }
   })
 
   test('BUG-1: preserves isOwnerSessionAgent, ownsWorkerSessionAgent, and convergeOwnerSessions across cold sessions.flush + agents.resume (delegationDepth: 0)', async () => {
@@ -1112,11 +1125,16 @@ try {
       policyRef: 'owner-dm',
     })
 
-    // BUG-5: handbackTicket immediately followed by frontHandle.dispose() (NativeWebOwner.#drain)
+    // BUG-5: handbackTicket immediately followed by activeFrontHandle.dispose() (NativeWebOwner.#drain)
     const ticket = await workers.dispatchTicket(frontHandle.agent, {
       title: 'Drain Race Worker',
       objective: 'Hand back while Web handle disposes immediately',
       tokenBudget: 5000,
+    })
+    await frontHandle.dispose()
+    const activeFrontHandle = await webAccess.resume({
+      resumeSessionId: canonSid,
+      agentOptions: { provider: 'mock', model: 'delivery-model' },
     })
     const workerHandle = getWorkerHandle(ticket.ticketId)!
     const reqsBefore = llm.requests.length
@@ -1125,7 +1143,7 @@ try {
       reason: 'immediate-drain-test',
       summary: 'testing Web drain vs wakeup race',
     })
-    await frontHandle.dispose()
+    await activeFrontHandle.dispose()
     await service.whenIdle()
 
     // Verify front woke cleanly and delivery_session_leases settled to 'released' (not stuck in 'unknown')
