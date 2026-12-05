@@ -1,6 +1,6 @@
 {
   "name": "@dsh-ray/owner-console",
-  "version": "0.3.6",
+  "version": "0.3.7",
   "description": "A DeepSeek Harness plugin for Owner Console.",
   "license": "MIT",
   "type": "module",
