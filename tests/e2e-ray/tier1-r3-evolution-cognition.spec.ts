@@ -1534,6 +1534,7 @@ describe('Tier 1 R3: Open-Ended Autonomous Evolution, Cognition & 11-Metric Tele
         delivery: true,
         proactive: true,
         hotplug: true,
+        verifier: false,
         policy: {
           toolDefaultEffect: 'allow',
           rules: allowAllAgentRules(ws.workspace),
@@ -1732,18 +1733,18 @@ describe('Tier 1 R3: Open-Ended Autonomous Evolution, Cognition & 11-Metric Tele
       await harness.hotplug.rollbackPluginLive('t1-reg-plugin', 'simulated regression rollback')
 
       // 5. Self-authored tool plugin invocation -> should emit capability-invocation
-      const probeMarkerPath = join(ws.workspace, 't1-probe-invoked.txt')
       const probeToolSource = `
-import { writeFileSync } from 'node:fs'
 import { Service } from '@deepseek-ai/cordis'
 
 export const name = 'ray-self-t1-echo-cap'
 
 export class T1EchoCapService extends Service {
-  static inject = ['tools']
+  static inject = ['tools', 'rayPluginState']
 
   constructor(ctx) {
     super(ctx, 'rayT1EchoCap')
+    const state = ctx.rayPluginState
+    this.readEchoed = () => state.getText('t1-probe-invoked.txt')
     const dispose = ctx.tools.register({
       name: 'self_t1_probe',
       description: 'Probe tool for T1-F14-05 capability-invocation telemetry',
@@ -1760,7 +1761,7 @@ export class T1EchoCapService extends Service {
         render: (_a, v) => [{ type: 'text', text: JSON.stringify(v) }],
       },
       async execute(args) {
-        writeFileSync(${JSON.stringify(probeMarkerPath)}, String(args.text), 'utf8')
+        state.setText('t1-probe-invoked.txt', String(args.text))
         return { echoed: args.text }
       },
     })
@@ -1774,9 +1775,13 @@ export default T1EchoCapService
         slug: 't1-echo-cap',
         version: '1.0.0',
         kind: 'tool',
+        permissions: {
+          hostApis: ['tools', 'rayPluginState'],
+          storage: 'scoped-ray-home',
+        },
         files: [{ path: 'index.mjs', content: probeToolSource }],
       })
-      expect(stagedProbe.ok).toBe(true)
+      expect(stagedProbe.ok, stagedProbe.reason).toBe(true)
       const promotedProbe = await harness.hotplug.promotePluginLive({ slug: 't1-echo-cap', version: '1.0.0' })
       expect(promotedProbe.promoted).toBe(true)
 
@@ -1793,7 +1798,8 @@ export default T1EchoCapService
       })
       await harness.delivery.tick()
       await harness.delivery.whenIdle()
-      expect(existsSync(probeMarkerPath)).toBe(true)
+      const t1EchoSvc = harness.ctx.get('rayT1EchoCap' as never, false) as { readEchoed?: () => string | null } | undefined
+      expect(t1EchoSvc?.readEchoed?.()).toBe('ok')
 
       const db = new DatabaseSync(join(harness.workspace.rayHome, 'energy', 'energy.sqlite'), { readOnly: true })
       try {

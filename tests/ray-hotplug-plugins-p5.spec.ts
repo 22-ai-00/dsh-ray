@@ -9,6 +9,7 @@ import { ToolCallId } from '@deepseek-ai/dsh-llm'
 import { SessionId, type Session } from '@deepseek-ai/dsh-session'
 import ApprovalService from '@deepseek-ai/dsh-user-approval'
 import { AssistantPolicyService } from '@dsh-ray/assistant-policy'
+import { AssistantVerifierService } from '@dsh-ray/assistant-verifier'
 import { mountAgentLoopTestDependencies } from '../plugins/assistant-delivery/node_modules/@deepseek-ai/dsh-agent-loop-testkit/lib/index.js'
 import { AssistantProactiveService } from '../plugins/assistant-proactive/lib/index.js'
 import {
@@ -87,6 +88,13 @@ describe('Ray P5 end-to-end: staged stateful Cordis hotplug, live zero-restart p
       profiles: [],
     })
 
+    await ctx.plugin(AssistantVerifierService, {
+      databasePath: join(rayHome, 'state', 'assistant-verifier', 'verification.sqlite'),
+      tickIntervalMs: 0,
+      authorities: [],
+      profiles: [],
+      requireAcceptance: false,
+    })
     await ctx.plugin(RayStatefulHotplugService)
     const hotplugSvc = ctx.get('rayHotplug' as never) as {
       whenReady: () => Promise<void>

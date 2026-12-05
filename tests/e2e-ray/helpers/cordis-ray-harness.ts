@@ -143,6 +143,7 @@ export interface RayCordisHarnessOptions {
   delivery?: boolean | (Partial<AssistantDeliveryConfig> & { registerLarkStub?: boolean })
   personalMemory?: boolean | Partial<PersonalMemoryConfig>
   proactive?: boolean | Partial<AssistantProactiveConfig>
+  verifier?: boolean | Record<string, unknown>
   hotplug?: boolean
   ownerConsole?: boolean | Partial<OwnerConsoleConfig>
   beforeAgentLoop?: (boot: RayHarnessBootContext) => Promise<void> | void
@@ -739,6 +740,22 @@ export async function createRayCordisHarness(
       }
       await ctx.plugin(proactiveModule.AssistantProactiveService as never, proactiveConfig as never)
       proactive = ctx.get('assistantProactive' as never) as AssistantProactiveService | undefined
+    }
+
+    if (options.hotplug && options.verifier !== false) {
+      const verifierModule = await loadWorkspacePackage<{
+        AssistantVerifierService: new (ctx: Context, cfg: Record<string, unknown>) => { whenReady?: () => Promise<void> }
+      }>('assistant-verifier')
+      await ctx.plugin(verifierModule.AssistantVerifierService as never, {
+        databasePath: join(sharedWorkspace.rayHome, 'state', 'assistant-verifier', 'verification.sqlite'),
+        tickIntervalMs: 0,
+        authorities: [],
+        profiles: [],
+        requireAcceptance: false,
+        ...(typeof options.verifier === 'object' ? options.verifier : {}),
+      } as never)
+      const verifierSvc = ctx.get('assistantVerifier' as never) as { whenReady?: () => Promise<void> } | undefined
+      await verifierSvc?.whenReady?.()
     }
 
     let hotplug: RayStatefulHotplugRuntime | undefined

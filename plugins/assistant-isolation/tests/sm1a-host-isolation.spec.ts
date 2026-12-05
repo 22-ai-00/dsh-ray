@@ -1,5 +1,5 @@
-import { Context } from '@deepseek-ai/cordis'
-import { execFileSync } from 'node:child_process'
+import { Context, Service, symbols } from '@deepseek-ai/cordis'
+import { execFileSync, spawnSync } from 'node:child_process'
 import { accessSync, constants, existsSync } from 'node:fs'
 import { chmod, mkdir, mkdtemp, realpath, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -1087,5 +1087,152 @@ describe.skipIf(!linuxBwrapReady())('SM1a real Linux bwrap enforcement penetrati
     expect(roCwdRes.status, roCwdRes.stderr).toBe(0)
     expect(roCwdRes.stdout.trim()).toBe('ERR:EROFS')
     expect(existsSync(join(tmpHostRoot, 'pwn.txt'))).toBe(false)
+  })
+
+  test('unwraps Cordis Service createTraceable proxies idempotently across multiple installers and avoids double-bwrap', async () => {
+    if (!linuxBwrapReady()) return
+    const root = await makeTempDir('sm1a-cordis-svc-')
+    const ws = join(root, 'ws')
+    const rayHome = join(root, 'ray-home')
+    const dshHome = join(root, 'dsh-home')
+    const verifierDir = join(rayHome, 'state', 'assistant-verifier')
+    await mkdir(ws, { recursive: true, mode: 0o700 })
+    await mkdir(verifierDir, { recursive: true, mode: 0o700 })
+    await mkdir(dshHome, { recursive: true, mode: 0o700 })
+    const allowedFile = join(ws, 'allowed.txt')
+    const maskedKey = join(verifierDir, 'hotplug-admission.ed25519.key')
+    await writeFile(allowedFile, 'WORKSPACE_OK', { mode: 0o600 })
+    await writeFile(maskedKey, 'PRIVATE_KEY_SECRET', { mode: 0o600 })
+
+    const seenSubprocessArgvs: Array<readonly string[]> = []
+    class RealCordisSubprocessService extends Service {
+      constructor(c: Context) {
+        super(c, 'subprocess')
+      }
+      spawn(spec: { argv: readonly string[]; cwd: string; env?: NodeJS.ProcessEnv }) {
+        seenSubprocessArgvs.push(spec.argv)
+        const res = spawnSync(spec.argv[0]!, spec.argv.slice(1), {
+          cwd: spec.cwd,
+          env: spec.env,
+          encoding: 'utf8',
+        })
+        return {
+          done: Promise.resolve({ exitCode: res.status ?? 1, signal: res.signal ?? null }),
+          stdout: res.stdout ?? '',
+          stderr: res.stderr ?? '',
+        }
+      }
+      async spawnTerminal(spec: { argv: readonly string[]; cwd: string; env?: NodeJS.ProcessEnv }) {
+        return this.spawn(spec)
+      }
+    }
+
+    const seenShellCmds: string[] = []
+    class RealCordisShellService extends Service {
+      constructor(c: Context) {
+        super(c, 'shell')
+      }
+      async execute(spec: { command: string; workdir: string }) {
+        seenShellCmds.push(spec.command)
+        const res = spawnSync('/bin/sh', ['-c', spec.command], {
+          cwd: spec.workdir,
+          encoding: 'utf8',
+        })
+        return {
+          done: Promise.resolve(),
+          exitCode: res.status ?? 1,
+          stdout: res.stdout ?? '',
+          stderr: res.stderr ?? '',
+        }
+      }
+    }
+
+    const ctx = new Context()
+    await ctx.plugin(RealCordisSubprocessService as never, undefined as never)
+    const rawSubprocess = (ctx.get('subprocess' as never) as unknown as Record<symbol, unknown>)[symbols.original] as Record<string, unknown>
+
+    // Cordis createTraceable returns a fresh Proxy on every ctx.get()
+    expect(ctx.get('subprocess' as never)).not.toBe(ctx.get('subprocess' as never))
+
+    const sharedResolver = () => rayHome
+    const dispose1 = installRayHostKernelIsolation(ctx, sharedResolver, { dshHome, homeDir: root })
+    const dispose2 = installRayHostKernelIsolation(ctx, sharedResolver, { dshHome, homeDir: root })
+
+    const subRuntime = ctx.get('subprocess' as never) as unknown as {
+      spawn(spec: { argv: readonly string[]; cwd: string }): {
+        done: Promise<{ exitCode: number }>
+        stdout: string
+        stderr: string
+      }
+    }
+
+    const okHandle = subRuntime.spawn({ argv: ['/bin/cat', allowedFile], cwd: ws })
+    await okHandle.done
+    expect(okHandle.stdout).toBe('WORKSPACE_OK')
+    expect(okHandle.stderr).not.toContain('Can\'t find source path')
+    // Wrapped strictly once (no nested bwrap inside bwrap)
+    const lastArgv = seenSubprocessArgvs.at(-1)!
+    expect(lastArgv[0]).toBe('/usr/bin/bwrap')
+    expect(lastArgv.filter(arg => arg === '/usr/bin/bwrap')).toHaveLength(1)
+
+    const keyHandle = subRuntime.spawn({ argv: ['/bin/cat', maskedKey], cwd: ws })
+    const keyOutcome = await keyHandle.done
+    expect(keyOutcome.exitCode).not.toBe(0)
+    expect(keyHandle.stdout).not.toContain('PRIVATE_KEY_SECRET')
+
+    // Disposing first installer leaves second installer active (sharedResolver identity must NOT collide)
+    dispose1()
+    const stillWrapped = subRuntime.spawn({ argv: ['/bin/cat', allowedFile], cwd: ws })
+    await stillWrapped.done
+    expect(seenSubprocessArgvs.at(-1)![0]).toBe('/usr/bin/bwrap')
+
+    // Disposing second installer cleanly restores original Service method
+    dispose2()
+    expect(Object.hasOwn(rawSubprocess, 'spawn')).toBe(false)
+    const unisolated = subRuntime.spawn({ argv: ['/bin/echo', 'plain'], cwd: ws })
+    await unisolated.done
+    expect(seenSubprocessArgvs.at(-1)![0]).toBe('/bin/echo')
+
+    // Re-installing after full dispose wraps cleanly once again
+    const dispose3 = installRayHostKernelIsolation(ctx, sharedResolver, { dshHome, homeDir: root })
+    const rewrapped = subRuntime.spawn({ argv: ['/bin/cat', allowedFile], cwd: ws })
+    await rewrapped.done
+    expect(seenSubprocessArgvs.at(-1)!.filter(arg => arg === '/usr/bin/bwrap')).toHaveLength(1)
+    dispose3()
+
+    // Standalone ShellExecutor extends Service (without subprocess mounted) installed twice
+    const shellCtx = new Context()
+    await shellCtx.plugin(RealCordisShellService as never, undefined as never)
+    const rawShell = (shellCtx.get('shell' as never) as unknown as Record<symbol, unknown>)[symbols.original] as Record<string, unknown>
+    expect(shellCtx.get('shell' as never)).not.toBe(shellCtx.get('shell' as never))
+    const shDispose1 = installRayHostKernelIsolation(shellCtx, sharedResolver, { dshHome, homeDir: root })
+    const shDispose2 = installRayHostKernelIsolation(shellCtx, () => rayHome, { dshHome, homeDir: root })
+
+    const shellSvc = shellCtx.get('shell' as never) as unknown as {
+      execute(spec: { command: string; workdir: string }): Promise<{ done: Promise<void>; exitCode: number; stdout: string; stderr: string }>
+    }
+    const shOk = await shellSvc.execute({ command: `cat "${allowedFile}"`, workdir: ws })
+    await shOk.done
+    expect(shOk.exitCode).toBe(0)
+    expect(shOk.stdout).toBe('WORKSPACE_OK')
+    expect((seenShellCmds.at(-1)!.match(/\/usr\/bin\/bwrap/g) ?? []).length).toBe(1)
+
+    shDispose1()
+    shDispose2()
+    expect(Object.hasOwn(rawShell, 'execute')).toBe(false)
+
+    // When both subprocess and shell Services are mounted, shell passes through without double-wrapping
+    const bothCtx = new Context()
+    await bothCtx.plugin(RealCordisSubprocessService as never, undefined as never)
+    await bothCtx.plugin(RealCordisShellService as never, undefined as never)
+    const bothDispose = installRayHostKernelIsolation(bothCtx, sharedResolver, { dshHome, homeDir: root })
+    const bothShell = bothCtx.get('shell' as never) as unknown as typeof shellSvc
+    await bothShell.execute({ command: 'echo passthrough', workdir: ws })
+    expect(seenShellCmds.at(-1)).toBe('echo passthrough')
+    bothDispose()
+
+    await ctx.fiber.dispose()
+    await shellCtx.fiber.dispose()
+    await bothCtx.fiber.dispose()
   })
 })

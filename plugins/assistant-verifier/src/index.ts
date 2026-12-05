@@ -22,6 +22,11 @@ export { compileRevisionReviewConfig, validateRevisionReviewConfig } from './rev
 export type { RevisionReviewConfig, RevisionReviewAuthorityInspection } from './revision-review.js'
 export { compileRevisionRegressionReviewConfig, validateRevisionRegressionReviewConfig } from './revision-regression-review.js'
 export type { RevisionRegressionReviewConfig, RevisionRegressionReviewAuthorityInspection } from './revision-regression-review.js'
+export type {
+  HotplugAdmissionAuthorityInfo,
+  HotplugPluginCertificationInput,
+  HotplugPluginCertificationResult,
+} from './hotplug-admission.js'
 
 export function apply(ctx: Context, config: Config): void {
   new AssistantVerifierService(ctx, config)

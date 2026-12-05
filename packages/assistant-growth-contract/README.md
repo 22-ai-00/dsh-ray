@@ -68,3 +68,7 @@ v2 必须同时冻结 sourceJobs、creationGrant、creationAcceptance 和 adopti
 联合消费者使用 `validateAnySourceGrowthRunBinding` / `anySourceGrowthRunDigest` 按协议分派；v2消费者可用 `validateWorkItemSourceGrowthRunBinding`，pins 可用 `validateWorkItemGrowthAuthorityPins` / `workItemGrowthAuthorityPinsDigest`。新联合入口及v2只接受有界纯数据，拒绝额外字段、accessor、proxy 和 thenable；形状验证不认证实际 producer、owner、来源或预算。
 
 `SourceGrowthRunProducerV2` 的 `inspect` 返回v1/v2联合；必需的 `withWorkItemRunFence` 仅接纳v2，并在真实 Delivery → Evaluation → WorkItems → UsageStore 来源frame内向同步callback提供深冻结binding。消费者在frame内只做下游本地写入，不反向 inspect/source 读取；thenable结果必须由producer拒绝。此接口只描述合同，实际锁、撤权、unknown不重放与有限预算仍由各Host消费者实现。库不启动模型、进程、服务或后台循环。
+
+## FH5 热插拔准入契约与 AST 静态门禁
+
+本包同时导出共享的 FH5 准入与静态检查契约（`hotplug-admission.ts` 与 `hotplug-ast.ts`：`normalizeDeclaredPermissions`、`validateHotplugModuleSpecifier`、`inspectHotplugAstSafetyWithTs`、`computeHotplugAcceptanceContractDigest` 等），供 `plugin-control-plane` 与 `assistant-verifier` 复用同一校验语义而不引入服务状态或文件写权限。`inspectHotplugAstSafetyWithTs` 对 `.ts`/`.tsx`/`.mts`/`.cts`/`.js`/`.mjs`/`.cjs`/`.jsx`/`.d.ts` 执行静态检查（含 URL/越界模块协议拦截、Tier A/B/C 内置模块白名单、禁用 `Object.getOwnPropertyDescriptor`/`Object.getOwnPropertyDescriptors`/`Object.setPrototypeOf` 及解构/别名 `Object.getPrototypeOf`、仅内联数组字面量折叠与解构/条件/逻辑可调用对象动态下标拦截）。**诚实边界**：AST 静态门禁、Ed25519 独立准入回执与受控 Host Context API 属于同进程纵深防御（defense-in-depth），不构成不可绕过的 JavaScript 沙箱，也不取代 Stage 1 或子进程侧的进程级/OS 级隔离边界。

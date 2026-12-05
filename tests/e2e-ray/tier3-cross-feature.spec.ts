@@ -930,6 +930,7 @@ describe('Tier 3 Cross-Feature Pairwise E2E Suite (F1–F18)', () => {
       workspace: ws,
       policy: { toolDefaultEffect: 'allow' },
       hotplug: true,
+      verifier: false,
       async beforeAgentLoop(boot) {
         const evalMod = await loadWorkspacePackage<{
           AssistantEvaluationService: new (ctx: Context, cfg: Record<string, unknown>) => unknown
@@ -1073,7 +1074,12 @@ describe('Tier 3 Cross-Feature Pairwise E2E Suite (F1–F18)', () => {
 
     const clonePlugins = hB.hotplug!.listPlugins()
     const clonePlug = clonePlugins.find(p => p.slug === 'clone-svc')
-    expect(clonePlug?.liveMounted).toBe(true)
+    expect(clonePlug?.status).toBe('quarantined')
+    expect(clonePlug?.liveMounted).toBe(false)
+    expect(hB.ctx.get('cloneSvc' as never, false)).toBeUndefined()
+
+    const rvClone = await hB.hotplug!.reverifyQuarantinedPlugin('clone-svc')
+    expect(rvClone.ok && rvClone.promoted, rvClone.reason).toBe(true)
     const liveCloneSvc = hB.ctx.get('cloneSvc' as never, false) as { tag?: () => string } | undefined
     expect(liveCloneSvc?.tag?.()).toBe('cloned-live-ok')
   })
@@ -1353,6 +1359,7 @@ describe('Tier 3 Cross-Feature Pairwise E2E Suite (F1–F18)', () => {
       workspace: wsB,
       policy: { toolDefaultEffect: 'allow' },
       hotplug: true,
+      verifier: false,
       async beforeAgentLoop(boot) {
         const evalMod = await loadWorkspacePackage<{
           AssistantEvaluationService: new (ctx: Context, cfg: Record<string, unknown>) => unknown
@@ -1491,6 +1498,7 @@ describe('Tier 3 Cross-Feature Pairwise E2E Suite (F1–F18)', () => {
       workspace: ws,
       policy: { toolDefaultEffect: 'allow' },
       hotplug: true,
+      verifier: false,
       async beforeAgentLoop(boot) {
         const evalMod = await loadWorkspacePackage<{
           AssistantEvaluationService: new (ctx: Context, cfg: Record<string, unknown>) => unknown

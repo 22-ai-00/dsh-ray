@@ -20,22 +20,43 @@ import { createRequire } from 'node:module'
 import { basename, dirname, isAbsolute, join, posix, resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { pathToFileURL } from 'node:url'
+import { types as utilTypes } from 'node:util'
 import { Context, Service, symbols } from '@deepseek-ai/cordis'
 import { defineTool, type ToolExecution } from '@deepseek-ai/dsh-tools'
 import {
+  collectHotplugArtifactDependencies,
   commandReferencesRayProtectedPath,
   compareRayCapabilityVersions,
-  getRayProtectedPaths,
+  computeDeclaredPermissionsDigest,
+  computeHotplugAcceptanceContractDigest,
+  computeHotplugDependenciesDigest,
   isPathInsideRoot,
+  isProtectedHotplugHostService,
+  normalizeDeclaredPermissions,
+  normalizeHotplugAcceptanceContract,
+  PROTECTED_CANONICAL_HOST_ONLY_SERVICES,
+  RAY_HOTPLUG_ACCEPTANCE_CONTRACT_PROTOCOL,
+  RAY_HOTPLUG_AST_GATE_VERSION,
+  RAY_HOTPLUG_HOST_APIS,
   registerCatalogAwareTool,
+  validateHotplugAdmissionReceipt,
+  verifyHotplugAdmissionReceipt,
   type RayCapabilityProvenance,
   type RayHomeCapabilityEntry,
+  type RayHotplugAcceptanceContract,
+  type RayHotplugAdmissionReceipt,
+  type RayHotplugDeclaredPermissions,
+  type RayHotplugHostApi,
+  type RayHotplugResolvedDepRecord,
+  type RayPluginScopedState,
 } from '@dsh-ray/assistant-growth-contract'
-import { runIsolatedSubprocess, type IsolatedSubprocessResult } from '@dsh-ray/assistant-isolation'
+import { resolveUnifiedDenyPaths, runIsolatedSubprocess, type IsolatedSubprocessResult } from '@dsh-ray/assistant-isolation'
 import type { AssistantPolicyService, RayHomeRuntime } from '@dsh-ray/assistant-policy'
+import { createRayPluginScopedState } from './ray-plugin-state.js'
 import {
   compilePluginFiles,
   computeDirectoryFilesDigest,
+  inspectPluginAstSafety,
   isProtectedSpineOrKernelId,
   materializeArtifactNodeModules,
   resolveArtifactEntryPath,
@@ -167,6 +188,7 @@ export type RayStatefulPluginStatus =
   | 'active'
   | 'rolled_back'
   | 'rejected'
+  | 'quarantined'
 
 export interface RayHotplugPluginFile {
   readonly path: string
@@ -186,7 +208,9 @@ export interface RayHotplugStageInput {
   readonly files: readonly RayHotplugPluginFile[]
   readonly config?: Readonly<Record<string, unknown>>
   readonly precondition?: RayHotplugPrecondition
+  readonly permissions?: Partial<RayHotplugDeclaredPermissions>
   readonly reason?: string
+  readonly _unsafeSkipAstGateForSandboxTestOnly?: boolean
   readonly trialSetup?: (trialCtx: Context) => void | Promise<void>
   readonly independentVerify?: (
     trialCtx: Context,
@@ -204,6 +228,13 @@ export interface RayHotplugRevisionRecord {
   readonly artifactDir: string
   readonly artifactDigest: string
   readonly verificationDigest?: string
+  readonly dependenciesDigest?: string
+  readonly permissions?: RayHotplugDeclaredPermissions
+  readonly permissionsDigest?: string
+  readonly astGateDigest?: string
+  readonly acceptanceContractDigest?: string
+  readonly admissionReceipt?: RayHotplugAdmissionReceipt
+  readonly quarantineReason?: string
   readonly status: RayStatefulPluginStatus
   readonly config: Readonly<Record<string, unknown>>
   readonly precondition: RayHotplugPrecondition
@@ -220,6 +251,7 @@ export interface RayHotplugPluginSummary {
   readonly previousVersion?: string
   readonly previousArtifactDigest?: string
   readonly status: RayStatefulPluginStatus
+  readonly quarantineReason?: string
   readonly provenance?: Readonly<RayCapabilityProvenance>
   readonly precondition: RayHotplugPrecondition
   readonly liveMounted: boolean
@@ -282,6 +314,14 @@ interface RevisionRow {
   artifact_dir: string
   artifact_digest: string
   verification_digest: string | null
+  dependencies_json?: string | null
+  dependencies_digest?: string | null
+  permissions_json?: string | null
+  permissions_digest?: string | null
+  ast_gate_digest?: string | null
+  acceptance_contract_digest?: string | null
+  admission_receipt_json?: string | null
+  quarantine_reason?: string | null
   status: RayStatefulPluginStatus
   config_json: string
   precondition_json: string
@@ -300,6 +340,7 @@ interface PluginRow {
   previous_version: string | null
   previous_artifact_digest: string | null
   status: RayStatefulPluginStatus
+  quarantine_reason?: string | null
   provenance_json: string | null
   previous_provenance_json?: string | null
   precondition_json: string
@@ -396,6 +437,7 @@ function inspectPluginSourceSafety(
   const kernelRoot = join(rayHome, 'kernel').replaceAll('\\', '/')
   const energyRoot = join(rayHome, 'energy').replaceAll('\\', '/')
   const credentialsRoot = join(rayHome, 'credentials').replaceAll('\\', '/')
+  const pluginStateRoot = join(rayHome, 'state', 'plugins').replaceAll('\\', '/')
   for (const file of files) {
     const text = file.content
     if (commandReferencesRayProtectedPath(text, rayHome)) {
@@ -408,8 +450,11 @@ function inspectPluginSourceSafety(
     if (normText.includes(energyRoot) || PROTECTED_ENERGY_RE.test(text)) {
       return `RAY_KERNEL_WRITE_DENIED: 插件文件 ${file.path} 试图直接读写受保护精力账本，拒绝装载。`
     }
-    if (normText.includes(credentialsRoot) || CREDENTIAL_CONTENT_RE.test(text)) {
-      return `RAY_HOTPLUG_DENIED: 插件文件 ${file.path} 包含凭据目录或钥匙串访问特征，拒绝自创插件读取凭据。`
+    if (normText.includes(credentialsRoot) || CREDENTIAL_CONTENT_RE.test(text) || /hotplug-admission\.ed25519\.key/iu.test(text)) {
+      return `RAY_HOTPLUG_DENIED: 插件文件 ${file.path} 包含凭据目录或验签密钥访问特征，拒绝自创插件读取凭据。`
+    }
+    if (normText.includes(pluginStateRoot) || /(?:^|['"`/\\])state\/plugins(?:\/|['"`]|$)/iu.test(normText)) {
+      return `RAY_HOTPLUG_DENIED: 插件文件 ${file.path} 禁止直接引用 state/plugins 路径，请使用受控 ctx.rayPluginState API。`
     }
     try {
       const pkg = file.path === 'package.json' ? JSON.parse(text) as { name?: unknown } : undefined
@@ -431,6 +476,18 @@ async function settleFiber(fiber: { inertia?: Promise<void> }): Promise<void> {
 }
 
 function rowToRevision(row: RevisionRow): RayHotplugRevisionRecord {
+  let permissions: RayHotplugDeclaredPermissions | undefined
+  if (typeof row.permissions_json === 'string' && row.permissions_json !== '') {
+    try {
+      permissions = normalizeDeclaredPermissions(JSON.parse(row.permissions_json))
+    } catch { /* ignore malformed historical JSON */ }
+  }
+  let admissionReceipt: RayHotplugAdmissionReceipt | undefined
+  if (typeof row.admission_receipt_json === 'string' && row.admission_receipt_json !== '') {
+    try {
+      admissionReceipt = validateHotplugAdmissionReceipt(JSON.parse(row.admission_receipt_json))
+    } catch { /* ignore malformed historical JSON */ }
+  }
   return {
     revisionId: row.revision_id,
     slug: row.slug,
@@ -441,6 +498,13 @@ function rowToRevision(row: RevisionRow): RayHotplugRevisionRecord {
     artifactDir: row.artifact_dir,
     artifactDigest: row.artifact_digest,
     ...(row.verification_digest === null ? {} : { verificationDigest: row.verification_digest }),
+    ...(row.dependencies_digest == null ? {} : { dependenciesDigest: row.dependencies_digest }),
+    ...(permissions === undefined ? {} : { permissions }),
+    ...(row.permissions_digest == null ? {} : { permissionsDigest: row.permissions_digest }),
+    ...(row.ast_gate_digest == null ? {} : { astGateDigest: row.ast_gate_digest }),
+    ...(row.acceptance_contract_digest == null ? {} : { acceptanceContractDigest: row.acceptance_contract_digest }),
+    ...(admissionReceipt === undefined ? {} : { admissionReceipt }),
+    ...(row.quarantine_reason == null ? {} : { quarantineReason: row.quarantine_reason }),
     status: row.status,
     config: JSON.parse(row.config_json) as Record<string, unknown>,
     precondition: JSON.parse(row.precondition_json) as RayHotplugPrecondition,
@@ -450,83 +514,1189 @@ function rowToRevision(row: RevisionRow): RayHotplugRevisionRecord {
   }
 }
 
-function wrapHotplugCatalogContext(
-  ctx: Context,
-  meta: Readonly<{ slug: string; version: string; origin: 'self' | 'taught' }>,
-): Context {
-  const wrapToolsRuntime = (tools: unknown) => {
-    if (tools === null || typeof tools !== 'object' || typeof (tools as { register?: unknown }).register !== 'function') {
-      return tools
+const HOST_API_NAME_SET = new Set<string>(RAY_HOTPLUG_HOST_APIS)
+const CORDIS_SAFE_CTX_MEMBERS = new Set<string>(['baseUrl', 'config'])
+const CORDIS_EVENT_METHOD_NAMES = new Set<string>([
+  'on', 'once', 'off', 'emit', 'serial', 'parallel', 'bail', 'waterfall',
+])
+const CORDIS_BUILTIN_SERVICE_NAMES = new Set<string>([
+  'logger', 'events', 'reflect', 'registry', 'fiber', 'root', 'runtime', 'caller', 'scope',
+])
+const FORBIDDEN_EXTEND_META_KEYS = new Set<string>([
+  'fiber', 'root', 'runtime', 'caller', 'scope', 'reflect', 'events', 'registry', 'logger',
+  'get', 'provide', 'inject', 'plugin', 'extend', 'isolate', 'intercept', 'has',
+  'effect', 'set', 'accessor', 'mixin', 'tools', 'subprocess', 'shell', 'rayPluginState', 'prototype', 'then',
+  'on', 'once', 'off', 'emit', 'serial', 'parallel', 'bail', 'waterfall',
+])
+const RESERVED_PROVIDE_KEYS = new Set<string>([
+  '__proto__', 'constructor', 'prototype', 'then',
+])
+const BLOCKED_SERVICE_MEMBER_NAMES = new Set<string>([
+  'ctx', 'fiber', 'reflect', 'registry', 'events', 'root', 'runtime', 'caller', 'scope',
+])
+const BLOCKED_CORDIS_SYMBOLS = new Set<symbol>([
+  symbols.shadow,
+  symbols.caller,
+  symbols.receiver,
+  symbols.original,
+  symbols.tracker,
+  symbols.effect,
+  symbols.metadata,
+  symbols.initHooks,
+  symbols.checkProto,
+  symbols.filter,
+  symbols.extend,
+  symbols.resolveConfig,
+  symbols.init,
+  symbols.check,
+  symbols.config,
+  symbols.invoke,
+  symbols.isolate,
+  symbols.intercept,
+])
+const CORDIS_IS_SYMBOL = Symbol.for('cordis.is')
+const ALLOWED_SCOPED_CTX_SYMBOLS = new Set<symbol>([
+  CORDIS_IS_SYMBOL,
+  symbols.isolate,
+  symbols.intercept,
+  Symbol.toStringTag,
+  Symbol.for('nodejs.util.inspect.custom'),
+])
+const SCOPED_CTX_EXPOSED_KEYS = new Set<string>([
+  ...CORDIS_SAFE_CTX_MEMBERS,
+  ...CORDIS_EVENT_METHOD_NAMES,
+  'root', 'reflect', 'provide', 'get', 'inject', 'plugin', 'extend', 'isolate', 'intercept', 'has', 'logger',
+])
+
+function assertMutableTrackerAndShadow(
+  value: unknown,
+  slug: string,
+  serviceName?: string,
+): void {
+  if (value === null || (typeof value !== 'object' && typeof value !== 'function')) {
+    return
+  }
+  const label = serviceName ? `service ${serviceName}` : 'plugin instance'
+  const trackerDesc = Object.getOwnPropertyDescriptor(value, symbols.tracker)
+  if (trackerDesc !== undefined && !trackerDesc.configurable && (!trackerDesc.writable || 'get' in trackerDesc)) {
+    throw new Error(`RAY_HOTPLUG_DENIED: plugin ${slug} cannot expose ${label} with immutable cordis.tracker`)
+  }
+  const shadowDesc = Object.getOwnPropertyDescriptor(value, symbols.shadow)
+  if (shadowDesc !== undefined && !shadowDesc.configurable && (!shadowDesc.writable || 'get' in shadowDesc)) {
+    throw new Error(`RAY_HOTPLUG_DENIED: plugin ${slug} cannot expose ${label} with immutable cordis.shadow`)
+  }
+}
+
+const wrappedServiceProxies = new WeakMap<object, boolean>()
+const scopedContextProxies = new WeakSet<object>()
+const SAFE_BUILTIN_PROTOS = new Set<object>([
+  Date.prototype,
+  RegExp.prototype,
+  Error.prototype,
+  TypeError.prototype,
+  RangeError.prototype,
+  SyntaxError.prototype,
+  Buffer.prototype,
+  Uint8Array.prototype,
+  ArrayBuffer.prototype,
+])
+
+function hasOwnCordisTrapProp(value: object): boolean {
+  return Object.hasOwn(value, symbols.tracker)
+    || Object.hasOwn(value, symbols.shadow)
+    || Object.hasOwn(value, symbols.filter)
+    || Object.hasOwn(value, symbols.caller)
+    || Object.hasOwn(value, symbols.original)
+}
+
+function isSafeUntamperedPromise(value: object): boolean {
+  return utilTypes.isPromise(value)
+    && !utilTypes.isProxy(value)
+    && Object.getPrototypeOf(value) === Promise.prototype
+    && !hasOwnCordisTrapProp(value)
+}
+
+function isSafeUntamperedBuiltin(value: object): boolean {
+  if (utilTypes.isProxy(value)) return false
+  const proto = Object.getPrototypeOf(value)
+  if (proto === null || !SAFE_BUILTIN_PROTOS.has(proto) || hasOwnCordisTrapProp(value)) {
+    return false
+  }
+  return utilTypes.isDate(value)
+    || utilTypes.isRegExp(value)
+    || utilTypes.isNativeError(value)
+    || utilTypes.isTypedArray(value)
+    || utilTypes.isArrayBuffer(value)
+}
+
+function wrapProvidedHotplugService(
+  value: unknown,
+  serviceName: string,
+  slug: string,
+  subCache = new WeakMap<object, unknown>(),
+  filterCtxWrapper?: (hookCtx: Context) => Context,
+): unknown {
+  if (value === null || (typeof value !== 'object' && typeof value !== 'function')) {
+    return value
+  }
+  const existingFilterState = wrappedServiceProxies.get(value as object)
+  if (existingFilterState !== undefined && (filterCtxWrapper === undefined || existingFilterState)) {
+    return value
+  }
+  const existing = subCache.get(value as object)
+  if (existing !== undefined) {
+    return existing
+  }
+  assertMutableTrackerAndShadow(value, slug, serviceName)
+
+  const boundMethodCache = new WeakMap<(...args: unknown[]) => unknown, (...args: unknown[]) => unknown>()
+  const wrapFilterFn = (fn: (...args: unknown[]) => unknown): ((...args: unknown[]) => unknown) =>
+    new Proxy(fn, {
+      apply(fnTarget, _thisArg, args) {
+        const safeArgs = args.length > 0 && Context.is(args[0])
+          ? [filterCtxWrapper!(args[0] as Context), ...args.slice(1)]
+          : args
+        return Reflect.apply(fnTarget, value as object, safeArgs)
+      },
+    })
+  const sanitizeReturned = (res: unknown): unknown => {
+    if (res === value) return proxy
+    if (res === null || (typeof res !== 'object' && typeof res !== 'function')) {
+      return res
     }
-    return new Proxy(tools as Record<string, unknown>, {
-      get(target, prop, receiver) {
-        if (prop === 'register') {
-          return (definition: unknown, options?: unknown) =>
-            registerCatalogAwareTool(
-              ctx,
-              {
-                plugin: meta.slug,
-                resident: false,
-                kind: 'ray-plugin-tool',
-                pluginSlug: meta.slug,
-                version: meta.version,
-                origin: meta.origin,
-              },
-              definition as Parameters<typeof registerCatalogAwareTool>[2],
-              options as Parameters<typeof registerCatalogAwareTool>[3],
-            )
+    if (scopedContextProxies.has(res as object)) {
+      return res
+    }
+    if (res instanceof Context) {
+      return filterCtxWrapper ? filterCtxWrapper(res) : undefined
+    }
+    if (typeof res === 'object') {
+      if (isSafeUntamperedPromise(res)) {
+        return (res as Promise<unknown>).then(sanitizeReturned)
+      }
+      if (isSafeUntamperedBuiltin(res)) {
+        return res
+      }
+    }
+    return wrapProvidedHotplugService(res, `${serviceName}.sub`, slug, subCache, filterCtxWrapper)
+  }
+  const wrapMethod = (fn: (...args: unknown[]) => unknown, useProxyThis = false): ((...args: unknown[]) => unknown) => {
+    if (useProxyThis) {
+      return new Proxy(fn, {
+        apply(fnTarget, _thisArg, args) {
+          const res = Reflect.apply(fnTarget, proxy as object, args)
+          return sanitizeReturned(res)
+        },
+      })
+    }
+    let bound = boundMethodCache.get(fn)
+    if (bound === undefined) {
+      bound = new Proxy(fn, {
+        apply(fnTarget, _thisArg, args) {
+          const res = Reflect.apply(fnTarget, value as object, args)
+          return sanitizeReturned(res)
+        },
+      })
+      boundMethodCache.set(fn, bound)
+    }
+    return bound
+  }
+
+  const surrogate: Record<string | symbol, unknown> = Array.isArray(value)
+    ? ([] as unknown as Record<string | symbol, unknown>)
+    : typeof value === 'function'
+      ? ((() => undefined) as unknown as Record<string | symbol, unknown>)
+      : {}
+
+  const proxy: unknown = new Proxy(surrogate, {
+    get(_surrogate, prop) {
+      if (prop === symbols.tracker || prop === symbols.shadow) {
+        return undefined
+      }
+      if (Array.isArray(value) && prop === Symbol.iterator) {
+        return function* () {
+          for (let i = 0; i < value.length; i += 1) {
+            yield sanitizeReturned(value[i])
+          }
         }
-        const value = Reflect.get(target, prop, receiver)
-        return typeof value === 'function' ? value.bind(target) : value
+      }
+      const val = Reflect.get(value as object, prop, value as object)
+      if (prop === symbols.filter && filterCtxWrapper !== undefined) {
+        return typeof val === 'function'
+          ? wrapFilterFn(val as (...args: unknown[]) => unknown)
+          : sanitizeReturned(val)
+      }
+      if (prop === 'constructor') {
+        return val
+      }
+      if (val === value) {
+        return proxy
+      }
+      if (typeof val === 'function') {
+        const useProxyThis = Array.isArray(value)
+          && (Array.prototype as unknown as Record<string | symbol, unknown>)[prop] === val
+        return wrapMethod(val as (...args: unknown[]) => unknown, useProxyThis)
+      }
+      return sanitizeReturned(val)
+    },
+    has(_surrogate, prop) {
+      if (prop === symbols.tracker || prop === symbols.shadow) {
+        return false
+      }
+      return Reflect.has(value as object, prop)
+    },
+    ownKeys() {
+      return Reflect.ownKeys(value as object).filter(k => k !== symbols.tracker && k !== symbols.shadow)
+    },
+    getOwnPropertyDescriptor(_surrogate, prop) {
+      if (prop === symbols.tracker || prop === symbols.shadow) {
+        return undefined
+      }
+      const desc = Reflect.getOwnPropertyDescriptor(value as object, prop)
+      if (!desc) return undefined
+      const surrogateDesc = Reflect.getOwnPropertyDescriptor(surrogate, prop)
+      const configurable = !(surrogateDesc && !surrogateDesc.configurable)
+      const writable = surrogateDesc && !surrogateDesc.configurable
+        ? surrogateDesc.writable === true
+        : desc.writable === true
+      if ('get' in desc || 'set' in desc) {
+        const rawGet = desc.get
+        return {
+          configurable,
+          enumerable: desc.enumerable === true,
+          ...(rawGet
+            ? {
+                get: () => {
+                  const raw = rawGet.call(value)
+                  if (prop === symbols.filter && filterCtxWrapper !== undefined) {
+                    return typeof raw === 'function'
+                      ? wrapFilterFn(raw as (...args: unknown[]) => unknown)
+                      : sanitizeReturned(raw)
+                  }
+                  return sanitizeReturned(raw)
+                },
+              }
+            : {}),
+          ...(desc.set ? { set: desc.set.bind(value) } : {}),
+        }
+      }
+      const rawPropVal = desc.value
+      let safeVal: unknown
+      if (prop === symbols.filter && filterCtxWrapper !== undefined) {
+        safeVal = typeof rawPropVal === 'function'
+          ? wrapFilterFn(rawPropVal as (...args: unknown[]) => unknown)
+          : sanitizeReturned(rawPropVal)
+      } else if (prop === 'constructor') {
+        safeVal = rawPropVal
+      } else if (typeof rawPropVal === 'function') {
+        const useProxyThis = Array.isArray(value)
+          && (Array.prototype as unknown as Record<string | symbol, unknown>)[prop] === rawPropVal
+        safeVal = wrapMethod(rawPropVal as (...args: unknown[]) => unknown, useProxyThis)
+      } else {
+        safeVal = sanitizeReturned(rawPropVal)
+      }
+      return {
+        configurable,
+        enumerable: desc.enumerable === true,
+        writable,
+        value: safeVal,
+      }
+    },
+    getPrototypeOf() {
+      return Reflect.getPrototypeOf(value as object)
+    },
+    set(_surrogate, prop, newVal) {
+      if (prop === symbols.tracker || prop === symbols.shadow) {
+        return false
+      }
+      return Reflect.set(value as object, prop, newVal, value as object)
+    },
+    defineProperty(_surrogate, prop, desc) {
+      if (prop === symbols.tracker || prop === symbols.shadow) {
+        return false
+      }
+      return Reflect.defineProperty(value as object, prop, desc)
+    },
+    deleteProperty(_surrogate, prop) {
+      if (prop === symbols.tracker || prop === symbols.shadow) {
+        return false
+      }
+      return Reflect.deleteProperty(value as object, prop)
+    },
+    setPrototypeOf() {
+      return false
+    },
+    apply(_surrogate, _thisArg, args) {
+      if (typeof value !== 'function') {
+        throw new TypeError(`Service ${serviceName} is not callable`)
+      }
+      const res = Reflect.apply(value as (...a: unknown[]) => unknown, value as object, args)
+      return sanitizeReturned(res)
+    },
+  })
+  wrappedServiceProxies.set(proxy as object, filterCtxWrapper !== undefined)
+  subCache.set(value as object, proxy)
+  return proxy
+}
+
+function wrapScopedFiberHandle(rawFiber: unknown): unknown {
+  if (rawFiber === null || rawFiber === undefined || (typeof rawFiber !== 'object' && typeof rawFiber !== 'function')) {
+    return rawFiber
+  }
+  const fiberObj = rawFiber as {
+    then?: (onFulfilled?: unknown, onRejected?: unknown) => Promise<unknown>
+    await?: () => Promise<unknown>
+    dispose?: () => unknown
+    state?: unknown
+    uid?: unknown
+  }
+  const makeProxy = (includeThen: boolean): unknown => {
+    const allowedKeys = includeThen
+      ? ['then', 'dispose', 'await', 'state', 'uid']
+      : ['dispose', 'await', 'state', 'uid']
+    const isAllowedKey = (prop: string | symbol): boolean =>
+      typeof prop === 'string' && allowedKeys.includes(prop)
+    const readMember = (prop: string | symbol): unknown => {
+      if (prop === 'then' && includeThen) {
+        return (onFulfilled?: unknown, onRejected?: unknown) =>
+          Promise.resolve(fiberObj).then(() => settledHandle).then(
+            onFulfilled as ((v: unknown) => unknown) | undefined,
+            onRejected as ((r: unknown) => unknown) | undefined,
+          )
+      }
+      if (prop === 'await') {
+        return () => Promise.resolve(typeof fiberObj.await === 'function' ? fiberObj.await() : fiberObj).then(() => settledHandle)
+      }
+      if (prop === 'dispose') {
+        return typeof fiberObj.dispose === 'function' ? () => fiberObj.dispose!() : undefined
+      }
+      if (prop === 'state') {
+        return Reflect.get(fiberObj, 'state', fiberObj)
+      }
+      if (prop === 'uid') {
+        return Reflect.get(fiberObj, 'uid', fiberObj)
+      }
+      return undefined
+    }
+    return new Proxy({} as Record<string | symbol, unknown>, {
+      get(_target, prop) {
+        return readMember(prop)
+      },
+      has(_target, prop) {
+        return isAllowedKey(prop)
+      },
+      ownKeys() {
+        return [...allowedKeys]
+      },
+      getOwnPropertyDescriptor(_target, prop) {
+        if (!isAllowedKey(prop)) {
+          return undefined
+        }
+        return {
+          configurable: true,
+          enumerable: true,
+          writable: false,
+          value: readMember(prop),
+        }
+      },
+      getPrototypeOf() {
+        return Object.prototype
+      },
+      set() {
+        return false
+      },
+      defineProperty() {
+        return false
+      },
+      deleteProperty() {
+        return false
+      },
+      setPrototypeOf() {
+        return false
       },
     })
   }
-  return new Proxy(ctx as unknown as Record<string, unknown>, {
-    get(target, prop, receiver) {
-      if (prop === 'tools') {
-        return wrapToolsRuntime(Reflect.get(target, prop, target))
+  const settledHandle = makeProxy(false)
+  return makeProxy(true)
+}
+
+function filterCordisInjectForScopedHost(rawInject: unknown): unknown {
+  if (Array.isArray(rawInject)) {
+    return rawInject.filter(item => item !== 'rayPluginState')
+  }
+  if (rawInject !== null && typeof rawInject === 'object') {
+    const rec = rawInject as Record<string, unknown>
+    if (Array.isArray(rec.required) || Array.isArray(rec.optional)) {
+      return {
+        ...rec,
+        ...(Array.isArray(rec.required) ? { required: rec.required.filter(i => i !== 'rayPluginState') } : {}),
+        ...(Array.isArray(rec.optional) ? { optional: rec.optional.filter(i => i !== 'rayPluginState') } : {}),
       }
-      if (prop === 'get') {
-        return (name: string, required?: boolean) => {
-          const val = (target.get as (n: string, r?: boolean) => unknown)(name, required)
-          return name === 'tools' ? wrapToolsRuntime(val) : val
+    }
+    const out: Record<string, unknown> = {}
+    for (const [k, v] of Object.entries(rec)) {
+      if (k !== 'rayPluginState') out[k] = v
+    }
+    return out
+  }
+  return rawInject
+}
+
+export interface ScopedHotplugMountMeta {
+  readonly slug: string
+  readonly version: string
+  readonly origin: 'self' | 'taught'
+  readonly permissions: RayHotplugDeclaredPermissions
+  readonly pluginStateRoot: string
+  readonly selfProvidedServices?: Map<string, Set<symbol | undefined>>
+  readonly scopedState?: RayPluginScopedState
+}
+
+function isSelfProvidedInScope(
+  svcName: string,
+  meta: ScopedHotplugMountMeta,
+  scopeCtx?: Context,
+): boolean {
+  const syms = meta.selfProvidedServices?.get(svcName)
+  if (!syms || syms.size === 0) return false
+  if (scopeCtx === undefined) return syms.has(undefined)
+  const isoMap = (scopeCtx as unknown as Record<symbol, Record<string, symbol | undefined> | undefined>)[symbols.isolate]
+  return syms.has(isoMap?.[svcName])
+}
+
+function isHotplugServicePermitted(
+  svcName: string,
+  meta: ScopedHotplugMountMeta,
+  scopeCtx?: Context,
+): boolean {
+  if (isProtectedSpineOrKernelId(svcName) || isProtectedHotplugHostService(svcName)) return false
+  if (svcName === 'logger') return true
+  if (CORDIS_BUILTIN_SERVICE_NAMES.has(svcName)) return false
+  if (isSelfProvidedInScope(svcName, meta, scopeCtx)) return true
+  if (HOST_API_NAME_SET.has(svcName)) {
+    if (svcName === 'rayPluginState') {
+      return meta.permissions.hostApis.includes('rayPluginState') && meta.permissions.storage === 'scoped-ray-home'
+    }
+    return meta.permissions.hostApis.includes(svcName as RayHotplugHostApi)
+  }
+  return meta.permissions.requiredServices.includes(svcName)
+}
+
+function validateAndFilterHotplugInjectDeps(
+  deps: unknown,
+  meta: ScopedHotplugMountMeta,
+  scopeCtx?: Context,
+): unknown {
+  const checkName = (depName: string): void => {
+    if (isProtectedSpineOrKernelId(depName) || isProtectedHotplugHostService(depName)) {
+      throw new Error(`RAY_HOTPLUG_PERMISSION_DENIED: plugin ${meta.slug} cannot inject protected service ${depName}`)
+    }
+    if (!isHotplugServicePermitted(depName, meta, scopeCtx)) {
+      throw new Error(`RAY_HOTPLUG_PERMISSION_DENIED: plugin ${meta.slug} cannot inject undeclared service ${depName}`)
+    }
+  }
+  if (Array.isArray(deps)) {
+    for (const item of deps) {
+      if (typeof item === 'string') checkName(item)
+    }
+    return filterCordisInjectForScopedHost(deps)
+  }
+  if (deps !== null && typeof deps === 'object') {
+    const rec = deps as Record<string, unknown>
+    if (Array.isArray(rec.required) || Array.isArray(rec.optional)) {
+      for (const item of [...(Array.isArray(rec.required) ? rec.required : []), ...(Array.isArray(rec.optional) ? rec.optional : [])]) {
+        if (typeof item === 'string') checkName(item)
+      }
+    } else {
+      for (const k of Object.keys(rec)) checkName(k)
+    }
+    return filterCordisInjectForScopedHost(deps)
+  }
+  return deps
+}
+
+function createSafeLoggerFacade(rawLogger: unknown, defaultName: string): unknown {
+  const makeNamed = (name?: string) => {
+    const l = typeof rawLogger === 'function'
+      ? (rawLogger as (n?: string) => Record<string, (...a: unknown[]) => unknown>)(name ?? defaultName)
+      : (rawLogger as Record<string, (...a: unknown[]) => unknown> | undefined)
+    return Object.freeze({
+      info: (...args: unknown[]) => l?.info?.(...args),
+      warn: (...args: unknown[]) => l?.warn?.(...args),
+      error: (...args: unknown[]) => l?.error?.(...args),
+      debug: (...args: unknown[]) => l?.debug?.(...args),
+      extend: (sub: string) => makeNamed(name ? `${name}:${sub}` : sub),
+    })
+  }
+  const base = makeNamed(defaultName)
+  const callable = Object.assign((name?: string) => makeNamed(name), base)
+  return Object.freeze(callable)
+}
+
+function sanitizeExtendMeta(rawMeta: unknown): Record<string, unknown> {
+  if (rawMeta === null || rawMeta === undefined || typeof rawMeta !== 'object') {
+    return {}
+  }
+  const safe: Record<string, unknown> = {}
+  for (const key of Object.keys(rawMeta)) {
+    if (FORBIDDEN_EXTEND_META_KEYS.has(key) || key === '__proto__' || key === 'constructor') continue
+    safe[key] = (rawMeta as Record<string, unknown>)[key]
+  }
+  return safe
+}
+
+function createReadOnlyCordisMapProxy(
+  rawMap: unknown,
+  allowKey?: (key: string) => boolean,
+  deepReadOnly = false,
+): unknown {
+  if (rawMap === null || rawMap === undefined || typeof rawMap !== 'object') {
+    return rawMap
+  }
+  const isAllowed = (prop: string | symbol): boolean => {
+    if (allowKey === undefined) return true
+    return typeof prop === 'string' && allowKey(prop)
+  }
+  return new Proxy(rawMap as Record<string | symbol, unknown>, {
+    get(target, prop) {
+      if (!isAllowed(prop)) return undefined
+      const val = Reflect.get(target, prop, target)
+      if (deepReadOnly && val !== null && (typeof val === 'object' || typeof val === 'function')) {
+        return createReadOnlyCordisMapProxy(val, undefined, true)
+      }
+      return val
+    },
+    has(target, prop) {
+      if (!isAllowed(prop)) {
+        const desc = Reflect.getOwnPropertyDescriptor(target, prop)
+        if (!desc || desc.configurable) return false
+      }
+      return Reflect.has(target, prop)
+    },
+    getOwnPropertyDescriptor(target, prop) {
+      const desc = Reflect.getOwnPropertyDescriptor(target, prop)
+      if (!desc) return undefined
+      if (!isAllowed(prop) && desc.configurable) {
+        return undefined
+      }
+      const value = deepReadOnly && 'value' in desc && desc.value !== null && (typeof desc.value === 'object' || typeof desc.value === 'function')
+        ? createReadOnlyCordisMapProxy(desc.value, undefined, true)
+        : desc.value
+      if (desc.configurable && 'writable' in desc) {
+        return { ...desc, writable: false, value }
+      }
+      return desc
+    },
+    ownKeys(target) {
+      return Reflect.ownKeys(target).filter((k) => {
+        if (isAllowed(k)) return true
+        const desc = Reflect.getOwnPropertyDescriptor(target, k)
+        return desc !== undefined && !desc.configurable
+      })
+    },
+    getPrototypeOf(target) {
+      const proto = Reflect.getPrototypeOf(target)
+      if (proto === null || !Reflect.isExtensible(target)) return proto
+      return createReadOnlyCordisMapProxy(proto, allowKey, deepReadOnly) as object
+    },
+    set() {
+      return false
+    },
+    defineProperty() {
+      return false
+    },
+    deleteProperty() {
+      return false
+    },
+    setPrototypeOf() {
+      return false
+    },
+  })
+}
+
+function wrapHotplugCatalogContext(
+  ctx: Context,
+  meta: ScopedHotplugMountMeta,
+): Context {
+  const selfProvided = meta.selfProvidedServices ?? new Map<string, Set<symbol | undefined>>()
+  const scopedState = meta.scopedState ?? (
+    meta.permissions.hostApis.includes('rayPluginState') && meta.permissions.storage === 'scoped-ray-home'
+      ? createRayPluginScopedState({ slug: meta.slug, rootDir: join(meta.pluginStateRoot, meta.slug) })
+      : undefined
+  )
+  const effectiveMeta: ScopedHotplugMountMeta = {
+    ...meta,
+    selfProvidedServices: selfProvided,
+    ...(scopedState === undefined ? {} : { scopedState }),
+  }
+
+  const isPermittedService = (svcName: string): boolean => isHotplugServicePermitted(svcName, effectiveMeta, ctx)
+
+  const wrapScopedServiceProxy = (
+    svcName: string,
+    val: unknown,
+    options?: Readonly<{ forceForeign?: boolean }>,
+  ): unknown => {
+    if (val === null || val === undefined || (typeof val !== 'object' && typeof val !== 'function')) {
+      return val
+    }
+    if (options?.forceForeign !== true) {
+      if (svcName === 'rayPluginState') return scopedState
+      if (svcName === 'logger') return createSafeLoggerFacade(val, meta.slug)
+    }
+    const isSelfProvided = options?.forceForeign !== true && isSelfProvidedInScope(svcName, effectiveMeta, ctx)
+    const isAllowedProp = (prop: string | symbol): boolean => {
+      if (typeof prop === 'symbol') {
+        return !BLOCKED_CORDIS_SYMBOLS.has(prop)
+      }
+      if (prop === 'ctx') {
+        return isSelfProvided && 'ctx' in (val as object)
+      }
+      return !BLOCKED_SERVICE_MEMBER_NAMES.has(prop)
+    }
+    const sanitizeServiceVal = (v: unknown, memberName: string | symbol): unknown => {
+      if (v === val) return svcProxy
+      if (Context.is(v)) {
+        return wrapHotplugCatalogContext(v as Context, effectiveMeta)
+      }
+      if (v !== null && (typeof v === 'object' || typeof v === 'function')) {
+        const rec = v as Record<symbol, unknown>
+        if (
+          rec[symbols.tracker] !== undefined
+          || Object.hasOwn(v, symbols.shadow)
+          || rec[symbols.caller] !== undefined
+          || rec[symbols.original] !== undefined
+        ) {
+          return wrapScopedServiceProxy('', rec[symbols.original] ?? v, { forceForeign: true })
         }
       }
-      if (prop === 'inject') {
-        return (deps: unknown, cb: unknown, ...rest: unknown[]) => {
-          const wrappedCb = typeof cb === 'function'
-            ? (depCtx: Context, ...args: unknown[]) =>
-                (cb as (...a: unknown[]) => unknown)(wrapHotplugCatalogContext(depCtx, meta), ...args)
-            : cb
-          return (target.inject as (...a: unknown[]) => unknown)(deps, wrappedCb, ...rest)
+      void memberName
+      return v
+    }
+    const readMember = (prop: string | symbol): unknown => {
+      if (!isAllowedProp(prop)) return undefined
+      if (typeof prop === 'symbol') {
+        const symVal = Reflect.get(val as object, prop, val as object)
+        if (typeof symVal === 'function') {
+          return (...args: unknown[]) => sanitizeServiceVal(Reflect.apply(symVal as (...a: unknown[]) => unknown, val as object, args), prop)
         }
+        return sanitizeServiceVal(symVal, prop)
       }
-      const value = Reflect.get(target, prop, receiver)
-      return typeof value === 'function' ? value.bind(target) : value
+      if (prop === 'ctx') {
+        return isSelfProvided && 'ctx' in (val as object) ? scopedProxy : undefined
+      }
+      if (options?.forceForeign !== true && svcName === 'tools' && prop === 'register') {
+        return (definition: unknown, regOptions?: unknown) =>
+          registerCatalogAwareTool(
+            ctx,
+            {
+              plugin: meta.slug,
+              resident: false,
+              kind: 'ray-plugin-tool',
+              pluginSlug: meta.slug,
+              version: meta.version,
+              origin: meta.origin,
+            },
+            definition as Parameters<typeof registerCatalogAwareTool>[2],
+            regOptions as Parameters<typeof registerCatalogAwareTool>[3],
+          )
+      }
+      const bindTarget = isSelfProvided
+        ? (((val as Record<symbol, unknown>)[symbols.original] as Record<string | symbol, unknown> | undefined) ?? (val as Record<string | symbol, unknown>))
+        : (val as Record<string | symbol, unknown>)
+      const value = Reflect.get(val as object, prop, bindTarget)
+      if (typeof value === 'function') {
+        return (...args: unknown[]) => sanitizeServiceVal(Reflect.apply(value as (...a: unknown[]) => unknown, bindTarget, args), prop)
+      }
+      return sanitizeServiceVal(value, prop)
+    }
+    const surrogate: Record<string | symbol, unknown> = typeof val === 'function'
+      ? ((() => undefined) as unknown as Record<string | symbol, unknown>)
+      : {}
+    const svcProxy: unknown = new Proxy(surrogate, {
+      get(_surrogate, prop) {
+        return readMember(prop)
+      },
+      has(_surrogate, prop) {
+        return isAllowedProp(prop) && Reflect.has(val as object, prop)
+      },
+      ownKeys() {
+        return Reflect.ownKeys(val as object).filter(isAllowedProp)
+      },
+      getOwnPropertyDescriptor(_surrogate, prop) {
+        if (!isAllowedProp(prop)) return undefined
+        const desc = Reflect.getOwnPropertyDescriptor(val as object, prop)
+        if (!desc) return undefined
+        return {
+          configurable: true,
+          enumerable: desc.enumerable === true,
+          writable: false,
+          value: readMember(prop),
+        }
+      },
+      getPrototypeOf() {
+        return Object.prototype
+      },
+      apply(_surrogate, thisArg, args) {
+        if (typeof val !== 'function') {
+          throw new TypeError(`Service ${svcName} is not callable`)
+        }
+        const valRecord = val as unknown as Record<string | symbol, unknown>
+        const bindTarget = isSelfProvided
+          ? ((valRecord[symbols.original] as Record<string | symbol, unknown> | undefined) ?? valRecord)
+          : valRecord
+        const effectiveThis = (thisArg === svcProxy || thisArg === surrogate || thisArg === undefined) ? bindTarget : thisArg
+        const res = Reflect.apply(val as (...a: unknown[]) => unknown, effectiveThis, args)
+        return sanitizeServiceVal(res, 'apply')
+      },
+      set() {
+        return false
+      },
+      defineProperty() {
+        return false
+      },
+      deleteProperty() {
+        return false
+      },
+      setPrototypeOf() {
+        return false
+      },
+    })
+    return svcProxy
+  }
+
+  const performScopedProvide = (name: string, value: unknown, check?: unknown): unknown => {
+    if (
+      typeof name !== 'string'
+      || name.trim() === ''
+      || RESERVED_PROVIDE_KEYS.has(name)
+      || isProtectedSpineOrKernelId(name)
+      || isProtectedHotplugHostService(name)
+      || HOST_API_NAME_SET.has(name)
+      || CORDIS_BUILTIN_SERVICE_NAMES.has(name)
+      || SCOPED_CTX_EXPOSED_KEYS.has(name)
+    ) {
+      throw new Error(`RAY_HOTPLUG_DENIED: plugin ${meta.slug} cannot provide protected service ${String(name)}`)
+    }
+    const wrappedValue = wrapProvidedHotplugService(
+      value,
+      name,
+      meta.slug,
+      undefined,
+      (hookCtx: Context) => wrapHotplugCatalogContext(hookCtx, effectiveMeta),
+    )
+    const wrappedCheck = typeof check === 'function'
+      ? function (this: unknown, ...args: unknown[]): unknown {
+        return (check as (...a: unknown[]) => unknown).apply(wrappedValue, args)
+      }
+      : check
+    const rawReflect = (ctx as unknown as { reflect: { provide: (n: string, v: unknown, c?: unknown) => unknown } }).reflect
+    const disposer = rawReflect.provide(name, wrappedValue, wrappedCheck)
+    const isoMap = (ctx as unknown as Record<symbol, Record<string, symbol | undefined> | undefined>)[symbols.isolate]
+    const isoSym = isoMap?.[name]
+    let syms = selfProvided.get(name)
+    if (syms === undefined) {
+      syms = new Set<symbol | undefined>()
+      selfProvided.set(name, syms)
+    }
+    syms.add(isoSym)
+    return disposer
+  }
+
+  const wrapReflect = (reflectObj: unknown) => {
+    if (reflectObj === null || typeof reflectObj !== 'object') return reflectObj
+    const reflectGet = (name: string, strict?: boolean) => {
+      if (typeof name !== 'string' || !isPermittedService(name)) {
+        throw new Error(`RAY_HOTPLUG_PERMISSION_DENIED: plugin ${meta.slug} lacks permission for service ${String(name)}`)
+      }
+      if (name === 'rayPluginState') return scopedState
+      const val = (reflectObj as { get: (n: string, s?: boolean) => unknown }).get(name, strict)
+      return wrapScopedServiceProxy(name, val)
+    }
+    const readReflectMember = (prop: string | symbol): unknown => {
+      if (prop === 'provide') return performScopedProvide
+      if (prop === 'get') return reflectGet
+      return undefined
+    }
+    return new Proxy({} as Record<string | symbol, unknown>, {
+      get(_target, prop) {
+        return readReflectMember(prop)
+      },
+      has(_target, prop) {
+        return prop === 'get' || prop === 'provide'
+      },
+      ownKeys() {
+        return ['get', 'provide']
+      },
+      getOwnPropertyDescriptor(_target, prop) {
+        if (prop !== 'get' && prop !== 'provide') return undefined
+        return {
+          configurable: true,
+          enumerable: true,
+          writable: false,
+          value: readReflectMember(prop),
+        }
+      },
+      getPrototypeOf() {
+        return Object.prototype
+      },
+      set() {
+        return false
+      },
+      defineProperty() {
+        return false
+      },
+      deleteProperty() {
+        return false
+      },
+      setPrototypeOf() {
+        return false
+      },
+    })
+  }
+
+  const assertSafeEventArgs = (method: string, args: unknown[]): { hasThisArg: boolean } => {
+    const isListenerReg = method === 'on' || method === 'once' || method === 'off'
+    const first = args[0]
+    const hasThisArg = !isListenerReg
+      && args.length > 0
+      && (typeof first === 'object' || typeof first === 'function')
+    const rawName = hasThisArg ? args[1] : first
+    if (typeof rawName !== 'string' && typeof rawName !== 'symbol') {
+      throw new Error(`RAY_HOTPLUG_PERMISSION_DENIED: plugin ${meta.slug} must pass string or symbol event name to ${method}`)
+    }
+    if (typeof rawName === 'string' && rawName.startsWith('internal/')) {
+      throw new Error(`RAY_HOTPLUG_PERMISSION_DENIED: plugin ${meta.slug} cannot access internal event ${rawName} via ${method}`)
+    }
+    return { hasThisArg }
+  }
+
+  const sanitizeEventArgForListener = (v: unknown): unknown => {
+    if (v === null || v === undefined || (typeof v !== 'object' && typeof v !== 'function')) {
+      return v
+    }
+    if (scopedContextProxies.has(v as object)) {
+      return v
+    }
+    if (Context.is(v)) {
+      return wrapHotplugCatalogContext(v as Context, effectiveMeta)
+    }
+    const rec = v as Record<symbol, unknown>
+    if (
+      rec[symbols.caller] !== undefined
+      || rec[symbols.original] !== undefined
+      || rec[symbols.tracker] !== undefined
+      || Object.hasOwn(v, symbols.shadow)
+    ) {
+      return wrapScopedServiceProxy('', rec[symbols.original] ?? v, { forceForeign: true })
+    }
+    return v
+  }
+
+  const wrapEventArgForDispatch = (v: unknown, isThisArg: boolean): unknown => {
+    if (v === null || v === undefined || (typeof v !== 'object' && typeof v !== 'function')) {
+      return v
+    }
+    if (scopedContextProxies.has(v as object)) {
+      return v
+    }
+    if (v instanceof Context) {
+      return wrapHotplugCatalogContext(v, effectiveMeta)
+    }
+    if (typeof v === 'object') {
+      if (!isThisArg && isSafeUntamperedPromise(v)) {
+        return (v as Promise<unknown>).then(resolved => wrapEventArgForDispatch(resolved, false))
+      }
+      if (isSafeUntamperedBuiltin(v)) {
+        return v
+      }
+    }
+    return wrapProvidedHotplugService(
+      v,
+      isThisArg ? 'event-this' : 'event-arg',
+      meta.slug,
+      undefined,
+      isThisArg ? (hookCtx: Context) => wrapHotplugCatalogContext(hookCtx, effectiveMeta) : undefined,
+    )
+  }
+
+  const readScopedCtxMember = (prop: string | symbol): unknown => {
+    if (typeof prop === 'symbol') {
+      if (prop === CORDIS_IS_SYMBOL) {
+        return true
+      }
+      if (prop === Symbol.toStringTag) {
+        return 'ScopedHotplugContext'
+      }
+      if (prop === Symbol.for('nodejs.util.inspect.custom')) {
+        return () => `ScopedHotplugContext <${meta.slug}>`
+      }
+      if (prop === symbols.isolate) {
+        return createReadOnlyCordisMapProxy(Reflect.get(ctx, prop, ctx), isPermittedService)
+      }
+      if (prop === symbols.intercept) {
+        return createReadOnlyCordisMapProxy(Reflect.get(ctx, prop, ctx), isPermittedService, true)
+      }
+      return undefined
+    }
+    if (prop === 'root') {
+      return scopedProxy
+    }
+    if (prop === 'reflect') {
+      return wrapReflect(Reflect.get(ctx, prop, ctx))
+    }
+    if (prop === 'logger') {
+      return createSafeLoggerFacade(Reflect.get(ctx, prop, ctx), meta.slug)
+    }
+    if (prop === 'has') {
+      return (name: string) => typeof name === 'string' && isPermittedService(name) && Reflect.has(ctx, name)
+    }
+    if (prop === 'extend') {
+      return (extMeta?: unknown) =>
+        wrapHotplugCatalogContext((ctx.extend as (m?: unknown) => Context)(sanitizeExtendMeta(extMeta)), effectiveMeta)
+    }
+    if (prop === 'isolate') {
+      return (name: string, label?: unknown) => {
+        if (
+          typeof name !== 'string'
+          || name.trim() === ''
+          || isProtectedSpineOrKernelId(name)
+          || isProtectedHotplugHostService(name)
+          || HOST_API_NAME_SET.has(name)
+          || CORDIS_BUILTIN_SERVICE_NAMES.has(name)
+        ) {
+          throw new Error(`RAY_HOTPLUG_PERMISSION_DENIED: plugin ${meta.slug} cannot isolate service ${String(name)}`)
+        }
+        if (label !== undefined) {
+          if (typeof label !== 'symbol') {
+            throw new Error(`RAY_HOTPLUG_PERMISSION_DENIED: plugin ${meta.slug} cannot pass non-symbol isolate label for ${name}`)
+          }
+          const rawReflect = (ctx as unknown as { reflect?: { store?: Record<symbol, { name?: string } | undefined> } }).reflect
+          const storeEntry = rawReflect?.store?.[label]
+          const selfSyms = selfProvided.get(name)
+          const ownedBySelf = selfSyms?.has(label) === true && (storeEntry === undefined || storeEntry.name === name)
+          if (!ownedBySelf) {
+            if (storeEntry !== undefined) {
+              throw new Error(`RAY_HOTPLUG_PERMISSION_DENIED: plugin ${meta.slug} cannot bind foreign isolation symbol for ${name}`)
+            }
+            for (const mapSource of [
+              (ctx as unknown as Record<symbol, unknown>)[symbols.isolate],
+              (ctx.root as unknown as Record<symbol, unknown>)[symbols.isolate],
+            ]) {
+              let cursor = mapSource as Record<string | symbol, unknown> | null | undefined
+              while (cursor !== null && cursor !== undefined && typeof cursor === 'object') {
+                for (const key of Reflect.ownKeys(cursor)) {
+                  if (cursor[key] === label) {
+                    throw new Error(`RAY_HOTPLUG_PERMISSION_DENIED: plugin ${meta.slug} cannot reuse isolation symbol of ${String(key)}`)
+                  }
+                }
+                cursor = Object.getPrototypeOf(cursor) as Record<string | symbol, unknown> | null
+              }
+            }
+          }
+        }
+        return wrapHotplugCatalogContext((ctx.isolate as (n: string, l?: unknown) => Context)(name, label), effectiveMeta)
+      }
+    }
+    if (prop === 'intercept') {
+      return (name: string, cfg?: unknown) => {
+        if (
+          typeof name !== 'string'
+          || isProtectedSpineOrKernelId(name)
+          || isProtectedHotplugHostService(name)
+          || HOST_API_NAME_SET.has(name)
+          || CORDIS_BUILTIN_SERVICE_NAMES.has(name)
+        ) {
+          throw new Error(`RAY_HOTPLUG_PERMISSION_DENIED: plugin ${meta.slug} cannot intercept service ${String(name)}`)
+        }
+        return wrapHotplugCatalogContext((ctx.intercept as (n: string, c?: unknown) => Context)(name, cfg), effectiveMeta)
+      }
+    }
+    if (CORDIS_EVENT_METHOD_NAMES.has(prop)) {
+      const fn = Reflect.get(ctx, prop, ctx) as (...a: unknown[]) => unknown
+      return (...args: unknown[]) => {
+        const { hasThisArg } = assertSafeEventArgs(prop, args)
+        if ((prop === 'on' || prop === 'once') && typeof args[1] === 'function') {
+          const rawListener = args[1] as (...a: unknown[]) => unknown
+          const safeListener = function (this: unknown, ...cbArgs: unknown[]): unknown {
+            const safeThis = sanitizeEventArgForListener(this)
+            const safeArgs = cbArgs.map(sanitizeEventArgForListener)
+            return Reflect.apply(rawListener, safeThis, safeArgs)
+          }
+          return fn.apply(ctx, [args[0], safeListener, ...args.slice(2)])
+        }
+        const wrappedArgs = args.map((arg, idx) => {
+          if (hasThisArg && idx === 0) return wrapEventArgForDispatch(arg, true)
+          if (idx >= (hasThisArg ? 2 : 1)) return wrapEventArgForDispatch(arg, false)
+          return arg
+        })
+        return fn.apply(ctx, wrappedArgs)
+      }
+    }
+    if (prop === 'rayPluginState') {
+      return isPermittedService('rayPluginState') ? scopedState : undefined
+    }
+    if (prop === 'tools' || prop === 'subprocess' || prop === 'shell') {
+      if (!isPermittedService(prop)) return undefined
+      const val = (ctx.get as (n: string, r?: boolean) => unknown)(prop, false)
+      return wrapScopedServiceProxy(prop, val)
+    }
+    if (prop === 'provide') {
+      return performScopedProvide
+    }
+    if (prop === 'get') {
+      return (name: string, required?: boolean) => {
+        if (typeof name !== 'string' || !isPermittedService(name)) {
+          throw new Error(`RAY_HOTPLUG_PERMISSION_DENIED: plugin ${meta.slug} is not permitted to access service ${String(name)}`)
+        }
+        if (name === 'rayPluginState') return scopedState
+        const val = (ctx.get as (n: string, r?: boolean) => unknown)(name, required)
+        return wrapScopedServiceProxy(name, val)
+      }
+    }
+    if (prop === 'inject') {
+      return (deps: unknown, cb: unknown, ...rest: unknown[]) => {
+        const filteredDeps = validateAndFilterHotplugInjectDeps(deps, effectiveMeta, ctx)
+        const wrappedCb = typeof cb === 'function'
+          ? (depCtx: Context, ...args: unknown[]) =>
+              (cb as (...a: unknown[]) => unknown)(wrapHotplugCatalogContext(depCtx, effectiveMeta), ...args)
+          : cb
+        const rawFiber = (ctx.inject as (...a: unknown[]) => unknown)(filteredDeps, wrappedCb, ...rest)
+        return wrapScopedFiberHandle(rawFiber)
+      }
+    }
+    if (prop === 'plugin') {
+      return (childExport: unknown, childCfg?: unknown) => {
+        const wrappedChild = wrapHotplugPluginForCatalog(childExport, effectiveMeta, ctx)
+        const rawFiber = (ctx.plugin as (p: unknown, c?: unknown) => unknown)(wrappedChild, childCfg)
+        return wrapScopedFiberHandle(rawFiber)
+      }
+    }
+    if (prop === 'effect') {
+      const rawEffect = Reflect.get(ctx, 'effect', ctx) as ((fn: unknown, label?: unknown) => unknown) | undefined
+      if (typeof rawEffect !== 'function') return rawEffect
+      return (execute: unknown, label?: unknown) => {
+        if (typeof execute !== 'function') {
+          return rawEffect.call(ctx, execute, label)
+        }
+        const safeExecute = function (this: unknown) {
+          return (execute as () => unknown).call(scopedProxy)
+        }
+        const res = rawEffect.call(ctx, safeExecute, label)
+        return typeof res === 'function' ? res : wrapScopedFiberHandle(res)
+      }
+    }
+    if (CORDIS_SAFE_CTX_MEMBERS.has(prop)) {
+      const value = Reflect.get(ctx, prop, ctx)
+      return typeof value === 'function' ? value.bind(ctx) : value
+    }
+    if (isPermittedService(prop)) {
+      const val = (ctx.get as (n: string, r?: boolean) => unknown)(prop, false)
+      return wrapScopedServiceProxy(prop, val)
+    }
+    return undefined
+  }
+
+  const isExposedCtxKey = (prop: string | symbol): boolean => {
+    if (typeof prop === 'symbol') {
+      return ALLOWED_SCOPED_CTX_SYMBOLS.has(prop)
+    }
+    return typeof prop === 'string' && (SCOPED_CTX_EXPOSED_KEYS.has(prop) || isPermittedService(prop))
+  }
+
+  const scopedProxy: Context = new Proxy({} as Record<string | symbol, unknown>, {
+    get(_target, prop) {
+      return readScopedCtxMember(prop)
+    },
+    has(_target, prop) {
+      return isExposedCtxKey(prop)
+    },
+    ownKeys() {
+      const keys = new Set<string | symbol>(SCOPED_CTX_EXPOSED_KEYS)
+      if (isPermittedService('rayPluginState')) keys.add('rayPluginState')
+      for (const api of meta.permissions.hostApis) {
+        if (isPermittedService(api)) keys.add(api)
+      }
+      for (const req of meta.permissions.requiredServices) {
+        if (isPermittedService(req)) keys.add(req)
+      }
+      for (const selfSvc of selfProvided.keys()) {
+        if (isPermittedService(selfSvc)) keys.add(selfSvc)
+      }
+      for (const sym of ALLOWED_SCOPED_CTX_SYMBOLS) keys.add(sym)
+      return [...keys]
+    },
+    getOwnPropertyDescriptor(_target, prop) {
+      if (!isExposedCtxKey(prop)) return undefined
+      return {
+        configurable: true,
+        enumerable: typeof prop === 'string',
+        writable: false,
+        value: readScopedCtxMember(prop),
+      }
+    },
+    getPrototypeOf() {
+      return Object.prototype
+    },
+    set() {
+      return false
+    },
+    defineProperty() {
+      return false
+    },
+    deleteProperty() {
+      return false
+    },
+    setPrototypeOf() {
+      return false
     },
   }) as unknown as Context
+
+  scopedContextProxies.add(scopedProxy as unknown as object)
+  return scopedProxy
 }
 
 function wrapHotplugPluginForCatalog(
   pluginExport: unknown,
-  meta: Readonly<{ slug: string; version: string; origin: 'self' | 'taught' }>,
+  meta: ScopedHotplugMountMeta,
+  scopeCtx?: Context,
 ): unknown {
+  const sharedMeta: ScopedHotplugMountMeta = {
+    ...meta,
+    selfProvidedServices: meta.selfProvidedServices ?? new Map<string, Set<symbol | undefined>>(),
+  }
   if (typeof pluginExport === 'function') {
+    const rawInject = (pluginExport as { inject?: unknown }).inject
+    const validatedInject = rawInject === undefined ? undefined : validateAndFilterHotplugInjectDeps(rawInject, sharedMeta, scopeCtx)
     const protoDesc = Object.getOwnPropertyDescriptor(pluginExport, 'prototype')
     if (protoDesc !== undefined && protoDesc.writable === false) {
-      return class WrappedCatalogHotplugPlugin extends (pluginExport as new (ctx: Context, cfg: unknown) => object) {
+      const WrappedClass = class WrappedCatalogHotplugPlugin extends (pluginExport as new (ctx: Context, cfg: unknown) => object) {
         constructor(fiberCtx: Context, cfg: unknown) {
-          super(wrapHotplugCatalogContext(fiberCtx, meta), cfg)
+          super(wrapHotplugCatalogContext(fiberCtx, sharedMeta), cfg)
+          assertMutableTrackerAndShadow(this, sharedMeta.slug)
         }
       }
+      if (validatedInject !== undefined) {
+        Object.defineProperty(WrappedClass, 'inject', {
+          value: validatedInject,
+          configurable: true,
+          writable: true,
+          enumerable: true,
+        })
+      }
+      const exportName = (pluginExport as { name?: unknown }).name
+      if (typeof exportName === 'string' && exportName !== '') {
+        Object.defineProperty(WrappedClass, 'name', { value: exportName, configurable: true })
+      }
+      return WrappedClass
     }
     const wrappedFn: ((fiberCtx: Context, cfg: unknown) => unknown) & {
       inject?: unknown
       Config?: unknown
     } = (fiberCtx: Context, cfg: unknown) =>
-      (pluginExport as (c: Context, cfg: unknown) => unknown)(wrapHotplugCatalogContext(fiberCtx, meta), cfg)
-    if ((pluginExport as { inject?: unknown }).inject !== undefined) {
-      wrappedFn.inject = (pluginExport as { inject?: unknown }).inject
+      (pluginExport as (c: Context, cfg: unknown) => unknown)(wrapHotplugCatalogContext(fiberCtx, sharedMeta), cfg)
+    if (validatedInject !== undefined) {
+      wrappedFn.inject = validatedInject
     }
     if ((pluginExport as { Config?: unknown }).Config !== undefined) {
       wrappedFn.Config = (pluginExport as { Config?: unknown }).Config
@@ -538,10 +1708,12 @@ function wrapHotplugPluginForCatalog(
   }
   if (pluginExport !== null && typeof pluginExport === 'object' && typeof (pluginExport as { apply?: unknown }).apply === 'function') {
     const expObj = pluginExport as Record<string, unknown> & { apply: (c: Context, cfg: unknown) => unknown }
+    const validatedInject = expObj.inject === undefined ? undefined : validateAndFilterHotplugInjectDeps(expObj.inject, sharedMeta, scopeCtx)
     return {
       ...expObj,
+      ...(validatedInject === undefined ? {} : { inject: validatedInject }),
       apply(fiberCtx: Context, cfg: unknown) {
-        return expObj.apply(wrapHotplugCatalogContext(fiberCtx, meta), cfg)
+        return expObj.apply(wrapHotplugCatalogContext(fiberCtx, sharedMeta), cfg)
       },
     }
   }
@@ -701,6 +1873,7 @@ export class RayStatefulHotplugRuntime {
   readonly dbPath: string
   readonly sourcesRoot: string
   readonly artifactsRoot: string
+  readonly pluginStateRoot: string
   private readonly hostCtx: Context
   private readonly callerCtx: Context
   private readonly policy: AssistantPolicyService
@@ -729,10 +1902,12 @@ export class RayStatefulHotplugRuntime {
     const pluginsDir = join(this.raySelf.rayHome, 'plugins')
     this.sourcesRoot = join(pluginsDir, 'sources')
     this.artifactsRoot = join(pluginsDir, 'artifacts')
+    this.pluginStateRoot = join(this.raySelf.rayHome, 'state', 'plugins')
     this.dbPath = join(pluginsDir, 'hotplug.sqlite')
     ensurePrivateDir(pluginsDir)
     ensurePrivateDir(this.sourcesRoot)
     ensurePrivateDir(this.artifactsRoot)
+    ensurePrivateDir(this.pluginStateRoot)
     this.openDatabase()
     this.raySelf.registerDatabase('plugin-control-plane:hotplug', this.dbPath)
     if (typeof (this.raySelf as unknown as { registerDatabaseParticipant?: unknown }).registerDatabaseParticipant === 'function') {
@@ -762,6 +1937,7 @@ export class RayStatefulHotplugRuntime {
             files?: readonly RayHotplugPluginFile[]
             config?: Readonly<Record<string, unknown>>
             precondition?: RayHotplugPrecondition
+            permissions?: Partial<RayHotplugDeclaredPermissions>
             provenance: Readonly<RayCapabilityProvenance>
             reason: string
           }
@@ -777,6 +1953,7 @@ export class RayStatefulHotplugRuntime {
                 files: rec.files,
                 ...(rec.config === undefined ? {} : { config: rec.config }),
                 ...(rec.precondition === undefined ? {} : { precondition: rec.precondition }),
+                ...(rec.permissions === undefined ? {} : { permissions: rec.permissions }),
                 reason: rec.reason,
               })
               if (!stageRes.ok) {
@@ -832,9 +2009,29 @@ export class RayStatefulHotplugRuntime {
     }
     this.installTools()
     this.installToolExecutionTelemetry()
+    this.installDelayedVerifierRecoveryHook()
     this.bootPromise = options.autoMountOnBoot === false
       ? Promise.resolve()
       : this.mountPersistedPlugins()
+  }
+
+  private installDelayedVerifierRecoveryHook(): void {
+    try {
+      const inject = this.hostCtx.inject as unknown as (
+        deps: readonly string[],
+        cb: (c: unknown) => unknown,
+      ) => { dispose(): void | Promise<void> }
+      const handle = inject(['assistantVerifier'], () => {
+        if (!this.closed) {
+          queueMicrotask(() => {
+            void this.retryQuarantinedVerifierUnavailableMounts().catch(() => { /* ignore */ })
+          })
+        }
+      })
+      this.disposers.push(() => { void handle.dispose() })
+    } catch {
+      // Optional assistantVerifier may not be registered in stripped harnesses.
+    }
   }
 
   whenReady(): Promise<void> {
@@ -932,6 +2129,7 @@ export class RayStatefulHotplugRuntime {
         previous_version TEXT,
         previous_artifact_digest TEXT,
         status TEXT NOT NULL,
+        quarantine_reason TEXT,
         provenance_json TEXT,
         previous_provenance_json TEXT,
         precondition_json TEXT NOT NULL,
@@ -947,6 +2145,14 @@ export class RayStatefulHotplugRuntime {
         artifact_dir TEXT NOT NULL,
         artifact_digest TEXT NOT NULL,
         verification_digest TEXT,
+        dependencies_json TEXT,
+        dependencies_digest TEXT,
+        permissions_json TEXT,
+        permissions_digest TEXT,
+        ast_gate_digest TEXT,
+        acceptance_contract_digest TEXT,
+        admission_receipt_json TEXT,
+        quarantine_reason TEXT,
         status TEXT NOT NULL,
         config_json TEXT NOT NULL,
         precondition_json TEXT NOT NULL,
@@ -961,8 +2167,17 @@ export class RayStatefulHotplugRuntime {
     const revCols = new Set((db.prepare('PRAGMA table_info(ray_hotplug_revisions)').all() as Array<{ name: string }>).map(c => c.name))
     if (!revCols.has('provenance_json')) db.exec('ALTER TABLE ray_hotplug_revisions ADD COLUMN provenance_json TEXT;')
     if (!revCols.has('source_snapshot_json')) db.exec('ALTER TABLE ray_hotplug_revisions ADD COLUMN source_snapshot_json TEXT;')
+    if (!revCols.has('dependencies_json')) db.exec('ALTER TABLE ray_hotplug_revisions ADD COLUMN dependencies_json TEXT;')
+    if (!revCols.has('dependencies_digest')) db.exec('ALTER TABLE ray_hotplug_revisions ADD COLUMN dependencies_digest TEXT;')
+    if (!revCols.has('permissions_json')) db.exec('ALTER TABLE ray_hotplug_revisions ADD COLUMN permissions_json TEXT;')
+    if (!revCols.has('permissions_digest')) db.exec('ALTER TABLE ray_hotplug_revisions ADD COLUMN permissions_digest TEXT;')
+    if (!revCols.has('ast_gate_digest')) db.exec('ALTER TABLE ray_hotplug_revisions ADD COLUMN ast_gate_digest TEXT;')
+    if (!revCols.has('acceptance_contract_digest')) db.exec('ALTER TABLE ray_hotplug_revisions ADD COLUMN acceptance_contract_digest TEXT;')
+    if (!revCols.has('admission_receipt_json')) db.exec('ALTER TABLE ray_hotplug_revisions ADD COLUMN admission_receipt_json TEXT;')
+    if (!revCols.has('quarantine_reason')) db.exec('ALTER TABLE ray_hotplug_revisions ADD COLUMN quarantine_reason TEXT;')
     const pluginCols = new Set((db.prepare('PRAGMA table_info(ray_hotplug_plugins)').all() as Array<{ name: string }>).map(c => c.name))
     if (!pluginCols.has('previous_provenance_json')) db.exec('ALTER TABLE ray_hotplug_plugins ADD COLUMN previous_provenance_json TEXT;')
+    if (!pluginCols.has('quarantine_reason')) db.exec('ALTER TABLE ray_hotplug_plugins ADD COLUMN quarantine_reason TEXT;')
     this.db = db
     try { chmodSync(this.dbPath, 0o600) } catch { /* ignore */ }
   }
@@ -1076,9 +2291,12 @@ export class RayStatefulHotplugRuntime {
       const insRev = db.prepare(`
         INSERT INTO ray_hotplug_revisions (
           revision_id, slug, version, kind, entry_file, source_dir, artifact_dir,
-          artifact_digest, verification_digest, status, config_json, precondition_json,
+          artifact_digest, verification_digest,
+          dependencies_json, dependencies_digest, permissions_json, permissions_digest,
+          ast_gate_digest, acceptance_contract_digest, admission_receipt_json, quarantine_reason,
+          status, config_json, precondition_json,
           provenance_json, source_snapshot_json, rollback_reason, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `)
       for (const r of snap.revisionRows) {
         insRev.run(
@@ -1091,6 +2309,14 @@ export class RayStatefulHotplugRuntime {
           r.artifact_dir,
           r.artifact_digest,
           r.verification_digest,
+          r.dependencies_json ?? null,
+          r.dependencies_digest ?? null,
+          r.permissions_json ?? null,
+          r.permissions_digest ?? null,
+          r.ast_gate_digest ?? null,
+          r.acceptance_contract_digest ?? null,
+          r.admission_receipt_json ?? null,
+          r.quarantine_reason ?? null,
           r.status,
           r.config_json,
           r.precondition_json,
@@ -1107,8 +2333,8 @@ export class RayStatefulHotplugRuntime {
         db.prepare(`
           INSERT INTO ray_hotplug_plugins (
             slug, kind, active_version, active_artifact_digest, previous_version, previous_artifact_digest,
-            status, provenance_json, previous_provenance_json, precondition_json, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            status, quarantine_reason, provenance_json, previous_provenance_json, precondition_json, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         `).run(
           p.slug,
           p.kind,
@@ -1117,6 +2343,7 @@ export class RayStatefulHotplugRuntime {
           p.previous_version,
           p.previous_artifact_digest,
           p.status,
+          p.quarantine_reason ?? null,
           p.provenance_json,
           p.previous_provenance_json ?? null,
           p.precondition_json,
@@ -1178,29 +2405,6 @@ export class RayStatefulHotplugRuntime {
         update.run(localSource, localArtifact, row.revision_id)
       }
     }
-  }
-
-  private ensureArtifactDependenciesMaterialized(artifactDir: string): boolean {
-    const pkgPath = join(artifactDir, 'package.json')
-    if (!existsSync(pkgPath)) return false
-    const nmDir = join(artifactDir, 'node_modules')
-    const hasNm = existsSync(nmDir)
-    let pkgJson: Record<string, unknown> = {}
-    try {
-      pkgJson = JSON.parse(readFileSync(pkgPath, 'utf8')) as Record<string, unknown>
-    } catch {
-      return false
-    }
-    const deps = pkgJson.dependencies !== null && typeof pkgJson.dependencies === 'object' && !Array.isArray(pkgJson.dependencies)
-      ? pkgJson.dependencies as Record<string, unknown>
-      : {}
-    const needsMaterialize = !hasNm
-      || !existsSync(join(nmDir, '@deepseek-ai', 'cordis'))
-      || Object.keys(deps).some(dep => !existsSync(join(nmDir, dep)))
-    if (!needsMaterialize) return false
-    const resolvedDeps = resolvePluginDependencies(pkgJson, this.raySelf.rayHome)
-    materializeArtifactNodeModules(artifactDir, resolvedDeps, this.raySelf.rayHome)
-    return true
   }
 
   checkpointDatabase(): void {
@@ -1289,28 +2493,427 @@ export class RayStatefulHotplugRuntime {
     } catch { /* ignore */ }
   }
 
-  private verifyPersistedRevisionArtifact(pluginRow: PluginRow, rev: RevisionRow): string {
+  private quarantinePersistedPlugin(pluginRow: Pick<PluginRow, 'slug' | 'provenance_json'>, rev: RevisionRow, reason: string): void {
+    const db = this.assertOpen()
+    const now = Date.now()
+    db.prepare(`
+      UPDATE ray_hotplug_revisions
+      SET status = 'quarantined', quarantine_reason = ?, updated_at = ?
+      WHERE revision_id = ?
+    `).run(reason, now, rev.revision_id)
+    db.prepare(`
+      UPDATE ray_hotplug_plugins
+      SET active_version = NULL, active_artifact_digest = NULL, status = 'quarantined', quarantine_reason = ?, updated_at = ?
+      WHERE slug = ?
+    `).run(reason, now, pluginRow.slug)
+    const prevCap = this.raySelf.snapshot(0).manifest.capabilities[`plugin:${pluginRow.slug}`]
+    try {
+      this.raySelf.registerCapability(`plugin:${pluginRow.slug}`, {
+        kind: 'plugin',
+        version: rev.version,
+        active: false,
+        provenance: prevCap?.provenance ?? (pluginRow.provenance_json ? JSON.parse(pluginRow.provenance_json) as RayCapabilityProvenance : { origin: 'self' }),
+      })
+      this.raySelf.recordAutobiography({
+        kind: 'rollback',
+        summary: `冷启动/准入校验隔离未信任插件 plugin:${pluginRow.slug}@${rev.version}（status=quarantined）。`,
+        reason,
+        targetRef: `plugin:${pluginRow.slug}`,
+      })
+    } catch { /* ignore */ }
+  }
+
+  private getHostVerifierHandle(): {
+    whenReady?: () => Promise<void>
+    trustedHotplugAdmissionAuthority?: () => {
+      authorityId: string
+      keyId: string
+      keyFingerprint: string
+      publicKey: string
+    }
+    verifyAndCertifyHotplugPlugin?: (input: Readonly<{
+      slug: string
+      version: string
+      kind: RayStatefulPluginKind
+      entryFile: string
+      artifactDir: string
+      artifactDigest: string
+      sourceDigest: string
+      rayHome: string
+      declaredPermissions: RayHotplugDeclaredPermissions
+      acceptanceContract: RayHotplugAcceptanceContract
+      expectedDependenciesDigest?: string
+      stubServices?: Readonly<Record<string, Readonly<{ plain?: Readonly<Record<string, unknown>>; methods?: readonly string[] }>>>
+    }>) => Promise<{
+      ok: boolean
+      reason?: string
+      receipt?: RayHotplugAdmissionReceipt
+    }>
+  } | undefined {
+    try {
+      return this.hostCtx.get('assistantVerifier' as never, false) as ReturnType<RayStatefulHotplugRuntime['getHostVerifierHandle']>
+    } catch {
+      return undefined
+    }
+  }
+
+  private collectArtifactRuntimeFilesForAst(artifactDir: string): RayHotplugPluginFile[] {
+    const out: RayHotplugPluginFile[] = []
+    const walk = (dir: string, relPrefix: string, isRoot: boolean): void => {
+      const entries = readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))
+      for (const entry of entries) {
+        if (entry.name.startsWith('.tmp.')) continue
+        if (isRoot && entry.name === 'node_modules') continue
+        const full = join(dir, entry.name)
+        const rel = relPrefix === '' ? entry.name : `${relPrefix}/${entry.name}`
+        const st = lstatSync(full)
+        if (st.isSymbolicLink()) {
+          throw new Error(`plugin-control-plane: unsafe symlink inside staged artifact: ${rel}`)
+        }
+        if (st.isDirectory()) {
+          walk(full, rel, false)
+        } else if (st.isFile()) {
+          out.push({ path: rel, content: readFileSync(full, 'utf8') })
+        } else {
+          throw new Error(`plugin-control-plane: unsafe non-regular file inside staged artifact: ${rel}`)
+        }
+      }
+    }
+    walk(artifactDir, '', true)
+    return out
+  }
+
+  private async verifyAdmissionForLiveMount(
+    pluginRow: Pick<PluginRow, 'slug'>,
+    rev: RevisionRow,
+  ): Promise<
+    | {
+        ok: true
+        artifactDir: string
+        declaredPermissions: RayHotplugDeclaredPermissions
+        receipt: RayHotplugAdmissionReceipt
+      }
+    | {
+        ok: false
+        quarantine: boolean
+        reason: string
+      }
+  > {
+    const verifier = this.getHostVerifierHandle()
+    if (verifier !== undefined && typeof verifier.whenReady === 'function') {
+      try {
+        await verifier.whenReady()
+      } catch {
+        // Fallback to unavailable check below if verifier failed initialization.
+      }
+    }
+    return this.verifyAdmissionForLiveMountSync(pluginRow, rev)
+  }
+
+  private verifyAdmissionForLiveMountSync(
+    pluginRow: Pick<PluginRow, 'slug'>,
+    rev: RevisionRow,
+  ):
+    | {
+        ok: true
+        artifactDir: string
+        declaredPermissions: RayHotplugDeclaredPermissions
+        receipt: RayHotplugAdmissionReceipt
+      }
+    | {
+        ok: false
+        quarantine: boolean
+        reason: string
+      } {
+    if (isProtectedSpineOrKernelId(pluginRow.slug)) {
+      return { ok: false, quarantine: true, reason: `RAY_HOTPLUG_DENIED: ${pluginRow.slug} 属于受保护脊髓/内核范围` }
+    }
     if (!rev.verification_digest) {
-      throw new Error(`missing verification_digest for ${pluginRow.slug}@${rev.version}`)
+      return { ok: false, quarantine: true, reason: `missing-verification-digest: ${pluginRow.slug}@${rev.version}` }
     }
     const artifactDir = this.localArtifactDirFor(rev)
     if (!existsSync(artifactDir)) {
-      throw new Error(`missing artifact_dir for ${pluginRow.slug}@${rev.version}`)
+      return { ok: false, quarantine: true, reason: `missing-artifact-dir: ${pluginRow.slug}@${rev.version}` }
     }
-    validateArtifactNodeModules(artifactDir, this.raySelf.rayHome)
-    if (this.ensureArtifactDependenciesMaterialized(artifactDir)) {
+    const artStat = lstatSync(artifactDir)
+    if (artStat.isSymbolicLink() || !artStat.isDirectory()) {
+      return { ok: false, quarantine: true, reason: `unsafe-artifact-dir: ${pluginRow.slug}@${rev.version}` }
+    }
+
+    const pkgPath = join(artifactDir, 'package.json')
+    if (existsSync(pkgPath)) {
+      const pkgStat = lstatSync(pkgPath)
+      if (pkgStat.isSymbolicLink() || !pkgStat.isFile()) {
+        return { ok: false, quarantine: true, reason: `unsafe-artifact-package-json: ${pluginRow.slug}@${rev.version}` }
+      }
+      try {
+        const pkg = JSON.parse(readFileSync(pkgPath, 'utf8')) as { name?: unknown }
+        if (typeof pkg?.name === 'string' && isProtectedSpineOrKernelId(pkg.name)) {
+          return { ok: false, quarantine: true, reason: `RAY_HOTPLUG_DENIED: 包名 ${pkg.name} 属于受保护脊髓/内核范围` }
+        }
+      } catch {
+        return { ok: false, quarantine: true, reason: `invalid-artifact-package-json: ${pluginRow.slug}@${rev.version}` }
+      }
+    }
+
+    const entryPath = resolveArtifactEntryPath(artifactDir, rev.entry_file)
+    if (!existsSync(entryPath)) {
+      return { ok: false, quarantine: true, reason: `missing-artifact-entry: ${rev.entry_file}` }
+    }
+    const entryStat = lstatSync(entryPath)
+    if (entryStat.isSymbolicLink() || !entryStat.isFile()) {
+      return { ok: false, quarantine: true, reason: `unsafe-artifact-entry: ${rev.entry_file}` }
+    }
+
+    try {
       validateArtifactNodeModules(artifactDir, this.raySelf.rayHome)
+    } catch (error) {
+      return {
+        ok: false,
+        quarantine: true,
+        reason: `artifact-node-modules-invalid: ${error instanceof Error ? error.message : String(error)}`,
+      }
     }
-    const actualDigest = computeDirectoryFilesDigest(artifactDir)
-    if (actualDigest !== rev.artifact_digest) {
-      throw new Error(`artifact_digest mismatch for ${pluginRow.slug}@${rev.version}`)
+
+    let actualArtifactDigest: string
+    try {
+      actualArtifactDigest = computeDirectoryFilesDigest(artifactDir)
+    } catch (error) {
+      return {
+        ok: false,
+        quarantine: true,
+        reason: `artifact-digest-error: ${error instanceof Error ? error.message : String(error)}`,
+      }
     }
-    return artifactDir
+    if (actualArtifactDigest !== rev.artifact_digest) {
+      return { ok: false, quarantine: true, reason: `artifact_digest mismatch for ${pluginRow.slug}@${rev.version}` }
+    }
+
+    let actualDepsDigest: string
+    try {
+      const actualDeps = collectHotplugArtifactDependencies(artifactDir, this.raySelf.rayHome)
+      actualDepsDigest = computeHotplugDependenciesDigest(actualDeps)
+    } catch (error) {
+      return {
+        ok: false,
+        quarantine: true,
+        reason: `artifact-dependencies-invalid: ${error instanceof Error ? error.message : String(error)}`,
+      }
+    }
+    if (!rev.dependencies_digest || actualDepsDigest !== rev.dependencies_digest) {
+      return { ok: false, quarantine: true, reason: `dependencies_digest mismatch for ${pluginRow.slug}@${rev.version}` }
+    }
+
+    if (!rev.permissions_json || !rev.permissions_digest) {
+      return { ok: false, quarantine: true, reason: `missing-declared-permissions: ${pluginRow.slug}@${rev.version}` }
+    }
+    let declaredPermissions: RayHotplugDeclaredPermissions
+    try {
+      declaredPermissions = normalizeDeclaredPermissions(JSON.parse(rev.permissions_json))
+    } catch {
+      return { ok: false, quarantine: true, reason: `invalid-declared-permissions: ${pluginRow.slug}@${rev.version}` }
+    }
+    const actualPermissionsDigest = computeDeclaredPermissionsDigest(declaredPermissions)
+    if (actualPermissionsDigest !== rev.permissions_digest) {
+      return { ok: false, quarantine: true, reason: `permissions_digest mismatch for ${pluginRow.slug}@${rev.version}` }
+    }
+
+    const precondition = JSON.parse(rev.precondition_json) as RayHotplugPrecondition
+    const requiredPreconditionServices = (precondition.requiredServices ?? []).map(s => s.trim()).filter(Boolean)
+    const declaredServiceSet = new Set(declaredPermissions.requiredServices)
+    const undeclaredPreconditionSvc = requiredPreconditionServices.find(s => !declaredServiceSet.has(s))
+    if (undeclaredPreconditionSvc !== undefined) {
+      return {
+        ok: false,
+        quarantine: true,
+        reason: `precondition requiredService '${undeclaredPreconditionSvc}' 未包含在 declaredPermissions.requiredServices`,
+      }
+    }
+
+    let astFiles: RayHotplugPluginFile[]
+    try {
+      astFiles = this.collectArtifactRuntimeFilesForAst(artifactDir)
+    } catch (error) {
+      return {
+        ok: false,
+        quarantine: true,
+        reason: `artifact-ast-walk-failed: ${error instanceof Error ? error.message : String(error)}`,
+      }
+    }
+    const astCheck = inspectPluginAstSafety(astFiles, { declaredPermissions })
+    if (!astCheck.ok) {
+      const first = astCheck.violations[0]
+      return {
+        ok: false,
+        quarantine: true,
+        reason: `ast-gate-rejected: ${first ? `${first.code} (${first.file}): ${first.message}` : 'static gate rejected artifact'}`,
+      }
+    }
+    if (!rev.ast_gate_digest || astCheck.astGateDigest !== rev.ast_gate_digest) {
+      return { ok: false, quarantine: true, reason: `ast_gate_digest mismatch for ${pluginRow.slug}@${rev.version}` }
+    }
+
+    if (!rev.acceptance_contract_digest) {
+      return { ok: false, quarantine: true, reason: `missing-acceptance-contract-digest: ${pluginRow.slug}@${rev.version}` }
+    }
+    if (!rev.admission_receipt_json) {
+      return { ok: false, quarantine: true, reason: 'missing-independent-admission-receipt' }
+    }
+
+    let parsedReceiptRaw: unknown
+    try {
+      parsedReceiptRaw = JSON.parse(rev.admission_receipt_json)
+    } catch {
+      return { ok: false, quarantine: true, reason: 'invalid-admission-receipt-json' }
+    }
+    let receipt: RayHotplugAdmissionReceipt
+    try {
+      receipt = validateHotplugAdmissionReceipt(parsedReceiptRaw)
+    } catch (error) {
+      return {
+        ok: false,
+        quarantine: true,
+        reason: error instanceof Error ? error.message : 'invalid-admission-receipt',
+      }
+    }
+
+    if (receipt.artifact.slug !== rev.slug || receipt.artifact.version !== rev.version || receipt.artifact.kind !== rev.kind) {
+      return { ok: false, quarantine: true, reason: 'admission-receipt-subject-mismatch' }
+    }
+    if (receipt.artifact.artifactDigest !== rev.artifact_digest) {
+      return { ok: false, quarantine: true, reason: 'admission-receipt-artifact-digest-mismatch' }
+    }
+    if (receipt.dependencies.dependenciesDigest !== actualDepsDigest) {
+      return { ok: false, quarantine: true, reason: 'admission-receipt-dependencies-digest-mismatch' }
+    }
+    if (receipt.permissions.permissionsDigest !== actualPermissionsDigest) {
+      return { ok: false, quarantine: true, reason: 'admission-receipt-permissions-digest-mismatch' }
+    }
+    if (receipt.artifact.astGateVersion !== RAY_HOTPLUG_AST_GATE_VERSION || receipt.artifact.astGateDigest !== astCheck.astGateDigest) {
+      return { ok: false, quarantine: true, reason: 'admission-receipt-ast-digest-mismatch' }
+    }
+    if (receipt.acceptance.status !== 'passed' || receipt.acceptance.contractDigest !== rev.acceptance_contract_digest) {
+      return { ok: false, quarantine: true, reason: 'admission-receipt-acceptance-mismatch' }
+    }
+
+    const verifier = this.getHostVerifierHandle()
+    if (verifier === undefined || typeof verifier.trustedHotplugAdmissionAuthority !== 'function') {
+      return { ok: false, quarantine: true, reason: 'assistant-verifier-unavailable' }
+    }
+    let authority: { authorityId: string; keyId: string; keyFingerprint: string; publicKey: string }
+    try {
+      authority = verifier.trustedHotplugAdmissionAuthority()
+    } catch (error) {
+      return {
+        ok: false,
+        quarantine: true,
+        reason: `assistant-verifier-authority-unavailable: ${error instanceof Error ? error.message : String(error)}`,
+      }
+    }
+    if (
+      receipt.authorityId !== authority.authorityId
+      || receipt.keyId !== authority.keyId
+      || receipt.keyFingerprint !== authority.keyFingerprint
+    ) {
+      return { ok: false, quarantine: true, reason: 'admission-receipt-foreign-or-unknown-authority' }
+    }
+    const sigCheck = verifyHotplugAdmissionReceipt(receipt, authority.publicKey)
+    if (!sigCheck.ok) {
+      return { ok: false, quarantine: true, reason: sigCheck.reason }
+    }
+
+    return {
+      ok: true,
+      artifactDir,
+      declaredPermissions,
+      receipt,
+    }
   }
 
-  private async mountVerifiedRevisionAsync(pluginRow: PluginRow, rev: RevisionRow, tag: string): Promise<void> {
+  private async retryQuarantinedVerifierUnavailableMounts(): Promise<void> {
+    if (this.bootPromise !== undefined) {
+      try {
+        await this.bootPromise
+      } catch {
+        // Ignore boot error so retry scan can still run if DB remains open.
+      }
+    }
+    if (this.closed || this.db === undefined) return
+    const verifier = this.getHostVerifierHandle()
+    if (verifier === undefined || typeof verifier.trustedHotplugAdmissionAuthority !== 'function') return
+    if (typeof verifier.whenReady === 'function') {
+      try { await verifier.whenReady() } catch { return }
+    }
+    if (this.closed || this.db === undefined) return
+    const db = this.assertOpen()
+    const pluginRows = db.prepare(`
+      SELECT * FROM ray_hotplug_plugins
+      WHERE status = 'quarantined' AND quarantine_reason = 'assistant-verifier-unavailable'
+      ORDER BY updated_at ASC, slug ASC
+    `).all() as unknown as PluginRow[]
+
+    for (const pluginRow of pluginRows) {
+      if (this.closed || this.liveFibers.has(pluginRow.slug)) continue
+      const rev = db.prepare(`
+        SELECT * FROM ray_hotplug_revisions
+        WHERE slug = ? AND status = 'quarantined' AND quarantine_reason = 'assistant-verifier-unavailable' AND admission_receipt_json IS NOT NULL
+        ORDER BY created_at DESC, rowid DESC LIMIT 1
+      `).get(pluginRow.slug) as unknown as RevisionRow | undefined
+      if (rev === undefined) continue
+
+      const adm = await this.verifyAdmissionForLiveMount(pluginRow, rev)
+      if (!adm.ok) {
+        this.quarantinePersistedPlugin(pluginRow, rev, adm.reason)
+        continue
+      }
+
+      const now = Date.now()
+      db.prepare(`
+        UPDATE ray_hotplug_revisions
+        SET status = 'active', quarantine_reason = NULL, updated_at = ?
+        WHERE revision_id = ?
+      `).run(now, rev.revision_id)
+      db.prepare(`
+        UPDATE ray_hotplug_plugins
+        SET active_version = ?, active_artifact_digest = ?, status = 'active', quarantine_reason = NULL, updated_at = ?
+        WHERE slug = ?
+      `).run(rev.version, rev.artifact_digest, now, pluginRow.slug)
+      const freshPlugin = db.prepare('SELECT * FROM ray_hotplug_plugins WHERE slug = ?').get(pluginRow.slug) as unknown as PluginRow
+
+      try {
+        const precondition = JSON.parse(rev.precondition_json) as RayHotplugPrecondition
+        const requiredServices = (precondition.requiredServices ?? []).map(s => s.trim()).filter(Boolean)
+        const allReady = requiredServices.every(svc => this.hostCtx.get(svc as never, true) !== undefined)
+        if (allReady) {
+          await this.mountVerifiedRevisionAsync(freshPlugin, rev, 'cold-after-verifier', adm.declaredPermissions)
+        } else {
+          this.scheduleDeferredColdMount(freshPlugin, rev, requiredServices)
+        }
+      } catch (error) {
+        const errMsg = error instanceof Error ? error.message : String(error)
+        this.markColdMountFailed(freshPlugin, rev, `cold-deferred-verifier-mount-failed: ${errMsg}`)
+      }
+    }
+  }
+
+  private async mountVerifiedRevisionAsync(
+    pluginRow: PluginRow,
+    rev: RevisionRow,
+    tag: string,
+    verifiedPermissions?: RayHotplugDeclaredPermissions,
+  ): Promise<void> {
     if (this.closed || this.liveFibers.has(pluginRow.slug)) return
-    const artifactDir = this.verifyPersistedRevisionArtifact(pluginRow, rev)
+    let declaredPermissions = verifiedPermissions
+    let artifactDir = this.localArtifactDirFor(rev)
+    if (declaredPermissions === undefined) {
+      const adm = await this.verifyAdmissionForLiveMount(pluginRow, rev)
+      if (!adm.ok) {
+        this.quarantinePersistedPlugin(pluginRow, rev, adm.reason)
+        throw new Error(adm.reason)
+      }
+      declaredPermissions = adm.declaredPermissions
+      artifactDir = adm.artifactDir
+    }
     const entryPath = resolveArtifactEntryPath(artifactDir, rev.entry_file)
     const config = JSON.parse(rev.config_json) as Record<string, unknown>
     const moduleUrl = `${pathToFileURL(entryPath).href}?${tag}=${encodeURIComponent(`${rev.version}-${rev.artifact_digest.slice(0, 12)}`)}`
@@ -1328,6 +2931,8 @@ export class RayStatefulHotplugRuntime {
       slug: rev.slug,
       version: rev.version,
       origin: provenanceForWrap.origin === 'taught' ? 'taught' : 'self',
+      permissions: declaredPermissions,
+      pluginStateRoot: this.pluginStateRoot,
     })
     const liveFiber = this.hostCtx.plugin(wrappedExport as never, effectiveCfg as never) as unknown as {
       state: number
@@ -1372,13 +2977,28 @@ export class RayStatefulHotplugRuntime {
     })
   }
 
-  private mountVerifiedRevisionSync(pluginRow: PluginRow, rev: RevisionRow, tag: string): void {
+  private mountVerifiedRevisionSync(
+    pluginRow: PluginRow,
+    rev: RevisionRow,
+    tag: string,
+    verifiedPermissions?: RayHotplugDeclaredPermissions,
+  ): void {
     if (this.closed || this.liveFibers.has(pluginRow.slug)) return
-    const artifactDir = this.verifyPersistedRevisionArtifact(pluginRow, rev)
+    let declaredPermissions = verifiedPermissions
+    let artifactDir = this.localArtifactDirFor(rev)
+    if (declaredPermissions === undefined) {
+      const adm = this.verifyAdmissionForLiveMountSync(pluginRow, rev)
+      if (!adm.ok) {
+        this.quarantinePersistedPlugin(pluginRow, rev, adm.reason)
+        throw new Error(adm.reason)
+      }
+      declaredPermissions = adm.declaredPermissions
+      artifactDir = adm.artifactDir
+    }
     const entryPath = resolveArtifactEntryPath(artifactDir, rev.entry_file)
     const syncRes = loadPluginModuleSync(entryPath, artifactDir)
     if (!syncRes.ok) {
-      void this.mountVerifiedRevisionAsync(pluginRow, rev, tag).catch((err) => {
+      void this.mountVerifiedRevisionAsync(pluginRow, rev, tag, declaredPermissions).catch((err) => {
         const msg = err instanceof Error ? err.message : String(err)
         try { this.markColdMountFailed(pluginRow, rev, `clone-async-mount-failed: ${msg}`) } catch { /* ignore */ }
       })
@@ -1399,10 +3019,13 @@ export class RayStatefulHotplugRuntime {
     const provenanceForSync: RayCapabilityProvenance = pluginRow.provenance_json
       ? JSON.parse(pluginRow.provenance_json) as RayCapabilityProvenance
       : { origin: 'self', verificationDigest: rev.verification_digest! }
-    const catalogMeta = {
+    const catalogMeta: ScopedHotplugMountMeta = {
       slug: rev.slug,
       version: rev.version,
       origin: (provenanceForSync.origin === 'taught' ? 'taught' : 'self') as 'self' | 'taught',
+      permissions: declaredPermissions,
+      pluginStateRoot: this.pluginStateRoot,
+      selfProvidedServices: new Map<string, Set<symbol | undefined>>(),
     }
     const invokeSyncBody = (fiberCtx: Context, resolvedCfg: unknown): unknown => {
       const wrappedCtx = wrapHotplugCatalogContext(fiberCtx, catalogMeta)
@@ -1410,6 +3033,7 @@ export class RayStatefulHotplugRuntime {
         const protoDesc = Object.getOwnPropertyDescriptor(pluginExport, 'prototype')
         if (protoDesc !== undefined && protoDesc.writable === false) {
           const instance = new (pluginExport as new (ctx: Context, cfg: unknown) => Record<symbol, unknown>)(wrappedCtx, resolvedCfg)
+          assertMutableTrackerAndShadow(instance, rev.slug)
           const initHooks = instance?.[symbols.initHooks]
           if (Array.isArray(initHooks)) {
             for (const hook of initHooks as Array<() => void>) hook()
@@ -1424,9 +3048,12 @@ export class RayStatefulHotplugRuntime {
 
     let preMountedDone = false
     let preMountedEffect: unknown
+    const validatedSyncInject = expObj.inject !== undefined
+      ? validateAndFilterHotplugInjectDeps(expObj.inject, catalogMeta)
+      : undefined
     const syncWrapper = {
       ...(typeof expObj.name === 'string' && expObj.name !== 'apply' ? { name: expObj.name } : {}),
-      ...(expObj.inject !== undefined ? { inject: expObj.inject } : {}),
+      ...(validatedSyncInject !== undefined ? { inject: validatedSyncInject } : {}),
       ...(expObj.Config !== undefined ? { Config: expObj.Config } : {}),
       apply(fiberCtx: Context, resolvedCfg: unknown) {
         if (preMountedDone) {
@@ -1553,7 +3180,12 @@ export class RayStatefulHotplugRuntime {
         if (freshPlugin === undefined || freshPlugin.active_artifact_digest !== rev.artifact_digest) {
           return
         }
-        await this.mountVerifiedRevisionAsync(freshPlugin, rev, 'cold-deferred')
+        const adm = await this.verifyAdmissionForLiveMount(freshPlugin, rev)
+        if (!adm.ok) {
+          this.quarantinePersistedPlugin(freshPlugin, rev, adm.reason)
+          return
+        }
+        await this.mountVerifiedRevisionAsync(freshPlugin, rev, 'cold-deferred', adm.declaredPermissions)
       } catch (error) {
         const errMsg = error instanceof Error ? error.message : String(error)
         try { this.markColdMountFailed(pluginRow, rev, `cold-deferred-mount-failed: ${errMsg}`) } catch { /* ignore */ }
@@ -1591,13 +3223,18 @@ export class RayStatefulHotplugRuntime {
       `).get(pluginRow.slug, pluginRow.active_version, pluginRow.active_artifact_digest) as unknown as RevisionRow | undefined
       if (rev === undefined) continue
 
+      const adm = await this.verifyAdmissionForLiveMount(pluginRow, rev)
+      if (!adm.ok) {
+        this.quarantinePersistedPlugin(pluginRow, rev, adm.reason)
+        continue
+      }
+
       try {
-        this.verifyPersistedRevisionArtifact(pluginRow, rev)
         const precondition = JSON.parse(rev.precondition_json) as RayHotplugPrecondition
         const requiredServices = (precondition.requiredServices ?? []).map(s => s.trim()).filter(Boolean)
         const allReady = requiredServices.every(svc => this.hostCtx.get(svc as never, true) !== undefined)
         if (allReady) {
-          await this.mountVerifiedRevisionAsync(pluginRow, rev, 'cold')
+          await this.mountVerifiedRevisionAsync(pluginRow, rev, 'cold', adm.declaredPermissions)
         } else {
           this.scheduleDeferredColdMount(pluginRow, rev, requiredServices)
         }
@@ -1628,13 +3265,18 @@ export class RayStatefulHotplugRuntime {
       `).get(pluginRow.slug, pluginRow.active_version, pluginRow.active_artifact_digest) as unknown as RevisionRow | undefined
       if (rev === undefined) continue
 
+      const adm = this.verifyAdmissionForLiveMountSync(pluginRow, rev)
+      if (!adm.ok) {
+        this.quarantinePersistedPlugin(pluginRow, rev, adm.reason)
+        continue
+      }
+
       try {
-        this.verifyPersistedRevisionArtifact(pluginRow, rev)
         const precondition = JSON.parse(rev.precondition_json) as RayHotplugPrecondition
         const requiredServices = (precondition.requiredServices ?? []).map(s => s.trim()).filter(Boolean)
         const allReady = requiredServices.every(svc => this.hostCtx.get(svc as never, true) !== undefined)
         if (allReady) {
-          this.mountVerifiedRevisionSync(pluginRow, rev, 'clone')
+          this.mountVerifiedRevisionSync(pluginRow, rev, 'clone', adm.declaredPermissions)
         } else {
           this.scheduleDeferredColdMount(pluginRow, rev, requiredServices)
         }
@@ -1658,6 +3300,7 @@ export class RayStatefulHotplugRuntime {
       ...(row.previous_version === null ? {} : { previousVersion: row.previous_version }),
       ...(row.previous_artifact_digest === null ? {} : { previousArtifactDigest: row.previous_artifact_digest }),
       status: row.status,
+      ...(row.quarantine_reason === null || row.quarantine_reason === undefined ? {} : { quarantineReason: row.quarantine_reason }),
       ...(row.provenance_json === null ? {} : { provenance: JSON.parse(row.provenance_json) as RayCapabilityProvenance }),
       precondition: JSON.parse(row.precondition_json) as RayHotplugPrecondition,
       liveMounted: this.liveFibers.has(row.slug),
@@ -1684,11 +3327,15 @@ export class RayStatefulHotplugRuntime {
         sourceEntryFile: string
         normalizedFiles: RayHotplugPluginFile[]
         precondition: RayHotplugPrecondition
+        declaredPermissions: RayHotplugDeclaredPermissions
+        permissionsDigest: string
+        astGateDigest: string
         config: Record<string, unknown>
         compiledEntryFile: string
         allArtifactFiles: Map<string, string>
         resolvedDeps: Map<string, ResolvedPluginDep>
         artifactDigest: string
+        sourceDigest: string
       }
     | { ok: false; reason: string } {
     const slug = input.slug.trim()
@@ -1745,9 +3392,50 @@ export class RayStatefulHotplugRuntime {
       }
     }
 
+    const rawPkgPerms = pkgJsonObj.rayPermissions !== null && typeof pkgJsonObj.rayPermissions === 'object' && !Array.isArray(pkgJsonObj.rayPermissions)
+      ? pkgJsonObj.rayPermissions as Partial<RayHotplugDeclaredPermissions>
+      : undefined
+    const rawPerms: Partial<RayHotplugDeclaredPermissions> | undefined = input.permissions ?? rawPkgPerms
+
+    let declaredPermissions: RayHotplugDeclaredPermissions
+    try {
+      const hasExplicitHostApis = Array.isArray(rawPerms?.hostApis)
+      const hostApis = hasExplicitHostApis
+        ? rawPerms!.hostApis!
+        : (input.kind === 'tool' ? (['tools'] as RayHotplugHostApi[]) : ([] as RayHotplugHostApi[]))
+      const requiredServices = Array.isArray(rawPerms?.requiredServices)
+        ? rawPerms!.requiredServices!
+        : (precondition.requiredServices ?? [])
+      const storage = rawPerms?.storage !== undefined
+        ? rawPerms.storage
+        : (hostApis.includes('rayPluginState') ? 'scoped-ray-home' : 'none')
+      declaredPermissions = normalizeDeclaredPermissions({
+        requiredServices,
+        hostApis,
+        storage,
+      })
+    } catch (error) {
+      return {
+        ok: false,
+        reason: `插件权限声明无效：${error instanceof Error ? error.message : String(error)}`,
+      }
+    }
+
+    const declaredServiceSet = new Set(declaredPermissions.requiredServices)
+    for (const reqSvc of precondition.requiredServices ?? []) {
+      if (!declaredServiceSet.has(reqSvc)) {
+        return {
+          ok: false,
+          reason: `precondition requiredService '${reqSvc}' 未包含在 declaredPermissions.requiredServices`,
+        }
+      }
+    }
+    const permissionsDigest = computeDeclaredPermissionsDigest(declaredPermissions)
+
     let compiledEntryFile: string
     let allArtifactFiles: Map<string, string>
     let resolvedDeps: ReturnType<typeof resolvePluginDependencies>
+    let astGateDigest: string
     try {
       resolvedDeps = resolvePluginDependencies(pkgJsonObj, this.raySelf.rayHome, { sourceDir })
       const compiled = compilePluginFiles({
@@ -1756,9 +3444,12 @@ export class RayStatefulHotplugRuntime {
         entryFile: sourceEntryFile,
         files: normalizedFiles,
         resolvedDeps,
+        declaredPermissions,
+        skipAstGateForSandboxTestOnly: input._unsafeSkipAstGateForSandboxTestOnly === true,
       })
       compiledEntryFile = compiled.compiledEntryFile
       allArtifactFiles = new Map(compiled.compiledFiles)
+      astGateDigest = compiled.astGateDigest
     } catch (error) {
       return {
         ok: false,
@@ -1766,6 +3457,12 @@ export class RayStatefulHotplugRuntime {
       }
     }
     allArtifactFiles.set('.precondition.json', `${JSON.stringify(precondition)}\n`)
+    allArtifactFiles.set('.permissions.json', `${JSON.stringify(declaredPermissions)}\n`)
+
+    const sourceEntries = normalizedFiles
+      .map(f => ({ path: f.path, sha256: sha256Text(f.content) }))
+      .sort((a, b) => a.path.localeCompare(b.path))
+    const sourceDigest = sha256Text(canonicalJson(sourceEntries))
 
     const artifactEntries = [...allArtifactFiles.entries()]
       .sort(([a], [b]) => a.localeCompare(b))
@@ -1779,18 +3476,39 @@ export class RayStatefulHotplugRuntime {
       sourceEntryFile,
       normalizedFiles,
       precondition,
+      declaredPermissions,
+      permissionsDigest,
+      astGateDigest,
       config,
       compiledEntryFile,
       allArtifactFiles,
       resolvedDeps,
       artifactDigest,
+      sourceDigest,
     }
   }
 
   private static readonly STAGE1_RUNNER_SCRIPT = `
-import { existsSync, readdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { spawnSync } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
+import {
+  chmodSync,
+  closeSync,
+  constants as fsConstants,
+  existsSync,
+  fstatSync,
+  lstatSync,
+  mkdirSync,
+  openSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  renameSync,
+  unlinkSync,
+  writeFileSync,
+} from 'node:fs'
 import { createRequire } from 'node:module'
-import { join } from 'node:path'
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { pathToFileURL } from 'node:url'
 
 const writeStdout = process.stdout.write.bind(process.stdout)
@@ -1806,8 +3524,12 @@ const {
   config,
   trialTag,
   stubServices,
+  declaredPermissions,
+  trialStateRoot,
+  trialCwd,
   resolvePaths,
   protectedCanonicalIds,
+  protectedHostServiceIds,
   markerNonce,
   ipcInDir,
   ipcOutDir,
@@ -1829,7 +3551,7 @@ process.on('exit', (code) => {
 })
 
 const canonicalId = raw => String(raw ?? '').trim().toLowerCase().replaceAll(/[^a-z0-9]/g, '')
-const protectedSet = new Set(protectedCanonicalIds ?? [])
+const protectedSet = new Set([...(protectedCanonicalIds ?? []), ...(protectedHostServiceIds ?? [])])
 const isProtected = raw => {
   const c = canonicalId(raw)
   if (!c) return false
@@ -1848,10 +3570,184 @@ try {
 }
 const { Context, symbols } = cordisMod
 
+const allowedApis = new Set(Array.isArray(declaredPermissions?.hostApis) ? declaredPermissions.hostApis : [])
+const allowedServices = new Set(Array.isArray(declaredPermissions?.requiredServices) ? declaredPermissions.requiredServices : [])
+const trialHostApiNames = new Set(['tools', 'rayPluginState', 'subprocess', 'shell'])
+const selfProvidedTrialServices = new Set()
+
+const ensurePathInRoot = (rootDir, target) => {
+  const absRoot = resolve(rootDir)
+  const absTarget = resolve(target)
+  if (absTarget === absRoot) return true
+  const rel = relative(absRoot, absTarget)
+  return rel !== '' && rel !== '..' && !rel.startsWith('..' + sep) && !isAbsolute(rel)
+}
+
+const canonTrialCwd = realpathSync(typeof trialCwd === 'string' && trialCwd !== '' ? trialCwd : process.cwd())
+const resolveCwdInsideTrial = (rawCwd) => {
+  const candidate = resolve(canonTrialCwd, typeof rawCwd === 'string' && rawCwd.trim() !== '' ? rawCwd : canonTrialCwd)
+  let probe = candidate
+  while (!existsSync(probe)) {
+    const parent = dirname(probe)
+    if (parent === probe) break
+    probe = parent
+  }
+  const realProbe = realpathSync(probe)
+  if (!ensurePathInRoot(canonTrialCwd, realProbe) || !ensurePathInRoot(canonTrialCwd, candidate)) {
+    throw new Error('Stage 1 working directory escapes trialCwd')
+  }
+  return candidate
+}
+
+const makeOutputReader = (fullText) => ({
+  readFrom(fromByte = 0) {
+    const buf = Buffer.from(fullText, 'utf8')
+    const offset = Math.max(0, Number(fromByte) || 0)
+    const slice = buf.subarray(offset)
+    return {
+      text: slice.toString('utf8'),
+      nextOffset: buf.length,
+      lossy: false,
+    }
+  },
+})
+
+const createTrialPluginState = (rootDir) => {
+  const MAX_ENTRY_BYTES = 4 * 1024 * 1024
+  const MAX_TOTAL_BYTES = 32 * 1024 * 1024
+  mkdirSync(rootDir, { recursive: true, mode: 0o700 })
+  chmodSync(rootDir, 0o700)
+  const canonRoot = realpathSync(rootDir)
+  const validateKey = (key) => {
+    if (
+      typeof key !== 'string'
+      || key === ''
+      || key.includes('\\0')
+      || key.includes('\\r')
+      || key.includes('\\n')
+      || key.includes('\\\\')
+      || key.startsWith('/')
+      || key.endsWith('/')
+      || key.split('/').some(seg => seg === '' || seg === '.' || seg === '..')
+      || !/^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$/u.test(key)
+    ) {
+      throw new Error('RAY_PLUGIN_STATE_INVALID_KEY')
+    }
+    const target = resolve(canonRoot, key)
+    if (target === canonRoot || !ensurePathInRoot(canonRoot, target)) {
+      throw new Error('RAY_PLUGIN_STATE_PATH_ESCAPE')
+    }
+    const rel = relative(canonRoot, target).replaceAll('\\\\', '/')
+    let cursor = canonRoot
+    const parts = rel.split('/').filter(Boolean)
+    for (let i = 0; i < parts.length; i += 1) {
+      cursor = join(cursor, parts[i])
+      if (!existsSync(cursor)) break
+      const st = lstatSync(cursor)
+      if (st.isSymbolicLink()) throw new Error('RAY_PLUGIN_STATE_UNSAFE_FILE')
+      if (i < parts.length - 1 && !st.isDirectory()) throw new Error('RAY_PLUGIN_STATE_UNSAFE_FILE')
+    }
+    return target
+  }
+  const measureBytes = (excludePath) => {
+    let total = 0
+    const walk = (dir) => {
+      for (const entry of readdirSync(dir, { withFileTypes: true })) {
+        if (entry.name.startsWith('.tmp.') || entry.isSymbolicLink()) continue
+        const full = join(dir, entry.name)
+        if (entry.isDirectory()) walk(full)
+        else if (entry.isFile() && full !== excludePath) total += lstatSync(full).size
+      }
+    }
+    walk(canonRoot)
+    return total
+  }
+  const stateApi = {
+    slug,
+    getText(key) {
+      const p = validateKey(key)
+      if (!existsSync(p)) return undefined
+      const st = lstatSync(p)
+      if (st.isSymbolicLink() || !st.isFile()) throw new Error('RAY_PLUGIN_STATE_UNSAFE_FILE')
+      const fd = openSync(p, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW)
+      try {
+        const fst = fstatSync(fd)
+        if (!fst.isFile() || fst.size > MAX_ENTRY_BYTES) throw new Error('RAY_PLUGIN_STATE_UNSAFE_FILE')
+        return readFileSync(fd, 'utf8')
+      } finally { closeSync(fd) }
+    },
+    setText(key, text) {
+      if (typeof text !== 'string') throw new Error('RAY_PLUGIN_STATE_INVALID_VALUE')
+      const bytes = Buffer.byteLength(text, 'utf8')
+      if (bytes > MAX_ENTRY_BYTES) throw new Error('RAY_PLUGIN_STATE_ENTRY_LIMIT')
+      const p = validateKey(key)
+      if (measureBytes(p) + bytes > MAX_TOTAL_BYTES) throw new Error('RAY_PLUGIN_STATE_QUOTA_EXCEEDED')
+      const parentDir = dirname(p)
+      const relParent = relative(canonRoot, parentDir).replaceAll('\\\\', '/')
+      if (relParent !== '') {
+        let cur = canonRoot
+        for (const seg of relParent.split('/')) {
+          cur = join(cur, seg)
+          if (existsSync(cur)) {
+            const st = lstatSync(cur)
+            if (st.isSymbolicLink() || !st.isDirectory()) throw new Error('RAY_PLUGIN_STATE_UNSAFE_FILE')
+          } else {
+            mkdirSync(cur, { recursive: true, mode: 0o700 })
+            chmodSync(cur, 0o700)
+          }
+        }
+      }
+      if (existsSync(p)) {
+        const st = lstatSync(p)
+        if (st.isSymbolicLink() || !st.isFile()) throw new Error('RAY_PLUGIN_STATE_UNSAFE_FILE')
+      }
+      const tmp = join(parentDir, '.tmp.' + process.pid + '.' + randomUUID())
+      const fd = openSync(tmp, fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_NOFOLLOW, 0o600)
+      try { writeFileSync(fd, text, 'utf8') } finally { closeSync(fd) }
+      chmodSync(tmp, 0o600)
+      renameSync(tmp, p)
+    },
+    getJson(key) {
+      const t = stateApi.getText(key)
+      return t === undefined ? undefined : JSON.parse(t)
+    },
+    setJson(key, value) {
+      const serialized = JSON.stringify(value)
+      if (typeof serialized !== 'string') throw new Error('RAY_PLUGIN_STATE_INVALID_VALUE')
+      stateApi.setText(key, serialized)
+    },
+    delete(key) {
+      const p = validateKey(key)
+      if (!existsSync(p)) return false
+      if (lstatSync(p).isSymbolicLink()) throw new Error('RAY_PLUGIN_STATE_UNSAFE_FILE')
+      unlinkSync(p)
+      return true
+    },
+    list(prefix = '') {
+      if (!existsSync(canonRoot)) return Object.freeze([])
+      const out = []
+      const walk = (dir) => {
+        for (const entry of readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+          if (entry.name.startsWith('.tmp.') || entry.isSymbolicLink()) continue
+          const full = join(dir, entry.name)
+          if (entry.isDirectory()) walk(full)
+          else if (entry.isFile()) {
+            const rel = relative(canonRoot, full).replaceAll('\\\\', '/')
+            if (!prefix || rel.startsWith(prefix)) out.push(rel)
+          }
+        }
+      }
+      walk(canonRoot)
+      return Object.freeze(out.sort((a, b) => a.localeCompare(b)))
+    },
+  }
+  return Object.freeze(stateApi)
+}
+
 const trialCtx = new Context()
 trialCtx.baseUrl = pathToFileURL(artifactDir + '/').href
 const registeredTrialTools = []
-trialCtx.provide('tools', {
+const toolsStub = {
   register: (def) => {
     const toolName = typeof def?.name === 'string' ? def.name : 'unknown'
     registeredTrialTools.push(toolName)
@@ -1860,7 +3756,132 @@ trialCtx.provide('tools', {
       if (idx >= 0) registeredTrialTools.splice(idx, 1)
     }
   },
-})
+}
+if (allowedApis.has('tools')) {
+  trialCtx.provide('tools', toolsStub)
+}
+let trialScopedState
+if (allowedApis.has('rayPluginState') && declaredPermissions?.storage === 'scoped-ray-home' && typeof trialStateRoot === 'string') {
+  trialScopedState = createTrialPluginState(trialStateRoot)
+  trialCtx.provide('rayPluginState', trialScopedState)
+}
+const trialSubprocess = allowedApis.has('subprocess')
+  ? Object.freeze({
+      spawn(spec) {
+        const cwd = resolveCwdInsideTrial(spec?.cwd)
+        const argv = Array.isArray(spec?.argv) ? spec.argv.map(String) : []
+        if (argv.length === 0) throw new Error('Stage 1 subprocess argv must not be empty')
+        const stdinInput = typeof spec?.stdio?.stdin === 'object' && spec.stdio.stdin !== null && typeof spec.stdio.stdin.data === 'string'
+          ? spec.stdio.stdin.data
+          : undefined
+        const res = spawnSync(argv[0], argv.slice(1), {
+          cwd,
+          env: {},
+          encoding: 'utf8',
+          timeout: Math.min(Number(spec?.graceMs ?? 5000) || 5000, 5000),
+          maxBuffer: 1024 * 1024,
+          ...(stdinInput !== undefined ? { input: stdinInput } : {}),
+        })
+        const stdoutText = res.stdout ?? ''
+        const stderrText = res.stderr ?? (res.error ? String(res.error.message || res.error) : '')
+        return {
+          pid: res.pid ?? 0,
+          stdin: undefined,
+          stdout: undefined,
+          stderr: undefined,
+          control: undefined,
+          collected: {
+            stdout: makeOutputReader(stdoutText),
+            stderr: makeOutputReader(stderrText),
+          },
+          done: Promise.resolve({
+            exitCode: res.error ? null : (res.status ?? null),
+            signal: res.signal ?? null,
+          }),
+          terminate() {},
+          kill() {},
+          async waitForExit() { return true },
+        }
+      },
+      async spawnTerminal(spec) {
+        return this.spawn(spec)
+      },
+      async resolveExecutable(command) {
+        return { executable: String(command ?? '') }
+      },
+      async terminalEnvironment() {
+        return { platform: process.platform === 'win32' ? 'windows' : 'posix' }
+      },
+    })
+  : undefined
+if (trialSubprocess !== undefined) {
+  trialCtx.provide('subprocess', trialSubprocess)
+}
+const trialShell = allowedApis.has('shell')
+  ? Object.freeze({
+      resolve(request) {
+        const workdir = resolveCwdInsideTrial(request?.workdir)
+        const timeoutMs = Math.min(Number(request?.timeoutMs ?? 5000) || 5000, 5000)
+        return {
+          command: String(request?.command ?? ''),
+          workdir,
+          timeoutMs,
+          onExpiry: request?.onExpiry === 'none' ? 'none' : 'kill',
+          stdoutMaxBytes: typeof request?.stdoutMaxBytes === 'number' ? request.stdoutMaxBytes : 1024 * 1024,
+          sandboxPolicy: request?.sandboxPolicy,
+        }
+      },
+      async execute(spec) {
+        const workdir = resolveCwdInsideTrial(spec?.workdir)
+        const timeoutMs = Math.min(Number(spec?.timeoutMs ?? 5000) || 5000, 5000)
+        const res = spawnSync('/bin/sh', ['-c', String(spec?.command ?? '')], {
+          cwd: workdir,
+          env: {},
+          encoding: 'utf8',
+          timeout: timeoutMs,
+          maxBuffer: 1024 * 1024,
+          ...(typeof spec?.stdin === 'string' ? { input: spec.stdin } : {}),
+        })
+        const timedOut = res.error?.code === 'ETIMEDOUT'
+        const exitCode = res.error ? null : (res.status ?? null)
+        const signal = res.signal ?? null
+        const stdoutText = res.stdout ?? ''
+        const stderrText = res.stderr ?? (res.error ? String(res.error.message || res.error) : '')
+        let readDone = false
+        return {
+          status: 'completed',
+          exitCode,
+          signal,
+          done: Promise.resolve(),
+          async result() {
+            return {
+              exitCode,
+              signal,
+              timedOut,
+              aborted: false,
+              timeoutMs,
+              stdout: { text: stdoutText, truncated: false },
+              stderr: { text: stderrText, truncated: false },
+            }
+          },
+          readOutput() {
+            if (readDone) return { delta: '', lossy: false }
+            readDone = true
+            const delta = stdoutText + (stderrText ? '\\n' + stderrText : '')
+            return { delta, lossy: false }
+          },
+          observed: {
+            stdout: makeOutputReader(stdoutText),
+            stderr: makeOutputReader(stderrText),
+          },
+          kill() { return false },
+        }
+      },
+    })
+  : undefined
+if (trialShell !== undefined) {
+  trialCtx.provide('shell', trialShell)
+}
 
 for (const [svcName, svcInfo] of Object.entries(stubServices ?? {})) {
   const stub = { ...(svcInfo?.plain ?? {}) }
@@ -1868,6 +3889,54 @@ for (const [svcName, svcInfo] of Object.entries(stubServices ?? {})) {
     stub[methodName] = () => undefined
   }
   trialCtx.provide(svcName, stub)
+}
+
+const isTrialServicePermitted = (svcName) => {
+  if (isProtected(svcName)) return false
+  if (svcName === 'logger') return true
+  if (selfProvidedTrialServices.has(svcName)) return true
+  if (trialHostApiNames.has(svcName)) {
+    if (svcName === 'rayPluginState') {
+      return allowedApis.has('rayPluginState') && declaredPermissions?.storage === 'scoped-ray-home'
+    }
+    return allowedApis.has(svcName)
+  }
+  return allowedServices.has(svcName)
+}
+
+const reflectProto = Object.getPrototypeOf(trialCtx.reflect)
+const registryProto = Object.getPrototypeOf(trialCtx.registry)
+const origTrialGet = (name, required) => reflectProto.get.call(trialCtx.reflect, name, required)
+trialCtx.get = function (name, required) {
+  if (!isTrialServicePermitted(name)) {
+    throw new Error('RAY_HOTPLUG_PERMISSION_DENIED: plugin ' + slug + ' is not permitted to access service ' + String(name))
+  }
+  return reflectProto.get.call(this, name, required)
+}
+trialCtx.provide = function (name, val, check) {
+  if (isProtected(name) || trialHostApiNames.has(name)) {
+    throw new Error('RAY_HOTPLUG_DENIED: plugin ' + slug + ' cannot provide protected service ' + String(name))
+  }
+  const disposer = reflectProto.provide.call(this, name, val, check)
+  selfProvidedTrialServices.add(name)
+  return disposer
+}
+trialCtx.inject = function (deps, cb, ...rest) {
+  const checkDep = (d) => {
+    if (isProtected(d) || !isTrialServicePermitted(d)) {
+      throw new Error('RAY_HOTPLUG_PERMISSION_DENIED: plugin ' + slug + ' cannot inject undeclared/protected service ' + String(d))
+    }
+  }
+  if (Array.isArray(deps)) {
+    for (const d of deps) if (typeof d === 'string') checkDep(d)
+  } else if (deps && typeof deps === 'object') {
+    if (Array.isArray(deps.required) || Array.isArray(deps.optional)) {
+      for (const d of [...(deps.required ?? []), ...(deps.optional ?? [])]) if (typeof d === 'string') checkDep(d)
+    } else {
+      for (const k of Object.keys(deps)) checkDep(k)
+    }
+  }
+  return registryProto.inject.call(this, deps, cb, ...rest)
 }
 
 const skipServiceProps = new Set([
@@ -2002,7 +4071,7 @@ try {
     const store = trialCtx.root?.[isolateSym] ?? {}
     const services = {}
     for (const svcName of Object.keys(store)) {
-      if (svcName === 'tools') continue
+      if (svcName === 'tools' || svcName === 'rayPluginState' || svcName === 'subprocess' || svcName === 'shell') continue
       const svcVal = trialCtx.get(svcName, false)
       if (svcVal !== undefined) {
         services[svcName] = describeServiceObject(svcVal)
@@ -2058,7 +4127,7 @@ try {
         try {
           let raw
           if (req.target === 'service') {
-            const svc = trialCtx.get(req.serviceName, false)
+            const svc = origTrialGet(req.serviceName, false)
             if (!svc || typeof svc[req.method] !== 'function') {
               throw new Error('Service method unavailable: ' + String(req.serviceName) + '.' + String(req.method))
             }
@@ -2097,6 +4166,11 @@ try {
   }
 
   const verifiedToolsSnapshot = [...registeredTrialTools]
+  const isolateSymEnd = symbols?.isolate ?? Symbol.for('cordis.isolate')
+  const endStore = trialCtx.root?.[isolateSymEnd] ?? {}
+  const observedServicesSnapshot = Object.keys(endStore)
+    .filter(s => !trialHostApiNames.has(s) && !(stubServices && Object.prototype.hasOwnProperty.call(stubServices, s)))
+    .sort()
   await trialFiber.dispose()
   await trialCtx.fiber.dispose()
   trialFiberDisposed = trialFiber.state === 4
@@ -2105,6 +4179,7 @@ try {
     ok: true,
     nonce: markerNonce,
     registeredTrialTools: verifiedToolsSnapshot,
+    observedServices: observedServicesSnapshot,
     trialFiberDisposed,
   }) + '\\n')
 } catch (error) {
@@ -2200,6 +4275,7 @@ try {
     artifactDir: string
     artifactDigest: string
     precondition: RayHotplugPrecondition
+    declaredPermissions: RayHotplugDeclaredPermissions
     config: Record<string, unknown>
     trialTag: string
     resolvedDeps?: ReadonlyMap<string, ResolvedPluginDep>
@@ -2208,6 +4284,8 @@ try {
     reason?: string
     verificationDigest?: string
     registeredTrialTools: readonly string[]
+    observedServices: readonly string[]
+    stubServices: Readonly<Record<string, { plain: Record<string, unknown>; methods: string[] }>>
     trialFiberDisposed: boolean
   }> {
     const stubServices: Record<string, { plain: Record<string, unknown>; methods: string[] }> = {}
@@ -2252,6 +4330,7 @@ try {
     const realTrialCwd = join(realTrialRoot, 'cwd')
     mkdirSync(realTrialCwd, { recursive: true, mode: 0o700 })
     chmodSync(realTrialCwd, 0o700)
+    const trialStateRoot = join(realTrialCwd, '__ray_plugin_state')
 
     const runnerDir = join(realTrialRoot, 'runner')
     mkdirSync(runnerDir, { recursive: true, mode: 0o700 })
@@ -2288,11 +4367,22 @@ try {
         config: params.config,
         trialTag: params.trialTag,
         stubServices,
+        declaredPermissions: params.declaredPermissions,
+        trialStateRoot,
+        trialCwd: realTrialCwd,
         resolvePaths,
         protectedCanonicalIds,
+        protectedHostServiceIds: [...PROTECTED_CANONICAL_HOST_ONLY_SERVICES],
         markerNonce,
         ...(ipcInDir !== undefined && ipcOutDir !== undefined ? { ipcInDir, ipcOutDir } : {}),
       })
+
+      const { denyPaths: rawDenyPaths } = resolveUnifiedDenyPaths({
+        rayHome: this.raySelf.rayHome,
+        writableRoots: [realTrialCwd],
+      })
+      const denyPaths = rawDenyPaths
+        .filter(d => !isPathInsideRoot(d, realArtifactDir) && !isPathInsideRoot(d, realTrialRoot) && d !== realArtifactDir && d !== realTrialRoot)
 
       let subDone: IsolatedSubprocessResult | undefined
       const subPromise = runIsolatedSubprocess({
@@ -2304,7 +4394,8 @@ try {
         network: 'none',
         readOnlyPaths: [...readOnlyPaths, runnerDir, ...(ipcInDir !== undefined ? [ipcInDir] : [])],
         writablePaths: [realTrialCwd, ...(ipcOutDir !== undefined ? [ipcOutDir] : [])],
-        denyPaths: getRayProtectedPaths(this.raySelf.rayHome),
+        denyPaths,
+        requireDenyPaths: true,
         timeoutMs: hasIndependentVerify ? 30_000 : 20_000,
       }).then(res => {
         subDone = res
@@ -2501,6 +4592,7 @@ try {
         nonce?: unknown
         reason?: unknown
         registeredTrialTools?: unknown
+        observedServices?: unknown
         trialFiberDisposed?: unknown
       } | undefined
       if (lastLine) {
@@ -2513,6 +4605,9 @@ try {
 
       const registeredToolsFromChild = Array.isArray(parsed?.registeredTrialTools)
         ? parsed.registeredTrialTools.filter((item): item is string => typeof item === 'string')
+        : []
+      const observedServicesFromChild = Array.isArray(parsed?.observedServices)
+        ? parsed.observedServices.filter((item): item is string => typeof item === 'string')
         : []
       const disposedFromChild = parsed?.trialFiberDisposed === true
 
@@ -2531,6 +4626,8 @@ try {
           ok: false,
           reason,
           registeredTrialTools: registeredToolsFromChild,
+          observedServices: observedServicesFromChild,
+          stubServices,
           trialFiberDisposed: disposedFromChild,
         }
       }
@@ -2551,6 +4648,7 @@ try {
         kind: params.kind,
         artifactDigest: params.artifactDigest,
         precondition: params.precondition,
+        permissions: params.declaredPermissions,
         verifiedTools: registeredToolsFromChild,
         verifiedAtStage: 'stage-1-trial',
       }))
@@ -2559,6 +4657,8 @@ try {
         ok: true,
         verificationDigest,
         registeredTrialTools: registeredToolsFromChild,
+        observedServices: observedServicesFromChild,
+        stubServices,
         trialFiberDisposed: disposedFromChild,
       }
     } catch (error) {
@@ -2566,6 +4666,8 @@ try {
         ok: false,
         reason: error instanceof Error ? error.message : String(error),
         registeredTrialTools: [],
+        observedServices: [],
+        stubServices,
         trialFiberDisposed: false,
       }
     } finally {
@@ -2587,11 +4689,15 @@ try {
       version,
       normalizedFiles,
       precondition,
+      declaredPermissions,
+      permissionsDigest,
+      astGateDigest,
       config,
       compiledEntryFile,
       allArtifactFiles,
       resolvedDeps,
       artifactDigest,
+      sourceDigest,
     } = prep
 
     const sourceDir = this.localSourceDirFor(slug)
@@ -2603,6 +4709,8 @@ try {
     const slugArtifactsDir = join(this.artifactsRoot, slug)
     ensurePrivateDir(slugArtifactsDir)
     const artifactDir = join(slugArtifactsDir, `${version}-${artifactDigest.slice(0, 16)}`)
+    let actualDeps: readonly RayHotplugResolvedDepRecord[]
+    let actualDepsDigest: string
     try {
       ensurePrivateDir(artifactDir)
       for (const [relPath, content] of allArtifactFiles.entries()) {
@@ -2614,6 +4722,8 @@ try {
       if (verifiedDiskDigest !== artifactDigest) {
         throw new Error(`plugin-control-plane: artifact digest verification failed on write for ${slug}`)
       }
+      actualDeps = collectHotplugArtifactDependencies(artifactDir, this.raySelf.rayHome)
+      actualDepsDigest = computeHotplugDependenciesDigest(actualDeps)
     } catch (error) {
       try { rmSync(artifactDir, { recursive: true, force: true }) } catch { /* ignore */ }
       return {
@@ -2630,9 +4740,12 @@ try {
     db.prepare(`
       INSERT INTO ray_hotplug_revisions (
         revision_id, slug, version, kind, entry_file, source_dir, artifact_dir,
-        artifact_digest, verification_digest, status, config_json, precondition_json,
+        artifact_digest, verification_digest,
+        dependencies_json, dependencies_digest, permissions_json, permissions_digest,
+        ast_gate_digest, acceptance_contract_digest, admission_receipt_json, quarantine_reason,
+        status, config_json, precondition_json,
         provenance_json, source_snapshot_json, rollback_reason, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, 'staged', ?, ?, NULL, ?, NULL, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, NULL, NULL, NULL, 'staged', ?, ?, NULL, ?, NULL, ?, ?)
     `).run(
       revisionId,
       slug,
@@ -2642,6 +4755,11 @@ try {
       sourceDir,
       artifactDir,
       artifactDigest,
+      JSON.stringify(actualDeps),
+      actualDepsDigest,
+      JSON.stringify(declaredPermissions),
+      permissionsDigest,
+      astGateDigest,
       JSON.stringify(config),
       JSON.stringify(precondition),
       sourceSnapshotJson,
@@ -2658,17 +4776,21 @@ try {
       artifactDir,
       artifactDigest,
       precondition,
+      declaredPermissions,
       config,
       trialTag: revisionId,
       resolvedDeps,
     })
 
-    if (!trial.ok) {
+    if (!trial.ok || input._unsafeSkipAstGateForSandboxTestOnly === true) {
+      const rejectReason = !trial.ok
+        ? (trial.reason ?? 'unknown')
+        : 'sandbox-probe-only-non-promotable'
       db.prepare(`
         UPDATE ray_hotplug_revisions
         SET status = 'rejected', rollback_reason = ?, updated_at = ?
         WHERE revision_id = ?
-      `).run(trial.reason ?? 'unknown', Date.now(), revisionId)
+      `).run(rejectReason, Date.now(), revisionId)
       try {
         const proactive = this.hostCtx.get('assistantProactive' as never, false) as {
           rayRecordCandidateOutcome?: (entry: {
@@ -2684,35 +4806,97 @@ try {
         proactive?.rayRecordCandidateOutcome?.({
           candidateId: revisionId,
           kind: 'plugin',
-          rootCause: trial.reason ?? 'stage1-trial-failed',
+          rootCause: rejectReason,
           predictedImpact: `隔离试用热插拔插件 plugin:${slug}@${version}`,
-          observedOutcome: `Stage 1 验证拒绝：${trial.reason ?? 'unknown'}`,
+          observedOutcome: `Stage 1 验证拒绝：${rejectReason}`,
           supplier: 'self-hotplug',
           disposition: 'rejected',
         })
       } catch { /* ignore */ }
       return {
         ok: false,
-        ...(trial.reason === undefined ? {} : { reason: trial.reason }),
+        reason: rejectReason,
         registeredTrialTools: trial.registeredTrialTools,
         trialFiberDisposed: trial.trialFiberDisposed,
       }
     }
 
+    const acceptanceContract = normalizeHotplugAcceptanceContract({
+      protocol: RAY_HOTPLUG_ACCEPTANCE_CONTRACT_PROTOCOL,
+      slug,
+      version,
+      kind: input.kind,
+      entryFile: compiledEntryFile,
+      requiredServices: declaredPermissions.requiredServices,
+      registeredTools: trial.registeredTrialTools,
+      observedServices: trial.observedServices,
+      probeMode: 'stage1-isolated-lifecycle-v1',
+    })
+    const acceptanceContractDigest = computeHotplugAcceptanceContractDigest(acceptanceContract)
+
+    let admissionReceiptJson: string | null = null
+    const verifier = this.getHostVerifierHandle()
+    if (verifier !== undefined) {
+      if (typeof verifier.whenReady === 'function') {
+        try {
+          await verifier.whenReady()
+        } catch { /* let certify handle or fail closed */ }
+      }
+      if (typeof verifier.verifyAndCertifyHotplugPlugin !== 'function') {
+        const reason = 'assistant-verifier-missing-hotplug-admission-api'
+        db.prepare(`
+          UPDATE ray_hotplug_revisions SET status = 'rejected', rollback_reason = ?, updated_at = ? WHERE revision_id = ?
+        `).run(reason, Date.now(), revisionId)
+        return {
+          ok: false,
+          reason,
+          registeredTrialTools: trial.registeredTrialTools,
+          trialFiberDisposed: trial.trialFiberDisposed,
+        }
+      }
+      const cert = await verifier.verifyAndCertifyHotplugPlugin({
+        slug,
+        version,
+        kind: input.kind,
+        entryFile: compiledEntryFile,
+        artifactDir,
+        artifactDigest,
+        sourceDigest,
+        rayHome: this.raySelf.rayHome,
+        declaredPermissions,
+        acceptanceContract,
+        expectedDependenciesDigest: actualDepsDigest,
+        stubServices: trial.stubServices,
+      })
+      if (!cert.ok || cert.receipt === undefined) {
+        const certReason = cert.reason ?? 'assistant-verifier-rejected-hotplug-admission'
+        db.prepare(`
+          UPDATE ray_hotplug_revisions SET status = 'rejected', rollback_reason = ?, updated_at = ? WHERE revision_id = ?
+        `).run(certReason, Date.now(), revisionId)
+        return {
+          ok: false,
+          reason: certReason,
+          registeredTrialTools: trial.registeredTrialTools,
+          trialFiberDisposed: trial.trialFiberDisposed,
+        }
+      }
+      admissionReceiptJson = JSON.stringify(cert.receipt)
+    }
+
     const settledAt = Date.now()
     db.prepare(`
       UPDATE ray_hotplug_revisions
-      SET verification_digest = ?, status = 'trial_verified', updated_at = ?
+      SET verification_digest = ?, acceptance_contract_digest = ?, admission_receipt_json = ?, status = 'trial_verified', updated_at = ?
       WHERE revision_id = ?
-    `).run(trial.verificationDigest!, settledAt, revisionId)
+    `).run(trial.verificationDigest!, acceptanceContractDigest, admissionReceiptJson, settledAt, revisionId)
 
     const existingPlugin = db.prepare('SELECT * FROM ray_hotplug_plugins WHERE slug = ?').get(slug) as unknown as PluginRow | undefined
     if (existingPlugin === undefined) {
       db.prepare(`
         INSERT INTO ray_hotplug_plugins (
           slug, kind, active_version, active_artifact_digest, previous_version, previous_artifact_digest,
-          status, provenance_json, precondition_json, updated_at
-        ) VALUES (?, ?, NULL, NULL, NULL, NULL, 'trial_verified', NULL, ?, ?)
+          status, quarantine_reason, provenance_json, precondition_json, updated_at
+        ) VALUES (?, ?, NULL, NULL, NULL, NULL, 'trial_verified', NULL, NULL, ?, ?)
       `).run(slug, input.kind, JSON.stringify(precondition), settledAt)
     }
 
@@ -2747,6 +4931,18 @@ try {
     this.collectFilesRelative(localSourceDir, '', files)
     const sourceEntry = toSourceEntryFileCandidates(latest.entry_file).find(c => files.some(f => f.path === c))
       ?? latest.entry_file
+    let basePermissions: Partial<RayHotplugDeclaredPermissions> | undefined
+    if (latest.permissions_json) {
+      try {
+        const parsed = normalizeDeclaredPermissions(JSON.parse(latest.permissions_json))
+        basePermissions = {
+          ...parsed,
+          ...(input.requiredServices === undefined ? {} : { requiredServices: input.requiredServices }),
+        }
+      } catch {
+        basePermissions = undefined
+      }
+    }
     return this.stageAndTrialPlugin({
       slug: latest.slug,
       version: latest.version,
@@ -2758,6 +4954,7 @@ try {
         ...(input.requiredServices === undefined ? {} : { requiredServices: input.requiredServices }),
         ...(input.iffNote === undefined ? {} : { iffNote: input.iffNote }),
       },
+      ...(basePermissions === undefined ? {} : { permissions: basePermissions }),
       reason: input.reason,
     })
   }
@@ -2775,7 +4972,7 @@ try {
     }
   }
 
-  /** Stage 2: Check precondition & verification digest, then hot-load into the live Host Context without restarting. */
+  /** Stage 2: Verify admission receipt, AST gate, artifact & dependencies, then hot-load into live Host. */
   async promotePluginLive(input: RayHotplugPromoteInput): Promise<RayHotplugPromoteResult> {
     const db = this.assertOpen()
     const slug = input.slug.trim()
@@ -2816,30 +5013,11 @@ try {
       }
     }
 
-    const artifactDir = this.localArtifactDirFor(row)
-    try {
-      const pkgPath = join(artifactDir, 'package.json')
-      if (existsSync(pkgPath)) {
-        const pkg = JSON.parse(readFileSync(pkgPath, 'utf8')) as { name?: unknown }
-        if (typeof pkg?.name === 'string' && isProtectedSpineOrKernelId(pkg.name)) {
-          return { ok: false, promoted: false, reason: `RAY_HOTPLUG_DENIED: 包名 ${pkg.name} 属于受保护脊髓/内核范围` }
-        }
-      }
-      validateArtifactNodeModules(artifactDir, this.raySelf.rayHome)
-      if (this.ensureArtifactDependenciesMaterialized(artifactDir)) {
-        validateArtifactNodeModules(artifactDir, this.raySelf.rayHome)
-      }
-      const actualDigest = computeDirectoryFilesDigest(artifactDir)
-      if (actualDigest !== row.artifact_digest) {
-        return { ok: false, promoted: false, reason: `插件制品目录摘要校验失败（疑遭篡改）：${slug}@${row.version}` }
-      }
-    } catch (error) {
-      return {
-        ok: false,
-        promoted: false,
-        reason: `插件制品目录校验失败：${error instanceof Error ? error.message : String(error)}`,
-      }
+    const adm = await this.verifyAdmissionForLiveMount({ slug }, row)
+    if (!adm.ok) {
+      return { ok: false, promoted: false, reason: adm.reason }
     }
+    const { artifactDir, declaredPermissions } = adm
 
     const precondition = JSON.parse(row.precondition_json) as RayHotplugPrecondition
     for (const svc of precondition.requiredServices ?? []) {
@@ -2876,13 +5054,17 @@ try {
       const pluginExport = mod.default ?? mod
       assertCordisPluginContract(pluginExport, row.entry_file, mod)
 
-      const promoteProvenance: RayCapabilityProvenance = pluginRow?.provenance_json
-        ? JSON.parse(pluginRow.provenance_json) as RayCapabilityProvenance
-        : { origin: 'self', verificationDigest: row.verification_digest }
+      const promoteProvenance: RayCapabilityProvenance = input.provenance ?? (
+        pluginRow?.provenance_json
+          ? JSON.parse(pluginRow.provenance_json) as RayCapabilityProvenance
+          : { origin: 'self', verificationDigest: row.verification_digest }
+      )
       const wrappedExport = wrapHotplugPluginForCatalog(pluginExport, {
         slug,
         version: row.version,
         origin: promoteProvenance.origin === 'taught' ? 'taught' : 'self',
+        permissions: declaredPermissions,
+        pluginStateRoot: this.pluginStateRoot,
       })
       liveFiber = this.hostCtx.plugin(wrappedExport as never, effectivePluginConfig(pluginExport, config) as never) as unknown as {
         state: number
@@ -2915,7 +5097,6 @@ try {
       }
     } catch (error) {
       const errMsg = error instanceof Error ? error.message : String(error)
-      // Record failed attempt before rolling back live Fiber cleanly.
       const rollback = await this.rollbackRevisionToPrevious({
         slug,
         failedRevisionId: row.revision_id,
@@ -2940,7 +5121,9 @@ try {
     }
     const previousProvenanceForDb = previousVersionForDb !== null ? (pluginRow?.provenance_json ?? null) : null
     db.prepare(`
-      UPDATE ray_hotplug_revisions SET status = 'observing', provenance_json = ?, updated_at = ? WHERE revision_id = ?
+      UPDATE ray_hotplug_revisions
+      SET status = 'observing', quarantine_reason = NULL, provenance_json = ?, updated_at = ?
+      WHERE revision_id = ?
     `).run(JSON.stringify(provenance), now, row.revision_id)
     if (previousVersionForDb !== null) {
       db.prepare(`
@@ -2953,8 +5136,8 @@ try {
     db.prepare(`
       INSERT INTO ray_hotplug_plugins (
         slug, kind, active_version, active_artifact_digest, previous_version, previous_artifact_digest,
-        status, provenance_json, previous_provenance_json, precondition_json, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, 'observing', ?, ?, ?, ?)
+        status, quarantine_reason, provenance_json, previous_provenance_json, precondition_json, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, 'observing', NULL, ?, ?, ?, ?)
       ON CONFLICT(slug) DO UPDATE SET
         kind = excluded.kind,
         active_version = excluded.active_version,
@@ -2962,6 +5145,7 @@ try {
         previous_version = excluded.previous_version,
         previous_artifact_digest = excluded.previous_artifact_digest,
         status = 'observing',
+        quarantine_reason = NULL,
         provenance_json = excluded.provenance_json,
         previous_provenance_json = excluded.previous_provenance_json,
         precondition_json = excluded.precondition_json,
@@ -2994,8 +5178,8 @@ try {
     })
     this.raySelf.recordAutobiography({
       kind: 'plugin-adopted',
-      summary: `通过隔离 Trial 验证并热加载自创有状态插件 plugin:${slug}@${row.version}（零重启晋升观察期）。`,
-      reason: input.reason?.trim() || `Stage 1 与活进程检查均通过（digest=${row.verification_digest.slice(0, 12)}）。`,
+      summary: `通过隔离 Trial 与独立验签准入，零重启热加载插件 plugin:${slug}@${row.version}。`,
+      reason: input.reason?.trim() || `Stage 1 与独立签名准入通过（digest=${row.verification_digest.slice(0, 12)}）。`,
       targetRef: `plugin:${slug}`,
     })
     try {
@@ -3013,7 +5197,7 @@ try {
       proactive?.rayRecordCandidateOutcome?.({
         candidateId: row.revision_id,
         kind: 'plugin',
-        rootCause: input.reason?.trim() || 'Stage 1 与活进程观察检查通过',
+        rootCause: input.reason?.trim() || 'Stage 1 与独立签名准入通过',
         predictedImpact: `热加载 plugin:${slug}@${row.version}`,
         observedOutcome: '已零重启晋升观察期',
         supplier: 'self-hotplug',
@@ -3037,7 +5221,7 @@ try {
     return true
   }
 
-  /** Stage 3: Live Cordis Fiber disposal rollback without Host restart, restoring prior immutable artifact when present. */
+  /** Stage 3: Live Cordis Fiber disposal rollback without Host restart, restoring prior verified immutable artifact when present. */
   async rollbackPluginLive(
     slug: string,
     reason = 'owner 或内核要求无重启回滚插件',
@@ -3115,84 +5299,99 @@ try {
       `).get(input.slug, input.previousVersion, input.previousArtifactDigest) as unknown as RevisionRow | undefined
 
       if (prevRev !== undefined) {
-        const artifactDir = this.localArtifactDirFor(prevRev)
-        validateArtifactNodeModules(artifactDir, this.raySelf.rayHome)
-        this.ensureArtifactDependenciesMaterialized(artifactDir)
-        const entryPath = resolveArtifactEntryPath(artifactDir, prevRev.entry_file)
-        const config = JSON.parse(prevRev.config_json) as Record<string, unknown>
-        const restoreUrl = `${pathToFileURL(entryPath).href}?restore=${encodeURIComponent(`${prevRev.version}-${randomUUID()}`)}`
-        const mod = await import(restoreUrl) as Record<string, unknown>
-        const pluginExport = mod.default ?? mod
-        assertCordisPluginContract(pluginExport, prevRev.entry_file, mod)
-        const beforeRestoreTools = this.snapshotVisibleToolNames()
-        const restoreProvenance: RayCapabilityProvenance = pluginRowBefore?.provenance_json
-          ? JSON.parse(pluginRowBefore.provenance_json) as RayCapabilityProvenance
-          : { origin: 'self', verificationDigest: prevRev.verification_digest ?? '' }
-        const wrappedRestoreExport = wrapHotplugPluginForCatalog(pluginExport, {
-          slug: input.slug,
-          version: prevRev.version,
-          origin: restoreProvenance.origin === 'taught' ? 'taught' : 'self',
-        })
-        const restoredFiber = this.hostCtx.plugin(wrappedRestoreExport as never, effectivePluginConfig(pluginExport, config) as never) as unknown as {
-          state: number
-          dispose: () => Promise<void>
-          inertia?: Promise<void>
-        }
-        await settleFiber(restoredFiber)
-        this.liveFibers.set(input.slug, {
-          revisionId: prevRev.revision_id,
-          slug: prevRev.slug,
-          version: prevRev.version,
-          kind: prevRev.kind,
-          entryFile: prevRev.entry_file,
-          artifactDir,
-          artifactDigest: prevRev.artifact_digest,
-          config,
-          fiber: restoredFiber,
-        })
-        this.trackMountedPluginTools(input.slug, prevRev.version, beforeRestoreTools)
-        if (prevRev.source_snapshot_json) {
-          try {
-            const parsedFiles = JSON.parse(prevRev.source_snapshot_json) as Array<{ path: string; content: string }>
-            if (Array.isArray(parsedFiles) && parsedFiles.length > 0) {
-              const sourceDir = this.localSourceDirFor(input.slug)
-              rmSync(sourceDir, { recursive: true, force: true })
-              ensurePrivateDir(sourceDir)
-              for (const file of parsedFiles) {
-                if (typeof file?.path === 'string' && typeof file?.content === 'string') {
-                  atomicWritePrivateText(join(sourceDir, normalizeRelativeFilePath(file.path)), file.content)
+        const prevAdm = await this.verifyAdmissionForLiveMount({ slug: input.slug }, prevRev)
+        if (!prevAdm.ok) {
+          db.prepare(`
+            UPDATE ray_hotplug_revisions
+            SET status = 'quarantined', quarantine_reason = ?, updated_at = ?
+            WHERE revision_id = ?
+          `).run(prevAdm.reason, now, prevRev.revision_id)
+        } else {
+          const { artifactDir, declaredPermissions } = prevAdm
+          const entryPath = resolveArtifactEntryPath(artifactDir, prevRev.entry_file)
+          const config = JSON.parse(prevRev.config_json) as Record<string, unknown>
+          const restoreUrl = `${pathToFileURL(entryPath).href}?restore=${encodeURIComponent(`${prevRev.version}-${randomUUID()}`)}`
+          const mod = await import(restoreUrl) as Record<string, unknown>
+          const pluginExport = mod.default ?? mod
+          assertCordisPluginContract(pluginExport, prevRev.entry_file, mod)
+          const beforeRestoreTools = this.snapshotVisibleToolNames()
+          const restoreProvenance: RayCapabilityProvenance = pluginRowBefore?.previous_provenance_json
+            ? JSON.parse(pluginRowBefore.previous_provenance_json) as RayCapabilityProvenance
+            : prevRev.provenance_json
+              ? JSON.parse(prevRev.provenance_json) as RayCapabilityProvenance
+              : { origin: 'self', verificationDigest: prevRev.verification_digest ?? '' }
+          const wrappedRestoreExport = wrapHotplugPluginForCatalog(pluginExport, {
+            slug: input.slug,
+            version: prevRev.version,
+            origin: restoreProvenance.origin === 'taught' ? 'taught' : 'self',
+            permissions: declaredPermissions,
+            pluginStateRoot: this.pluginStateRoot,
+          })
+          const restoredFiber = this.hostCtx.plugin(wrappedRestoreExport as never, effectivePluginConfig(pluginExport, config) as never) as unknown as {
+            state: number
+            dispose: () => Promise<void>
+            inertia?: Promise<void>
+          }
+          await settleFiber(restoredFiber)
+          if (restoredFiber.state === FIBER_FAILED) {
+            try { await restoredFiber.dispose() } catch { /* ignore */ }
+            throw new Error(`回滚恢复插件 ${input.slug}@${prevRev.version} 失败（Fiber state=FAILED）`)
+          }
+          this.liveFibers.set(input.slug, {
+            revisionId: prevRev.revision_id,
+            slug: prevRev.slug,
+            version: prevRev.version,
+            kind: prevRev.kind,
+            entryFile: prevRev.entry_file,
+            artifactDir,
+            artifactDigest: prevRev.artifact_digest,
+            config,
+            fiber: restoredFiber,
+          })
+          this.trackMountedPluginTools(input.slug, prevRev.version, beforeRestoreTools)
+          if (prevRev.source_snapshot_json) {
+            try {
+              const parsedFiles = JSON.parse(prevRev.source_snapshot_json) as Array<{ path: string; content: string }>
+              if (Array.isArray(parsedFiles) && parsedFiles.length > 0) {
+                const sourceDir = this.localSourceDirFor(input.slug)
+                rmSync(sourceDir, { recursive: true, force: true })
+                ensurePrivateDir(sourceDir)
+                for (const file of parsedFiles) {
+                  if (typeof file?.path === 'string' && typeof file?.content === 'string') {
+                    atomicWritePrivateText(join(sourceDir, normalizeRelativeFilePath(file.path)), file.content)
+                  }
                 }
               }
-            }
-          } catch { /* ignore malformed historical snapshot */ }
+            } catch { /* ignore malformed historical snapshot */ }
+          }
+          if (failedArtifactDir !== undefined && failedArtifactDir !== artifactDir) {
+            try { rmSync(failedArtifactDir, { recursive: true, force: true }) } catch { /* ignore */ }
+          }
+          let restoredProvenance: RayCapabilityProvenance = {
+            origin: 'self',
+            ...(prevRev.verification_digest ? { verificationDigest: prevRev.verification_digest } : {}),
+          }
+          const rawProvenanceJson = prevRev.provenance_json ?? pluginRowBefore?.previous_provenance_json ?? null
+          if (rawProvenanceJson) {
+            try {
+              restoredProvenance = JSON.parse(rawProvenanceJson) as RayCapabilityProvenance
+            } catch { /* fall back to default */ }
+          }
+          restoredVersion = prevRev.version
+          db.prepare(`UPDATE ray_hotplug_revisions SET status = 'active', quarantine_reason = NULL, updated_at = ? WHERE revision_id = ?`).run(now, prevRev.revision_id)
+          db.prepare(`
+            UPDATE ray_hotplug_plugins
+            SET active_version = ?, active_artifact_digest = ?, previous_version = NULL, previous_artifact_digest = NULL,
+                provenance_json = ?, previous_provenance_json = NULL, status = 'active', quarantine_reason = NULL, updated_at = ?
+            WHERE slug = ?
+          `).run(prevRev.version, prevRev.artifact_digest, JSON.stringify(restoredProvenance), now, input.slug)
+          this.raySelf.registerCapability(`plugin:${input.slug}`, {
+            kind: 'plugin',
+            version: prevRev.version,
+            active: true,
+            provenance: restoredProvenance,
+          })
         }
-        if (failedArtifactDir !== undefined && failedArtifactDir !== artifactDir) {
-          try { rmSync(failedArtifactDir, { recursive: true, force: true }) } catch { /* ignore */ }
-        }
-        let restoredProvenance: RayCapabilityProvenance = {
-          origin: 'self',
-          ...(prevRev.verification_digest ? { verificationDigest: prevRev.verification_digest } : {}),
-        }
-        const rawProvenanceJson = prevRev.provenance_json ?? pluginRowBefore?.previous_provenance_json ?? null
-        if (rawProvenanceJson) {
-          try {
-            restoredProvenance = JSON.parse(rawProvenanceJson) as RayCapabilityProvenance
-          } catch { /* fall back to default */ }
-        }
-        restoredVersion = prevRev.version
-        db.prepare(`UPDATE ray_hotplug_revisions SET status = 'active', updated_at = ? WHERE revision_id = ?`).run(now, prevRev.revision_id)
-        db.prepare(`
-          UPDATE ray_hotplug_plugins
-          SET active_version = ?, active_artifact_digest = ?, previous_version = NULL, previous_artifact_digest = NULL,
-              provenance_json = ?, previous_provenance_json = NULL, status = 'active', updated_at = ?
-          WHERE slug = ?
-        `).run(prevRev.version, prevRev.artifact_digest, JSON.stringify(restoredProvenance), now, input.slug)
-        this.raySelf.registerCapability(`plugin:${input.slug}`, {
-          kind: 'plugin',
-          version: prevRev.version,
-          active: true,
-          provenance: restoredProvenance,
-        })
       }
     }
 
@@ -3200,7 +5399,7 @@ try {
       db.prepare(`
         UPDATE ray_hotplug_plugins
         SET active_version = NULL, active_artifact_digest = NULL, previous_version = NULL, previous_artifact_digest = NULL,
-            previous_provenance_json = NULL, status = 'rolled_back', updated_at = ?
+            previous_provenance_json = NULL, status = 'rolled_back', quarantine_reason = NULL, updated_at = ?
         WHERE slug = ?
       `).run(now, input.slug)
       if (input.purgeSourceIfNoPrevious === true) {
@@ -3285,6 +5484,117 @@ try {
     }
   }
 
+  /**
+   * Explicitly re-run AST static gate + Stage 1 trial + independent Verifier Ed25519 certification
+   * (and optionally promote live) for a quarantined/cloned/legacy plugin.
+   */
+  async reverifyQuarantinedPlugin(
+    slugInput: string,
+    options: Readonly<{
+      promote?: boolean
+      permissions?: Partial<RayHotplugDeclaredPermissions>
+      reason?: string
+    }> = {},
+  ): Promise<RayHotplugPromoteResult> {
+    const db = this.assertOpen()
+    const slug = slugInput.trim()
+    if (isProtectedSpineOrKernelId(slug)) {
+      return { ok: false, promoted: false, reason: `RAY_HOTPLUG_DENIED: ${slug} 属于受保护脊髓/内核插件` }
+    }
+    const pluginRow = db.prepare('SELECT * FROM ray_hotplug_plugins WHERE slug = ?').get(slug) as unknown as PluginRow | undefined
+    const rev = (
+      db.prepare(`
+        SELECT * FROM ray_hotplug_revisions
+        WHERE slug = ? AND status = 'quarantined'
+        ORDER BY created_at DESC, rowid DESC LIMIT 1
+      `).get(slug)
+      ?? db.prepare(`
+        SELECT * FROM ray_hotplug_revisions
+        WHERE slug = ?
+        ORDER BY created_at DESC, rowid DESC LIMIT 1
+      `).get(slug)
+    ) as unknown as RevisionRow | undefined
+
+    if (rev === undefined) {
+      return { ok: false, promoted: false, reason: `未找到插件 ${slug} 的可重验证修订记录` }
+    }
+
+    const files: RayHotplugPluginFile[] = []
+    if (rev.source_snapshot_json) {
+      try {
+        const parsed = JSON.parse(rev.source_snapshot_json) as Array<{ path?: unknown; content?: unknown }>
+        if (Array.isArray(parsed)) {
+          for (const item of parsed) {
+            if (typeof item?.path === 'string' && typeof item?.content === 'string') {
+              files.push({ path: item.path, content: item.content })
+            }
+          }
+        }
+      } catch { /* fallback to source_dir below */ }
+    }
+    if (files.length === 0) {
+      const localSourceDir = existsSync(rev.source_dir) ? rev.source_dir : this.localSourceDirFor(slug)
+      if (!existsSync(localSourceDir)) {
+        return { ok: false, promoted: false, reason: `缺少插件 ${slug} 的本地源码快照` }
+      }
+      this.collectFilesRelative(localSourceDir, '', files)
+    }
+
+    const sourceEntry = toSourceEntryFileCandidates(rev.entry_file).find(c => files.some(f => f.path === c))
+      ?? rev.entry_file
+    const config = JSON.parse(rev.config_json) as Record<string, unknown>
+    const precondition = JSON.parse(rev.precondition_json) as RayHotplugPrecondition
+    let permissions = options.permissions
+    if (permissions === undefined && rev.permissions_json) {
+      try {
+        permissions = normalizeDeclaredPermissions(JSON.parse(rev.permissions_json))
+      } catch {
+        permissions = undefined
+      }
+    }
+
+    const stageRes = await this.stageAndTrialPlugin({
+      slug: rev.slug,
+      version: rev.version,
+      kind: rev.kind,
+      entryFile: sourceEntry,
+      files,
+      config,
+      precondition,
+      ...(permissions === undefined ? {} : { permissions }),
+      reason: options.reason ?? '显式独立重验证已隔离插件',
+    })
+    if (!stageRes.ok || stageRes.revision === undefined) {
+      return { ok: false, promoted: false, reason: stageRes.reason ?? 'quarantined-reverify-stage-failed' }
+    }
+    if (stageRes.revision.admissionReceipt === undefined) {
+      return { ok: false, promoted: false, reason: 'assistant-verifier-unavailable' }
+    }
+    if (options.promote === false) {
+      return { ok: true, promoted: false, revision: stageRes.revision }
+    }
+
+    let provenance: RayCapabilityProvenance | undefined
+    const rawProv = rev.provenance_json ?? pluginRow?.provenance_json
+    if (rawProv) {
+      try {
+        const parsedProv = JSON.parse(rawProv) as RayCapabilityProvenance
+        provenance = {
+          ...parsedProv,
+          ...(stageRes.revision.verificationDigest === undefined ? {} : { verificationDigest: stageRes.revision.verificationDigest }),
+        }
+      } catch {
+        provenance = undefined
+      }
+    }
+    return this.promotePluginLive({
+      slug: rev.slug,
+      version: stageRes.revision.version,
+      ...(provenance === undefined ? {} : { provenance }),
+      reason: options.reason ?? '显式独立重验证并恢复活插件',
+    })
+  }
+
   private hasLiveOrActivePlugin(slug: string): boolean {
     return this.liveFibers.has(slug)
       || this.deferredMountFibers.has(slug)
@@ -3325,6 +5635,7 @@ try {
       files?: readonly RayHotplugPluginFile[]
       config?: Record<string, unknown>
       precondition?: RayHotplugPrecondition
+      permissions?: Partial<RayHotplugDeclaredPermissions>
     }
     if (typeof rec.slug !== 'string' || typeof rec.version !== 'string' || !Array.isArray(rec.files)) {
       return { ok: false, reason: 'incomplete-taught-plugin-spec' }
@@ -3337,6 +5648,7 @@ try {
       files: rec.files,
       ...(rec.config === undefined ? {} : { config: rec.config }),
       ...(rec.precondition === undefined ? {} : { precondition: rec.precondition }),
+      ...(rec.permissions === undefined ? {} : { permissions: rec.permissions }),
       reason: '传授包对端 Stage 1 独立重验证',
     }
     const prep = this.preparePluginArtifact(stageInput)
@@ -3375,14 +5687,61 @@ try {
         artifactDir: trialArtifactDir,
         artifactDigest: prep.artifactDigest,
         precondition: prep.precondition,
+        declaredPermissions: prep.declaredPermissions,
         config: prep.config,
         trialTag: `teach-${randomUUID()}`,
         resolvedDeps: prep.resolvedDeps,
       })
+      if (!trial.ok) {
+        return {
+          ok: false,
+          ...(trial.reason === undefined ? {} : { reason: trial.reason }),
+        }
+      }
+
+      const verifier = this.getHostVerifierHandle()
+      if (verifier !== undefined && typeof verifier.verifyAndCertifyHotplugPlugin === 'function') {
+        if (typeof verifier.whenReady === 'function') {
+          try { await verifier.whenReady() } catch { /* handled below */ }
+        }
+        const actualDeps = collectHotplugArtifactDependencies(trialArtifactDir, this.raySelf.rayHome)
+        const expectedDependenciesDigest = computeHotplugDependenciesDigest(actualDeps)
+        const acceptanceContract = normalizeHotplugAcceptanceContract({
+          protocol: RAY_HOTPLUG_ACCEPTANCE_CONTRACT_PROTOCOL,
+          slug: prep.slug,
+          version: prep.version,
+          kind: stageInput.kind,
+          entryFile: prep.compiledEntryFile,
+          requiredServices: prep.declaredPermissions.requiredServices,
+          registeredTools: trial.registeredTrialTools,
+          observedServices: trial.observedServices,
+          probeMode: 'stage1-isolated-lifecycle-v1',
+        })
+        const cert = await verifier.verifyAndCertifyHotplugPlugin({
+          slug: prep.slug,
+          version: prep.version,
+          kind: stageInput.kind,
+          entryFile: prep.compiledEntryFile,
+          artifactDir: trialArtifactDir,
+          artifactDigest: prep.artifactDigest,
+          sourceDigest: prep.sourceDigest,
+          rayHome: this.raySelf.rayHome,
+          declaredPermissions: prep.declaredPermissions,
+          acceptanceContract,
+          expectedDependenciesDigest,
+          stubServices: trial.stubServices,
+        })
+        if (!cert.ok || cert.receipt === undefined) {
+          return {
+            ok: false,
+            reason: cert.reason ?? 'assistant-verifier-rejected-taught-plugin',
+          }
+        }
+      }
+
       return {
-        ok: trial.ok,
+        ok: true,
         ...(trial.verificationDigest === undefined ? {} : { verificationDigest: trial.verificationDigest }),
-        ...(trial.reason === undefined ? {} : { reason: trial.reason }),
       }
     } catch (error) {
       return {
@@ -3409,6 +5768,7 @@ try {
             entry_file: { type: 'string' },
             files_json: { type: 'string', required: true },
             required_services_json: { type: 'string' },
+            permissions_json: { type: 'string' },
             reason: { type: 'string' },
           },
           output: {
@@ -3423,6 +5783,9 @@ try {
             const requiredServices = args.required_services_json
               ? JSON.parse(args.required_services_json) as string[]
               : undefined
+            const permissions = args.permissions_json
+              ? JSON.parse(args.permissions_json) as Partial<RayHotplugDeclaredPermissions>
+              : undefined
             const res = await this.stageAndTrialPlugin({
               slug: args.slug,
               version: args.version,
@@ -3430,6 +5793,7 @@ try {
               ...(args.entry_file === undefined ? {} : { entryFile: args.entry_file }),
               files: parsedFiles,
               ...(requiredServices === undefined ? {} : { precondition: { requiredServices } }),
+              ...(permissions === undefined ? {} : { permissions }),
               ...(args.reason === undefined ? {} : { reason: args.reason }),
             })
             return JSON.parse(JSON.stringify(res)) as Record<string, never>
@@ -3481,9 +5845,38 @@ try {
           },
         })
 
+        const reverifyTool = defineTool({
+          name: 'ray_plugin_reverify',
+          description: 'Explicitly re-run AST gate, Stage 1 trial, and independent Verifier Ed25519 certification for a quarantined/cloned plugin and optionally promote live.',
+          parameters: {
+            slug: { type: 'string', required: true },
+            promote: { type: 'boolean' },
+            permissions_json: { type: 'string' },
+            reason: { type: 'string' },
+          },
+          output: {
+            schema: { type: 'object', additionalProperties: true, properties: {} },
+            render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }],
+          },
+          execute: async (args, exec) => {
+            if (!this.raySelf.isRayOwnedSession(exec.agent)) {
+              throw new Error('ray_plugin_reverify requires an active non-subagent Ray session')
+            }
+            const permissions = args.permissions_json
+              ? JSON.parse(args.permissions_json) as Partial<RayHotplugDeclaredPermissions>
+              : undefined
+            const res = await this.reverifyQuarantinedPlugin(args.slug, {
+              ...(typeof args.promote === 'boolean' ? { promote: args.promote } : {}),
+              ...(permissions === undefined ? {} : { permissions }),
+              ...(args.reason === undefined ? {} : { reason: args.reason }),
+            })
+            return JSON.parse(JSON.stringify(res)) as Record<string, never>
+          },
+        })
+
         const listTool = defineTool({
           name: 'ray_plugin_list',
-          description: 'List staged, observing, active, and rolled-back self-authored Ray hot-pluggable plugins.',
+          description: 'List staged, observing, active, quarantined, and rolled-back self-authored Ray hot-pluggable plugins.',
           parameters: {
             slug: { type: 'string' },
           },
@@ -3505,7 +5898,7 @@ try {
         const when = (activation: { agent?: unknown }) => this.raySelf.isRayOwnedSession(activation.agent)
         const authorize = (exec: ToolExecution) => this.raySelf.isRayOwnedSession(exec.agent)
         const registered: Array<() => void> = []
-        for (const def of [stageTrialTool, promoteTool, rollbackTool, listTool]) {
+        for (const def of [stageTrialTool, promoteTool, rollbackTool, reverifyTool, listTool]) {
           registered.push(registerCatalogAwareTool(toolsCtx, { plugin: 'plugin-control-plane', resident: false }, def, { when }))
           registered.push(this.policy.registerPreauthorizedTool(
             this.callerCtx,

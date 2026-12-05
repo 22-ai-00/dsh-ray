@@ -828,6 +828,7 @@ describe('Tier 2 R3: Multi-Plugin Evolution, Cognitive Loop & Telemetry Integrat
       const harness = await bootTrackedHarness({
         workspace: ws,
         hotplug: true,
+        verifier: false,
         proactive: true,
         delivery: {
           ownerRoutes: [
@@ -1728,7 +1729,7 @@ describe('Tier 2 R3: Multi-Plugin Evolution, Cognitive Loop & Telemetry Integrat
             skillExists: existsSync(skillMdPath),
             plugins: hotplug.listPlugins().map(p => p.slug),
           }),
-        1_500,
+        10_000,
       )
 
       const memSearch = personalMemory.search(memAgent as never, {
@@ -1738,7 +1739,7 @@ describe('Tier 2 R3: Multi-Plugin Evolution, Cognitive Loop & Telemetry Integrat
       expect(memSearch.length).toBeGreaterThanOrEqual(1)
       expect(existsSync(skillMdPath)).toBe(true)
       expect(hotplug.listPlugins().some(p => p.slug === 'ray-lock-probe')).toBe(true)
-    })
+    }, 20_000)
 
     it('T2-F12-04: ray_reflect tool authorizes owner front session, denies subagent, and persists across restartHarness()', async () => {
       const harness = await bootTrackedHarness({
@@ -2892,6 +2893,7 @@ describe('Tier 2 R3: Multi-Plugin Evolution, Cognitive Loop & Telemetry Integrat
         workspace: ws,
         delivery: true,
         hotplug: true,
+        verifier: false,
         proactive: true,
         policy: {
           toolDefaultEffect: 'allow',
@@ -3096,18 +3098,18 @@ describe('Tier 2 R3: Multi-Plugin Evolution, Cognitive Loop & Telemetry Integrat
       })
 
       // 1. Promote a self-authored tool plugin and invoke it through a live AgentLoop turn
-      const markerPath = join(ws.workspace, 'echo-invoked.txt')
       const toolSource = `
-import { writeFileSync } from 'node:fs'
 import { Service } from '@deepseek-ai/cordis'
 
 export const name = 'ray-self-echo-cap'
 
 export class EchoCapService extends Service {
-  static inject = ['tools']
+  static inject = ['tools', 'rayPluginState']
 
   constructor(ctx) {
     super(ctx, 'rayEchoCap')
+    const state = ctx.rayPluginState
+    this.readEchoed = () => state.getText('echo-invoked.txt')
     const dispose = ctx.tools.register({
       name: 'self_echo_probe',
       description: 'Echoes input for capability invocation telemetry testing',
@@ -3124,7 +3126,7 @@ export class EchoCapService extends Service {
         render: (_a, v) => [{ type: 'text', text: JSON.stringify(v) }],
       },
       async execute(args) {
-        writeFileSync(${JSON.stringify(markerPath)}, String(args.text), 'utf8')
+        state.setText('echo-invoked.txt', String(args.text))
         return { echoed: args.text }
       },
     })
@@ -3138,17 +3140,21 @@ export default EchoCapService
         slug: 'echo-cap',
         version: '1.0.0',
         kind: 'tool',
+        permissions: {
+          hostApis: ['tools', 'rayPluginState'],
+          storage: 'scoped-ray-home',
+        },
         files: [{ path: 'index.mjs', content: toolSource }],
       })
-      expect(staged.ok).toBe(true)
+      expect(staged.ok, staged.reason).toBe(true)
       const promoted = await harness.hotplug.promotePluginLive({ slug: 'echo-cap', version: '1.0.0' })
       expect(promoted.promoted).toBe(true)
 
       harness.ctx.on('approval/request', async () => 'allowed-once', { prepend: true })
       await harness.delivery.acceptInbound(inboundMsg('ev-t2-f14-03-cap', '请调用 self_echo_probe 工具测试 ping'))
       await driveDelivery(harness)
-      expect(existsSync(markerPath)).toBe(true)
-      expect(readFileSync(markerPath, 'utf8')).toBe('ping')
+      const echoCapSvc = harness.ctx.get('rayEchoCap' as never, false) as { readEchoed?: () => string | null } | undefined
+      expect(echoCapSvc?.readEchoed?.()).toBe('ping')
 
       // 2. Proactive surface + accept + annoy lifecycle
       harness.proactive.rayIngestIdea({

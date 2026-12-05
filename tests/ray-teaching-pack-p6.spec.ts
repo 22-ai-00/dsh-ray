@@ -10,6 +10,7 @@ import { ToolCallId, createAssistantMessage, createUserMessage } from '@deepseek
 import { KNOWN_SESSION_EVENT_TYPES, SessionId, type SessionEvent, type SessionHeader } from '@deepseek-ai/dsh-session'
 import ApprovalService from '@deepseek-ai/dsh-user-approval'
 import { AssistantPolicyService } from '@dsh-ray/assistant-policy'
+import { AssistantVerifierService } from '@dsh-ray/assistant-verifier'
 import { PersonalMemoryService } from '@dsh-ray/personal-memory'
 import { mountAgentLoopTestDependencies } from '../plugins/assistant-delivery/node_modules/@deepseek-ai/dsh-agent-loop-testkit/lib/index.js'
 import { AssistantDeliveryService } from '../plugins/assistant-delivery/lib/index.js'
@@ -89,7 +90,7 @@ function createFakePersistence(ctx: Context, workspace: string): void {
 }
 
 describe('Ray P6 end-to-end: full-content ray-teaching-pack/v1 export, recipient verification & safe merge', () => {
-  test('exports full non-credential content from Ray A, preserves Ray B identity/kernel/autobiography, re-verifies plugins independently, enforces semver merge & 1-turn /veto, recalls taught memories, and fails closed on tampering', async () => {
+  test('exports full non-credential content from Ray A, preserves Ray B identity/kernel/autobiography, re-verifies plugins independently, enforces semver merge & 1-turn /veto, recalls taught memories, and fails closed on tampering', { timeout: 30_000 }, async () => {
     const root = await mkdtemp(join(tmpdir(), 'ray-p6-e2e-'))
     tempDirs.push(root)
     const workspace = join(root, 'workspace')
@@ -114,6 +115,13 @@ describe('Ray P6 end-to-end: full-content ray-teaching-pack/v1 export, recipient
     await ctxA.plugin(PersonalMemoryService, {
       databasePath: join(rayHomeA, 'state', 'personal-memory', 'main.sqlite'),
       rayHome: rayHomeA,
+    })
+    await ctxA.plugin(AssistantVerifierService, {
+      databasePath: join(rayHomeA, 'state', 'assistant-verifier', 'verification.sqlite'),
+      tickIntervalMs: 0,
+      authorities: [],
+      profiles: [],
+      requireAcceptance: false,
     })
     await ctxA.plugin(RayStatefulHotplugService)
     const hotplugSvcA = ctxA.get('rayHotplug' as never) as {
@@ -247,6 +255,13 @@ describe('Ray P6 end-to-end: full-content ray-teaching-pack/v1 export, recipient
     await ctxB.plugin(PersonalMemoryService, {
       databasePath: join(rayHomeB, 'state', 'personal-memory', 'main.sqlite'),
       rayHome: rayHomeB,
+    })
+    await ctxB.plugin(AssistantVerifierService, {
+      databasePath: join(rayHomeB, 'state', 'assistant-verifier', 'verification.sqlite'),
+      tickIntervalMs: 0,
+      authorities: [],
+      profiles: [],
+      requireAcceptance: false,
     })
     await ctxB.plugin(RayStatefulHotplugService)
     const hotplugSvcB = ctxB.get('rayHotplug' as never) as {

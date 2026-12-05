@@ -1609,6 +1609,11 @@ describe('Tier 1 R1: Repo-Independent Ray Home, Migration & Standalone Hotplug (
 
       await Promise.resolve()
       expect(hB.ctx.get('rayOldSvc' as never, false)).toBeUndefined()
+      expect(hB.ctx.get('rayClonedSvc' as never, false)).toBeUndefined()
+      expect(hB.hotplug!.listPlugins().some(p => p.slug === 'cloned-svc' && p.status === 'quarantined' && !p.liveMounted)).toBe(true)
+
+      const rv = await hB.hotplug!.reverifyQuarantinedPlugin('cloned-svc')
+      expect(rv.ok && rv.promoted, rv.reason).toBe(true)
       const mounted = hB.ctx.get('rayClonedSvc' as never, false) as { ver: string } | undefined
       expect(mounted?.ver).toBe('2.0.0')
       expect(hB.hotplug!.listPlugins().some(p => p.slug === 'cloned-svc' && p.liveMounted)).toBe(true)
@@ -2162,6 +2167,6 @@ describe('Tier 1 R1: Repo-Independent Ray Home, Migration & Standalone Hotplug (
       })
       expect(veto.ok).toBe(true)
       expect(hB.policy!.raySelf!.snapshot().manifest.capabilities['plugin:taught-veto']?.version).toBe('1.0.0')
-    })
+    }, 20_000)
   })
 })

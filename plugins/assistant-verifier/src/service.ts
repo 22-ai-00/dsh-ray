@@ -26,6 +26,12 @@ import { RevisionReviewRuntime, validateRevisionReviewConfig } from './revision-
 import type { RevisionReviewConfig, RevisionReviewAuthorityInspection } from './revision-review.js'
 import { RevisionRegressionReviewRuntime, validateRevisionRegressionReviewConfig } from './revision-regression-review.js'
 import type { RevisionRegressionReviewConfig, RevisionRegressionReviewAuthorityInspection } from './revision-regression-review.js'
+import {
+  HotplugAdmissionVerifier,
+  type HotplugAdmissionAuthorityInfo,
+  type HotplugPluginCertificationInput,
+  type HotplugPluginCertificationResult,
+} from './hotplug-admission.js'
 
 export { Config } from './config.js'
 
@@ -172,6 +178,7 @@ export class AssistantVerifierService extends Service<Config> {
   readonly #controller = new AbortController()
   readonly #now: () => number
   readonly #requireAcceptance: boolean
+  readonly #hotplugAdmission: HotplugAdmissionVerifier
   #evaluation: VerifierEvaluationRegistration | undefined
   #running: Promise<void> | undefined
   #awaitingCursor = ''
@@ -233,6 +240,7 @@ export class AssistantVerifierService extends Service<Config> {
     this.#now = options.now ?? Date.now
     this.#requireAcceptance = normalized.requireAcceptance ?? true
     this.#store = new AcceptanceStore(resolvedDatabasePath)
+    this.#hotplugAdmission = new HotplugAdmissionVerifier(resolvedDatabasePath, { now: this.#now })
     for (const name of producerNames) {
       const current = ctx.get(name as never) as unknown
       if (isProducer(current)) this.#bind(name, current)
@@ -556,6 +564,18 @@ export class AssistantVerifierService extends Service<Config> {
     this.#running = promise
     void promise.finally(() => { if (this.#running === promise) this.#running = undefined }).catch(() => {})
     return promise
+  }
+
+  trustedHotplugAdmissionAuthority = (): HotplugAdmissionAuthorityInfo => {
+    this.#assertActive()
+    return this.#hotplugAdmission.authorityInfo()
+  }
+
+  verifyAndCertifyHotplugPlugin = async (
+    input: HotplugPluginCertificationInput,
+  ): Promise<HotplugPluginCertificationResult> => {
+    this.#assertActive()
+    return this.#hotplugAdmission.verifyAndCertify(input)
   }
 
   #bind(name: ProducerName, producer: TaskAcceptanceProducer): () => void {

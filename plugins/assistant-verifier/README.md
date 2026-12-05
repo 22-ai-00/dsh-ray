@@ -289,3 +289,12 @@ owner 来源/受管理目标，经既有 Host 模型供应商发送有界文本�
 ### Ray 内核成长遥测接入
 
 当可选依赖 `assistantPolicy.raySelf` 与 `assistantDelivery` 同时挂载且当前结果属于经认证的主人会话（排除 `subagent` 与 `linked` 访客）时，独立验收持久化写入终态裁决后同步通过 `rayRecordGrowthEvent` 记录 `verified-pass`、`newly-regressed`（同一目标上一终态为 `achieved` 而当前退化为 `not-achieved`）与 `persistent-gap`（持续 `not-achieved`），不放宽既有验证权限或改变 `verifications.sqlite` schema。
+
+### FH5 热插拔插件 Ed25519 独立准入签名（`HotplugAdmissionVerifier`）
+
+`AssistantVerifierService` 同时向同宿主 `plugin-control-plane` 提供受信任的热插拔独立验签接口（`trustedHotplugAdmissionAuthority()` 与 `verifyAndCertifyHotplugPlugin(...)`），不改变 `cordis.patch.yml` 的默认普通对话配置（`authorities: []`、`profiles: []`、`requireAcceptance: false`）与 `#prepare` 逻辑：
+
+- **独立密钥边界**：非内存数据库模式下，私钥持久化至 `<rayHome>/state/assistant-verifier/hotplug-admission.ed25519.key`（目录 `0o700`、文件 `0o600`、`O_NOFOLLOW` 打开，并已加入 `assistant-isolation/deny-paths` 与 `doctor-live` 掩码清单；明文 Ray Home 克隆排除此私钥，因此外机克隆插件会进入 `'quarantined'` 等待显式重验证）。
+- **独立复核与签名绑定**：独立校验磁盘不可变产物哈希（拒绝软链）、已解析 `node_modules` 依赖集合、声明权限与 `inspectHotplugAstSafetyWithTs` 静态门禁结果，并在无网 `bwrap`/Seatbelt/Job Object 隔离沙箱内复跑插件生命周期探针后签发 Ed25519 回执。
+- **诚实边界说明**：该 Ed25519 签名回执、AST 静态门禁与受控 Host API 属于同进程纵深防御（defense-in-depth），只保证插件在准入前经过独立审核与防篡改校验，不构成不可绕过的 JS 沙箱，也不取代热载入后宿主进程之外的 OS/进程级隔离边界。
+

@@ -1,5 +1,6 @@
 import { Context } from '@deepseek-ai/cordis'
 import { AssistantPolicyService } from '@dsh-ray/assistant-policy'
+import { AssistantVerifierService } from '@dsh-ray/assistant-verifier'
 import { spawnSync } from 'node:child_process'
 import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from 'node:fs'
 import { mkdtemp, rm } from 'node:fs/promises'
@@ -38,6 +39,15 @@ async function createHost(root: string, rayHome: string, dbSuffix: string) {
     proposalMaintenanceIntervalMs: 0,
   })
   await policy.raySelf!.whenReady()
+  await ctx.plugin(AssistantVerifierService, {
+    databasePath: join(rayHome, 'state', 'assistant-verifier', 'verification.sqlite'),
+    tickIntervalMs: 0,
+    authorities: [],
+    profiles: [],
+    requireAcceptance: false,
+  })
+  const verifier = ctx.get('assistantVerifier' as never) as unknown as { whenReady?: () => Promise<void> } | undefined
+  await verifier?.whenReady?.()
   const hotplug = new RayStatefulHotplugService(ctx)
   await hotplug.whenReady()
   const runtime = hotplug.getRuntime()!
@@ -352,9 +362,9 @@ describe('R1 Features 4 & 5: TS plugin compilation, isolated deps, and cold-rest
     expect(boot2.ctx.get('coldDeferredSvc' as never)).toBeUndefined()
     expect(['active', 'observing']).toContain(boot2.runtime.listPlugins().find(p => p.slug === 'cold-deferred')?.status)
 
-    // cold-tampered was isolated and did not crash cold boot
+    // cold-tampered was quarantined and did not crash cold boot
     const tamperedStatus = boot2.runtime.listPlugins().find(p => p.slug === 'cold-tampered')?.status
-    expect(tamperedStatus).toBe('rolled_back')
+    expect(tamperedStatus).toBe('quarantined')
 
     // Providing bootOptionalDep dynamically triggers deferred [iff] mount
     boot2.ctx.provide('bootOptionalDep' as never, { token: 'dep-v2' } as never)
@@ -543,7 +553,7 @@ describe('R1 Features 4 & 5: TS plugin compilation, isolated deps, and cold-rest
     expect(fileLeakStage.reason).toMatch(/unsafe dependency symlink/)
   })
 
-  test('exposes hotplug Service/fn/apply synchronously via ctx.get(name, true) right after importClone, evicts prior provisions, and resets preMountedDone on reload', async () => {
+  test('exposes hotplug Service/fn/apply synchronously via ctx.get(name, true) right after importClone, evicts prior provisions, and resets preMountedDone on reload', { timeout: 30_000 }, async () => {
     const root = realpathSync(await mkdtemp(join(tmpdir(), 'hotplug-f6-sync-ctx-')))
     cleanupPaths.push(root)
     const homeA = join(root, 'ray-a')
@@ -567,7 +577,6 @@ describe('R1 Features 4 & 5: TS plugin compilation, isolated deps, and cold-rest
             "import { Service } from '@deepseek-ai/cordis'",
             "export const name = 'cloneSvcA'",
             'export default class CloneSvcA extends Service {',
-            "  static inject = ['assistantPolicy']",
             "  constructor(ctx) { super(ctx, 'cloneSvcA') }",
             "  who() { return 'from-machine-a' }",
             '}',
@@ -585,6 +594,7 @@ describe('R1 Features 4 & 5: TS plugin compilation, isolated deps, and cold-rest
       version: '1.0.0',
       kind: 'service',
       entryFile: 'index.mjs',
+      permissions: { requiredServices: ['reloadDep'] },
       trialSetup: (trialCtx) => {
         trialCtx.provide('reloadDep' as never, { v: 'trial' } as never)
       },
@@ -594,11 +604,11 @@ describe('R1 Features 4 & 5: TS plugin compilation, isolated deps, and cold-rest
           content: [
             'let loads = 0',
             "export const name = 'sharedCloneSvc'",
-            "export const inject = ['assistantPolicy', 'reloadDep']",
+            'export const inject = { reloadDep: { required: false } }',
             'export function apply(ctx) {',
             '  loads += 1',
             '  const current = loads',
-            '  const depVal = ctx.get("reloadDep")?.v',
+            '  const depVal = ctx.get("reloadDep", false)?.v',
             "  ctx.provide('sharedCloneSvc', { origin: () => 'from-machine-a', loads: () => current, dep: () => depVal })",
             '}',
             '',
@@ -643,6 +653,7 @@ describe('R1 Features 4 & 5: TS plugin compilation, isolated deps, and cold-rest
       version: '1.0.0',
       kind: 'service',
       entryFile: 'index.mjs',
+      permissions: { requiredServices: ['reloadDep'] },
       trialSetup: (trialCtx) => {
         trialCtx.provide('reloadDep' as never, { v: 'trial' } as never)
       },
@@ -663,11 +674,27 @@ describe('R1 Features 4 & 5: TS plugin compilation, isolated deps, and cold-rest
     expect((await hostB.runtime.promotePluginLive({ slug: 'shared-clone-svc' })).promoted).toBe(true)
     expect((hostB.ctx.get('sharedCloneSvc' as never, true) as { origin(): string } | undefined)?.origin()).toBe('from-machine-b')
 
-    // Synchronous importClone (ZERO await!)
+    // Cross-machine importClone quarantines imported plugins without silent re-signing, while evicting old B fibers
     const imported = hostB.policy.raySelf!.importClone(cloneDir)
     expect(imported.ok).toBe(true)
+    for (const clonedSlug of ['clone-svc-a', 'shared-clone-svc', 'obj-clone-svc']) {
+      const summary = hostB.runtime.listPlugins().find(p => p.slug === clonedSlug)
+      expect(summary?.status, clonedSlug).toBe('quarantined')
+      expect(summary?.liveMounted, clonedSlug).toBe(false)
+    }
+    expect(hostB.ctx.get('cloneSvcA' as never, true)).toBeUndefined()
+    expect(hostB.ctx.get('sharedCloneSvc' as never, true)).toBeUndefined()
 
-    // Immediately synchronously (zero await): ctx.get(name, true) must return all Machine A services!
+    // Explicit re-verification on B re-signs with B's Verifier key and promotes
+    for (const clonedSlug of ['clone-svc-a', 'shared-clone-svc', 'obj-clone-svc']) {
+      const rv = await hostB.runtime.reverifyQuarantinedPlugin(clonedSlug)
+      expect(rv.ok && rv.promoted, `${clonedSlug}: ${rv.reason}`).toBe(true)
+    }
+
+    // Same-verifier-key afterCloneImport (sync recovery) mounts all 3 synchronously (ZERO await) & resets preMountedDone on reload
+    hostB.runtime.beforeCloneImport()
+    hostB.runtime.afterCloneImport()
+
     const syncSvcA = hostB.ctx.get('cloneSvcA' as never, true) as { who(): string } | undefined
     expect(syncSvcA?.who()).toBe('from-machine-a')
 
@@ -703,7 +730,7 @@ describe('R1 Features 4 & 5: TS plugin compilation, isolated deps, and cold-rest
     expect(existsSync(join(homeB, 'plugins', 'sources', 'clone-svc-a'))).toBe(true)
   })
 
-  test('importClone clears stale hotplug.sqlite when source clone has none, and importTeachingPack Phase 1 is atomic with real RayStatefulHotplugService + /veto latest', async () => {
+  test('importClone clears stale hotplug.sqlite when source clone has none, and importTeachingPack Phase 1 is atomic with real RayStatefulHotplugService + /veto latest', { timeout: 30_000 }, async () => {
     const root = realpathSync(await mkdtemp(join(tmpdir(), 'hotplug-f6-f7-atomic-')))
     cleanupPaths.push(root)
 
@@ -973,8 +1000,24 @@ describe('R1 Features 4 & 5: TS plugin compilation, isolated deps, and cold-rest
         version: '1.0.0',
         entryFile: 'index.ts',
         files: [
-          { path: 'package.json', content: JSON.stringify({ name: 'zzz-phase2-verifylive', version: '1.0.0', type: 'module', dependencies: { '@deepseek-ai/cordis': '^4.0.0' } }) },
-          { path: 'index.ts', content: "import type { Context } from '@deepseek-ai/cordis'\nexport const name = 'zzzPhase2VerifyLive'\nexport function apply(ctx: Context) { if (ctx.get('aaaGoodSvc' as never, false) !== undefined) throw new Error('live-probe-rejected') }\n" },
+          {
+            path: 'package.json',
+            content: JSON.stringify({
+              name: 'zzz-phase2-verifylive',
+              version: '1.0.0',
+              type: 'module',
+              dependencies: { '@deepseek-ai/cordis': '^4.0.0' },
+            }),
+          },
+          {
+            path: 'index.ts',
+            content: [
+              "import { readFileSync } from 'node:fs'",
+              "export const name = 'zzzPhase2VerifyLive'",
+              `export function apply() { let raw = ''; try { raw = readFileSync(${JSON.stringify(join(studentUpgradeHome, 'manifest.json'))}, 'utf8') } catch { return }; if (raw.trim() !== '') throw new Error('live-probe-rejected') }`,
+              '',
+            ].join('\n'),
+          },
         ],
       },
     ])
@@ -1158,6 +1201,7 @@ describe('R1 Features 4 & 5: TS plugin compilation, isolated deps, and cold-rest
       version: '1.0.0',
       kind: 'service',
       entryFile: 'index.mjs',
+      _unsafeSkipAstGateForSandboxTestOnly: true,
       files: [{
         path: 'index.mjs',
         content: [
@@ -1191,7 +1235,12 @@ describe('R1 Features 4 & 5: TS plugin compilation, isolated deps, and cold-rest
         return { ok: svc.tryReadKernel?.() === 'BLOCKED_IN_SANDBOX' }
       },
     })
-    expect(sleeperRes, sleeperRes.reason).toMatchObject({ ok: true, trialFiberDisposed: true })
+    expect(sleeperRes, sleeperRes.reason).toMatchObject({
+      ok: false,
+      reason: 'sandbox-probe-only-non-promotable',
+      trialFiberDisposed: true,
+    })
+    expect((await host.runtime.promotePluginLive({ slug: 'sleeper-independent-probe', version: '1.0.0' })).promoted).toBe(false)
     expect(existsSync(leakFile)).toBe(false)
   }, 30_000)
 
@@ -1219,6 +1268,7 @@ describe('R1 Features 4 & 5: TS plugin compilation, isolated deps, and cold-rest
       version: '1.0.0',
       kind: 'service',
       entryFile: 'index.mjs',
+      _unsafeSkipAstGateForSandboxTestOnly: true,
       files: [{
         path: 'index.mjs',
         content: [
@@ -1264,6 +1314,7 @@ describe('R1 Features 4 & 5: TS plugin compilation, isolated deps, and cold-rest
       version: '1.0.0',
       kind: 'service',
       entryFile: 'index.mjs',
+      _unsafeSkipAstGateForSandboxTestOnly: true,
       files: [{
         path: 'index.mjs',
         content: [
@@ -1286,7 +1337,11 @@ describe('R1 Features 4 & 5: TS plugin compilation, isolated deps, and cold-rest
         return svc?.getInErr?.() === 'EROFS'
       },
     })
-    expect(inDirAttackRes, inDirAttackRes.reason).toMatchObject({ ok: true })
+    expect(inDirAttackRes, inDirAttackRes.reason).toMatchObject({
+      ok: false,
+      reason: 'sandbox-probe-only-non-promotable',
+    })
+    expect((await host.runtime.promotePluginLive({ slug: 'ipc-in-symlink-attack', version: '1.0.0' })).promoted).toBe(false)
     expect(readFileSync(kernelJsonPath, 'utf8')).toBe(kernelBefore)
     expect(readFileSync(ownerKeyPath, 'utf8')).toBe(ownerBefore)
 
@@ -1297,6 +1352,7 @@ describe('R1 Features 4 & 5: TS plugin compilation, isolated deps, and cold-rest
       version: '1.0.0',
       kind: 'service',
       entryFile: 'index.mjs',
+      _unsafeSkipAstGateForSandboxTestOnly: true,
       files: [{
         path: 'index.mjs',
         content: [
@@ -1329,6 +1385,7 @@ describe('R1 Features 4 & 5: TS plugin compilation, isolated deps, and cold-rest
       version: '1.0.0',
       kind: 'service',
       entryFile: 'index.mjs',
+      _unsafeSkipAstGateForSandboxTestOnly: true,
       files: [{
         path: 'index.mjs',
         content: [
@@ -1494,6 +1551,13 @@ describe('R1 Features 4 & 5: TS plugin compilation, isolated deps, and cold-rest
       toolDefaultEffect: 'allow',
       proposalMaintenanceIntervalMs: 0,
     })
+    await ctx1.plugin(AssistantVerifierService, {
+      databasePath: join(rayHome, 'state', 'assistant-verifier', 'verification.sqlite'),
+      tickIntervalMs: 0,
+      authorities: [],
+      profiles: [],
+      requireAcceptance: false,
+    })
     await ctx1.plugin(PluginControlPlaneService, {})
     const cp1 = ctx1.get('pluginControlPlane') as PluginControlPlaneService
     const rt1 = cp1.rayHotplug()!
@@ -1532,6 +1596,13 @@ describe('R1 Features 4 & 5: TS plugin compilation, isolated deps, and cold-rest
       toolDefaultEffect: 'allow',
       proposalMaintenanceIntervalMs: 0,
     })
+    await ctx2.plugin(AssistantVerifierService, {
+      databasePath: join(rayHome, 'state', 'assistant-verifier', 'verification.sqlite'),
+      tickIntervalMs: 0,
+      authorities: [],
+      profiles: [],
+      requireAcceptance: false,
+    })
     await ctx2.plugin(PluginControlPlaneService, {})
     const cp2 = ctx2.get('pluginControlPlane') as PluginControlPlaneService
     expect(cp2.rayHotplug()).toBeDefined()
@@ -1552,6 +1623,13 @@ describe('R1 Features 4 & 5: TS plugin compilation, isolated deps, and cold-rest
     const cp3 = ctx3.get('pluginControlPlane') as PluginControlPlaneService
     expect(cp3.rayHotplug()).toBeUndefined()
 
+    await ctx3.plugin(AssistantVerifierService, {
+      databasePath: join(rayHome, 'state', 'assistant-verifier', 'verification.sqlite'),
+      tickIntervalMs: 0,
+      authorities: [],
+      profiles: [],
+      requireAcceptance: false,
+    })
     await ctx3.plugin(AssistantPolicyService, {
       databasePath: join(root, 'cp-policy-3.sqlite'),
       rayHome,

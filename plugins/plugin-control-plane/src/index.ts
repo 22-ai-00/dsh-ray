@@ -74,6 +74,8 @@ export type { SourceMaintenanceRecord, SourceMaintenanceAnchor } from './source-
 export { CANDIDATE_PLUGIN_KINDS, normalizeCandidatePluginKind } from './source-creation.js'
 export type { CandidatePluginKind } from './source-creation.js'
 export type { EnqueueSourceJobInput, SourceJobCaller } from './source-jobs.js'
+export { createRayPluginScopedState } from './ray-plugin-state.js'
+export { inspectPluginAstSafety } from './ray-hotplug-compiler.js'
 export {
   RAY_SPINE_AND_KERNEL_PLUGIN_DENYLIST,
   RayStatefulHotplugRuntime,

@@ -1234,6 +1234,7 @@ describe('Tier 4 Real-World Multi-Feature Workload Scenarios (Scenarios #1–#9)
       },
       proactive: true,
       hotplug: true,
+      verifier: false,
       personalMemory: { approvalMode: 'delivery-or-headless', reconcileIntervalMs: 0, toolEvidence: false },
       dreaming: 'mock',
       delivery: {
@@ -1743,14 +1744,13 @@ describe('Tier 4 Real-World Multi-Feature Workload Scenarios (Scenarios #1–#9)
     expect(prReg2.promoted).toBe(false)
     expect(prReg2.rolledBack).toBe(true)
 
-    // 6. Self-authored tool invocation (capability-invocation)
-    const echoMarkerPath = join(ws.workspace, 's5-echo-invoked.txt')
+    // 6. Self-authored tool invocation (capability-invocation) via scoped ctx.rayPluginState
+    const echoStatePath = join(ws.rayHome, 'state', 'plugins', 's5-cap-tool', 's5-echo-invoked.txt')
     const capToolSrc = [
-      "import { writeFileSync } from 'node:fs'",
       "import { Service } from '@deepseek-ai/cordis'",
       "export const name = 'ray-s5-cap-tool'",
       'export class S5CapTool extends Service {',
-      "  static inject = ['tools']",
+      "  static inject = ['tools', 'rayPluginState']",
       '  constructor(ctx) {',
       "    super(ctx, 'rayS5CapTool')",
       '    const unreg = ctx.tools.register({',
@@ -1759,7 +1759,7 @@ describe('Tier 4 Real-World Multi-Feature Workload Scenarios (Scenarios #1–#9)
       "      parameters: { text: { type: 'string', required: true } },",
       "      output: { schema: { type: 'object', additionalProperties: false, properties: { echoed: { type: 'string' } }, required: ['echoed'] }, render: (_a, v) => [{ type: 'text', text: JSON.stringify(v) }] },",
       '      execute: async (args) => {',
-      `        writeFileSync(${JSON.stringify(echoMarkerPath)}, String(args.text), 'utf8')`,
+      "        ctx.rayPluginState.setText('s5-echo-invoked.txt', String(args.text))",
       '        return { echoed: String(args.text) }',
       '      },',
       '    })',
@@ -1774,6 +1774,7 @@ describe('Tier 4 Real-World Multi-Feature Workload Scenarios (Scenarios #1–#9)
       version: '1.0.0',
       kind: 'tool',
       entryFile: 'index.mjs',
+      permissions: { hostApis: ['tools', 'rayPluginState'], storage: 'scoped-ray-home' },
       files: [
         {
           path: 'package.json',
@@ -1797,7 +1798,7 @@ describe('Tier 4 Real-World Multi-Feature Workload Scenarios (Scenarios #1–#9)
     h.ctx.on('approval/request', async () => 'allowed-once', { prepend: true })
     await h.delivery!.acceptInbound(makeLarkInbound(ownerPrincipal, ownerConversation.chat, 'ev-s5-cap', '请调用 self_echo_tool 处理'))
     await driveDelivery(h.delivery!)
-    expect(existsSync(echoMarkerPath)).toBe(true)
+    expect(existsSync(echoStatePath)).toBe(true)
     for (let i = 0; i < 4 && countPendingAcceptanceJobs() > 0; i += 1) {
       await verifier!.tick()
     }
@@ -2118,8 +2119,13 @@ describe('Tier 4 Real-World Multi-Feature Workload Scenarios (Scenarios #1–#9)
     expect(hB.policy!.raySelf!.energySnapshot().ownerTokensUsed).toBeGreaterThanOrEqual(777)
     expect(hB.proactive!.rayListIdeas({ limit: 10 }).some(i => i.ideaId === 's7-idea')).toBe(true)
 
-    // Without restarting hB: hotplug plugin must be live-mounted
-    expect(hB.hotplug!.listPlugins().find(p => p.slug === 'clone-live-plug')?.liveMounted).toBe(true)
+    // Cross-machine clone quarantines hotplug plugin until explicit independent re-verification
+    const clonedPlug = hB.hotplug!.listPlugins().find(p => p.slug === 'clone-live-plug')
+    expect(clonedPlug?.status).toBe('quarantined')
+    expect(clonedPlug?.liveMounted).toBe(false)
+    expect(hB.ctx.get('cloneLivePlug' as never, false)).toBeUndefined()
+    const rvPlug = await hB.hotplug!.reverifyQuarantinedPlugin('clone-live-plug')
+    expect(rvPlug.ok && rvPlug.promoted, rvPlug.reason).toBe(true)
     const livePlugB = hB.ctx.get('cloneLivePlug' as never, false) as { hello?: () => string } | undefined
     expect(livePlugB?.hello?.()).toBe('clone-live-ok')
 

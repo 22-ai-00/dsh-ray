@@ -27,7 +27,9 @@ const RAY_CORE_PROTECTED_RELPATHS: readonly string[] = [
 
 const RAY_STATE_DB_RELPATHS: readonly string[] = [
   'state/tickets.sqlite',
+  'state/plugins',
   'state/assistant-verifier/verification.sqlite',
+  'state/assistant-verifier/hotplug-admission.ed25519.key',
   'state/assistant-verifier/creation-reviews.sqlite',
   'state/assistant-verifier/source-reviews.sqlite',
   'state/assistant-verifier/memory-reviews.sqlite',

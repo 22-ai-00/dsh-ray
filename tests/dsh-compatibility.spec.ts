@@ -585,4 +585,123 @@ describe('Host 0.2.2-rc.5 OS isolation interface contracts', () => {
     expect(rootToolsBefore.register).toBe(origRegisterFn)
     await ctx.fiber.dispose()
   })
+
+  test('unwraps real @deepseek-ai/dsh-subprocess SubprocessRuntime and @deepseek-ai/dsh-shell ShellExecutor createTraceable proxies without double-wrapping', async () => {
+    if (process.platform !== 'linux') return
+    const { Context, symbols } = await import('@deepseek-ai/cordis')
+    const { SubprocessRuntime } = await import('@deepseek-ai/dsh-subprocess')
+    const { ShellExecutor } = await import('@deepseek-ai/dsh-shell')
+    const { installRayHostKernelIsolation } = await import('../plugins/assistant-isolation/lib/index.js')
+    const { spawnSync } = await import('node:child_process')
+    const { mkdir, mkdtemp, rm } = await import('node:fs/promises')
+    const { tmpdir } = await import('node:os')
+
+    const tempRoot = await mkdtemp(join(tmpdir(), 'dsh-compat-sub-'))
+    const ws = join(tempRoot, 'ws')
+    const rayHome = join(tempRoot, 'ray-home')
+    const dshHome = join(tempRoot, 'dsh-home')
+    try {
+      await mkdir(ws, { recursive: true })
+      await mkdir(rayHome, { recursive: true })
+      await mkdir(dshHome, { recursive: true })
+      const seenArgvs: Array<readonly string[]> = []
+
+      class HostLikeSubprocessRuntime extends SubprocessRuntime {
+        override spawn(spec: Parameters<SubprocessRuntime['spawn']>[0]) {
+          seenArgvs.push(spec.argv)
+          const res = spawnSync(spec.argv[0]!, spec.argv.slice(1), {
+            cwd: spec.cwd,
+            env: spec.env,
+            encoding: 'utf8',
+          })
+          return {
+            stdin: undefined,
+            stdout: undefined,
+            stderr: undefined,
+            control: undefined,
+            collected: {},
+            done: Promise.resolve({ exitCode: res.status ?? null, signal: res.signal ?? null }),
+            terminate() {},
+            async waitForExit() { return true },
+          }
+        }
+        override async spawnTerminal(spec: Parameters<SubprocessRuntime['spawnTerminal']>[0]) {
+          throw new Error(`unexpected terminal spawn: ${spec.argv.join(' ')}`)
+        }
+        override async resolveExecutable(command: string) {
+          return { path: command, source: 'literal' as const }
+        }
+        override async terminalEnvironment() {
+          return { platform: 'posix' as const }
+        }
+      }
+
+      class HostLikeShellExecutor extends ShellExecutor {
+        override resolve(request: Parameters<ShellExecutor['resolve']>[0]) {
+          return {
+            command: request.command,
+            workdir: request.workdir ?? ws,
+            timeoutMs: request.timeoutMs ?? 5000,
+            onExpiry: request.onExpiry ?? ('kill' as const),
+            stdoutMaxBytes: request.stdoutMaxBytes ?? 65536,
+            sandboxPolicy: request.sandboxPolicy,
+          }
+        }
+        override async execute(spec: Parameters<ShellExecutor['execute']>[0]) {
+          const handle = (this as unknown as { ctx: InstanceType<typeof Context> }).ctx.get('subprocess').spawn({
+            argv: ['/bin/sh', '-c', spec.command],
+            cwd: spec.workdir,
+            stdio: { stdin: 'ignore', stdout: { maxBytes: spec.stdoutMaxBytes }, stderr: { maxBytes: 4096 } },
+            graceMs: 1000,
+          })
+          const out = await handle.done
+          return {
+            status: 'completed' as const,
+            exitCode: out.exitCode,
+            signal: out.signal,
+            done: Promise.resolve(),
+            readOutput: () => ({ delta: '', lossy: false }),
+            observed: {
+              stdout: { readFrom: () => ({ text: '', nextOffset: 0, lossy: false }) },
+              stderr: { readFrom: () => ({ text: '', nextOffset: 0, lossy: false }) },
+            },
+            kill: () => false,
+            result: async () => ({
+              exitCode: out.exitCode,
+              signal: out.signal,
+              timedOut: false,
+              aborted: false,
+              timeoutMs: spec.timeoutMs,
+              stdout: { text: '', truncated: false },
+              stderr: { text: '', truncated: false },
+            }),
+          }
+        }
+      }
+
+      const ctx = new Context()
+      await ctx.plugin(HostLikeSubprocessRuntime)
+      await ctx.plugin(HostLikeShellExecutor)
+      expect(ctx.get('subprocess')).not.toBe(ctx.get('subprocess'))
+      expect((ctx.get('subprocess') as unknown as Record<symbol, unknown>)[symbols.original]).toBeInstanceOf(SubprocessRuntime)
+
+      const d1 = installRayHostKernelIsolation(ctx, () => rayHome, { dshHome, homeDir: tempRoot })
+      const d2 = installRayHostKernelIsolation(ctx, () => rayHome, { dshHome, homeDir: tempRoot })
+      const handle = ctx.get('subprocess').spawn({
+        argv: ['/bin/echo', 'real-service-ok'],
+        cwd: ws,
+        stdio: { stdin: 'ignore', stdout: 'pipe', stderr: 'pipe' },
+        graceMs: 1000,
+      })
+      const outcome = await handle.done
+      expect(outcome.exitCode).toBe(0)
+      expect(seenArgvs.at(-1)!.filter(arg => arg === '/usr/bin/bwrap')).toHaveLength(1)
+
+      d1()
+      d2()
+      await ctx.fiber.dispose()
+    } finally {
+      await rm(tempRoot, { recursive: true, force: true })
+    }
+  })
 })

@@ -5,7 +5,7 @@ import {
   type ResolvedHostWritableScope,
   type TurnIsolationScope,
 } from '@dsh-ray/assistant-growth-contract'
-import type { Context } from '@deepseek-ai/cordis'
+import { symbols, type Context } from '@deepseek-ai/cordis'
 import {
   accessSync,
   chmodSync,
@@ -98,21 +98,63 @@ interface ShellExecutorLike {
   execute(spec: ShellExecSpecLike): Promise<unknown>
 }
 
+interface InstallerEntry {
+  readonly resolve: RayHomeResolver
+  readonly options: HostKernelIsolationOptions | undefined
+}
+
 interface WrappedSubprocessState {
-  readonly resolvers: Set<RayHomeResolver>
+  readonly rawTarget: object
+  readonly entries: Set<InstallerEntry>
+  readonly hadOwnSpawn: boolean
   readonly origSpawn: SubprocessRuntimeLike['spawn']
-  readonly origSpawnTerminal: SubprocessRuntimeLike['spawnTerminal']
-  options: HostKernelIsolationOptions | undefined
+  readonly wrappedSpawn: SubprocessRuntimeLike['spawn']
+  readonly hadOwnSpawnTerminal: boolean
+  readonly origSpawnTerminal: SubprocessRuntimeLike['spawnTerminal'] | undefined
+  readonly wrappedSpawnTerminal: SubprocessRuntimeLike['spawnTerminal'] | undefined
 }
 
 interface WrappedShellState {
-  readonly resolvers: Set<RayHomeResolver>
+  readonly rawTarget: object
+  readonly entries: Set<InstallerEntry>
+  readonly hadOwnExecute: boolean
   readonly origExecute: ShellExecutorLike['execute']
-  options: HostKernelIsolationOptions | undefined
+  readonly wrappedExecute: ShellExecutorLike['execute']
 }
+
+const RAY_ISOLATION_WRAPPED_SYM = Symbol.for('dsh-ray.host-kernel-isolation.wrapped')
+const RAY_ISOLATION_SUBPROCESS_STATE_SYM = Symbol.for('dsh-ray.host-kernel-isolation.subprocess-state')
+const RAY_ISOLATION_SHELL_STATE_SYM = Symbol.for('dsh-ray.host-kernel-isolation.shell-state')
 
 const wrappedSubprocesses = new WeakMap<object, WrappedSubprocessState>()
 const wrappedShells = new WeakMap<object, WrappedShellState>()
+
+function unwrapCordisServiceTarget<T extends object>(value: T): T {
+  let cur: unknown = value
+  const seen = new Set<unknown>()
+  while (cur !== null && typeof cur === 'object' && !seen.has(cur)) {
+    seen.add(cur)
+    const orig = (cur as Record<symbol, unknown>)[symbols.original]
+    if (orig === undefined || orig === null || typeof orig !== 'object' || orig === cur) break
+    cur = orig
+  }
+  return cur as T
+}
+
+function resolveActiveIsolationConfig(entries: ReadonlySet<InstallerEntry>): {
+  resolvers: Set<RayHomeResolver>
+  options: HostKernelIsolationOptions | undefined
+} {
+  const resolvers = new Set<RayHomeResolver>()
+  let effectiveOptions: HostKernelIsolationOptions | undefined
+  for (const entry of entries) {
+    resolvers.add(entry.resolve)
+    if (entry.options !== undefined) {
+      effectiveOptions = entry.options
+    }
+  }
+  return { resolvers, options: effectiveOptions }
+}
 
 const PROTECTED_DIR_BASENAMES = new Set([
   'kernel',
@@ -946,7 +988,9 @@ export function installRayHostKernelIsolation(
   resolveRayHome: RayHomeResolver,
   options?: HostKernelIsolationOptions,
 ): () => void {
-  const registeredResolvers: Array<{ target: Set<RayHomeResolver> }> = []
+  const installerEntry: InstallerEntry = { resolve: resolveRayHome, options }
+  const registeredSubprocessStates = new Set<WrappedSubprocessState>()
+  const registeredShellStates = new Set<WrappedShellState>()
   let active = true
 
   const buildWrappedInput = (
@@ -997,28 +1041,38 @@ export function installRayHostKernelIsolation(
 
   const attachSubprocess = (innerCtx: Context): void => {
     if (!active) return
-    const runtime = innerCtx.get('subprocess' as never) as SubprocessRuntimeLike | undefined
+    const runtime = innerCtx.get('subprocess' as never, false) as SubprocessRuntimeLike | undefined
     if (!runtime || typeof runtime.spawn !== 'function') return
-    let state = wrappedSubprocesses.get(runtime)
+    const rawRuntime = unwrapCordisServiceTarget(runtime)
+    if (typeof rawRuntime.spawn !== 'function') return
+
+    let state = wrappedSubprocesses.get(rawRuntime)
+      ?? ((rawRuntime as unknown as Record<symbol, unknown>)[RAY_ISOLATION_SUBPROCESS_STATE_SYM] as WrappedSubprocessState | undefined)
     if (!state) {
-      const origSpawn = runtime.spawn.bind(runtime)
-      const origSpawnTerminal = runtime.spawnTerminal.bind(runtime)
-      const resolvers = new Set<RayHomeResolver>()
-      state = { resolvers, origSpawn, origSpawnTerminal, options }
-      wrappedSubprocesses.set(runtime, state)
+      if ((rawRuntime.spawn as unknown as Record<symbol, unknown>)[RAY_ISOLATION_WRAPPED_SYM] === true) {
+        return
+      }
+      const hadOwnSpawn = Object.hasOwn(rawRuntime, 'spawn')
+      const origSpawn = rawRuntime.spawn
+      const hadOwnSpawnTerminal = Object.hasOwn(rawRuntime, 'spawnTerminal')
+      const origSpawnTerminal = typeof rawRuntime.spawnTerminal === 'function' ? rawRuntime.spawnTerminal : undefined
+      const entries = new Set<InstallerEntry>()
 
-      runtime.spawn = (spec: SubprocessSpawnSpecLike): SubprocessHandleLike => {
-        if (state!.resolvers.size === 0) {
-          return state!.origSpawn(spec)
+      const wrappedSpawn = function (this: unknown, spec: SubprocessSpawnSpecLike): SubprocessHandleLike {
+        const current = state!
+        const callTarget = (this ?? rawRuntime) as SubprocessRuntimeLike
+        if (current.entries.size === 0) {
+          return current.origSpawn.call(callTarget, spec)
         }
-        const prepared = buildWrappedInput(state!.resolvers, spec.cwd, state!.options, spec.env, false)
+        const { resolvers, options: activeOpts } = resolveActiveIsolationConfig(current.entries)
+        const prepared = buildWrappedInput(resolvers, spec.cwd, activeOpts, spec.env, false)
         const wrapped = wrapHostArgvWithOsIsolation({
           argv: spec.argv,
           cwd: spec.cwd,
           ...prepared,
         })
         try {
-          const handle = state!.origSpawn({ ...spec, argv: wrapped.argv, env: wrapped.env })
+          const handle = current.origSpawn.call(callTarget, { ...spec, argv: wrapped.argv, env: wrapped.env })
           const runCleanup = (): void => {
             try {
               wrapped.cleanup()
@@ -1026,66 +1080,111 @@ export function installRayHostKernelIsolation(
               // Best-effort mask cleanup.
             }
           }
-          void handle.done.then(runCleanup, runCleanup)
+          if (handle?.done && typeof handle.done.then === 'function') {
+            void handle.done.then(runCleanup, runCleanup)
+          } else {
+            runCleanup()
+          }
           return handle
         } catch (error) {
           wrapped.cleanup()
           throw error
         }
+      }
+      Object.defineProperty(wrappedSpawn, RAY_ISOLATION_WRAPPED_SYM, { value: true, configurable: true })
+
+      let wrappedSpawnTerminal: SubprocessRuntimeLike['spawnTerminal'] | undefined
+      if (origSpawnTerminal !== undefined) {
+        wrappedSpawnTerminal = async function (this: unknown, spec: SubprocessTerminalSpecLike): Promise<SubprocessHandleLike> {
+          const current = state!
+          const callTarget = (this ?? rawRuntime) as SubprocessRuntimeLike
+          if (current.entries.size === 0) {
+            return await origSpawnTerminal.call(callTarget, spec)
+          }
+          const { resolvers, options: activeOpts } = resolveActiveIsolationConfig(current.entries)
+          const prepared = buildWrappedInput(resolvers, spec.cwd, activeOpts, spec.env, true)
+          const wrapped = wrapHostArgvWithOsIsolation({
+            argv: spec.argv,
+            cwd: spec.cwd,
+            ...prepared,
+          })
+          try {
+            const handle = await origSpawnTerminal.call(callTarget, { ...spec, argv: wrapped.argv, env: wrapped.env })
+            const runCleanup = (): void => {
+              try {
+                wrapped.cleanup()
+              } catch {
+                // Best-effort mask cleanup.
+              }
+            }
+            if (handle?.done && typeof handle.done.then === 'function') {
+              void handle.done.then(runCleanup, runCleanup)
+            } else {
+              runCleanup()
+            }
+            return handle
+          } catch (error) {
+            wrapped.cleanup()
+            throw error
+          }
+        }
+        Object.defineProperty(wrappedSpawnTerminal, RAY_ISOLATION_WRAPPED_SYM, { value: true, configurable: true })
       }
 
-      runtime.spawnTerminal = async (spec: SubprocessTerminalSpecLike): Promise<SubprocessHandleLike> => {
-        if (state!.resolvers.size === 0) {
-          return await state!.origSpawnTerminal(spec)
-        }
-        const prepared = buildWrappedInput(state!.resolvers, spec.cwd, state!.options, spec.env, true)
-        const wrapped = wrapHostArgvWithOsIsolation({
-          argv: spec.argv,
-          cwd: spec.cwd,
-          ...prepared,
-        })
-        try {
-          const handle = await state!.origSpawnTerminal({ ...spec, argv: wrapped.argv, env: wrapped.env })
-          const runCleanup = (): void => {
-            try {
-              wrapped.cleanup()
-            } catch {
-              // Best-effort mask cleanup.
-            }
-          }
-          void handle.done.then(runCleanup, runCleanup)
-          return handle
-        } catch (error) {
-          wrapped.cleanup()
-          throw error
-        }
+      state = {
+        rawTarget: rawRuntime,
+        entries,
+        hadOwnSpawn,
+        origSpawn,
+        wrappedSpawn,
+        hadOwnSpawnTerminal,
+        origSpawnTerminal,
+        wrappedSpawnTerminal,
       }
-    } else if (options !== undefined) {
-      state.options = options
+      wrappedSubprocesses.set(rawRuntime, state)
+      Object.defineProperty(rawRuntime, RAY_ISOLATION_SUBPROCESS_STATE_SYM, {
+        value: state,
+        configurable: true,
+        writable: true,
+        enumerable: false,
+      })
+      rawRuntime.spawn = wrappedSpawn
+      if (wrappedSpawnTerminal !== undefined) {
+        rawRuntime.spawnTerminal = wrappedSpawnTerminal
+      }
     }
-    if (!state.resolvers.has(resolveRayHome)) {
-      state.resolvers.add(resolveRayHome)
-      registeredResolvers.push({ target: state.resolvers })
+    if (!state.entries.has(installerEntry)) {
+      state.entries.add(installerEntry)
+      registeredSubprocessStates.add(state)
     }
   }
 
   const attachShell = (innerCtx: Context): void => {
     if (!active) return
-    const shell = innerCtx.get('shell' as never) as ShellExecutorLike | undefined
+    const shell = innerCtx.get('shell' as never, false) as ShellExecutorLike | undefined
     if (!shell || typeof shell.execute !== 'function') return
-    let state = wrappedShells.get(shell)
-    if (!state) {
-      const origExecute = shell.execute.bind(shell)
-      const resolvers = new Set<RayHomeResolver>()
-      state = { resolvers, origExecute, options }
-      wrappedShells.set(shell, state)
+    const rawShell = unwrapCordisServiceTarget(shell)
+    if (typeof rawShell.execute !== 'function') return
 
-      shell.execute = async (spec: ShellExecSpecLike): Promise<unknown> => {
+    let state = wrappedShells.get(rawShell)
+      ?? ((rawShell as unknown as Record<symbol, unknown>)[RAY_ISOLATION_SHELL_STATE_SYM] as WrappedShellState | undefined)
+    if (!state) {
+      if ((rawShell.execute as unknown as Record<symbol, unknown>)[RAY_ISOLATION_WRAPPED_SYM] === true) {
+        return
+      }
+      const hadOwnExecute = Object.hasOwn(rawShell, 'execute')
+      const origExecute = rawShell.execute
+      const entries = new Set<InstallerEntry>()
+
+      const wrappedExecute = async function (this: unknown, spec: ShellExecSpecLike): Promise<unknown> {
+        const current = state!
+        const callTarget = (this ?? rawShell) as ShellExecutorLike
         // When ctx.subprocess is present or all isolation installers are disposed, pass through.
-        if (state!.resolvers.size === 0 || innerCtx.get('subprocess' as never)) {
-          return await state!.origExecute(spec)
+        if (current.entries.size === 0 || innerCtx.get('subprocess' as never, false)) {
+          return await current.origExecute.call(callTarget, spec)
         }
-        const prepared = buildWrappedInput(state!.resolvers, spec.workdir, state!.options, undefined, false)
+        const { resolvers, options: activeOpts } = resolveActiveIsolationConfig(current.entries)
+        const prepared = buildWrappedInput(resolvers, spec.workdir, activeOpts, undefined, false)
         const wrapped = wrapHostArgvWithOsIsolation({
           argv: ['/bin/sh', '-c', spec.command],
           cwd: spec.workdir,
@@ -1093,7 +1192,7 @@ export function installRayHostKernelIsolation(
         })
         const wrappedCmd = wrapped.argv.map(shellSingleQuote).join(' ')
         try {
-          const handle = await state!.origExecute({ ...spec, command: wrappedCmd })
+          const handle = await current.origExecute.call(callTarget, { ...spec, command: wrappedCmd })
           const done = (handle as { done?: Promise<unknown> } | undefined)?.done
           const runCleanup = (): void => {
             try {
@@ -1113,26 +1212,72 @@ export function installRayHostKernelIsolation(
           throw error
         }
       }
-    } else if (options !== undefined) {
-      state.options = options
+      Object.defineProperty(wrappedExecute, RAY_ISOLATION_WRAPPED_SYM, { value: true, configurable: true })
+
+      state = {
+        rawTarget: rawShell,
+        entries,
+        hadOwnExecute,
+        origExecute,
+        wrappedExecute,
+      }
+      wrappedShells.set(rawShell, state)
+      Object.defineProperty(rawShell, RAY_ISOLATION_SHELL_STATE_SYM, {
+        value: state,
+        configurable: true,
+        writable: true,
+        enumerable: false,
+      })
+      rawShell.execute = wrappedExecute
     }
-    if (!state.resolvers.has(resolveRayHome)) {
-      state.resolvers.add(resolveRayHome)
-      registeredResolvers.push({ target: state.resolvers })
+    if (!state.entries.has(installerEntry)) {
+      state.entries.add(installerEntry)
+      registeredShellStates.add(state)
     }
   }
 
   attachSubprocess(ctx)
   attachShell(ctx)
-  ctx.inject(['subprocess' as never], attachSubprocess)
-  ctx.inject(['shell' as never], attachShell)
+  const injectSubHandle = ctx.inject(['subprocess' as never], attachSubprocess) as unknown as { dispose?: () => void } | undefined
+  const injectShellHandle = ctx.inject(['shell' as never], attachShell) as unknown as { dispose?: () => void } | undefined
 
   const dispose = (): void => {
+    if (!active) return
     active = false
-    for (const entry of registeredResolvers) {
-      entry.target.delete(resolveRayHome)
+    try { injectSubHandle?.dispose?.() } catch { /* ignore */ }
+    try { injectShellHandle?.dispose?.() } catch { /* ignore */ }
+
+    for (const state of registeredSubprocessStates) {
+      state.entries.delete(installerEntry)
+      if (state.entries.size === 0) {
+        const raw = state.rawTarget as Partial<SubprocessRuntimeLike> & Record<symbol, unknown>
+        if (raw.spawn === state.wrappedSpawn) {
+          if (state.hadOwnSpawn) raw.spawn = state.origSpawn
+          else delete raw.spawn
+        }
+        if (state.wrappedSpawnTerminal !== undefined && raw.spawnTerminal === state.wrappedSpawnTerminal) {
+          if (state.hadOwnSpawnTerminal && state.origSpawnTerminal !== undefined) raw.spawnTerminal = state.origSpawnTerminal
+          else delete raw.spawnTerminal
+        }
+        wrappedSubprocesses.delete(state.rawTarget)
+        delete raw[RAY_ISOLATION_SUBPROCESS_STATE_SYM]
+      }
     }
-    registeredResolvers.length = 0
+    registeredSubprocessStates.clear()
+
+    for (const state of registeredShellStates) {
+      state.entries.delete(installerEntry)
+      if (state.entries.size === 0) {
+        const raw = state.rawTarget as Partial<ShellExecutorLike> & Record<symbol, unknown>
+        if (raw.execute === state.wrappedExecute) {
+          if (state.hadOwnExecute) raw.execute = state.origExecute
+          else delete raw.execute
+        }
+        wrappedShells.delete(state.rawTarget)
+        delete raw[RAY_ISOLATION_SHELL_STATE_SYM]
+      }
+    }
+    registeredShellStates.clear()
   }
   ctx.effect(() => dispose, 'assistant-isolation.host-kernel-isolation')
   return dispose

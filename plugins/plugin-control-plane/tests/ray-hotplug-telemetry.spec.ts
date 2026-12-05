@@ -1,5 +1,6 @@
 import { Context } from '@deepseek-ai/cordis'
 import { AssistantPolicyService } from '@dsh-ray/assistant-policy'
+import { AssistantVerifierService } from '@dsh-ray/assistant-verifier'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -53,6 +54,13 @@ describe('plugin-control-plane Ray hotplug telemetry & candidate outcome wiring'
     const raySelf = ctx.assistantPolicy.raySelf!
     await raySelf.whenReady()
 
+    await ctx.plugin(AssistantVerifierService, {
+      databasePath: join(rayHome, 'state', 'assistant-verifier', 'verification.sqlite'),
+      tickIntervalMs: 0,
+      authorities: [],
+      profiles: [],
+      requireAcceptance: false,
+    })
     const hotplugSvc = new RayStatefulHotplugService(ctx)
     await hotplugSvc.whenReady()
     const rt = hotplugSvc.getRuntime()!

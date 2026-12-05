@@ -16,11 +16,22 @@ import {
   rmSync,
   symlinkSync,
 } from 'node:fs'
-import { builtinModules, createRequire } from 'node:module'
+import { createRequire } from 'node:module'
 import { basename, dirname, isAbsolute, join, posix, relative, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import type * as TsNamespace from 'typescript'
-import { isPathInsideRoot } from '@dsh-ray/assistant-growth-contract'
+import {
+  classifyBuiltinModuleSpecifier,
+  inspectHotplugAstSafetyWithTs,
+  isPathInsideRoot,
+  isProtectedHotplugSpineOrKernelId,
+  RAY_HOTPLUG_AST_GATE_VERSION,
+  TIER_A_SAFE_PURE_BUILTINS,
+  validateHotplugModuleSpecifier,
+  type RayHotplugAstInspectionResult,
+  type RayHotplugDeclaredPermissions,
+  type RayHotplugHostApi,
+} from '@dsh-ray/assistant-growth-contract'
 
 export interface ResolvedPluginDep {
   readonly name: string
@@ -33,6 +44,9 @@ export interface CompiledPluginOutput {
   readonly compiledFiles: Map<string, string>
   readonly compiledEntryFile: string
   readonly resolvedDeps: Map<string, ResolvedPluginDep>
+  readonly astGateVersion: string
+  readonly astGateDigest: string
+  readonly observedHostApis: readonly RayHotplugHostApi[]
 }
 
 export interface HotplugPluginSourceFile {
@@ -41,10 +55,6 @@ export interface HotplugPluginSourceFile {
 }
 
 const COMPILER_REQUIRE = createRequire(import.meta.url)
-const BUILTIN_SET = new Set([
-  ...builtinModules,
-  ...builtinModules.map(m => (m.startsWith('node:') ? m : `node:${m}`)),
-])
 const TS_EXT_RE = /\.(?:ts|tsx|mts|cts)$/iu
 const NON_RUNTIME_TEST_FILE_RE = /(?:^|\/)(?:tests?|__tests__)\/|(?:\.|\/)(?:spec|test)\.(?:[cm]?ts|tsx|[cm]?js|jsx)$/iu
 const UNSAFE_DEP_SPEC_RE = /^(?:https?:|git\+|git:|github:|gitlab:|bitbucket:|workspace:)/iu
@@ -84,6 +94,7 @@ export function canonicalizeProtectedId(raw: string): string {
 }
 
 export function isProtectedSpineOrKernelId(raw: string): boolean {
+  if (isProtectedHotplugSpineOrKernelId(raw)) return true
   const trimmed = raw.trim()
   if (trimmed === '') return false
   const lower = trimmed.toLowerCase()
@@ -106,6 +117,8 @@ const HOST_PEER_SEED_NAMES = [
   '@deepseek-ai/dsh-llm',
   '@deepseek-ai/dsh-session',
   '@deepseek-ai/dsh-user-approval',
+  '@deepseek-ai/dsh-subprocess',
+  '@deepseek-ai/dsh-shell',
   '@dsh-ray/assistant-growth-contract',
 ]
 
@@ -752,13 +765,91 @@ function rewriteExportTarget(target: unknown): unknown {
   return target
 }
 
+export function inspectPluginAstSafety(
+  files: readonly HotplugPluginSourceFile[],
+  options: Readonly<{ declaredPermissions?: RayHotplugDeclaredPermissions }> = {},
+): RayHotplugAstInspectionResult {
+  const ts = COMPILER_REQUIRE('typescript') as typeof TsNamespace
+  return inspectHotplugAstSafetyWithTs(ts, files, options)
+}
+
 function createVirtualNodeBuiltinsDts(): string {
-  const modules = new Set<string>(['node:fs', 'node:fs/promises', 'node:path', 'node:crypto', 'node:url', 'node:os', 'node:sqlite', 'node:util', 'node:events', 'node:stream', 'node:buffer', 'node:child_process', 'node:module', 'node:http', 'node:https', 'node:net', 'node:timers', 'node:timers/promises', 'node:process'])
-  for (const m of BUILTIN_SET) modules.add(m)
-  return [...modules]
-    .sort()
-    .map(m => `declare module ${JSON.stringify(m)} { const _any: any; export default _any; export * from ${JSON.stringify(m)}; }`)
-    .join('\n')
+  const lines: string[] = [
+    'declare interface RaySafeBuffer extends Uint8Array {',
+    '  toString(encoding?: string, start?: number, end?: number): string;',
+    '  toJSON(): { type: "Buffer"; data: number[] };',
+    '  equals(otherBuffer: Uint8Array): boolean;',
+    '  slice(start?: number, end?: number): RaySafeBuffer;',
+    '  subarray(start?: number, end?: number): RaySafeBuffer;',
+    '}',
+    'declare const Buffer: {',
+    '  new (str: string, encoding?: string): RaySafeBuffer;',
+    '  from(value: ArrayBufferView | ArrayBuffer | readonly number[] | string, encoding?: string): RaySafeBuffer;',
+    '  alloc(size: number, fill?: string | number | Uint8Array, encoding?: string): RaySafeBuffer;',
+    '  allocUnsafe(size: number): RaySafeBuffer;',
+    '  concat(list: readonly Uint8Array[], totalLength?: number): RaySafeBuffer;',
+    '  isBuffer(obj: unknown): obj is RaySafeBuffer;',
+    '  byteLength(string: string | ArrayBufferView | ArrayBuffer, encoding?: string): number;',
+    '};',
+    'declare type BufferEncoding = "ascii" | "utf8" | "utf-8" | "utf16le" | "ucs2" | "ucs-2" | "base64" | "base64url" | "latin1" | "binary" | "hex";',
+    'declare const console: {',
+    '  log(...args: unknown[]): void;',
+    '  info(...args: unknown[]): void;',
+    '  warn(...args: unknown[]): void;',
+    '  error(...args: unknown[]): void;',
+    '  debug(...args: unknown[]): void;',
+    '};',
+    'declare function setTimeout(callback: (...args: any[]) => void, ms?: number, ...args: any[]): any;',
+    'declare function clearTimeout(timeoutId: any): void;',
+    'declare function setInterval(callback: (...args: any[]) => void, ms?: number, ...args: any[]): any;',
+    'declare function clearInterval(intervalId: any): void;',
+    'declare function queueMicrotask(callback: () => void): void;',
+    'declare function structuredClone<T>(value: T): T;',
+    'declare class TextEncoder { encode(input?: string): Uint8Array; }',
+    'declare class TextDecoder { constructor(label?: string); decode(input?: ArrayBufferView | ArrayBuffer): string; }',
+    'declare class URL { constructor(url: string, base?: string | URL); href: string; origin: string; protocol: string; host: string; hostname: string; port: string; pathname: string; search: string; searchParams: URLSearchParams; hash: string; toString(): string; }',
+    'declare class URLSearchParams { constructor(init?: string | Record<string, string> | Iterable<[string, string]>); get(name: string): string | null; getAll(name: string): string[]; has(name: string): boolean; set(name: string, value: string): void; append(name: string, value: string): void; delete(name: string): void; toString(): string; [Symbol.iterator](): IterableIterator<[string, string]>; }',
+    'declare class AbortController { readonly signal: AbortSignal; abort(reason?: unknown): void; }',
+    'declare interface AbortSignal { readonly aborted: boolean; readonly reason: unknown; addEventListener(type: string, listener: (...args: any[]) => void, options?: unknown): void; removeEventListener(type: string, listener: (...args: any[]) => void): void; }',
+    'declare const process: { readonly platform: string; readonly arch: string; readonly version: string; readonly versions: Record<string, string>; readonly pid: number; cwd(): string; };',
+  ]
+
+  for (const bare of [...TIER_A_SAFE_PURE_BUILTINS].sort()) {
+    for (const modId of [bare, `node:${bare}`]) {
+      lines.push(`declare module ${JSON.stringify(modId)};`)
+    }
+  }
+
+  const fsReadOnlyBody = [
+    'export function readFileSync(path: string | URL, options?: unknown): any;',
+    'export function readdirSync(path: string | URL, options?: unknown): any[];',
+    'export function existsSync(path: string | URL): boolean;',
+    'export function statSync(path: string | URL, options?: unknown): any;',
+    'export function lstatSync(path: string | URL, options?: unknown): any;',
+    'export function readlinkSync(path: string | URL, options?: unknown): any;',
+    'export function realpathSync(path: string | URL, options?: unknown): string;',
+    'export function accessSync(path: string | URL, mode?: number): void;',
+    'export function createReadStream(path: string | URL, options?: unknown): any;',
+    'export const constants: Record<string, number>;',
+  ].join(' ')
+  for (const modId of ['fs', 'node:fs']) {
+    lines.push(`declare module ${JSON.stringify(modId)} { ${fsReadOnlyBody} }`)
+  }
+
+  const fsPromisesReadOnlyBody = [
+    'export function readFile(path: string | URL, options?: unknown): Promise<any>;',
+    'export function readdir(path: string | URL, options?: unknown): Promise<any[]>;',
+    'export function stat(path: string | URL, options?: unknown): Promise<any>;',
+    'export function lstat(path: string | URL, options?: unknown): Promise<any>;',
+    'export function readlink(path: string | URL, options?: unknown): Promise<any>;',
+    'export function realpath(path: string | URL, options?: unknown): Promise<string>;',
+    'export function access(path: string | URL, mode?: number): Promise<void>;',
+  ].join(' ')
+  for (const modId of ['fs/promises', 'node:fs/promises']) {
+    lines.push(`declare module ${JSON.stringify(modId)} { ${fsPromisesReadOnlyBody} }`)
+  }
+
+  return lines.join('\n')
 }
 
 export function compilePluginFiles(input: Readonly<{
@@ -767,11 +858,56 @@ export function compilePluginFiles(input: Readonly<{
   entryFile: string
   files: readonly HotplugPluginSourceFile[]
   resolvedDeps: Map<string, ResolvedPluginDep>
+  declaredPermissions?: RayHotplugDeclaredPermissions
+  skipAstGateForSandboxTestOnly?: boolean
 }>): CompiledPluginOutput {
   const compiledEntryFile = toCompiledEntryFile(input.entryFile)
   const runtimeFiles = input.files.filter(
     f => f.path === input.entryFile || !NON_RUNTIME_TEST_FILE_RE.test(f.path),
   )
+
+  for (const f of runtimeFiles) {
+    const p = f.path
+    if (
+      p === ''
+      || p.includes('\0')
+      || p.includes('\\')
+      || p.startsWith('/')
+      || /^[A-Za-z]:/u.test(p)
+    ) {
+      throw new Error(`RAY_AST_BANNED_MODULE: 非法插件源码路径 ${p}`)
+    }
+    const norm = posix.normalize(p.replace(/^\.\//u, ''))
+    if (
+      norm === '..'
+      || norm.startsWith('../')
+      || norm.startsWith('/')
+      || norm === '__ray_node_builtins__.d.ts'
+      || norm.startsWith('__ray_stub_')
+    ) {
+      throw new Error(`RAY_AST_BANNED_MODULE: 插件源码路径越界或保留文件名冲突 ${p}`)
+    }
+  }
+
+  let astGateVersion: string = RAY_HOTPLUG_AST_GATE_VERSION
+  let astGateDigest = ''
+  let observedHostApis: readonly RayHotplugHostApi[] = Object.freeze([])
+
+  if (!input.skipAstGateForSandboxTestOnly) {
+    const astResult = inspectPluginAstSafety(
+      runtimeFiles,
+      input.declaredPermissions === undefined ? {} : { declaredPermissions: input.declaredPermissions },
+    )
+    astGateVersion = astResult.astGateVersion
+    astGateDigest = astResult.astGateDigest
+    observedHostApis = astResult.observedHostApis
+    if (!astResult.ok) {
+      throw new Error(astResult.reason ?? 'TypeScript AST 静态安全门禁拒绝编译')
+    }
+  } else {
+    astGateDigest = sha256Text('sandbox-test-skipped')
+  }
+
   const hasTs = runtimeFiles.some(f => TS_EXT_RE.test(f.path))
   const compiledFiles = new Map<string, string>()
 
@@ -806,6 +942,9 @@ export function compilePluginFiles(input: Readonly<{
       compiledFiles,
       compiledEntryFile,
       resolvedDeps: input.resolvedDeps,
+      astGateVersion,
+      astGateDigest,
+      observedHostApis,
     }
   }
 
@@ -815,18 +954,18 @@ export function compilePluginFiles(input: Readonly<{
   const virtualFiles = new Map<string, string>()
   const rootFileNames: string[] = []
 
+  const nodeBuiltinsVPath = posix.join(virtualRoot, '__ray_node_builtins__.d.ts')
+  virtualFiles.set(nodeBuiltinsVPath, createVirtualNodeBuiltinsDts())
+  rootFileNames.push(nodeBuiltinsVPath)
+
   for (const f of runtimeFiles) {
     const vPath = posix.join(virtualRoot, f.path)
     virtualFiles.set(vPath, f.content)
-    if (TS_EXT_RE.test(f.path) || /\.(?:js|mjs|cjs)$/iu.test(f.path)) {
+    if (TS_EXT_RE.test(f.path) || /\.(?:js|jsx|mjs|cjs)$/iu.test(f.path)) {
       rootFileNames.push(vPath)
     }
   }
 
-  const nodeBuiltinsVPath = posix.join(virtualRoot, '__ray_node_builtins__.d.ts')
-  virtualFiles.set(nodeBuiltinsVPath, createVirtualNodeBuiltinsDts())
-
-  const typesNodeDir = discoverPackageDirViaRequire('@types/node')
   const compilerOptions: TsNamespace.CompilerOptions = {
     target: ts.ScriptTarget.ES2024,
     module: ts.ModuleKind.ESNext,
@@ -842,7 +981,8 @@ export function compilePluginFiles(input: Readonly<{
     isolatedModules: true,
     rootDir: virtualRoot,
     outDir: virtualOut,
-    ...(typesNodeDir ? { types: ['node'], typeRoots: [dirname(typesNodeDir)] } : {}),
+    lib: ['lib.es2024.d.ts'],
+    types: [],
   }
 
   const emittedFiles = new Map<string, string>()
@@ -929,32 +1069,69 @@ export function compilePluginFiles(input: Readonly<{
     getCurrentDirectory: () => process.cwd(),
   }
 
+  host.resolveTypeReferenceDirectives = (typeDirectiveNames) =>
+    typeDirectiveNames.map(() => undefined)
+
   host.resolveModuleNames = (moduleNames, containingFile) => {
     const isDeclExtension = (ext: string | undefined): boolean =>
       ext === ts.Extension.Dts || ext === ts.Extension.Dmts || ext === ts.Extension.Dcts
+    const isAtTypesNode = (filePath: string | undefined): boolean =>
+      filePath !== undefined && /(?:^|[/\\])@types[/\\]node(?:[/\\]|$)/iu.test(filePath)
 
     return moduleNames.map((modName) => {
       if (!isVirtualPath(containingFile)) {
+        const trimmed = modName.trim()
+        if (
+          trimmed === ''
+          || modName !== trimmed
+          || trimmed.includes('\0')
+          || trimmed.includes('\\')
+          || trimmed.startsWith('/')
+          || /^[A-Za-z]:/u.test(trimmed)
+        ) {
+          return undefined
+        }
+        const depBuiltinClass = classifyBuiltinModuleSpecifier(trimmed)
+        if (depBuiltinClass === 'tier-c-banned') {
+          return undefined
+        }
+        if (depBuiltinClass === 'tier-a' || depBuiltinClass === 'tier-b-fs' || depBuiltinClass === 'tier-b-fs-promises') {
+          return {
+            resolvedFileName: nodeBuiltinsVPath,
+            isExternalLibraryImport: true,
+            extension: ts.Extension.Dts,
+          }
+        }
+        if (!trimmed.startsWith('./') && !trimmed.startsWith('../') && trimmed.includes(':')) {
+          return undefined
+        }
         const res = ts.resolveModuleName(modName, containingFile, compilerOptions, realModuleResHost)
+        if (res.resolvedModule && isAtTypesNode(res.resolvedModule.resolvedFileName)) {
+          return undefined
+        }
         if (res.resolvedModule && isDeclExtension(res.resolvedModule.extension)) {
           return res.resolvedModule
         }
         return res.resolvedModule
       }
 
-      if (modName.startsWith('./') || modName.startsWith('../')) {
+      const relContaining = containingFile.startsWith(`${virtualRoot}/`)
+        ? containingFile.slice(`${virtualRoot}/`.length)
+        : undefined
+      const specValidation = validateHotplugModuleSpecifier(modName, relContaining)
+      if (!specValidation.ok) {
+        return undefined
+      }
+
+      if (specValidation.kind === 'relative') {
         const res = ts.resolveModuleName(modName, containingFile, compilerOptions, moduleResHost)
-        if (res.resolvedModule && isVirtualPath(res.resolvedModule.resolvedFileName)) {
+        if (res.resolvedModule && res.resolvedModule.resolvedFileName.startsWith(`${virtualRoot}/`)) {
           return res.resolvedModule
         }
         return undefined
       }
 
-      if (modName === 'node' || BUILTIN_SET.has(modName)) {
-        if (typesNodeDir !== undefined) {
-          const res = ts.resolveModuleName(modName, join(typesNodeDir, 'index.d.ts'), compilerOptions, realModuleResHost)
-          if (res.resolvedModule) return res.resolvedModule
-        }
+      if (specValidation.kind === 'tier-a' || specValidation.kind === 'tier-b-fs' || specValidation.kind === 'tier-b-fs-promises') {
         return {
           resolvedFileName: nodeBuiltinsVPath,
           isExternalLibraryImport: true,
@@ -1058,10 +1235,29 @@ export function compilePluginFiles(input: Readonly<{
     throw new Error(`TypeScript 编译未生成预期入口文件：${compiledEntryFile}`)
   }
 
+  if (!input.skipAstGateForSandboxTestOnly) {
+    const compiledAstFiles = [...compiledFiles.entries()]
+      .filter(([path]) => /\.(?:ts|tsx|mts|cts|js|mjs|cjs|jsx)$/iu.test(path))
+      .map(([path, content]) => ({ path, content }))
+    const compiledAstResult = inspectPluginAstSafety(
+      compiledAstFiles,
+      input.declaredPermissions === undefined ? {} : { declaredPermissions: input.declaredPermissions },
+    )
+    astGateVersion = compiledAstResult.astGateVersion
+    astGateDigest = compiledAstResult.astGateDigest
+    observedHostApis = compiledAstResult.observedHostApis
+    if (!compiledAstResult.ok) {
+      throw new Error(compiledAstResult.reason ?? 'TypeScript AST 静态安全门禁拒绝编译产物')
+    }
+  }
+
   return {
     compiledFiles,
     compiledEntryFile,
     resolvedDeps: input.resolvedDeps,
+    astGateVersion,
+    astGateDigest,
+    observedHostApis,
   }
 }
 
