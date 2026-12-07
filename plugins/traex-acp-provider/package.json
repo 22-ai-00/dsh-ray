@@ -1,6 +1,6 @@
 {
   "name": "@dsh-ray/traex-acp-provider",
-  "version": "0.3.7",
+  "version": "0.3.8",
   "description": "Use local TraeX and Antigravity (agy) coding agents as DeepSeek Harness model providers over ACP.",
   "license": "MIT",
   "type": "module",
