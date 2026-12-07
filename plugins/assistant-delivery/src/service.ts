@@ -2165,6 +2165,11 @@ export class AssistantDeliveryService extends Service {
       if (!isTrustedDeliveryPresentationProducer(producer)) return
       return this.bindPresentationProducer('assistant-evolution', producer)
     })
+    try {
+      this.deliveryStore.reconcileColdReloadSessionLeases()
+    } catch (error) {
+      ctx.logger.warn(`assistant-delivery: failed to reconcile stale session leases on startup: ${String(error)}`)
+    }
     if (config.schedulerEnabled) this.start()
     ctx.effect(() => async () => {
       const leases = this.sessionLeases

@@ -29,10 +29,12 @@ test('dream agent exposes exactly one submit tool and records only cited ideas',
   await mountAgentLoopTestDependencies(ctx, { workingDirectory: true, tools: { mode: 'native' } })
   let surface: readonly string[] = []
   let requests = 0
+  const capturedRequests: GenerateOptions[] = []
   class Adapter extends LlmAdapter {
     override async resolveModel(provider: string, model: string) { return { provider, id: model, name: model } }
     override async *stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
       requests += 1
+      capturedRequests.push(options)
       const agent = ctx.agents.get(SessionId(options.sessionId!))!
       agent.session.append('approval/policy', { policy: 'ask' }); setApprovalReviewer(agent.session, 'user')
       if (requests === 1) {
@@ -76,6 +78,7 @@ test('dream agent exposes exactly one submit tool and records only cited ideas',
   expect(result).toMatchObject({ outcome: 'succeeded', ideaCount: 1 })
   expect(surface).toEqual(['dream_submit_ideas'])
   expect(recorded).toHaveLength(1)
+  expect(JSON.stringify(capturedRequests)).toContain('简体中文')
   // The unattended wake must be a background initiator so Policy never applies
   // foreground/human-approval semantics to the dream tool call.
   expect(initiators).toEqual([{ initiator: 'background', principal: 'p' }])

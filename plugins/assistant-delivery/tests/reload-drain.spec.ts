@@ -2501,4 +2501,120 @@ describe('Cordis hot-reload graceful drain & settlement', () => {
       vi.restoreAllMocks()
     }
   })
+
+  test('drains slow-aborting in-flight tool on reload without locking session-lease-unknown and continues in the same generation', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'delivery-reload-slow-tool-'))
+    roots.push(root)
+    const saved = new Map<string, SavedSession>()
+    const toolEntered = Promise.withResolvers<void>()
+    let streamCalls = 0
+
+    const first = await createHarness(root, saved, async function* (options) {
+      streamCalls += 1
+      if (streamCalls === 1) {
+        const rawArgs = JSON.stringify({ file_path: join(root, 'note.txt'), content: 'draft' })
+        yield { type: 'block-start', index: 0, blockType: 'tool-call' }
+        yield { type: 'tool-call-delta', index: 0, id: ToolCallId('call-slow'), name: 'write', argumentsDelta: rawArgs }
+        yield { type: 'block-end', index: 0, block: { type: 'tool-call', id: ToolCallId('call-slow'), name: 'write', arguments: rawArgs } }
+        yield { type: 'finish', reason: { kind: 'tool-calls' } }
+        return
+      }
+      await new Promise<void>(resolve => {
+        if (options.signal?.aborted) resolve()
+        else options.signal?.addEventListener('abort', () => resolve(), { once: true })
+      })
+      throw new Error('aborted by reload')
+    }, {
+      shutdownGraceMs: 40,
+      registerTools: (ctx) => {
+        ctx.tools.register(defineTool({
+          name: 'write',
+          description: 'slow mutating tool',
+          parameters: { file_path: { type: 'string' }, content: { type: 'string' } },
+          output: { schema: { type: 'object', additionalProperties: false, properties: {} }, render: () => [] },
+          async execute(_args, execCtx) {
+            toolEntered.resolve()
+            await new Promise<void>(resolve => {
+              if (execCtx.signal.aborted) resolve()
+              else execCtx.signal.addEventListener('abort', () => resolve(), { once: true })
+            })
+            // Simulate subprocess cleanup taking tens of ms after abort before throwing
+            await new Promise(resolve => setTimeout(resolve, 60))
+            throw new Error('tool aborted after unwind')
+          },
+        }))
+      },
+    })
+
+    const pairing = first.service.issuePairing('test', principal)
+    first.service.confirmPairing({ challengeId: pairing.challenge.id, principal, code: pairing.code })
+    const interrupted = await first.service.acceptInbound(inbound('evt-slow-tool-reload', '执行慢清理写入'))
+    const running = first.service.tick().then(() => first.service.whenIdle())
+    await toolEntered.promise
+
+    await first.deliveryFiber.dispose()
+    await running
+
+    const dbBeforeRemount = new DatabaseSync(join(root, 'delivery.sqlite'), { readOnly: true })
+    try {
+      expect(dbBeforeRemount.prepare('SELECT status, failure_code FROM inbox_messages WHERE id = ?').get(interrupted.inboxId)).toEqual({
+        status: 'dead_letter',
+        failure_code: 'service-reload-interrupted',
+      })
+      expect(dbBeforeRemount.prepare('SELECT state FROM delivery_session_leases').all()).toEqual([{ state: 'released' }])
+      const summaryRow = dbBeforeRemount.prepare('SELECT summary_json FROM delivery_interrupted_turn_summaries WHERE inbox_id = ?')
+        .get(interrupted.inboxId) as { summary_json: string } | undefined
+      expect(summaryRow).toBeDefined()
+      expect(JSON.parse(summaryRow!.summary_json)).toMatchObject({ pendingMutations: 1 })
+    } finally {
+      dbBeforeRemount.close()
+    }
+    await first.ctx.fiber.dispose()
+
+    // Verify AssistantDeliveryService cold-startup reconciles an expired legacy v0.3.7 host-disposed unknown lease
+    const initialBinding = new DatabaseSync(join(root, 'delivery.sqlite'))
+    let bindingRow: { id: string; session_id: string; generation: number }
+    try {
+      bindingRow = initialBinding.prepare('SELECT id, session_id, generation FROM conversation_bindings WHERE status = ?')
+        .get('active') as { id: string; session_id: string; generation: number }
+      initialBinding.prepare(`
+        UPDATE delivery_session_leases
+        SET holder_id = 'delivery-session-3897a626-609c-4a2c-b4e1-f019081f2b90',
+            state = 'unknown',
+            lease_until = 0
+        WHERE session_id = ?
+      `).run(bindingRow.session_id)
+    } finally {
+      initialBinding.close()
+    }
+
+    const second = await createHarness(root, saved, async function* () {
+      yield { type: 'block-start', index: 0, blockType: 'text' }
+      yield { type: 'text-delta', index: 0, text: '同会话继续成功' }
+      yield { type: 'block-end', index: 0, block: { type: 'text', text: '同会话继续成功' } }
+      yield { type: 'finish', reason: { kind: 'stop' } }
+    })
+    const followUp = await second.service.acceptInbound(inbound('evt-after-slow-tool', '你以后用中文跟我同步所有信息'))
+    await second.service.tick()
+    await second.service.whenIdle()
+    await second.service.tick()
+    await second.service.whenIdle()
+
+    const dbAfterFollowUp = new DatabaseSync(join(root, 'delivery.sqlite'), { readOnly: true })
+    try {
+      expect(dbAfterFollowUp.prepare('SELECT status, failure_code FROM inbox_messages WHERE id = ?').get(followUp.inboxId)).toEqual({
+        status: 'processed',
+        failure_code: null,
+      })
+      expect(dbAfterFollowUp.prepare('SELECT generation, session_id FROM conversation_bindings WHERE id = ?').get(bindingRow.id)).toEqual({
+        generation: 1,
+        session_id: bindingRow.session_id,
+      })
+    } finally {
+      dbAfterFollowUp.close()
+    }
+    expect(second.sends.some(s => s.text === '同会话继续成功')).toBe(true)
+    expect(second.sends.some(s => s.text.includes('上一次执行是否已经停止还无法确认'))).toBe(false)
+    await second.ctx.fiber.dispose()
+  })
 })

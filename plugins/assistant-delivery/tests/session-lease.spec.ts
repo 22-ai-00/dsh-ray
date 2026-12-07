@@ -6,6 +6,11 @@ import { DatabaseSync } from 'node:sqlite'
 import { afterEach, describe, expect, test } from 'vitest'
 import { DeliveryStore } from '../src/store.ts'
 import { deliverySchemaVersion } from '../src/sqlite.ts'
+import {
+  createLocalSessionLeaseHolderId,
+  isLegacyLocalDeliveryHolderId,
+  isLocalSessionLeaseHolderDead,
+} from '../src/local-lease-holder.ts'
 
 const roots: string[] = []
 afterEach(async () => { await Promise.all(roots.splice(0).map(root => rm(root, { recursive: true, force: true }))) })
@@ -176,6 +181,110 @@ describe('session leases', () => {
     f.store.markInboxDispatching({ inboxId: inbox.id, ownerId: 'inbox-worker', fencingToken: second.fencingToken, binding: f.binding })
     expect(f.store.deferInboxForSessionLease({ inboxId: inbox.id, ownerId: 'inbox-worker', fencingToken: second.fencingToken, retryAt: 10 })).toBe(false)
     expect(lease.kind).toBe('claimed')
+    f.store.close()
+  })
+
+  test('identifies provably dead local PID lease holders without misclassifying live or non-PID holders', () => {
+    const ownHolder = createLocalSessionLeaseHolderId()
+    expect(ownHolder).toMatch(new RegExp(`^delivery-session-pid${process.pid}(?:-t\\d+)?-[0-9a-f-]{36}$`, 'u'))
+    expect(isLocalSessionLeaseHolderDead(ownHolder)).toBe(false)
+    expect(isLegacyLocalDeliveryHolderId(ownHolder)).toBe(false)
+    expect(isLegacyLocalDeliveryHolderId('delivery-session-3897a626-609c-4a2c-b4e1-f019081f2b90')).toBe(true)
+    expect(isLocalSessionLeaseHolderDead('crashed-delivery-host')).toBe(false)
+    expect(isLocalSessionLeaseHolderDead('worker-b')).toBe(false)
+    expect(isLocalSessionLeaseHolderDead('delivery-session-pid2147483646-t1-00000000-0000-0000-0000-000000000000')).toBe(true)
+    if (process.platform === 'linux' && process.ppid > 0 && process.ppid !== process.pid) {
+      expect(
+        isLocalSessionLeaseHolderDead(`delivery-session-pid${process.ppid}-t999999999999999-00000000-0000-0000-0000-000000000000`),
+      ).toBe(true)
+    }
+  })
+
+  test('reclaims and reconciles expired unknown leases from dead PIDs or legacy host-disposed reloads while fencing non-PID hosts', async () => {
+    const f = await fixture()
+    const target = { kind: 'bound' as const, binding: f.binding }
+    const claim = f.store.claimSessionLease(target, 'delivery-session-pid2147483646-t1-00000000-0000-0000-0000-000000000000', 5)
+    if (claim.kind !== 'claimed') throw new Error('expected dead-pid claim')
+    expect(f.store.markSessionLeaseDispatched(claim.lease)).toBe(true)
+    expect(f.store.finishSessionLease(claim.lease, { quiescent: false })).toBe(true)
+
+    // While lease_until > now, dead-PID unknown stays fenced until lease expiry, then recovers cleanly
+    f.now(12)
+    expect(f.store.reconcileColdReloadSessionLeases()).toBe(0)
+    f.now(20)
+    const reclaimed = f.store.claimSessionLease(target, 'live-replacement-worker', 5)
+    expect(reclaimed).toMatchObject({
+      kind: 'claimed',
+      lease: { fencingToken: 2 },
+    })
+    if (reclaimed.kind !== 'claimed') throw new Error('expected reclaimed lease')
+    expect(f.store.finishSessionLease(reclaimed.lease, { quiescent: true })).toBe(true)
+
+    // A non-PID holder must never be auto-healed even after expiry
+    const nonPid = f.store.claimSessionLease(target, 'crashed-delivery-host', 5)
+    if (nonPid.kind !== 'claimed') throw new Error('expected non-pid claim')
+    expect(f.store.markSessionLeaseDispatched(nonPid.lease)).toBe(true)
+    expect(f.store.finishSessionLease(nonPid.lease, { quiescent: false })).toBe(true)
+    f.now(30)
+    expect(f.store.reconcileColdReloadSessionLeases()).toBe(0)
+    expect(f.store.claimSessionLease(target, 'other-host', 5)).toEqual({ kind: 'unknown' })
+
+    // A legacy UUID holder is reconciled ONLY when latest foreground termination was host-disposed reload
+    const legacyDatabase = new DatabaseSync(f.path)
+    try {
+      legacyDatabase.prepare(`
+        UPDATE delivery_session_leases
+        SET holder_id = 'delivery-session-3897a626-609c-4a2c-b4e1-f019081f2b90', state = 'unknown', lease_until = 25
+        WHERE session_id = ?
+      `).run(f.binding.sessionId)
+      const owner = f.store.getPrincipal(f.principal)!
+      const reloadedInbox = f.store.acceptInbound({
+        channel: 'lark',
+        account: 'bot-1',
+        eventId: 'evt-legacy-reload',
+        occurredAt: 20,
+        principal: f.principal,
+        conversation: f.conversation,
+        kind: 'text',
+        text: 'interrupted',
+      }).record
+      legacyDatabase.prepare(`UPDATE inbox_messages SET status = 'dead_letter', binding_id = ?, failure_code = 'service-reload-interrupted' WHERE id = ?`)
+        .run(f.binding.id, reloadedInbox.id)
+      legacyDatabase.prepare(`
+        INSERT INTO delivery_foreground_executions (
+          inbox_id, workspace, preset, principal_record_id, principal_version,
+          binding_id, binding_version, binding_generation, dispatched_at,
+          status, quiescent, completed_at, execution_ref, model_selection_state,
+          termination_json
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 21, 'unknown', 0, 22, ?, 'missing', ?)
+      `).run(
+        reloadedInbox.id,
+        f.binding.workspace,
+        f.binding.agentPreset,
+        owner.id,
+        owner.version,
+        f.binding.id,
+        f.binding.version,
+        f.binding.generation,
+        reloadedInbox.id,
+        JSON.stringify({
+          protocol: 'assistant-delivery/foreground-termination/v1',
+          producer: 'delivery-agent',
+          kind: 'interrupted',
+          causeCode: 'host-disposed',
+          handleDisposed: false,
+          effects: 'unknown',
+          replay: 'forbidden',
+        }),
+      )
+    } finally {
+      legacyDatabase.close()
+    }
+    expect(f.store.reconcileColdReloadSessionLeases()).toBe(1)
+    expect(f.store.claimSessionLease(target, 'post-upgrade-host', 5)).toMatchObject({
+      kind: 'claimed',
+      lease: { fencingToken: 4 },
+    })
     f.store.close()
   })
 })

@@ -76,6 +76,7 @@ import {
 import type { AcceptanceContract, AcceptedExecution, ForegroundExecution } from './acceptance.js'
 import type { ForegroundTaskIdentity, OwnerForegroundToolInput } from './foreground-observation.js'
 import { openDeliveryDatabase } from './sqlite.js'
+import { isLegacyLocalDeliveryHolderId, isLocalSessionLeaseHolderDead } from './local-lease-holder.js'
 import type { SessionLease, SessionLeaseClaim, SessionLeaseTarget } from './session-lease-types.js'
 import {
   deriveDeterministicallyDeidentifiedWorkflowTemplate,
@@ -10552,14 +10553,20 @@ export class DeliveryStore {
           if (!sharedCanonicalOwner) return { kind: 'denied' }
         }
       } catch { return { kind: 'denied' } }
-      if (row.state === 'unknown') return { kind: 'unknown' }
-      if (row.state === 'dispatched') {
+      if (row.state === 'unknown') {
+        if (!(row.lease_until <= now && isLocalSessionLeaseHolderDead(row.holder_id))) {
+          return { kind: 'unknown' }
+        }
+      } else if (row.state === 'dispatched') {
         if (row.lease_until > now) return { kind: 'busy' }
-        this.database.prepare("UPDATE delivery_session_leases SET state = 'unknown' WHERE session_id = ? AND fencing_token = ? AND state = 'dispatched'")
-          .run(sessionId, row.fencing_token)
+        if (!isLocalSessionLeaseHolderDead(row.holder_id)) {
+          this.database.prepare("UPDATE delivery_session_leases SET state = 'unknown' WHERE session_id = ? AND fencing_token = ? AND state = 'dispatched'")
+            .run(sessionId, row.fencing_token)
+          return { kind: 'unknown' }
+        }
+      } else if (row.state !== 'prepared' && row.state !== 'released') {
         return { kind: 'unknown' }
       }
-      if (row.state !== 'prepared' && row.state !== 'released') return { kind: 'unknown' }
       if (row.state === 'prepared' && row.lease_until > now) return { kind: 'busy' }
       const token = row.fencing_token + 1
       if (!Number.isSafeInteger(token)) return { kind: 'denied' }
@@ -10605,6 +10612,55 @@ export class DeliveryStore {
     if (!lease || typeof result?.quiescent !== 'boolean' || !this.sessionLeaseShape(lease)) return false
     return Number(this.database.prepare("UPDATE delivery_session_leases SET state = ? WHERE session_id = ? AND holder_id = ? AND fencing_token = ? AND state IN ('prepared', 'dispatched', 'unknown')")
       .run(result.quiescent ? 'released' : 'unknown', lease.sessionId, lease.holderId, lease.fencingToken).changes) === 1
+  }
+
+  reconcileColdReloadSessionLeases(): number {
+    this.assertOpen()
+    const now = this.now()
+    if (!Number.isSafeInteger(now) || now < 0) return 0
+    return this.transaction(() => {
+      const unknownRows = this.database.prepare(
+        "SELECT session_id, holder_id, fencing_token, lease_until FROM delivery_session_leases WHERE state = 'unknown' AND lease_until <= ?",
+      ).all(now) as Array<{ session_id: string; holder_id: string; fencing_token: number; lease_until: number }>
+      if (unknownRows.length === 0) return 0
+      const latestExecStmt = this.database.prepare(`
+        SELECT exec.status AS exec_status,
+          json_extract(exec.termination_json, '$.causeCode') AS cause_code,
+          inbox.failure_code AS inbox_failure
+        FROM delivery_foreground_executions AS exec
+        JOIN conversation_bindings AS b ON b.id = exec.binding_id
+        LEFT JOIN inbox_messages AS inbox ON inbox.id = exec.inbox_id
+        WHERE b.session_id = ?
+        ORDER BY exec.dispatched_at DESC, exec.rowid DESC
+        LIMIT 1
+      `)
+      const releaseStmt = this.database.prepare(
+        "UPDATE delivery_session_leases SET state = 'released' WHERE session_id = ? AND holder_id = ? AND fencing_token = ? AND state = 'unknown'",
+      )
+      let healed = 0
+      for (const row of unknownRows) {
+        let recoverable = isLocalSessionLeaseHolderDead(row.holder_id)
+        if (!recoverable && isLegacyLocalDeliveryHolderId(row.holder_id)) {
+          const latest = latestExecStmt.get(row.session_id) as {
+            exec_status: string | null
+            cause_code: string | null
+            inbox_failure: string | null
+          } | undefined
+          if (latest !== undefined
+            && latest.exec_status === 'unknown'
+            && (latest.cause_code === 'host-disposed'
+              || latest.inbox_failure === 'service-reload-interrupted'
+              || latest.inbox_failure === 'config-reload-interrupted')) {
+            recoverable = true
+          }
+        }
+        if (!recoverable) continue
+        if (Number(releaseStmt.run(row.session_id, row.holder_id, row.fencing_token).changes) === 1) {
+          healed += 1
+        }
+      }
+      return healed
+    })
   }
 
   private sessionLeaseShape(lease: SessionLease): boolean {

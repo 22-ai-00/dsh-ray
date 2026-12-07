@@ -1992,7 +1992,7 @@ export class DshDeliveryRuntime implements DeliveryInboundRuntime {
           handle,
           undefined,
           false,
-          10_000,
+          control?.controller.signal.reason instanceof ReloadInterruptedError ? 1_500 : 10_000,
           control,
         )
       } finally {
@@ -2386,10 +2386,33 @@ export class DshDeliveryRuntime implements DeliveryInboundRuntime {
           clearDeadline = () => clearTimeout(timeout)
         })
     let removeAbort: (() => void) | undefined
+    let clearReloadGrace: (() => void) | undefined
     const aborted = control === undefined
       ? undefined
-      : new Promise<'aborted'>(resolve => {
-          const abort = (): void => resolve('aborted')
+      : new Promise<'aborted' | 'timed-out'>(resolve => {
+          let reloadGraceTimer: ReturnType<typeof setTimeout> | undefined
+          clearReloadGrace = () => {
+            if (reloadGraceTimer !== undefined) {
+              clearTimeout(reloadGraceTimer)
+              reloadGraceTimer = undefined
+            }
+          }
+          const abort = (): void => {
+            if (control.controller.signal.reason instanceof ReloadInterruptedError) {
+              const boundedReloadMs = timeoutMs === undefined ? 1_500 : Math.max(0, Math.min(1_500, timeoutMs))
+              if (boundedReloadMs <= 0) {
+                resolve('timed-out')
+                return
+              }
+              if (reloadGraceTimer === undefined) {
+                reloadGraceTimer = setTimeout(() => resolve('timed-out'), boundedReloadMs)
+                reloadGraceTimer.unref?.()
+              }
+              return
+            }
+            clearReloadGrace?.()
+            resolve('aborted')
+          }
           control.controller.signal.addEventListener('abort', abort, { once: true })
           removeAbort = () => control.controller.signal.removeEventListener('abort', abort)
           if (control.controller.signal.aborted) abort()
@@ -2419,6 +2442,7 @@ export class DshDeliveryRuntime implements DeliveryInboundRuntime {
             ...(abandonDisposal ? [Promise.resolve('abandoned' as const)] : []),
           ])
     } finally {
+      clearReloadGrace?.()
       removeAbort?.()
       clearDeadline?.()
     }

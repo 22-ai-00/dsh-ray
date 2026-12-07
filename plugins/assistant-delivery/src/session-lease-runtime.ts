@@ -1,7 +1,7 @@
-import { randomUUID } from 'node:crypto'
 import { Context, type Fiber, type FiberState } from '@deepseek-ai/cordis'
 import type { Agent, AgentHandle, AgentSetup, CreateAgentOptions, ResumeAgentOptions } from '@deepseek-ai/dsh-agent'
 import type { GenerateOptions, StreamChunk, UserMessage } from '@deepseek-ai/dsh-llm'
+import { createLocalSessionLeaseHolderId } from './local-lease-holder.js'
 import type { SessionLease, SessionLeaseClaim, SessionLeaseTarget } from './session-lease-types.js'
 
 // Cordis publishes this as an erased const enum. Keep the value type-checked
@@ -288,6 +288,7 @@ export class DeliverySessionLeases {
   readonly #active = new Map<string, SessionExecutionLease>()
   readonly #sharedHandles = new Map<string, SharedAgentEntry>()
   readonly #drainingHandles = new Map<string, Promise<void>>()
+  readonly #pendingDrains = new Set<Promise<void>>()
   readonly #agents = new WeakMap<Agent, SessionExecutionLease>()
   readonly #nativeInputs = new WeakMap<Agent, Set<NativeInputPermit>>()
   #factoryGeneration = 0
@@ -412,6 +413,14 @@ export class DeliverySessionLeases {
     this.#live = false
   }
 
+  #trackDrain(drainPromise: Promise<void>): Promise<void> {
+    const tracked = drainPromise.catch(() => {}).finally(() => {
+      this.#pendingDrains.delete(tracked)
+    })
+    this.#pendingDrains.add(tracked)
+    return drainPromise
+  }
+
   async finishTeardown(): Promise<void> {
     this.#live = false
     this.#teardownFinished = true
@@ -421,6 +430,20 @@ export class DeliverySessionLeases {
     for (const lease of this.#active.values()) {
       lease.cancel()
       lease.close()
+    }
+    if (this.#pendingDrains.size > 0) {
+      let timeout: ReturnType<typeof setTimeout> | undefined
+      try {
+        await Promise.race([
+          Promise.allSettled(this.#pendingDrains),
+          new Promise<void>(resolve => {
+            timeout = setTimeout(resolve, 1_500)
+            timeout.unref?.()
+          }),
+        ])
+      } finally {
+        if (timeout !== undefined) clearTimeout(timeout)
+      }
     }
   }
   /** Host-only, one occurrence per permit: a client source tag alone never grants owner authority. */
@@ -544,10 +567,12 @@ export class DeliverySessionLeases {
   #wrapSharedHandle(owner: Context, root: SessionExecutionLease, shared: SharedAgentEntry): AgentHandle {
     const drain = (): Promise<void> => {
       if (shared.drainPromise !== undefined) return shared.drainPromise
-      shared.drainPromise = Promise.resolve()
-        .then(() => shared.handle!.dispose())
-        .then(() => root.disposed(shared.handle!.agent))
-        .finally(() => shared.disposeScope?.())
+      shared.drainPromise = this.#trackDrain(
+        Promise.resolve()
+          .then(() => shared.handle!.dispose())
+          .then(() => root.disposed(shared.handle!.agent))
+          .finally(() => shared.disposeScope?.()),
+      )
       return shared.drainPromise
     }
     let released = false
@@ -621,10 +646,12 @@ export class DeliverySessionLeases {
             if (existing.refs <= 0 && !existing.disposed) {
               existing.disposed = true
               if (this.#sharedHandles.get(sessionId) === existing) this.#sharedHandles.delete(sessionId)
-              const draining = (existing.drainPromise ??= Promise.resolve()
-                .then(() => existing.handle!.dispose())
-                .then(() => existing.root.disposed(existing.handle!.agent))
-                .finally(() => existing.disposeScope?.())).finally(() => {
+              const draining = (existing.drainPromise ??= this.#trackDrain(
+                Promise.resolve()
+                  .then(() => existing.handle!.dispose())
+                  .then(() => existing.root.disposed(existing.handle!.agent))
+                  .finally(() => existing.disposeScope?.()),
+              )).finally(() => {
                 if (this.#drainingHandles.get(sessionId) === draining) this.#drainingHandles.delete(sessionId)
               })
               this.#drainingHandles.set(sessionId, draining)
@@ -782,9 +809,11 @@ export class DeliverySessionLeases {
         return this.#wrapSharedHandle(owner, lease, sharedEntry)
       }
       let disposal: Promise<void> | undefined
-      const drain = (): Promise<void> => disposal ??= Promise.resolve().then(() => handle.dispose())
-        .then(() => lease.disposed(handle.agent))
-        .finally(() => disposeScope?.())
+      const drain = (): Promise<void> => disposal ??= this.#trackDrain(
+        Promise.resolve().then(() => handle.dispose())
+          .then(() => lease.disposed(handle.agent))
+          .finally(() => disposeScope?.()),
+      )
       let detached = false
       // Controller consumers may retain only the Agent. The owner's fiber
       // must still await the native memoized disposer, not merely observe an
@@ -847,7 +876,7 @@ export class DeliverySessionLeases {
     if (allowConcurrent && existingRoot !== undefined && existingRoot.canAddCoHolder()) {
       return existingRoot.addCoHolder(signal)
     }
-    const claim = this.port.claim(target, `delivery-session-${randomUUID()}`, this.port.leaseMs)
+    const claim = this.port.claim(target, createLocalSessionLeaseHolderId(), this.port.leaseMs)
     if (claim.kind !== 'claimed') throw new SessionLeaseUnavailable(claim.kind)
     if (options?.promotableToCoHolder === true) {
       const rootAbort = new AbortController()
