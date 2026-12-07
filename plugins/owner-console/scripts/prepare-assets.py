@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 """Derive the small artwork files committed under `plugins/owner-console/assets/`.
 
-The multi-MB source artwork (`background.png` 1672x941, photorealistic Ray portrait
-avatar `1024x1024`) is far too heavy to inline in the Web client bundle. This script
-compresses it once; the derived files are committed, then `build-assets.mjs` inlines
-the WebP assets as data URIs into `src/artwork.ts`.
+The 02 水墨化鹏 source set (`background.png` 1672x941, `icon.png` 1254x1254) is far
+too heavy to inline in the Web client bundle. This script compresses it once; the
+derived files are committed, then `build-assets.mjs` inlines the WebP assets as data
+URIs into `src/artwork.ts`, while `feishu-avatar.jpg` provides the preset Feishu bot
+avatar.
 
 Usage:
-    python3 plugins/owner-console/scripts/prepare-assets.py --avatar /path/to/ray-portrait.jpg
+    python3 plugins/owner-console/scripts/prepare-assets.py --avatar /path/to/icon.png
     python3 plugins/owner-console/scripts/prepare-assets.py [SOURCE_DIR]
 
 `--avatar` regenerates only the avatar assets (`icon-128.webp`, `icon-256.webp`, and
@@ -40,14 +41,11 @@ HERO_WIDTH = 1254
 # opacity behind the chat and settings surfaces.
 BACKDROP_WIDTH = 960
 
-# Normalized portrait crop boxes (left, top, right, bottom) relative to 1024x1024
-# source framing, tuned so face + celadon winged hairpin remain centered in round crops:
-# - icon-128: tight head + hairpin crop legible at 18px/24px sidebar and header circles
-# - icon-256: balanced head-and-shoulders crop for 30px-52px header/welcome circles
-# - feishu-avatar: crisp 512x512 portrait for Feishu appPreset.avatar upload/preset
-ICON_128_RATIOS = (88 / 1024, 36 / 1024, 936 / 1024, 884 / 1024)
-ICON_256_RATIOS = (48 / 1024, 20 / 1024, 976 / 1024, 948 / 1024)
-FEISHU_AVATAR_RATIOS = (32 / 1024, 16 / 1024, 992 / 1024, 976 / 1024)
+# Icon glyph crop around the fish-and-peng roundel: the 1254x1254 source is paper-toned
+# with margin, so a square around the subject keeps the sidebar mark, seal, and Feishu
+# preset avatar legible while retaining the red sun and the bird's wing.
+ICON_BOX = (210, 157, 1090, 1037)
+INK_ICON_SOURCE_SIZE = (1254, 1254)
 
 
 def parse_args(argv: list[str]) -> argparse.Namespace:
@@ -75,11 +73,14 @@ def resolve_dir_avatar(directory: Path) -> Path:
     raise SystemExit(f"missing avatar image (avatar.jpg/avatar.png/icon.png) in {directory}")
 
 
-def proportional_crop(image: Image.Image, ratios: tuple[float, float, float, float]) -> Image.Image:
+def crop_square_avatar(image: Image.Image) -> Image.Image:
+    if image.size == INK_ICON_SOURCE_SIZE:
+        return image.crop(ICON_BOX)
     w, h = image.size
-    left, top, right, bottom = ratios
-    box = (round(left * w), round(top * h), round(right * w), round(bottom * h))
-    return image.crop(box)
+    side = min(w, h)
+    left = (w - side) // 2
+    top = (h - side) // 2
+    return image.crop((left, top, left + side, top + side))
 
 
 def save_webp(image: Image.Image, name: str, quality: int) -> None:
@@ -95,12 +96,12 @@ def save_jpeg(image: Image.Image, name: str, quality: int) -> None:
 
 
 def generate_avatar_assets(avatar_path: Path) -> None:
-    avatar = Image.open(avatar_path).convert("RGB")
-    icon_128 = proportional_crop(avatar, ICON_128_RATIOS).resize((128, 128), Image.LANCZOS)
+    avatar = crop_square_avatar(Image.open(avatar_path).convert("RGB"))
+    icon_128 = avatar.resize((128, 128), Image.LANCZOS)
     save_webp(icon_128, "icon-128.webp", 90)
-    icon_256 = proportional_crop(avatar, ICON_256_RATIOS).resize((256, 256), Image.LANCZOS)
+    icon_256 = avatar.resize((256, 256), Image.LANCZOS)
     save_webp(icon_256, "icon-256.webp", 88)
-    feishu_avatar = proportional_crop(avatar, FEISHU_AVATAR_RATIOS).resize((512, 512), Image.LANCZOS)
+    feishu_avatar = avatar.resize((512, 512), Image.LANCZOS)
     save_jpeg(feishu_avatar, "feishu-avatar.jpg", 92)
 
 

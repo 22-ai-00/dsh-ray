@@ -107,7 +107,7 @@ describe('owner console panel presentation', () => {
     expect(nodes.filter(node => node.type === 'img')).toHaveLength(3)
     expect(text(nodes)).toContain('文鳐 Ray')
 
-    // Sidebar entry: Ray's portrait icon, square-cropped into a round avatar.
+    // Sidebar entry: the same 02 水墨化鹏 icon, square-cropped into a round avatar.
     const icon = expand(OwnerConsoleIcon())
     expect(icon[0]!.props['aria-hidden']).toBe(true)
     const iconImage = icon.find(node => node.type === 'img')

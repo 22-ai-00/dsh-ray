@@ -180,7 +180,7 @@ function adaptPendingInteraction(raw: unknown, locale: LocaleFace | undefined): 
   return undefined
 }
 
-/** Sidebar entry: Ray's photorealistic portrait avatar, cropped square and shown as a round icon. */
+/** Sidebar entry: the 02 水墨化鹏 fish-and-peng mark, cropped square and shown as a round avatar. */
 export function OwnerConsoleIcon() {
   return el('span', { 'aria-hidden': true, style: { display: 'block', width: 18, height: 18, borderRadius: '50%', overflow: 'hidden', flex: 'none' } },
     el('img', { src: WENYAO_ICON_DATA_URI, alt: '', 'aria-hidden': 'true', draggable: false, 'data-owner-console-art': 'sidebar-icon',

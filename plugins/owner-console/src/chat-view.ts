@@ -678,7 +678,7 @@ export function OwnerConsoleConversation({ sessionId, renderFactorySlot, useSess
   })
 }
 
-/** Round Ray portrait avatar used by the slim chat header. */
+/** Round 02 水墨化鹏 fish-and-peng mark used by the slim chat header. */
 function ChatMark() {
   return el('img', {
     src: WENYAO_ICON_DATA_URI,
