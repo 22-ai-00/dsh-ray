@@ -240,7 +240,7 @@ export async function openWebProfile(options: OpenWebOptions): Promise<OpenWebOu
       ...(options.resolveWebUrl ? { resolve: options.resolveWebUrl } : {}),
       ...(options.sleep ? { sleep: options.sleep } : {}),
     })
-    if (entry.url !== undefined) {
+    if (entry.url !== undefined && entry.serviceActive !== false) {
       const browser = presentUrl(stdout, stderr, profile, entry.url, entry.source, ownerConsoleInstalled, options)
       return {
         exitCode: 0,
@@ -253,6 +253,14 @@ export async function openWebProfile(options: OpenWebOptions): Promise<OpenWebOu
     }
     if (entry.errors.length > 0) {
       for (const error of entry.errors) stderr.write(`open：${error}\n`)
+    } else if (entry.serviceActive === false) {
+      const detail = entry.notice
+        ? entry.notice.replace(/；[上下]面是日志中最近一次的 URL，重启后会变化。$/u, '。')
+        : `${profile}：受管服务未运行；先运行 dsh-ray start --profile ${profile}。`
+      stderr.write(`open：${detail}\n`)
+      if (entry.url !== undefined) {
+        stderr.write(`open：已拒绝打开未运行服务的历史 URL；如需查看日志中的旧地址，请运行 dsh-ray web-url --profile ${profile}。\n`)
+      }
     } else if (entry.notice) {
       stderr.write(`open：${entry.notice}\n`)
     } else {

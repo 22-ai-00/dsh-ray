@@ -60,7 +60,8 @@ elif [[ "$SERVICE_KIND" == 'systemd' ]]; then
     printf 'dsh-ray restart: systemd user service 尚未安装：%s\n' "$TARGET" >&2
     exit 1
   fi
-  systemctl --user restart "$TARGET"
+  source "$SCRIPT_DIRECTORY/common.sh"
+  dsh_ray_restart_resident_service "$PROFILE" 0 "${DSH_HOME:-$HOME/.dsh}" '重建后的插件'
 else
   TARGET="DSH profile $PROFILE"
   schtasks.exe /Query /TN "$TARGET" >/dev/null

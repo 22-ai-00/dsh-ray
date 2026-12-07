@@ -258,6 +258,18 @@ describe('controlManagedService', () => {
     expect(retryAttempts).toBe(2)
     expect(retryFail.errors[0]).toMatch(/启动失败：second fail/)
     expect(retryFail.messages).toEqual([])
+
+    const resetFail = await controlManagedService('linux', home, 'web', 'restart', (_command, args) => {
+      if (args[1] === 'show') {
+        return { status: 0, stdout: 'LoadState=loaded\nActiveState=failed\nSubState=failed\nMainPID=0\nControlPID=0\n', stderr: '' }
+      }
+      if (args[1] === 'reset-failed') {
+        return { status: 1, stdout: '', stderr: 'dbus denied' }
+      }
+      return { status: 1, stdout: '', stderr: 'restart failed' }
+    }, false)
+    expect(resetFail.errors[0]).toContain('restart failed')
+    expect(resetFail.errors[0]).toContain('dbus denied')
   })
 
   test('macOS：stop 用 bootout 且保留 plist；未加载时视作已停止', async () => {

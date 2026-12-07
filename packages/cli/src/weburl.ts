@@ -31,6 +31,8 @@ export interface ProfileWebUrl {
   url?: string
   /** 来源描述：journal / host log 路径。 */
   source?: string
+  /** 受管服务当前是否处于运行态（未注册或平台不支持时省略）。 */
+  serviceActive?: boolean
   /** 服务未注册 / 未运行 / 日志中尚无 URL 等面向用户的提示（非错误）。 */
   notice?: string
   errors: string[]
@@ -65,6 +67,7 @@ export async function resolveManagedWebUrl(
   }
 
   let text = ''
+  let inactiveState: string | undefined
   if (platform === 'linux') {
     const unit = systemdUnitName(profile)
     if (!SYSTEMD_UNIT_PATTERN.test(unit)) {
@@ -73,6 +76,7 @@ export async function resolveManagedWebUrl(
     }
     const active = runner('systemctl', ['--user', 'is-active', unit])
     const activeValue = active.stdout.trim()
+    result.serviceActive = activeValue === 'active'
     const journal = runner('journalctl', ['--user', '-u', unit, '--output=cat', '-n', String(WEB_URL_LOOKBACK_LINES)])
     if (journal.status !== 0) {
       result.errors.push(`${profile}：无法读取 journal：${journal.stderr.trim() || `journalctl 退出码 ${journal.status}`}`)
@@ -80,8 +84,8 @@ export async function resolveManagedWebUrl(
     }
     text = journal.stdout
     result.source = `journalctl --user -u ${unit}`
-    if (activeValue !== 'active') {
-      result.notice = `${profile}：受管服务当前状态为「${activeValue || 'unknown'}」，先运行 dsh-ray start --profile ${profile}；下面是日志中最近一次的 URL，重启后会变化。`
+    if (!result.serviceActive) {
+      inactiveState = activeValue || 'unknown'
     }
   } else if (platform === 'darwin') {
     const checked = await inspectLaunchdDefinition(home, dshHome, profile, runner)
@@ -89,9 +93,11 @@ export async function resolveManagedWebUrl(
     const loaded = inspectLoadedLaunchd(checked.definition, dshHome, runner)
     if (loaded.error) { result.errors.push(`${profile}：${loaded.error}`); return result }
     if (!loaded.registered || !loaded.running) {
+      result.serviceActive = false
       result.notice = `${profile}：受管服务未运行；先运行 dsh-ray start --profile ${profile}。`
       return result
     }
+    result.serviceActive = true
     const [stdoutLog] = profileLogPaths(dshHome, profile)
     if (stdoutLog === undefined) {
       result.errors.push(`${profile}：无法解析 host 日志路径。`)
@@ -112,14 +118,16 @@ export async function resolveManagedWebUrl(
   const url = extractWebUrlFromText(text)
   if (url !== undefined) {
     result.url = url
-  } else {
-    const missingLine = `在最近 ${WEB_URL_LOOKBACK_LINES} 行日志中未找到 \`dsh web:\` 行；服务可能仍在启动，稍后重试或运行 dsh-ray logs --profile ${profile}。`
-    if (result.notice !== undefined) {
-      const base = result.notice.replace(/；下面是日志中最近一次的 URL，重启后会变化。$/u, '。')
-      result.notice = `${base}${missingLine}`
-    } else {
-      result.notice = `${profile}：${missingLine}`
+    if (inactiveState !== undefined) {
+      result.notice = `${profile}：受管服务当前状态为「${inactiveState}」，先运行 dsh-ray start --profile ${profile}；上面是日志中最近一次的 URL，重启后会变化。`
     }
+  } else if (inactiveState !== undefined) {
+    const tailHint = inactiveState === 'activating'
+      ? `在最近 ${WEB_URL_LOOKBACK_LINES} 行日志中未找到 \`dsh web:\` 行；服务可能仍在启动，稍后重试或运行 dsh-ray logs --profile ${profile}。`
+      : `在最近 ${WEB_URL_LOOKBACK_LINES} 行日志中未找到 \`dsh web:\` 行；可运行 dsh-ray logs --profile ${profile} 查看日志。`
+    result.notice = `${profile}：受管服务当前状态为「${inactiveState}」，先运行 dsh-ray start --profile ${profile}。${tailHint}`
+  } else {
+    result.notice = `${profile}：在最近 ${WEB_URL_LOOKBACK_LINES} 行日志中未找到 \`dsh web:\` 行；服务可能仍在启动，稍后重试或运行 dsh-ray logs --profile ${profile}。`
   }
   return result
 }

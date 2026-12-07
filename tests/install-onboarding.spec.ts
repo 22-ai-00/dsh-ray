@@ -470,14 +470,31 @@ describe('guided onboarding installer dry-run', () => {
     expect(legacy.stdout.match(/dsh-plugin-setup preset recommended --yes/g) ?? []).toHaveLength(2)
     expect(legacy.stdout).toContain('自治学习装配：owner 学习配置生成后再次应用 recommended 预设')
 
-    // Non-legacy fresh supervised install without --plugin-preset runs assembly once with accurate wording.
+    // Non-legacy fresh supervised install without --plugin-preset coalesces implicit
+    // assembly with any model restart before postflight doctor (at most 1 restart here).
     const implicit = installer([
       '--dry-run', '--yes', '--scenario', 'supervised', '--lark', 'configure',
+      '--model-provider', 'deepseek-official', '--model-name', 'deepseek-v4-flash',
     ], await temporaryHome(), { DSH_RAY_PLATFORM_OVERRIDE: 'Linux' })
     expect(implicit.status, implicit.stderr).toBe(0)
     expect(implicit.stdout.match(/dsh-plugin-setup preset recommended --yes/g) ?? []).toHaveLength(1)
     expect(implicit.stdout).toContain('自治学习装配：应用 recommended 预设')
     expect(implicit.stdout).not.toContain('owner 学习配置生成后再次应用')
+    expect(implicit.stdout.match(/systemctl --user restart dsh-profile-web\.service/g) ?? []).toHaveLength(1)
+    expect(implicit.stdout).toContain('常驻服务：将重启以加载新模型配置与自治学习装配。')
+    expect(implicit.stdout.indexOf('dsh-plugin-setup preset recommended --yes')).toBeLessThan(
+      implicit.stdout.indexOf('最终 profile 自检'),
+    )
+    // Existing non-legacy supervised profile prints the preserve notice once and never applies implicitly.
+    const existingNonLegacy = await temporaryHome()
+    await mkdir(join(existingNonLegacy, 'profiles', 'web'), { recursive: true })
+    await writeFile(join(existingNonLegacy, 'profiles', 'web', 'package.json'), '{"name":"dsh-profile-web","type":"module","dependencies":{},"dsh":{"profile":{"bundles":[]}}}\n')
+    const keptNonLegacy = installer([
+      '--dry-run', '--yes', '--scenario', 'supervised', '--lark', 'configure',
+    ], existingNonLegacy, { DSH_RAY_PLATFORM_OVERRIDE: 'Linux' })
+    expect(keptNonLegacy.status, keptNonLegacy.stderr).toBe(0)
+    expect(keptNonLegacy.stdout.match(/现有 profile 保留显式插件配置/g) ?? []).toHaveLength(1)
+    expect(keptNonLegacy.stdout).not.toContain('dsh-plugin-setup preset recommended --yes')
   })
 
   test('supervised learning assembly skips only when the same preset already ran without legacy owner setup', async () => {
@@ -503,6 +520,10 @@ describe('guided onboarding installer dry-run', () => {
     expect(skippedGuidedExisting.stdout).not.toContain('保留显式插件配置')
     expect((await readFile(log, 'utf8')).trim()).toBe('')
 
+    const skippedFreshOther = run(`web ${JSON.stringify(home)} 0 auto 0 1 minimal 0`)
+    expect(skippedFreshOther.status).toBe(2)
+    expect((await readFile(log, 'utf8')).trim()).toBe('')
+
     const skippedExplicitDup = run(`web ${JSON.stringify(home)} 0 recommended 0 0 recommended 0`)
     expect(skippedExplicitDup.status).toBe(2)
     expect((await readFile(log, 'utf8')).trim()).toBe('')
@@ -525,6 +546,9 @@ describe('guided onboarding installer dry-run', () => {
     const regular = join(root, 'cordis.patch.yml')
     const link = join(root, 'link.yml')
     const dangling = join(root, 'dangling.yml')
+
+    expect(library('dsh_ray_file_fingerprint ""').status).not.toBe(0)
+    expect(library('dsh_ray_file_fingerprint').status).not.toBe(0)
 
     const fpMissing = library(`dsh_ray_file_fingerprint ${JSON.stringify(missing)}`)
     expect(fpMissing.status).toBe(0)
@@ -575,6 +599,7 @@ case "$2" in
     exit "\${FAKE_SHOW_STATUS:-0}"
     ;;
   reset-failed)
+    if [[ -n "\${FAKE_RESET_ERR:-}" ]]; then printf '%s\\n' "$FAKE_RESET_ERR" >&2; fi
     exit "\${FAKE_RESET_STATUS:-0}"
     ;;
 esac
@@ -585,7 +610,7 @@ exit 1
       await writeFile(log, '')
       await rm(stateFile, { force: true })
       const res = library(
-        'dsh_ray_restart_resident_service web /tmp/home 0 插件预设',
+        'dsh_ray_restart_resident_service web 0 /tmp/home 插件预设',
         {
           PATH: `${bin}:/usr/bin:/bin`,
           DSH_RAY_PLATFORM_OVERRIDE: 'Linux',
@@ -636,5 +661,103 @@ exit 1
     expect(stillFailed.calls.filter(call => call.includes('reset-failed'))).toHaveLength(1)
     expect(stillFailed.calls.filter(call => call.includes('restart'))).toHaveLength(2)
     expect(stillFailed.res.stderr).toContain('常驻服务：重启失败')
+
+    // Quiescent failed unit where reset-failed itself fails: surfaces reset-failed stderr.
+    const resetDenied = await runRestart({
+      FAKE_MODE: 'fail',
+      FAKE_SHOW: quiescentShow,
+      FAKE_RESET_STATUS: '1',
+      FAKE_RESET_ERR: 'dbus denied',
+    })
+    expect(resetDenied.res.status).toBe(1)
+    expect(resetDenied.calls.filter(call => call.includes('restart'))).toHaveLength(1)
+    expect(resetDenied.res.stderr).toContain('control process exited with error code')
+    expect(resetDenied.res.stderr).toContain('dbus denied')
+  })
+
+  test('non-dry-run supervised learning assembly step skips restart on No change and restarts once when patch changes', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'dsh-assembly-step-'))
+    temporaryRoots.push(root)
+    const home = join(root, 'home')
+    const profileDir = join(home, 'profiles', 'web')
+    const profileBin = join(profileDir, 'node_modules', '.bin')
+    const fakeBin = join(root, 'bin')
+    await mkdir(profileBin, { recursive: true })
+    await mkdir(fakeBin, { recursive: true })
+    const patchPath = join(profileDir, 'cordis.patch.yml')
+    await writeFile(patchPath, '- id: demo\n')
+    const sysLog = join(root, 'systemctl.log')
+    const stateFile = join(root, 'restarts.count')
+
+    await writeFile(join(profileBin, 'dsh-plugin-setup'), `#!/bin/bash
+if [[ "$STUB_MUTATE" == '1' ]]; then
+  printf '# updated\\n' >> "$STUB_PATCH"
+  printf 'Updated profile web.\\n'
+else
+  printf 'No change for profile web.\\n'
+fi
+`, { mode: 0o755 })
+    await writeFile(join(fakeBin, 'systemctl'), `#!/bin/bash
+printf '%s\\n' "$*" >> "$FAKE_LOG"
+case "$2" in
+  cat) exit 0 ;;
+  restart)
+    count=0
+    [[ -f "$FAKE_COUNT" ]] && count="$(cat "$FAKE_COUNT")"
+    count=$((count + 1))
+    printf '%s' "$count" > "$FAKE_COUNT"
+    if [[ "$FAKE_MODE" == 'recover' && "$count" -eq 1 ]]; then
+      printf 'Job for %s failed because the control process exited with error code.\\n' "$3" >&2
+      exit 1
+    fi
+    exit 0
+    ;;
+  show)
+    printf 'LoadState=loaded\\nActiveState=failed\\nSubState=failed\\nMainPID=0\\nControlPID=0\\n'
+    exit 0
+    ;;
+  reset-failed) exit 0 ;;
+esac
+exit 1
+`, { mode: 0o755 })
+
+    const runStep = async (mutate: '0' | '1', mode: 'ok' | 'recover') => {
+      await writeFile(sysLog, '')
+      await rm(stateFile, { force: true })
+      const res = library(
+        `dsh_ray_run_supervised_learning_assembly_step web ${JSON.stringify(home)} 0 recommended 0 1 recommended 1 1 keep`,
+        {
+          PATH: `${fakeBin}:/usr/bin:/bin`,
+          DSH_RAY_PLATFORM_OVERRIDE: 'Linux',
+          STUB_MUTATE: mutate,
+          STUB_PATCH: patchPath,
+          FAKE_LOG: sysLog,
+          FAKE_COUNT: stateFile,
+          FAKE_MODE: mode,
+        },
+      )
+      const calls = (await readFile(sysLog, 'utf8')).trim().split('\n').filter(Boolean)
+      return { res, calls }
+    }
+
+    const noChange = await runStep('0', 'ok')
+    expect(noChange.res.status, noChange.res.stderr).toBe(0)
+    expect(noChange.res.stdout).toContain('No change for profile web.')
+    expect(noChange.res.stdout).toContain('常驻服务：自治学习装配未变更配置，无需重启。')
+    expect(noChange.calls).toEqual([])
+
+    const mutated = await runStep('1', 'ok')
+    expect(mutated.res.status, mutated.res.stderr).toBe(0)
+    expect(mutated.res.stdout).toContain('常驻服务：重启以加载自治学习装配。')
+    expect(mutated.calls).toEqual([
+      '--user cat dsh-profile-web.service',
+      '--user restart dsh-profile-web.service',
+    ])
+
+    const recovered = await runStep('1', 'recover')
+    expect(recovered.res.status, recovered.res.stderr).toBe(0)
+    expect(recovered.res.stdout).toContain('已清除 dsh-profile-web.service 的失败/启动频率限制状态并重新启动')
+    expect(recovered.calls.filter(call => call.includes('reset-failed'))).toHaveLength(1)
+    expect(recovered.calls.filter(call => call.includes('restart'))).toHaveLength(2)
   })
 })

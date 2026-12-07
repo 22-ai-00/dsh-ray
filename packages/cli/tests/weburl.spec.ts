@@ -77,14 +77,29 @@ describe('resolveManagedWebUrl', () => {
       '[Unit]\nDescription=DeepSeek Harness profile web\n[Service]\nExecStart="/usr/bin/node" "/usr/bin/dsh" --profile web --no-open\n',
     )
 
+    const active = await resolveManagedWebUrl('linux', home, join(home, '.dsh'), 'web', (cmd) => (
+      cmd === 'systemctl'
+        ? { status: 0, stdout: 'active\n', stderr: '' }
+        : { status: 0, stdout: 'dsh web: http://127.0.0.1:3080/?token=live\n', stderr: '' }
+    ))
+    expect(active.serviceActive).toBe(true)
+    expect(active.url).toBe('http://127.0.0.1:3080/?token=live')
+    expect(active.notice).toBeUndefined()
+
     const withUrl = await resolveManagedWebUrl('linux', home, join(home, '.dsh'), 'web', (cmd) => (
       cmd === 'systemctl'
         ? { status: 3, stdout: 'failed\n', stderr: '' }
         : { status: 0, stdout: 'dsh web: http://127.0.0.1:3080/?token=abc\n', stderr: '' }
     ))
+    expect(withUrl.serviceActive).toBe(false)
     expect(withUrl.url).toBe('http://127.0.0.1:3080/?token=abc')
     const formattedWithUrl = formatWebUrlResult([withUrl])
     expect(formattedWithUrl).toContain('web：受管服务当前状态为「failed」')
+    expect(formattedWithUrl).toContain('上面是日志中最近一次的 URL，重启后会变化。')
+    expect(formattedWithUrl).not.toContain('下面是日志中最近一次的 URL')
+    expect(formattedWithUrl.indexOf('http://127.0.0.1:3080/?token=abc')).toBeLessThan(
+      formattedWithUrl.indexOf('上面是日志中最近一次的 URL'),
+    )
     expect(formattedWithUrl).not.toContain('web：web：')
 
     const withoutUrl = await resolveManagedWebUrl('linux', home, join(home, '.dsh'), 'web', (cmd) => (
@@ -92,8 +107,10 @@ describe('resolveManagedWebUrl', () => {
         ? { status: 3, stdout: 'failed\n', stderr: '' }
         : { status: 0, stdout: 'no url yet\n', stderr: '' }
     ))
+    expect(withoutUrl.serviceActive).toBe(false)
     expect(withoutUrl.url).toBeUndefined()
-    expect(withoutUrl.notice).not.toContain('下面是日志中最近一次的 URL')
+    expect(withoutUrl.notice).not.toContain('面是日志中最近一次的 URL')
+    expect(withoutUrl.notice).not.toContain('服务可能仍在启动')
     expect(withoutUrl.notice?.match(/web：/g) ?? []).toHaveLength(1)
     expect(formatWebUrlResult([withoutUrl])).not.toContain('web：web：')
   })

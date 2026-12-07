@@ -1897,15 +1897,13 @@ dsh_ray_resolve_model_setup() {
   return 1
 }
 
-# Restart an already-installed resident service so it reloads a just-changed
-# profile/settings (e.g. a newly selected default model or enabled route). This
-# only restarts; it never installs a unit. A missing unit is not fatal here —
-# the Feishu step installs/starts it — so we warn and continue.
 # Print a stable content fingerprint for a regular non-symlink file, or
-# `missing` when absent. Returns non-zero if the path is a symlink, unreadable,
-# or cannot be hashed so callers conservatively assume the file changed.
+# `missing` when absent. Returns non-zero if the path is empty, a symlink,
+# unreadable, or cannot be hashed so callers conservatively assume the file
+# changed.
 dsh_ray_file_fingerprint() {
-  local path="$1"
+  local path="${1:-}"
+  [[ -n "$path" ]] || return 1
   if [[ ! -e "$path" && ! -L "$path" ]]; then
     printf 'missing\n'
     return 0
@@ -1927,6 +1925,19 @@ dsh_ray_file_fingerprint() {
   fi
   [[ "$digest" =~ ^[0-9a-fA-F]{64}$ ]] || return 1
   printf 'sha256:%s\n' "$digest"
+}
+
+# Return 0 (changed) unless non-dry-run fingerprints before and after match.
+dsh_ray_file_changed_since() {
+  local dry_run="$1"
+  local path="$2"
+  local before="$3"
+  if [[ "$dry_run" == '1' || -z "$before" ]]; then
+    return 0
+  fi
+  local after=''
+  after="$(dsh_ray_file_fingerprint "$path")" || return 0
+  [[ -z "$after" || "$before" != "$after" ]]
 }
 
 # Return 0 only when a loaded systemd --user unit is completely stopped in the
@@ -1954,6 +1965,10 @@ dsh_ray_linux_service_is_quiescent_failed() {
     && "$main_pid" == '0' && "$control_pid" == '0' ]]
 }
 
+# Restart an already-installed resident service so it reloads a just-changed
+# profile/settings (e.g. a newly selected default model or enabled route). This
+# only restarts; it never installs a unit. A missing unit is not fatal here —
+# the Feishu step installs/starts it — so we skip quietly when absent.
 dsh_ray_restart_resident_service() {
   local profile="$1"
   local dry_run="$2"
@@ -1979,18 +1994,22 @@ dsh_ray_restart_resident_service() {
       fi
       if command -v systemctl >/dev/null 2>&1 && systemctl --user cat "$target" >/dev/null 2>&1; then
         printf '常驻服务：重启以加载%s。\n' "$reason"
-        local restart_err='' retry_err=''
+        local restart_err='' reset_err='' retry_err=''
         if ! restart_err="$(systemctl --user restart "$target" 2>&1)"; then
-          if dsh_ray_linux_service_is_quiescent_failed "$target" \
-            && systemctl --user reset-failed "$target" >/dev/null 2>&1; then
-            if retry_err="$(systemctl --user restart "$target" 2>&1)"; then
-              printf '常驻服务：已清除 %s 的失败/启动频率限制状态并重新启动。\n' "$target"
-              return 0
-            fi
-            if [[ -n "$retry_err" ]]; then
-              printf '%s\n' "$retry_err" >&2
-            elif [[ -n "$restart_err" ]]; then
-              printf '%s\n' "$restart_err" >&2
+          if dsh_ray_linux_service_is_quiescent_failed "$target"; then
+            if reset_err="$(systemctl --user reset-failed "$target" 2>&1)"; then
+              if retry_err="$(systemctl --user restart "$target" 2>&1)"; then
+                printf '常驻服务：已清除 %s 的失败/启动频率限制状态并重新启动。\n' "$target"
+                return 0
+              fi
+              if [[ -n "$retry_err" ]]; then
+                printf '%s\n' "$retry_err" >&2
+              elif [[ -n "$restart_err" ]]; then
+                printf '%s\n' "$restart_err" >&2
+              fi
+            else
+              [[ -n "$restart_err" ]] && printf '%s\n' "$restart_err" >&2
+              [[ -n "$reset_err" ]] && printf 'reset-failed 失败：%s\n' "$reset_err" >&2
             fi
           elif [[ -n "$restart_err" ]]; then
             printf '%s\n' "$restart_err" >&2
@@ -3756,10 +3775,10 @@ dsh_ray_apply_supervised_learning_assembly() {
   local preset=''
   if [[ "$requested" != 'auto' ]]; then
     preset="$requested"
-  elif [[ "$fresh" == '1' ]]; then
-    preset='recommended'
   elif [[ "$owner_rsi_installed" != '1' && -n "$already_applied" ]]; then
     return 2
+  elif [[ "$fresh" == '1' ]]; then
+    preset='recommended'
   else
     printf '\n自治学习装配：现有 profile 保留显式插件配置；如需同一套有限开关，先运行 dsh-plugin-setup preset recommended --dry-run 审核，再应用。\n'
     return 2
@@ -3773,6 +3792,47 @@ dsh_ray_apply_supervised_learning_assembly() {
     printf '\n自治学习装配：应用 %s 预设（只改已安装且未禁用的插件；授权、密钥与签名 pin 不自动生成）。\n' "$preset"
   fi
   dsh_ray_apply_plugin_preset "$profile" "$dsh_home" "$dry_run" "$preset"
+}
+
+# Run supervised learning assembly and restart the resident service only when
+# cordis.patch.yml actually changed (or during dry-run).
+# Usage: <profile> <dsh_home> <dry_run> <requested> <declined> <fresh> <already_applied> <owner_rsi_installed> <manage_service> <lark_mode>
+dsh_ray_run_supervised_learning_assembly_step() {
+  local profile="$1"
+  local dsh_home="$2"
+  local dry_run="$3"
+  local requested="$4"
+  local declined="$5"
+  local fresh="$6"
+  local already_applied="$7"
+  local owner_rsi_installed="$8"
+  local manage_service="$9"
+  local lark_mode="${10}"
+  local patch_path="$dsh_home/profiles/$profile/cordis.patch.yml"
+  local assembly_status=0
+  local assembly_before=''
+  if [[ "$dry_run" != '1' ]]; then
+    assembly_before="$(dsh_ray_file_fingerprint "$patch_path")" || assembly_before=''
+  fi
+  dsh_ray_apply_supervised_learning_assembly "$profile" "$dsh_home" "$dry_run" \
+    "$requested" "$declined" "$fresh" "$already_applied" "$owner_rsi_installed" || assembly_status=$?
+  if [[ "$assembly_status" -eq 2 ]]; then
+    return 0
+  fi
+  if [[ "$assembly_status" -ne 0 ]]; then
+    if [[ "$requested" != 'auto' ]]; then
+      return "$assembly_status"
+    fi
+    printf '自治学习装配：未应用（退出码 %s），其余安装不受影响；可稍后运行 dsh-plugin-setup preset recommended。\n' "$assembly_status"
+    return 0
+  fi
+  if [[ "$manage_service" == '1' && "$lark_mode" != 'skip' ]]; then
+    if dsh_ray_file_changed_since "$dry_run" "$patch_path" "$assembly_before"; then
+      dsh_ray_restart_resident_service "$profile" "$dry_run" "$dsh_home" '自治学习装配' || return $?
+    else
+      printf '常驻服务：自治学习装配未变更配置，无需重启。\n'
+    fi
+  fi
 }
 
 dsh_ray_apply_lark() {
@@ -6082,11 +6142,15 @@ NODE
 
   # Optional plugin preset application. The guided/--plugin-preset decision was
   # made and persisted before the profile existed (see the install-intent block).
+  # For non-legacy supervised installs without an explicit/guided preset, run
+  # the implicit learning assembly here so its restart coalesces with any model
+  # route update and postflight doctor validates the final assembled profile.
   local plugin_preset_applied=''
+  local supervised_assembly_done='0'
   if [[ "$operation" == 'install' && "$plugin_preset" != 'skip' ]]; then
     printf '\n'
     local plugin_preset_status=0
-    local preset_before='' preset_after='' preset_changed='1'
+    local preset_before=''
     if [[ "$dry_run" != '1' ]]; then
       preset_before="$(dsh_ray_file_fingerprint "$patch_path")" || preset_before=''
     fi
@@ -6102,20 +6166,50 @@ NODE
         "$plugin_preset_status" "$plugin_preset"
     else
       plugin_preset_applied="$plugin_preset"
-      if [[ "$dry_run" != '1' && -n "$preset_before" ]]; then
-        preset_after="$(dsh_ray_file_fingerprint "$patch_path")" || preset_after=''
-        if [[ -n "$preset_after" && "$preset_before" == "$preset_after" ]]; then
-          preset_changed='0'
+      if [[ "$manage_service" == '1' && "$lark_mode" != 'skip' ]]; then
+        if dsh_ray_file_changed_since "$dry_run" "$patch_path" "$preset_before"; then
+          if [[ -n "$pending_restart_reason" ]]; then
+            pending_restart_reason="${pending_restart_reason}与插件预设"
+          else
+            pending_restart_reason='插件预设'
+          fi
+        elif [[ -z "$pending_restart_reason" ]]; then
+          printf '常驻服务：插件预设未变更配置，无需重启。\n'
         fi
       fi
-      if [[ "$preset_changed" == '1' && "$manage_service" == '1' && "$lark_mode" != 'skip' ]]; then
-        if [[ -n "$pending_restart_reason" ]]; then
-          pending_restart_reason="${pending_restart_reason}与插件预设"
-        else
-          pending_restart_reason='插件预设'
+    fi
+  elif [[ "$operation" == 'install' && "$legacy_rsi_source" != '1' && ( "$deployment_mode" == 'supervised-growth' || "$scenario" == 'supervised' ) && "$lark_mode" != 'skip' ]]; then
+    local early_assembly_status=0
+    local early_assembly_before=''
+    if [[ "$dry_run" != '1' ]]; then
+      early_assembly_before="$(dsh_ray_file_fingerprint "$patch_path")" || early_assembly_before=''
+    fi
+    dsh_ray_apply_supervised_learning_assembly "$profile" "$dsh_home" "$dry_run" \
+      "$plugin_preset_requested" "$plugin_preset_declined" "$fresh_profile" \
+      "$plugin_preset_applied" '0' || early_assembly_status=$?
+    supervised_assembly_done='1'
+    if [[ "$early_assembly_status" -eq 2 ]]; then
+      :
+    elif [[ "$early_assembly_status" -ne 0 ]]; then
+      if [[ "$plugin_preset_requested" != 'auto' ]]; then
+        if [[ -n "$pending_restart_reason" && "$manage_service" == '1' && "$lark_mode" != 'skip' ]]; then
+          dsh_ray_restart_resident_service "$profile" "$dry_run" "$dsh_home" "$pending_restart_reason" || true
         fi
-      elif [[ "$preset_changed" == '0' && -z "$pending_restart_reason" && "$manage_service" == '1' && "$lark_mode" != 'skip' ]]; then
-        printf '常驻服务：插件预设未变更配置，无需重启。\n'
+        return "$early_assembly_status"
+      fi
+      printf '自治学习装配：未应用（退出码 %s），其余安装不受影响；可稍后运行 dsh-plugin-setup preset recommended。\n' "$early_assembly_status"
+    else
+      plugin_preset_applied='recommended'
+      if [[ "$manage_service" == '1' && "$lark_mode" != 'skip' ]]; then
+        if dsh_ray_file_changed_since "$dry_run" "$patch_path" "$early_assembly_before"; then
+          if [[ -n "$pending_restart_reason" ]]; then
+            pending_restart_reason="${pending_restart_reason}与自治学习装配"
+          else
+            pending_restart_reason='自治学习装配'
+          fi
+        elif [[ -z "$pending_restart_reason" ]]; then
+          printf '常驻服务：自治学习装配未变更配置，无需重启。\n'
+        fi
       fi
     fi
   fi
@@ -6179,35 +6273,10 @@ NODE
   # after the owner RSI setup so owner-dependent prerequisites exist; when the
   # same preset already ran above and legacy owner setup did not run, skip the
   # duplicate pass instead of printing redundant skips and restarting again.
-  if [[ "$operation" == 'install' && ( "$deployment_mode" == 'supervised-growth' || "$scenario" == 'supervised' ) && "$lark_mode" != 'skip' ]]; then
-    local assembly_status=0
-    local assembly_before='' assembly_after='' assembly_changed='1'
-    if [[ "$dry_run" != '1' ]]; then
-      assembly_before="$(dsh_ray_file_fingerprint "$patch_path")" || assembly_before=''
-    fi
-    dsh_ray_apply_supervised_learning_assembly "$profile" "$dsh_home" "$dry_run" \
+  if [[ "$operation" == 'install' && "$supervised_assembly_done" != '1' && ( "$deployment_mode" == 'supervised-growth' || "$scenario" == 'supervised' ) && "$lark_mode" != 'skip' ]]; then
+    dsh_ray_run_supervised_learning_assembly_step "$profile" "$dsh_home" "$dry_run" \
       "$plugin_preset_requested" "$plugin_preset_declined" "$fresh_profile" \
-      "$plugin_preset_applied" "$owner_rsi_installed" || assembly_status=$?
-    if [[ "$assembly_status" -eq 2 ]]; then
-      :
-    elif [[ "$assembly_status" -ne 0 ]]; then
-      if [[ "$plugin_preset_requested" != 'auto' ]]; then
-        return "$assembly_status"
-      fi
-      printf '自治学习装配：未应用（退出码 %s），其余安装不受影响；可稍后运行 dsh-plugin-setup preset recommended。\n' "$assembly_status"
-    elif [[ "$manage_service" == '1' && "$lark_mode" != 'skip' ]]; then
-      if [[ "$dry_run" != '1' && -n "$assembly_before" ]]; then
-        assembly_after="$(dsh_ray_file_fingerprint "$patch_path")" || assembly_after=''
-        if [[ -n "$assembly_after" && "$assembly_before" == "$assembly_after" ]]; then
-          assembly_changed='0'
-        fi
-      fi
-      if [[ "$assembly_changed" == '1' ]]; then
-        dsh_ray_restart_resident_service "$profile" "$dry_run" "$dsh_home" '自治学习装配' || return $?
-      else
-        printf '常驻服务：自治学习装配未变更配置，无需重启。\n'
-      fi
-    fi
+      "$plugin_preset_applied" "$owner_rsi_installed" "$manage_service" "$lark_mode" || return $?
   fi
 
   local slug effective_traex_command='' effective_agy_command='' has_owner_console='0' has_dreaming='0'

@@ -533,6 +533,10 @@ async function controlManagedServiceUnlocked(
           outcome.errors.push(`${profile}：${label}失败：${retry.stderr.trim() || result.stderr.trim() || `systemctl 退出码 ${retry.status}`}`)
           return outcome
         }
+        const firstDetail = result.stderr.trim() || `systemctl 退出码 ${result.status}`
+        const resetDetail = reset.stderr.trim() || `systemctl 退出码 ${reset.status}`
+        outcome.errors.push(`${profile}：${label}失败：${firstDetail}（reset-failed 亦失败：${resetDetail}）`)
+        return outcome
       }
       outcome.errors.push(`${profile}：${label}失败：${result.stderr.trim() || `systemctl 退出码 ${result.status}`}`)
       return outcome

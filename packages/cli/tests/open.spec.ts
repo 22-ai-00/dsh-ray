@@ -192,6 +192,46 @@ describe('openWebProfile', () => {
     expect(streams.readOut()).toContain('--no-browser')
   })
 
+  test('Linux 受管服务处于 failed 且日志有历史 URL 时拒绝打开旧地址并返回非零', async () => {
+    const home = await makeTempDir('dsh-open-failed-')
+    const dshHome = join(home, '.dsh')
+    await seedProfile(dshHome, 'web', true)
+    const unitDir = join(home, '.config', 'systemd', 'user')
+    await mkdir(unitDir, { recursive: true })
+    await writeFile(
+      join(unitDir, 'dsh-profile-web.service'),
+      '[Unit]\nDescription=DeepSeek Harness profile web\n[Service]\nExecStart="/usr/bin/node" "/usr/bin/dsh" --profile web --no-open\n',
+    )
+    const browserSpy = vi.fn(() => ({ opened: true }))
+    const streams = captureStreams()
+    const runner: CommandRunner = (cmd) => (
+      cmd === 'systemctl'
+        ? { status: 3, stdout: 'failed\n', stderr: '' }
+        : { status: 0, stdout: 'dsh web: http://127.0.0.1:3080/?token=stale\n', stderr: '' }
+    )
+
+    const outcome = await openWebProfile({
+      dshHome,
+      home,
+      platform: 'linux',
+      profile: 'web',
+      waitSeconds: 0,
+      runner,
+      openBrowser: browserSpy,
+      stdout: streams.stdout,
+      stderr: streams.stderr,
+    })
+
+    expect(outcome.exitCode).toBe(1)
+    expect(outcome.url).toBeUndefined()
+    expect(browserSpy).not.toHaveBeenCalled()
+    expect(streams.readOut()).toBe('')
+    expect(streams.readErr()).toContain('受管服务当前状态为「failed」')
+    expect(streams.readErr()).toContain('dsh-ray start --profile web')
+    expect(streams.readErr()).toContain('dsh-ray web-url --profile web')
+    expect(streams.readErr()).not.toContain('上面是日志中最近一次的 URL')
+  })
+
   test('symbolic link .dsh-ray-host.json 被 inspectBoundHostRuntime 拒绝为 invalid', async () => {
     const home = await makeTempDir('dsh-open-symlink-')
     await seedProfile(home, 'web', true)
