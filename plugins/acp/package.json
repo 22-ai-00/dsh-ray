@@ -1,6 +1,6 @@
 {
   "name": "@dsh-ray/acp",
-  "version": "0.3.8",
+  "version": "0.3.9",
   "description": "Use DeepSeek Harness as an Agent Client Protocol (ACP) stdio agent.",
   "license": "MIT",
   "type": "module",
