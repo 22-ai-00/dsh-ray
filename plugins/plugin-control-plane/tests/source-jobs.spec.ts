@@ -1538,3 +1538,58 @@ it.each([
     f.store.close()
   }
 }, 40_000)
+
+it('SourceJobRuntime close skips automations inspection when automations port is unavailable on teardown', async () => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'cp-source-jobs-close-')))
+  roots.push(root)
+  const store = new ControlPlaneStore({ path: join(root, 'control.sqlite') })
+  const unregister = vi.fn()
+  const unsubscribeWake = vi.fn()
+  const inspect = vi.fn(() => undefined)
+  const reconcile = vi.fn(() => ({}))
+  let available = true
+  try {
+    const runtime = new SourceJobRuntime({
+      config: {
+        authorityId: 'source-authority',
+        expiresAt: Date.now() + 60_000,
+        maxSubmissions: 2,
+        repository: root,
+        ownerRouteId: OWNER.ownerRouteId,
+        principalId: OWNER.principalId,
+        workspace: OWNER.workspace,
+        preset: OWNER.preset,
+        budgetId: 'source-runs',
+        budgetAmount: 1,
+        revision: { id: 'revision-close', expiresAt: Date.now() + 60_000, maxRevisions: 1, namePrefix: 'agent-' },
+      },
+      build: linuxSourceConfig(),
+      statePath: root,
+      store,
+      ports: {
+        automations: {
+          registerHostExecutor: vi.fn(() => unregister),
+          onSchedulerWake: vi.fn(() => unsubscribeWake),
+          reconcileSystem: reconcile,
+          inspectSystemOwnedActivation: inspect,
+        } as never,
+        automationsAvailable: () => available,
+        delivery: { validateOwnerRoute: receipt },
+      },
+      trust: async () => ({ dshHome: root, executor: { environmentAllowlist: [] } } as never),
+      drainOwnerInstructionRequests: async () => undefined,
+      prepare: async () => { throw new Error('unused') },
+    })
+    runtime.start()
+    inspect.mockClear()
+    reconcile.mockClear()
+    available = false
+    await expect(runtime.close()).resolves.toBeUndefined()
+    expect(inspect).not.toHaveBeenCalled()
+    expect(reconcile).not.toHaveBeenCalled()
+    expect(unsubscribeWake).toHaveBeenCalledTimes(1)
+    expect(unregister).toHaveBeenCalledTimes(2)
+  } finally {
+    store.close()
+  }
+})

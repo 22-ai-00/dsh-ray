@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto'
 import { Context } from '@deepseek-ai/cordis'
 import { agentEvents, type Agent } from '@deepseek-ai/dsh-agent'
 import { Session, SessionId, SESSION_FORMAT_VERSION, type UserMessage } from '@deepseek-ai/dsh-session'
+import SystemPrompt, { renderContextSections } from '@deepseek-ai/dsh-system-prompt'
 import { goalDefinitionSituation } from '@dsh-ray/task-acceptance-contract'
 import {
   AssistantEvaluationService,
@@ -1050,6 +1051,195 @@ describe('assistant evolution service', () => {
 
     expect(injections).toEqual([])
     await fixture.ctx.fiber.restart()
+  })
+
+  test('does not emit spurious default-deny audit events on agent/created when no unseen rules exist or background preset lacks snapshot rule', async () => {
+    const emptyDenied = await harness({ allow: false })
+    const authorizeSpyEmpty = vi.spyOn(emptyDenied.policy, 'authorizeAgent')
+    const primaryEmpty = stubAgent({ preset: 'primary' })
+    const standardEmpty = stubAgent({ preset: 'standard' })
+    await agentEvents(emptyDenied.ctx, primaryEmpty.agent).serial('agent/created', { source: 'startup' })
+    await agentEvents(emptyDenied.ctx, standardEmpty.agent).serial('agent/created', { source: 'startup' })
+    expect(authorizeSpyEmpty).not.toHaveBeenCalled()
+    const emptyAuditDb = new DatabaseSync(join(emptyDenied.root, 'policy.sqlite'), { readOnly: true })
+    try {
+      const deniedRows = emptyAuditDb.prepare(
+        "SELECT COUNT(*) AS count FROM audit_events WHERE outcome = 'denied' AND resource_kind = 'evolution'",
+      ).get() as { count: number }
+      expect(deniedRows.count).toBe(0)
+    } finally {
+      emptyAuditDb.close()
+    }
+    await emptyDenied.ctx.fiber.restart()
+
+    const withRule = await adoptRule()
+    withRule.policy.decideProposal({
+      proposalId: withRule.proposed.policyProposalId,
+      principal: 'owner:lark:123',
+      expectedVersion: 1,
+      decision: 'approved',
+      reason: 'owner confirmed',
+    })
+    withRule.service.reconcileProposals()
+    const authorizeSpyRule = vi.spyOn(withRule.policy, 'authorizeAgent')
+    const standardAgent = stubAgent({ cwd: '/work/alpha', preset: 'standard' })
+    await agentEvents(withRule.ctx, standardAgent.agent).serial('agent/created', { source: 'startup' })
+    expect(standardAgent.injections).toEqual([])
+    expect(authorizeSpyRule).not.toHaveBeenCalled()
+    const ruleAuditDb = new DatabaseSync(join(withRule.root, 'policy.sqlite'), { readOnly: true })
+    try {
+      const deniedRows = ruleAuditDb.prepare(
+        "SELECT COUNT(*) AS count FROM audit_events WHERE outcome = 'denied' AND resource_kind = 'evolution'",
+      ).get() as { count: number }
+      expect(deniedRows.count).toBe(0)
+    } finally {
+      ruleAuditDb.close()
+    }
+    await withRule.ctx.fiber.restart()
+  })
+
+  test('injectGuidance and dynamic prompt rendering handle legacy policy stubs without evaluateAgent and skip empty foreground budget', async () => {
+    const seeded = await approvedRule('automation:weekly-report')
+    const root = seeded.root
+    await seeded.ctx.fiber.restart()
+
+    const legacyAuthorize = vi.fn(() => ({ effect: 'allow' as const }))
+    const ctxLegacy = new Context()
+    await ctxLegacy.plugin(SystemPrompt)
+    ctxLegacy.provide('assistantPolicy' as never, { authorizeAgent: legacyAuthorize } as never)
+    ctxLegacy.provide('assistantEvaluation' as never, {} as never)
+    const evoLegacy = new AssistantEvolutionService(ctxLegacy, {
+      databasePath: join(root, 'evolution.sqlite'),
+      reconcileIntervalMs: 0,
+    })
+
+    const autoSession = stubAgent({ id: 'legacy-stub-auto' })
+    const execution = Object.freeze({
+      mode: 'production' as const,
+      automationId: 'weekly-report',
+      occurrenceId: 'occ-legacy-1',
+    })
+    autoSession.agent.ctx.provide('assistantAutomationExecution' as never, execution as never)
+    expect(() => evoLegacy.injectAutomationGuidance(autoSession.agent, execution)).not.toThrow()
+    expect(autoSession.injections).toHaveLength(1)
+    expect(legacyAuthorize).toHaveBeenCalledTimes(1)
+
+    const fgSession = stubAgent({ id: 'legacy-stub-fg' })
+    await agentEvents(ctxLegacy, fgSession.agent).serial('agent/created', { source: 'startup' })
+    expect(fgSession.injections).toHaveLength(1)
+
+    const assembled = await ctxLegacy.systemPrompt.assemble({
+      scope: fgSession.agent as never,
+      agent: fgSession.agent as never,
+      modelSelection: { provider: 'mock', model: 'mock' },
+    } as never)
+    const guidanceTexts = renderContextSections(assembled)
+      .filter(section => section.name === 'assistant-evolution:guidance')
+      .map(section => section.text)
+    expect(guidanceTexts).toEqual([])
+    await ctxLegacy.fiber.restart()
+
+    const ctxEmptyPolicy = new Context()
+    ctxEmptyPolicy.provide('assistantPolicy' as never, {} as never)
+    ctxEmptyPolicy.provide('assistantEvaluation' as never, {} as never)
+    const evoEmptyPolicy = new AssistantEvolutionService(ctxEmptyPolicy, {
+      databasePath: join(root, 'evolution.sqlite'),
+      reconcileIntervalMs: 0,
+    })
+    const deniedSession = stubAgent({ id: 'empty-policy-stub' })
+    deniedSession.agent.ctx.provide('assistantAutomationExecution' as never, execution as never)
+    expect(() => evoEmptyPolicy.injectAutomationGuidance(deniedSession.agent, execution)).not.toThrow()
+    expect(deniedSession.injections).toEqual([])
+    await ctxEmptyPolicy.fiber.restart()
+
+    const ctxThrowingPolicy = new Context()
+    await ctxThrowingPolicy.plugin(SystemPrompt)
+    let evalShouldThrow = false
+    const throwingEval = vi.fn(() => {
+      if (evalShouldThrow) throw new Error('assistant-policy service disposed')
+      return { effect: 'allow' as const }
+    })
+    const undefinedAuth = vi.fn(() => undefined)
+    ctxThrowingPolicy.provide('assistantPolicy' as never, {
+      evaluateAgent: throwingEval,
+      authorizeAgent: undefinedAuth,
+    } as never)
+    ctxThrowingPolicy.provide('assistantEvaluation' as never, {} as never)
+    await ctxThrowingPolicy.plugin(AssistantEvolutionService, {
+      databasePath: join(root, 'evolution.sqlite'),
+      reconcileIntervalMs: 0,
+    })
+    const activeScopeSession = stubAgent({ id: 'throwing-policy-active-scope' })
+    const assembledAllowed = await ctxThrowingPolicy.systemPrompt.assemble({
+      scope: activeScopeSession.agent as never,
+      agent: activeScopeSession.agent as never,
+      modelSelection: { provider: 'mock', model: 'mock' },
+    } as never)
+    expect(renderContextSections(assembledAllowed)
+      .filter(section => section.name === 'assistant-evolution:guidance')
+      .map(section => section.text)
+      .join('\n')).toContain('Draft the report a day early.')
+    expect(throwingEval).toHaveBeenCalledTimes(1)
+
+    evalShouldThrow = true
+    throwingEval.mockClear()
+    const assembledThrowing = await ctxThrowingPolicy.systemPrompt.assemble({
+      scope: activeScopeSession.agent as never,
+      agent: activeScopeSession.agent as never,
+      modelSelection: { provider: 'mock', model: 'mock' },
+    } as never)
+    expect(renderContextSections(assembledThrowing).filter(section => section.name === 'assistant-evolution:guidance')).toEqual([])
+    expect(throwingEval).toHaveBeenCalledTimes(1)
+
+    const emptyScopeSession = stubAgent({ id: 'empty-scope-no-rules', preset: 'other-preset' })
+    throwingEval.mockClear()
+    const assembledEmptyScope = await ctxThrowingPolicy.systemPrompt.assemble({
+      scope: emptyScopeSession.agent as never,
+      agent: emptyScopeSession.agent as never,
+      modelSelection: { provider: 'mock', model: 'mock' },
+    } as never)
+    expect(renderContextSections(assembledEmptyScope).filter(section => section.name === 'assistant-evolution:guidance')).toEqual([])
+    expect(throwingEval).not.toHaveBeenCalled()
+    await ctxThrowingPolicy.fiber.restart()
+
+    const ctxUndefinedPolicy = new Context()
+    ctxUndefinedPolicy.provide('assistantPolicy' as never, {
+      evaluateAgent: () => undefined,
+      authorizeAgent: () => undefined,
+    } as never)
+    ctxUndefinedPolicy.provide('assistantEvaluation' as never, {} as never)
+    const evoUndefinedPolicy = new AssistantEvolutionService(ctxUndefinedPolicy, {
+      databasePath: join(root, 'evolution.sqlite'),
+      reconcileIntervalMs: 0,
+    })
+    const undefSession = stubAgent({ id: 'undefined-decision-stub' })
+    undefSession.agent.ctx.provide('assistantAutomationExecution' as never, execution as never)
+    expect(() => evoUndefinedPolicy.injectAutomationGuidance(undefSession.agent, execution)).not.toThrow()
+    expect(undefSession.injections).toEqual([])
+    await ctxUndefinedPolicy.fiber.restart()
+
+    const twoRuleFixture = await harness({ maxInjectedRules: 2 })
+    const { agent: proposer } = stubAgent()
+    for (const situation of ['automation:first', 'automation:second']) {
+      for (let index = 1; index <= 4; index += 1) {
+        await observeTrusted(twoRuleFixture, situation, 'failed', index)
+      }
+      const proposal = twoRuleFixture.service.propose(proposer, {
+        mutation: { op: 'adopt', input: { situation, guidance: `Guidance for ${situation}.` } },
+        principal: 'owner:lark:123',
+      })
+      approve(twoRuleFixture, proposal)
+    }
+    const fgBudgetSession = stubAgent({ id: 'reserved-foreground-budget' })
+    await agentEvents(twoRuleFixture.ctx, fgBudgetSession.agent).serial('agent/created', { source: 'startup' })
+    expect(fgBudgetSession.injections).toHaveLength(1)
+    const evalSpy = vi.spyOn(twoRuleFixture.policy, 'evaluateAgent')
+    const authSpy = vi.spyOn(twoRuleFixture.policy, 'authorizeAgent')
+    await agentEvents(twoRuleFixture.ctx, fgBudgetSession.agent).serial('agent/created', { source: 'startup' })
+    expect(evalSpy).not.toHaveBeenCalled()
+    expect(authSpy).not.toHaveBeenCalled()
+    expect(fgBudgetSession.injections).toHaveLength(1)
+    await twoRuleFixture.ctx.fiber.restart()
   })
 
   test('injects at most once per session', async () => {

@@ -191,7 +191,7 @@ function isAllowedAncestorSymlink(candidate: string, resolved: string): boolean 
   return osHome !== undefined && candidate === osHome
 }
 
-function canonicalPathAllowMissingLeaf(targetPath: string, rejectLeafSymlink = false): string | null {
+export function canonicalPathAllowMissingLeaf(targetPath: string, rejectLeafSymlink = false): string | null {
   const resolved = resolve(targetPath)
   if (rejectLeafSymlink) {
     let cursor = resolved

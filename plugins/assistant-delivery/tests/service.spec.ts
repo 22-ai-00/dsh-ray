@@ -734,6 +734,24 @@ describe('assistant delivery Cordis service', () => {
       bindingId: binding.id, bindingVersion: binding.version, bindingGeneration: binding.generation }))
       .toEqual(expect.objectContaining({ status: 'succeeded', executionRef: fourth.received.id }))
     unregisterThrowing()
+
+    control.registrations.delete(registration)
+    registration = { ...registration, generation: 'no-deployment-observer', begin: () => undefined,
+      completed: () => { throw new Error('must not complete an undefined handle') } }
+    control.registrations.add(registration)
+    const unregisterNoDeployment = service.registerForegroundTaskObserver(registration)
+    const warnSpy = vi.spyOn(ctx.logger, 'warn')
+    const fifth = claim('evt-foreground-observer-5')
+    expect(internals.beginForegroundTaskExecution(binding, fifth.input)).toBe(fifth.received.id)
+    internals.completeForegroundTaskExecution(fifth.received.id, { status: 'succeeded', quiescent: true })
+    expect(warnSpy).not.toHaveBeenCalled()
+    expect(store.inspectForegroundExecutionForOwner({ inboxId: fifth.received.id,
+      scope: { workspace: '/work/alpha', preset: 'primary' },
+      owner: { principalRecordId: store.getPrincipal(principal)!.id, principalVersion: store.getPrincipal(principal)!.version },
+      bindingId: binding.id, bindingVersion: binding.version, bindingGeneration: binding.generation }))
+      .toEqual(expect.objectContaining({ status: 'succeeded', executionRef: fifth.received.id }))
+    warnSpy.mockRestore()
+    unregisterNoDeployment()
     current = false
   })
 

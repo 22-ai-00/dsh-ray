@@ -210,6 +210,7 @@ export class AdoptionCoordinatorRuntime {
     store: ControlPlaneStore
     trust: PluginControlTrustConfig
     automations: Automations
+    automationsAvailable?: () => boolean
     assertCurrent: () => void
     inProcessReload?: AdoptionInProcessReloadHook | (() => AdoptionInProcessReloadHook | undefined)
   }) {
@@ -242,7 +243,7 @@ export class AdoptionCoordinatorRuntime {
     return this.closing ??= (async () => {
       this.active = false
       try {
-        if (!options.skipPause) {
+        if (!options.skipPause && (this.options.automationsAvailable?.() ?? true)) {
           const registration = this.options.automations.inspectSystemOwnedActivation({ owner: OWNER, automationId: this.automationId })
           if (registration?.activationNonce === this.activationNonce) this.options.automations.reconcileSystem({ owner: OWNER,
             automationId: this.automationId, idempotencyKey: `${this.automationId}:${this.generation}:pause`, desiredStatus: 'paused', definition: this.definition() })

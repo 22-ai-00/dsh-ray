@@ -766,4 +766,65 @@ describe('SM2 assistant-delivery ingress hardening, worker taint, and cross-surf
     }
     expect(policy.resolveTurnIsolationScope(frontSessionId)?.tainted ?? false).toBe(false)
   })
+
+  test('skips orphaned tool-proposal presentation after approval card failure and retires legacy orphans as dead instead of spinning', async () => {
+    const { service, policy, presentationUpdates } = await mountSm2DeliveryHarness()
+    const store = (service as unknown as { deliveryStore: DeliveryStore }).deliveryStore
+
+    await service.acceptInbound({
+      channel: 'lark',
+      account: 'bot-1',
+      eventId: 'ev-orphan-init',
+      occurredAt: Date.now(),
+      principal: ownerPrincipal,
+      conversation: dmConversation,
+      kind: 'text',
+      text: 'Initialize binding for tool approval orphan test',
+    })
+    await drive(service)
+    const initInbox = store.getInboxByProviderEvent('lark', 'bot-1', 'ev-orphan-init')!
+    const ownerBinding = store.getBinding(initInbox.bindingId!)!
+
+    vi.spyOn(service, 'enqueueApproval').mockImplementation(() => {
+      throw new Error('default-deny approval.send')
+    })
+    const proposal = policy.propose({
+      idempotencyKey: `sm2-orphan-proposal-${Date.now()}`,
+      requester: `session:${ownerBinding.sessionId}`,
+      principal: 'lark/bot-1/tenant-a/ou_owner',
+      action: 'tool.execute',
+      resource: { kind: 'tool', id: 'memory_manage' },
+      diff: JSON.stringify({ toolName: 'memory_manage', op: 'forget' }),
+      summary: '高风险工具授权：memory_manage',
+      ttlMs: 120_000,
+    })
+    expect(service.getDeliveryPresentation(`tool-proposal:${proposal.proposalId}`)).toBeUndefined()
+
+    policy.decideProposal({
+      proposalId: proposal.proposalId,
+      principal: 'lark/bot-1/tenant-a/ou_owner',
+      expectedVersion: proposal.version,
+      decision: 'rejected',
+      reason: 'cancelled after failed send',
+    })
+    expect(service.getDeliveryPresentation(`tool-proposal:${proposal.proposalId}`)).toBeUndefined()
+
+    store.publishDeliveryPresentation({
+      presentationKey: 'tool-proposal:legacy-orphan-1',
+      originalOutboxIdempotencyKey: 'tool-proposal:legacy-orphan-1:v1',
+      revision: 1,
+      presentation: {
+        kind: 'approval-result',
+        decision: 'expired',
+        proposalId: 'legacy-orphan-1',
+      },
+    })
+    await drive(service)
+    expect(service.getDeliveryPresentation('tool-proposal:legacy-orphan-1')).toMatchObject({
+      status: 'dead',
+      attemptCount: 1,
+      failureCode: 'original-message-not-created',
+    })
+    expect(presentationUpdates).toEqual([])
+  })
 })

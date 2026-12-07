@@ -71,6 +71,7 @@ export interface SourceJobPorts {
   automations: Pick<AssistantAutomationsService, 'registerHostExecutor' | 'reconcileSystem' | 'reconcileSystemExact'
     | 'pauseSystemOwned' | 'inspectSystemOwnedActivation' | 'inspectSystemOwned'>
     & Partial<Pick<AssistantAutomationsService, 'onSchedulerWake'>>
+  automationsAvailable?: () => boolean
   delivery: { validateOwnerRoute(input: { authorityId: string; principalId: string; workspace: string; agentPreset: string }): SourceJobOwnerReceipt }
 }
 type Trust = Awaited<ReturnType<typeof loadTrustConfig>>
@@ -430,9 +431,11 @@ export class SourceJobRuntime {
       this.active = false
       try {
         this.unsubscribeWake?.()
-        const current = this.options.ports.automations.inspectSystemOwnedActivation({ owner: SOURCE_JOB_OWNER, automationId: CONTINUATION_AUTOMATION })
-        if (current?.activationNonce === this.continuationNonce) this.options.ports.automations.reconcileSystem({ owner: SOURCE_JOB_OWNER,
-          automationId: CONTINUATION_AUTOMATION, idempotencyKey: `${CONTINUATION_AUTOMATION}:${this.generation}:pause`, desiredStatus: 'paused', definition: this.continuationDefinition() })
+        if (this.options.ports.automationsAvailable?.() ?? true) {
+          const current = this.options.ports.automations.inspectSystemOwnedActivation({ owner: SOURCE_JOB_OWNER, automationId: CONTINUATION_AUTOMATION })
+          if (current?.activationNonce === this.continuationNonce) this.options.ports.automations.reconcileSystem({ owner: SOURCE_JOB_OWNER,
+            automationId: CONTINUATION_AUTOMATION, idempotencyKey: `${CONTINUATION_AUTOMATION}:${this.generation}:pause`, desiredStatus: 'paused', definition: this.continuationDefinition() })
+        }
       } finally {
         this.abort.abort(new Error('source job provider disposed'))
         try { this.unregisterContinuation?.() } finally {

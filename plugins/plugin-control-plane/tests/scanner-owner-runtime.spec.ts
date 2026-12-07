@@ -12,7 +12,7 @@ import { TaskObservationRuntime } from '../src/task-observation-runtime.ts'
 const cleanups: (() => Promise<void>)[] = []
 afterEach(async () => { vi.useRealTimers(); for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); vi.restoreAllMocks() })
 
-async function fixture(kind: 'observation' | 'qualification') {
+async function fixture(kind: 'observation' | 'qualification', options: { automationsAvailable?: () => boolean } = {}) {
   const root = await mkdtemp(join(tmpdir(), 'cp-scanner-owner-'))
   const ctx = new Context()
   new AssistantPolicyService(ctx, { databasePath: join(root, 'policy.sqlite'), budgets: [
@@ -45,7 +45,11 @@ async function fixture(kind: 'observation' | 'qualification') {
   const reconciliation = vi.spyOn(automations, 'reconcileSystem')
   const runtimes: (TaskObservationRuntime | LiveQualificationRuntime)[] = []
   const create = () => {
-    const common = { config, store: store as never, trust: {} as never, delivery, evaluation, automations, assertCurrent() {}, request }
+    const common = {
+      config, store: store as never, trust: {} as never, delivery, evaluation, automations,
+      ...(options.automationsAvailable ? { automationsAvailable: options.automationsAvailable } : {}),
+      assertCurrent() {}, request,
+    }
     const runtime = kind === 'observation'
       ? new TaskObservationRuntime({ ...common, config: { ...config, policy: { id: 'policy', expiresAt: Date.now() + 60000,
         maximumObservations: 1, minimumChecks: 1, maximumChecks: 1, lookbackMs: 1000 } }, rollback })
@@ -191,4 +195,19 @@ test.each(['observation', 'qualification'] as const)('%s close unregisters nativ
   expect(restored).not.toHaveBeenCalled()
   expect(f.identity()).toBeUndefined()
   expect(f.store.listTaskObservations).not.toHaveBeenCalled(); expect(f.store.listLiveQualificationPlans).not.toHaveBeenCalled()
+})
+
+test.each(['observation', 'qualification'] as const)('%s close skips automations inspection when automations service is unavailable on teardown', async kind => {
+  let available = true
+  const f = await fixture(kind, { automationsAvailable: () => available })
+  const runtime = f.create()
+  runtime.scan()
+  const inspect = vi.spyOn(f.automations, 'inspectSystemOwnedActivation')
+  f.reconciliation.mockClear()
+  inspect.mockClear()
+  available = false
+  await expect(runtime.close()).resolves.toBeUndefined()
+  expect(inspect).not.toHaveBeenCalled()
+  expect(f.reconciliation).not.toHaveBeenCalled()
+  expect(f.store.close).toHaveBeenCalledTimes(1)
 })

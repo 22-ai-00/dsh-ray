@@ -72,6 +72,7 @@ export class LiveQualificationRuntime {
   constructor(private readonly options: {
     config: LiveQualificationConfig; store: ControlPlaneStore; trust: PluginControlTrustConfig
     evaluation: Evaluation; delivery: Delivery; automations: Automations
+    automationsAvailable?: () => boolean
     assertCurrent(): void
     assertRuntime(planId: string): void
     runtimeAvailable(): boolean
@@ -137,10 +138,11 @@ export class LiveQualificationRuntime {
     return this.closing ??= (async () => {
       this.active = false
       try {
-        const current = this.initialized && !this.ownerGuard.retired
-          ? this.options.automations.inspectSystemOwnedActivation({ owner: OWNER, automationId: this.scanId }) : undefined
-        if (!this.ownerGuard.retired && this.initialized && current?.activationNonce === this.activationNonce) this.options.automations.reconcileSystem({ owner: OWNER,
-          automationId: this.scanId, idempotencyKey: `${this.scanId}:${this.generation}:pause`, desiredStatus: 'paused', definition: this.definition() })
+        if (this.initialized && !this.ownerGuard.retired && (this.options.automationsAvailable?.() ?? true)) {
+          const current = this.options.automations.inspectSystemOwnedActivation({ owner: OWNER, automationId: this.scanId })
+          if (current?.activationNonce === this.activationNonce) this.options.automations.reconcileSystem({ owner: OWNER,
+            automationId: this.scanId, idempotencyKey: `${this.scanId}:${this.generation}:pause`, desiredStatus: 'paused', definition: this.definition() })
+        }
       } finally {
         this.abort.abort()
         try { this.unsubscribeWake?.(); this.unsubscribe?.() } finally {

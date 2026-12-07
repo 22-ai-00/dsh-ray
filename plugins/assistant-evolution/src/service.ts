@@ -2196,10 +2196,18 @@ export class AssistantEvolutionService extends Service implements TrustedDeliver
     const workspace = agent.session?.header?.cwd
     const preset = agent.session?.header?.agentPreset
     if (workspace === undefined || !isAbsolute(workspace) || preset === undefined || preset.trim() === '') return ''
-    const decision = this.policy.evaluateAgent(agent, 'snapshot', { kind: 'evolution', id: 'guidance' })
-    if (decision.effect !== 'allow') return ''
     const scopeKey = canonicalEvolutionScope(workspace, preset)
-    return this.guidanceForScope(scopeKey)
+    const guidance = this.guidanceForScope(scopeKey)
+    if (guidance === '') return ''
+    if (typeof this.policy.evaluateAgent !== 'function') return ''
+    let decision: { effect?: unknown } | undefined
+    try {
+      decision = this.policy.evaluateAgent(agent, 'snapshot', { kind: 'evolution', id: 'guidance' })
+    } catch {
+      return ''
+    }
+    if (decision?.effect !== 'allow') return ''
+    return guidance
   }
 
   private injectGuidance(agent: Agent): void {
@@ -2225,13 +2233,9 @@ export class AssistantEvolutionService extends Service implements TrustedDeliver
       }
       exactAutomationSituation = `automation:${automationId}`
     }
-    const workspace = agent.session.header.cwd
-    const preset = agent.session.header.agentPreset
+    const workspace = agent.session?.header?.cwd
+    const preset = agent.session?.header?.agentPreset
     if (workspace === undefined || !isAbsolute(workspace) || preset === undefined || preset.trim() === '') return
-    const decision = this.policy.authorizeAgent(agent, 'snapshot', { kind: 'evolution', id: 'guidance' }, {
-      idempotencyKey: `evolution-guidance:${agent.id}`,
-    })
-    if (decision.effect !== 'allow') return
     const scopeKey = canonicalEvolutionScope(workspace, preset)
     const sessionId = String(agent.session.id)
     const exposedCount = this.store.countGuidanceExposures(sessionId, scopeKey)
@@ -2241,13 +2245,31 @@ export class AssistantEvolutionService extends Service implements TrustedDeliver
     // slot so the exact post-setup rule can still fit inside the global cap.
     const reserved = execution === undefined && this.config.maxInjectedRules > 1 ? 1 : 0
     const injectionLimit = Math.max(0, remaining - reserved)
-    if (injectionLimit === 0) return
+    if (injectionLimit <= 0) return
     const unseen = this.store.listRules(scopeKey, 'active').filter(rule => !this.store.hasGuidanceExposure(
       sessionId,
       scopeKey,
       rule.id,
       rule.generation,
     ))
+    if (unseen.length === 0) return
+    if (typeof this.policy.evaluateAgent === 'function') {
+      try {
+        if (this.policy.evaluateAgent(agent, 'snapshot', { kind: 'evolution', id: 'guidance' })?.effect !== 'allow') return
+      } catch {
+        return
+      }
+    }
+    if (typeof this.policy.authorizeAgent !== 'function') return
+    let decision: { effect?: unknown } | undefined
+    try {
+      decision = this.policy.authorizeAgent(agent, 'snapshot', { kind: 'evolution', id: 'guidance' }, {
+        idempotencyKey: `evolution-guidance:${agent.id}`,
+      })
+    } catch {
+      return
+    }
+    if (decision?.effect !== 'allow') return
     // A production Automation's exact rule must be selected before the global
     // max-rules slice. This is also safe when the post-setup hook follows an
     // earlier session-start: durable exposures remove already injected rules,

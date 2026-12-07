@@ -177,6 +177,40 @@ test('native coordinator independently attests a queued runtime epoch under its 
   await runtime.close()
 })
 
+test('AdoptionCoordinatorRuntime close skips pause and inspection when automations service is unavailable on teardown', async () => {
+  const f = storeFixture()
+  const unregister = vi.fn()
+  const automations = {
+    registerHostExecutor: vi.fn(() => unregister),
+    reconcileSystem: vi.fn(() => ({})),
+    inspectSystemOwnedActivation: vi.fn(() => undefined),
+  }
+  let available = true
+  const runtime = new AdoptionCoordinatorRuntime({
+    config: {
+      coordinatorId: 'coordinator',
+      scope: { workspace: '/workspace', preset: 'primary', principalId: 'owner', ownerRouteId: 'route' },
+      timeoutMs: 1_000,
+      budgetId: 'adoption-runs',
+      budgetAmount: 7,
+    },
+    store: f.store as never,
+    trust: {} as never,
+    automations: automations as never,
+    automationsAvailable: () => available,
+    assertCurrent() {},
+  })
+  runtime.start()
+  automations.reconcileSystem.mockClear()
+  automations.inspectSystemOwnedActivation.mockClear()
+  available = false
+  await expect(runtime.close()).resolves.toBeUndefined()
+  expect(automations.inspectSystemOwnedActivation).not.toHaveBeenCalled()
+  expect(automations.reconcileSystem).not.toHaveBeenCalled()
+  expect(unregister).toHaveBeenCalledTimes(1)
+  expect(f.store.close).toHaveBeenCalledTimes(1)
+})
+
 test('AdoptionCoordinatorRuntime dynamically resolves inProcessReload and rolls back on reload or readiness failures', async () => {
   // 1. Coordinator invokes inProcessReload.execute() for awaiting-reload and commits via probePluginPlan()
   const f1 = storeFixture('awaiting-reload')

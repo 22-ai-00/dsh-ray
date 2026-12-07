@@ -1661,4 +1661,16 @@ describe('preference learning service', () => {
     await restarted.plugin(PreferenceLearningService, { databasePath })
     expect(restarted.assistantPreferenceLearning.health().active).toBe(1)
   })
+
+  test('omits scoped overlay without warning or default-deny audit when agent has no active preference turn', async () => {
+    const { ctx } = await harness({ allow: false })
+    const auditBefore = ctx.assistantPolicy.health().lastAuditSequence
+    const warnSpy = vi.spyOn(ctx.logger, 'warn')
+    const backgroundAgent = agent('/work/alpha', 'memory-extract')
+
+    expect(renderContextSnapshot(await ctx.systemPrompt.assemble({ agent: backgroundAgent }))).toBe('')
+    expect(warnSpy).not.toHaveBeenCalled()
+    expect(ctx.assistantPolicy.health().lastAuditSequence).toBe(auditBefore)
+    warnSpy.mockRestore()
+  })
 })

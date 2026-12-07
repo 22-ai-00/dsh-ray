@@ -4,7 +4,7 @@ import { isAbsolute, resolve } from 'node:path'
 import type { ForegroundTaskObservationRegistration } from '@dsh-ray/assistant-delivery'
 import { captureRetainedDeploymentReadiness, captureRuntimeEpochReadiness } from './deployment-readiness.js'
 import { type ForegroundDeploymentRecord } from './foreground-deployment.js'
-import { controlPlaneDigest, type ControlPlaneStore } from './store.js'
+import { controlPlaneDigest, ControlPlaneStoreError, type ControlPlaneStore } from './store.js'
 import type { PluginControlTrustConfig } from './trust.js'
 import type { RuntimeObservation } from './runtime-observer-protocol.js'
 import type { OwnerTaskFailureReference } from './owner-task-gap-types.js'
@@ -78,6 +78,11 @@ export function createForegroundDeploymentObserver(input: {
         input.store.beginForegroundDeployment({ schemaVersion: 1, task: structuredClone(task), readiness, begin, state: 'pending' })
         return task.inboxId
       }) } catch (error) {
+        // Initial baseline (or rolled-back profile with no active qualification) has nothing to attribute.
+        if (error instanceof ControlPlaneStoreError && error.code === 'invalid-state'
+          && error.message === 'profile has no current successful deployment') {
+          return undefined
+        }
         // Queue only a current runtime hint. The independent coordinator must sign it before any later task is attributed.
         if (runtime) {
           try { input.assertCurrent();

@@ -3589,6 +3589,7 @@ export class AssistantDeliveryService extends Service {
         void Promise.resolve(handle).catch(error => this.context.logger.warn(`assistant-delivery: foreground observer begin must be synchronous: ${String(error)}`))
         return
       }
+      if (handle === undefined) return
       if (!this.observerCurrent(sink)) return
       sink.handles.set(task.inboxId, { task, handle })
     } catch (error) { this.context.logger.warn(`assistant-delivery: foreground observer begin failed: ${String(error)}`) }
@@ -9635,17 +9636,20 @@ export class AssistantDeliveryService extends Service {
         ? proposal.status
         : 'expired'
       try {
-        this.deliveryStore.publishDeliveryPresentation({
-          presentationKey: operationId,
-          originalOutboxIdempotencyKey: outboxIdempotencyKey,
-          revision: Math.max(1, proposal.version),
-          presentation: {
-            kind: 'approval-result',
-            decision,
-            proposalId: proposal.proposalId,
-          },
-        })
-        void this.drainDeliveryPresentations()
+        if (this.deliveryStore.getOutboxByIdempotencyKey(outboxIdempotencyKey) !== undefined
+          || this.deliveryStore.getDeliveryPresentation(operationId) !== undefined) {
+          this.deliveryStore.publishDeliveryPresentation({
+            presentationKey: operationId,
+            originalOutboxIdempotencyKey: outboxIdempotencyKey,
+            revision: Math.max(1, proposal.version),
+            presentation: {
+              kind: 'approval-result',
+              decision,
+              proposalId: proposal.proposalId,
+            },
+          })
+          void this.drainDeliveryPresentations()
+        }
       } catch {
         // Proposal may have originated from Web/Desktop without a Lark Outbox card.
       }
@@ -11644,6 +11648,13 @@ export class AssistantDeliveryService extends Service {
         }
       }
       if (original === undefined) {
+        // Tool approval cards (`tool-proposal:<id>:v1`) are only created synchronously on
+        // `created`. When card dispatch failed (e.g. policy denial) or had no route, no
+        // original outbox row will ever appear; terminate instead of spinning forever.
+        if (presentation.originalOutboxIdempotencyKey.startsWith('tool-proposal:')) {
+          finishFailure('original-message-not-created', true)
+          continue
+        }
         // The domain can settle before the Policy dispatch scanner creates the
         // card. Preserve the desired state without exhausting retries.
         this.deliveryStore.finishDeliveryPresentation({

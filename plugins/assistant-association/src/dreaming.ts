@@ -590,7 +590,13 @@ function evaluateDreamingGate(
     const request = buildDreamingPolicyRequest(input.scope)
     let decision: DreamingPolicyDecision | undefined
     if (mode === 'execute') {
-      if (typeof input.policy.authorize === 'function') {
+      if (typeof input.policy.evaluate === 'function') {
+        const evaluated = input.policy.evaluate(request)
+        if (evaluated.effect !== 'allow') {
+          decision = evaluated
+        }
+      }
+      if (decision === undefined && typeof input.policy.authorize === 'function') {
         const resolvedIdempotencyKey =
           typeof idempotencyKey === 'function' ? idempotencyKey() : idempotencyKey
         decision = input.policy.authorize(
@@ -599,8 +605,6 @@ function evaluateDreamingGate(
             ? undefined
             : { idempotencyKey: resolvedIdempotencyKey },
         )
-      } else if (typeof input.policy.evaluate === 'function') {
-        decision = input.policy.evaluate(request)
       }
     } else {
       if (typeof input.policy.evaluate === 'function') {

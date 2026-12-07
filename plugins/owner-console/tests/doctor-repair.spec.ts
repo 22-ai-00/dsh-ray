@@ -1182,7 +1182,17 @@ describe('setup doctor, self-healing repair, binary discovery and easy feishu se
 
     // 1) macOS LaunchAgent managed-service
     const plistPath = join(fakeHome, 'Library', 'LaunchAgents', 'ai.deepseek.dsh.profile.desktop.plist')
-    writeFileSync(plistPath, '<plist><string>ai.deepseek.dsh.profile.desktop</string></plist>', 'utf8')
+    writeFileSync(
+      plistPath,
+      [
+        '<plist><dict>',
+        '<key>Label</key><string>ai.deepseek.dsh.profile.desktop</string>',
+        `<key>WorkingDirectory</key><string>${join(dshHome, 'profiles', 'desktop')}</string>`,
+        `<key>EnvironmentVariables</key><dict><key>DSH_HOME</key><string>${dshHome}</string></dict>`,
+        '</dict></plist>',
+      ].join(''),
+      'utf8',
+    )
     const launchdSupport = inspectProfileRestartSupport({ host, platform: 'darwin', env: {}, home: fakeHome, execPath: '/usr/local/bin/node', argv: [] })
     expect(launchdSupport).toMatchObject({ supported: true, mode: 'managed-service', targetLabel: 'ai.deepseek.dsh.profile.desktop' })
 
@@ -1268,13 +1278,165 @@ describe('setup doctor, self-healing repair, binary discovery and easy feishu se
 
     // 4) Non-frozen Linux managed systemd user unit
     mkdirSync(join(fakeHome, '.config', 'systemd', 'user'), { recursive: true })
-    writeFileSync(join(fakeHome, '.config', 'systemd', 'user', 'dsh-profile-desktop.service'), '# DeepSeek Harness profile\n', 'utf8')
+    writeFileSync(
+      join(fakeHome, '.config', 'systemd', 'user', 'dsh-profile-desktop.service'),
+      [
+        '[Unit]',
+        'Description=DeepSeek Harness profile desktop',
+        '[Service]',
+        `WorkingDirectory=${join(dshHome, 'profiles', 'desktop')}`,
+        `Environment="DSH_HOME=${dshHome}"`,
+        '',
+      ].join('\n'),
+      'utf8',
+    )
     const linuxRes = await triggerProfileRestart({
       host, confirmed: true, platform: 'linux', env: {}, home: fakeHome, execPath: '/usr/bin/node', argv: [], spawnFn: fakeSpawn,
     })
     expect(linuxRes.applied).toBe(true)
     expect(spawnedCalls[2]!.args[3]).toMatch(/^\/(?:usr\/)?bin\/systemctl$/u)
     expect(spawnedCalls[2]!.args).toContain('dsh-profile-desktop.service')
+
+    // 5) Foreign-DSH_HOME systemd unit (and launchd plist) must NOT match an isolated temp profile even with identical profile name
+    const otherHome = join(dshHome, 'other-dsh-home')
+    const foreignDenied = await triggerProfileRestart({
+      host: makeHost(otherHome, join(otherHome, 'profiles', 'desktop'), 'desktop'),
+      confirmed: true,
+      platform: 'linux',
+      env: { HOME: fakeHome },
+      home: fakeHome,
+      execPath: '/usr/bin/node',
+      argv: [],
+      spawnFn: fakeSpawn,
+    })
+    expect(foreignDenied.applied).toBe(false)
+    expect(spawnedCalls).toHaveLength(3)
+
+    // Pathless legacy unit matches ONLY default $HOME/.dsh, never a foreign isolated DSH_HOME even with explicit home
+    writeFileSync(join(fakeHome, '.config', 'systemd', 'user', 'dsh-profile-desktop.service'), '# DeepSeek Harness profile\n', 'utf8')
+    expect(inspectProfileRestartSupport({
+      host: makeHost(otherHome, join(otherHome, 'profiles', 'desktop'), 'desktop'),
+      platform: 'linux',
+      env: { HOME: fakeHome },
+      home: fakeHome,
+      execPath: '/usr/bin/node',
+      argv: [],
+    }).supported).toBe(false)
+    const defaultDshHome = join(fakeHome, '.dsh')
+    expect(inspectProfileRestartSupport({
+      host: makeHost(defaultDshHome, join(defaultDshHome, 'profiles', 'desktop'), 'desktop'),
+      platform: 'linux',
+      env: { HOME: fakeHome },
+      home: fakeHome,
+      execPath: '/usr/bin/node',
+      argv: [],
+    })).toMatchObject({ supported: true, mode: 'managed-service', targetLabel: 'dsh-profile-desktop.service' })
+
+    // Unquoted-key / quoted-value Environment=DSH_HOME="..." with spaces and %h specifier match canonically
+    const spacedDshHome = join(dshHome, 'spaced dsh home')
+    mkdirSync(join(spacedDshHome, 'profiles', 'desktop'), { recursive: true })
+    writeFileSync(
+      join(fakeHome, '.config', 'systemd', 'user', 'dsh-profile-desktop.service'),
+      `# DeepSeek Harness profile\nEnvironment=FOO=1 DSH_HOME="${spacedDshHome}"\n`,
+      'utf8',
+    )
+    expect(inspectProfileRestartSupport({
+      host: makeHost(spacedDshHome, join(spacedDshHome, 'profiles', 'desktop'), 'desktop'),
+      platform: 'linux',
+      env: { HOME: fakeHome },
+      execPath: '/usr/bin/node',
+      argv: [],
+    })).toMatchObject({ supported: true, mode: 'managed-service', targetLabel: 'dsh-profile-desktop.service' })
+
+    writeFileSync(
+      join(fakeHome, '.config', 'systemd', 'user', 'dsh-profile-desktop.service'),
+      '# DeepSeek Harness profile\nWorkingDirectory=%h/.dsh/profiles/desktop\nEnvironment="DSH_HOME=%h/.dsh"\n',
+      'utf8',
+    )
+    expect(inspectProfileRestartSupport({
+      host: makeHost(defaultDshHome, join(defaultDshHome, 'profiles', 'desktop'), 'desktop'),
+      platform: 'linux',
+      env: { HOME: fakeHome },
+      execPath: '/usr/bin/node',
+      argv: [],
+    })).toMatchObject({ supported: true, mode: 'managed-service', targetLabel: 'dsh-profile-desktop.service' })
+    expect(inspectProfileRestartSupport({
+      host: makeHost(otherHome, join(otherHome, 'profiles', 'desktop'), 'desktop'),
+      platform: 'linux',
+      env: { HOME: fakeHome },
+      execPath: '/usr/bin/node',
+      argv: [],
+    }).supported).toBe(false)
+
+    // Systemd unit with whitespace around '=' matches canonically, while relative paths fail closed
+    writeFileSync(
+      join(fakeHome, '.config', 'systemd', 'user', 'dsh-profile-desktop.service'),
+      `# DeepSeek Harness profile\nWorkingDirectory = ${join(dshHome, 'profiles', 'desktop')}\nEnvironment = "DSH_HOME=${dshHome}"\n`,
+      'utf8',
+    )
+    expect(inspectProfileRestartSupport({
+      host,
+      platform: 'linux',
+      env: { HOME: fakeHome },
+      home: fakeHome,
+      execPath: '/usr/bin/node',
+      argv: [],
+    })).toMatchObject({ supported: true, mode: 'managed-service', targetLabel: 'dsh-profile-desktop.service' })
+
+    writeFileSync(
+      join(fakeHome, '.config', 'systemd', 'user', 'dsh-profile-desktop.service'),
+      '# DeepSeek Harness profile\nWorkingDirectory=profiles/desktop\n',
+      'utf8',
+    )
+    expect(inspectProfileRestartSupport({
+      host: makeHost(defaultDshHome, join(defaultDshHome, 'profiles', 'desktop'), 'desktop'),
+      platform: 'linux',
+      env: { HOME: fakeHome },
+      home: fakeHome,
+      execPath: '/usr/bin/node',
+      argv: [],
+    }).supported).toBe(false)
+
+    // LaunchAgent plist with empty or relative path fails closed even on default $HOME/.dsh
+    mkdirSync(join(fakeHome, 'Library', 'LaunchAgents'), { recursive: true })
+    const desktopPlistPath = join(fakeHome, 'Library', 'LaunchAgents', 'ai.deepseek.dsh.profile.desktop.plist')
+    writeFileSync(
+      desktopPlistPath,
+      '<plist><dict><key>Label</key><string>ai.deepseek.dsh.profile.desktop</string><key>DSH_HOME</key><string></string></dict></plist>',
+      'utf8',
+    )
+    expect(inspectProfileRestartSupport({
+      host: makeHost(defaultDshHome, join(defaultDshHome, 'profiles', 'desktop'), 'desktop'),
+      platform: 'darwin',
+      env: { HOME: fakeHome },
+      home: fakeHome,
+      execPath: '/usr/local/bin/node',
+      argv: [],
+    }).supported).toBe(false)
+    writeFileSync(
+      desktopPlistPath,
+      '<plist><dict><key>Label</key><string>ai.deepseek.dsh.profile.desktop</string><key>WorkingDirectory</key><string>profiles/desktop</string></dict></plist>',
+      'utf8',
+    )
+    expect(inspectProfileRestartSupport({
+      host: makeHost(defaultDshHome, join(defaultDshHome, 'profiles', 'desktop'), 'desktop'),
+      platform: 'darwin',
+      env: { HOME: fakeHome },
+      home: fakeHome,
+      execPath: '/usr/local/bin/node',
+      argv: [],
+    }).supported).toBe(false)
+
+    // Unresolvable/null canonicalHome fails closed
+    const badDshFile = join(dshHome, 'not-a-dir-dsh')
+    writeFileSync(badDshFile, 'blocking-file', 'utf8')
+    expect(inspectProfileRestartSupport({
+      host: makeHost(join(badDshFile, 'nested'), join(badDshFile, 'nested', 'profiles', 'desktop'), 'desktop'),
+      platform: 'linux',
+      env: { HOME: fakeHome },
+      execPath: '/usr/bin/node',
+      argv: [],
+    }).supported).toBe(false)
   })
 
   it('deterministically resolves the default assistant-workspace even when an unconfigured SQLite binding points to a coding repo or patch uses !!js', () => {

@@ -1,6 +1,7 @@
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import { afterEach, describe, expect, test, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import { AssistantPolicyService } from '@dsh-ray/assistant-policy'
@@ -671,6 +672,44 @@ describe('dreaming config & authorization / idle gate', () => {
     })
     expect(svcCooldown).toMatchObject({ ran: false, reason: 'interval-not-elapsed' })
     expect(authorizeSpy).toHaveBeenCalledTimes(1)
+
+    // default-deny on execute pre-checks policy.evaluate so periodic ticks never spam policy.sqlite audit_events
+    const deniedScope: AssociationOwnerScope = {
+      ...headlessScope,
+      principalId: 'unprivileged-owner',
+      principalDigest: computeOwnerScopeKey({
+        mode: 'headless',
+        principalDigest: 'unprivileged',
+        principalRecordId: null,
+        principalVersion: null,
+        workspace: headlessScope.workspace,
+        agentPreset: headlessScope.agentPreset,
+      }),
+      ownerScopeKey: computeOwnerScopeKey({
+        mode: 'headless',
+        principalDigest: 'unprivileged-owner',
+        principalRecordId: null,
+        principalVersion: null,
+        workspace: headlessScope.workspace,
+        agentPreset: headlessScope.agentPreset,
+      }),
+    }
+    const svcDenied = await assoc.runDreamingNow(deniedScope, {
+      hasRunningAgent: false,
+      lastActivityAt: t0,
+      nowMs: t0 + 2_000_000,
+    })
+    expect(svcDenied).toMatchObject({ ran: false, reason: 'policy-denied', policyReasonCode: 'default-deny' })
+    expect(authorizeSpy).toHaveBeenCalledTimes(1)
+    const policyDb = new DatabaseSync(join(dir, 'policy.sqlite'), { readOnly: true })
+    try {
+      const deniedAudits = policyDb.prepare(
+        "SELECT COUNT(*) AS count FROM audit_events WHERE action = 'dream.build' AND outcome = 'denied'",
+      ).get() as { count: number }
+      expect(deniedAudits.count).toBe(0)
+    } finally {
+      policyDb.close()
+    }
   })
 })
 

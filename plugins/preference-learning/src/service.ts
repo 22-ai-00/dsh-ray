@@ -866,10 +866,10 @@ export class PreferenceLearningService extends Service {
   private dynamicOverlay(agent: Agent | undefined): string {
     if (!this.config.enabled || agent === undefined) return ''
     try {
-      const scope = this.authorizedScope(agent, 'snapshot', 'active')
       const turn = this.deliveryBinding?.producer.currentPreferenceTurn(agent)
-      if (turn === undefined
-        || turn.scope.workspace !== scope.workspace
+      if (turn === undefined) return ''
+      const scope = this.authorizedScope(agent, 'snapshot', 'active')
+      if (turn.scope.workspace !== scope.workspace
         || turn.scope.preset !== scope.preset
         || turn.sessionId !== String(agent.session.id)) return ''
       const snapshot = this.store.overlaySnapshot(scope, turn.principalId, turn.principalLineage)

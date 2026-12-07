@@ -18,7 +18,7 @@ import type {
 } from './typert.js'
 import { detectFrozenSystemdProfile } from './upgrade-probe.js'
 import {
-  asPlainRecord, atomicWritePatchWithBackup, canonicalObjectDigest, checkScopedDbPath, createPlainNode,
+  asPlainRecord, atomicWritePatchWithBackup, canonicalObjectDigest, canonicalPathAllowMissingLeaf, checkScopedDbPath, createPlainNode,
   defaultRayPluginStatePath, ensureConfigMap, ensurePatchRow, ensureVerifierDefaults, externalPrincipalId, findPatchRow,
   formatGrantIdWithGeneration, getPatchRowConfig, getPatchRowConfigNode, getPersonalAndPolicyConfigs, insideDirectory,
   inspectMemoryLearningGrantConflicts, inspectOwnerRoute, jsDshHomeScalar, mergeDescriptorConfig,
@@ -3771,10 +3771,104 @@ function findMacosDesktopAppPath(home: string, execPath: string, argv: readonly 
   return undefined
 }
 
+function unquoteServiceField(raw: string): string {
+  const trimmed = raw.trim()
+  if ((trimmed.startsWith('"') && trimmed.endsWith('"')) || (trimmed.startsWith("'") && trimmed.endsWith("'"))) {
+    return trimmed.slice(1, -1).replace(/\\(["'\\])/gu, '$1')
+  }
+  return trimmed
+}
+
+function parseSystemdEnvEntries(envRaw: string): string[] {
+  const tokens = envRaw.match(/(?:"(?:\\.|[^"])*"|'(?:\\.|[^'])*'|\S)+/gu) ?? []
+  return tokens.map(token => {
+    const unquoted = unquoteServiceField(token)
+    const eq = unquoted.indexOf('=')
+    if (eq === -1) return unquoted
+    return `${unquoted.slice(0, eq)}=${unquoteServiceField(unquoted.slice(eq + 1))}`
+  })
+}
+
+function expandSystemdHomeSpecifier(value: string, home: string): string {
+  if (value === '%h') return home
+  if (value.startsWith('%h/')) return join(home, value.slice(3))
+  return value
+}
+
+function systemdUnitMatchesProfilePaths(
+  content: string,
+  paths: ProfilePaths,
+  home: string,
+): boolean {
+  if (!content.includes('DeepSeek Harness profile')) return false
+  if (paths.canonicalHome === null) return false
+  const expectedWorkingDir = join(paths.canonicalHome, 'profiles', paths.profileName)
+  let matchedWorkingDir = false
+  let matchedDshHome = false
+
+  for (const rawLine of content.split(/\r?\n/u)) {
+    const line = rawLine.trim()
+    if (!line || line.startsWith('#') || line.startsWith(';')) continue
+    const eqIndex = line.indexOf('=')
+    if (eqIndex <= 0) continue
+    const key = line.slice(0, eqIndex).trim()
+    const value = line.slice(eqIndex + 1).trim()
+    if (key === 'WorkingDirectory') {
+      const wdRaw = unquoteServiceField(value)
+      if (!wdRaw) return false
+      const wd = expandSystemdHomeSpecifier(wdRaw, home)
+      if (!isAbsolute(wd) || canonicalPathAllowMissingLeaf(wd) !== expectedWorkingDir) return false
+      matchedWorkingDir = true
+    } else if (key === 'Environment') {
+      for (const entry of parseSystemdEnvEntries(value)) {
+        if (!entry.startsWith('DSH_HOME=')) continue
+        const envHomeRaw = entry.slice('DSH_HOME='.length)
+        if (!envHomeRaw) return false
+        const envHome = expandSystemdHomeSpecifier(envHomeRaw, home)
+        if (!isAbsolute(envHome) || canonicalPathAllowMissingLeaf(envHome) !== paths.canonicalHome) return false
+        matchedDshHome = true
+      }
+    }
+  }
+
+  if (matchedWorkingDir || matchedDshHome) return true
+  return paths.canonicalHome === canonicalPathAllowMissingLeaf(join(home, '.dsh'))
+}
+
+function launchdPlistMatchesProfilePaths(
+  content: string,
+  label: string,
+  paths: ProfilePaths,
+  home: string,
+): boolean {
+  if (!content.includes(label)) return false
+  if (paths.canonicalHome === null) return false
+  const expectedWorkingDir = join(paths.canonicalHome, 'profiles', paths.profileName)
+  let matchedWorkingDir = false
+  let matchedDshHome = false
+
+  const wdMatch = /<key>\s*WorkingDirectory\s*<\/key>\s*<string>([\s\S]*?)<\/string>/u.exec(content)
+  if (wdMatch?.[1] !== undefined) {
+    const wdRaw = wdMatch[1].trim()
+    if (!wdRaw || !isAbsolute(wdRaw) || canonicalPathAllowMissingLeaf(wdRaw) !== expectedWorkingDir) return false
+    matchedWorkingDir = true
+  }
+  const homeMatch = /<key>\s*DSH_HOME\s*<\/key>\s*<string>([\s\S]*?)<\/string>/u.exec(content)
+  if (homeMatch?.[1] !== undefined) {
+    const envHomeRaw = homeMatch[1].trim()
+    if (!envHomeRaw || !isAbsolute(envHomeRaw) || canonicalPathAllowMissingLeaf(envHomeRaw) !== paths.canonicalHome) return false
+    matchedDshHome = true
+  }
+
+  if (matchedWorkingDir || matchedDshHome) return true
+  return paths.canonicalHome === canonicalPathAllowMissingLeaf(join(home, '.dsh'))
+}
+
 export function inspectProfileRestartSupport(input: InspectProfileRestartInput): ProfileRestartSupport {
   const platform = input.platform ?? process.platform
   const env = input.env ?? process.env
-  const home = input.home ?? homedir()
+  const envHome = typeof env['HOME'] === 'string' && env['HOME'].trim() !== '' ? env['HOME'].trim() : undefined
+  const home = input.home ?? envHome ?? homedir()
   const execPath = input.execPath ?? process.execPath
   const argv = input.argv ?? process.argv
   const paths = resolveProfilePaths(input.host, env)
@@ -3799,7 +3893,7 @@ export function inspectProfileRestartSupport(input: InspectProfileRestartInput):
         const st = lstatSync(plistPath)
         if (st.isFile() && !st.isSymbolicLink()) {
           const content = readFileSync(plistPath, 'utf8')
-          if (content.includes(label)) {
+          if (launchdPlistMatchesProfilePaths(content, label, paths, home)) {
             return Object.freeze({
               supported: true,
               mode: 'managed-service',
@@ -3818,7 +3912,7 @@ export function inspectProfileRestartSupport(input: InspectProfileRestartInput):
         const st = lstatSync(unitPath)
         if (st.isFile() && !st.isSymbolicLink()) {
           const content = readFileSync(unitPath, 'utf8')
-          if (content.includes('DeepSeek Harness profile')) {
+          if (systemdUnitMatchesProfilePaths(content, paths, home)) {
             return Object.freeze({
               supported: true,
               mode: 'managed-service',

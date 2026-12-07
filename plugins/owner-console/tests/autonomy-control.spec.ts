@@ -699,6 +699,42 @@ describe('handleOwnerConsoleControlAction', () => {
     expect(unhealthyRes.ok).toBe(false)
     expect(unhealthyRes.healthy).toBe(false)
   })
+
+  it('never restarts a foreign user systemd unit when upgradeAssistantAndRecover runs on an isolated temp dshHome', async () => {
+    const { root, dshHome, profileDir, patchPath } = makeTempHome()
+    mkdirSync(profileDir, { recursive: true, mode: 0o700 })
+    writeFileSync(patchPath, '[]\n', 'utf8')
+    const fakeUserHome = join(root, 'user-home')
+    const realDshHome = join(root, 'live-real-dsh')
+    const unitDir = join(fakeUserHome, '.config', 'systemd', 'user')
+    mkdirSync(unitDir, { recursive: true })
+    writeFileSync(
+      join(unitDir, 'dsh-profile-web.service'),
+      [
+        '[Unit]',
+        'Description=DeepSeek Harness profile web',
+        '[Service]',
+        `WorkingDirectory=${join(realDshHome, 'profiles', 'web')}`,
+        `Environment="DSH_HOME=${realDshHome}"`,
+        '',
+      ].join('\n'),
+      'utf8',
+    )
+
+    const spyHost = {
+      get: (name: string) => (name === 'profileContext' ? { home: dshHome, dir: profileDir, name: 'web' } : undefined),
+    }
+    const res = await handleOwnerConsoleControlAction(spyHost, {
+      ownerAuthorized: true,
+      action: 'upgradeAssistantAndRecover',
+      platform: 'linux',
+      env: { HOME: fakeUserHome, RAY_HOME: 'false' },
+    })
+    expect(res.ok).toBe(true)
+    expect(res.state).toBe('upgraded')
+    // Must not claim systemd restart happened for the foreign live unit
+    expect(res.note).not.toContain('已触发受管常驻服务重启')
+  })
 })
 
 describe('OwnerConsoleService RPC and Host tool wiring', () => {

@@ -70,6 +70,84 @@ test('separate coordinator state uses signed target ledger and registers a fresh
   })
 })
 
+test('disposing AssistantAutomationsService or entering stopping state before PluginControlPlaneService logs zero teardown errors', async () => {
+  const value = await fixture()
+  const errorLogs: unknown[] = []
+  const origConsoleError = console.error
+  console.error = (...args: unknown[]) => { errorLogs.push(args) }
+  vi.spyOn(value.ctx.logger, 'error').mockImplementation((...args: unknown[]) => { errorLogs.push(args) })
+  value.ctx.on('internal/error' as never, ((err: unknown) => { errorLogs.push(err) }) as never)
+  try {
+    await value.ctx.plugin(AssistantPolicyService, {
+      databasePath: join(value.root, 'policy.sqlite'),
+      budgets: [{ id: 'coordinator-budget', metric: 'automation-runs', limit: 10, periodMs: 60_000, scope: 'subject' }],
+      rules: [{
+        id: 'allow-coordinator-reconcile', effect: 'allow', subject: { kind: 'background', id: '*' },
+        actions: ['reconcile'], resource: { kind: 'automation', id: '*' }, context: { initiators: ['background'] },
+      }],
+    })
+    const autoFiber = value.ctx.plugin(AssistantAutomationsService, {
+      databasePath: value.automationPath,
+      runsPath: join(value.root, 'runs'),
+      schedulerEnabled: false,
+      reconcileIntervalMs: 0,
+      allowUnbudgetedExecution: false,
+      proposalDefaults: {
+        provider: 'test', model: 'test', allowedTools: [],
+        timeoutMs: 30_000, maxOutputTokens: 32, maxToolCalls: 0, misfireKind: 'latest', misfireLimit: 1,
+        overlap: 'skip', retrySafety: 'never', maxRetries: 0, budgetId: 'coordinator-budget', budgetAmount: 1,
+      },
+    })
+    await autoFiber
+    const cpFiber = value.ctx.plugin(PluginControlPlaneService, value.config)
+    await cpFiber
+
+    const owner = 'plugin-control-plane-adoption-coordinator'
+    await vi.waitFor(() => {
+      expect(value.ctx.assistantAutomations.listSystemOwned({ owner })).toHaveLength(1)
+    })
+
+    // Unload AssistantAutomationsService before PluginControlPlaneService in a live Cordis container
+    await autoFiber.dispose()
+    await cpFiber.dispose()
+    expect(errorLogs).toEqual([])
+
+    // Re-mount both and simulate AssistantAutomationsService already entering stopping/disposed while still on ctx
+    const autoFiber2 = value.ctx.plugin(AssistantAutomationsService, {
+      databasePath: value.automationPath,
+      runsPath: join(value.root, 'runs'),
+      schedulerEnabled: false,
+      reconcileIntervalMs: 0,
+      allowUnbudgetedExecution: false,
+      proposalDefaults: {
+        provider: 'test', model: 'test', allowedTools: [],
+        timeoutMs: 30_000, maxOutputTokens: 32, maxToolCalls: 0, misfireKind: 'latest', misfireLimit: 1,
+        overlap: 'skip', retrySafety: 'never', maxRetries: 0, budgetId: 'coordinator-budget', budgetAmount: 1,
+      },
+    })
+    await autoFiber2
+    const cpFiber2 = value.ctx.plugin(PluginControlPlaneService, value.config)
+    await cpFiber2
+    await vi.waitFor(() => {
+      expect(value.ctx.assistantAutomations.listSystemOwned({ owner })).toHaveLength(1)
+    })
+
+    const autoService = value.ctx.get('assistantAutomations') as AssistantAutomationsService
+    const inspectSpy = vi.spyOn(autoService, 'inspectSystemOwnedActivation')
+    vi.spyOn(autoService, 'hostAgentAuthorizationVersion').mockImplementation(() => {
+      const err = new Error('assistant-automations service is disposed') as Error & { code?: string }
+      err.code = 'disposed'
+      throw err
+    })
+    inspectSpy.mockClear()
+    await cpFiber2.dispose()
+    expect(inspectSpy).not.toHaveBeenCalled()
+    expect(errorLogs).toEqual([])
+  } finally {
+    console.error = origConsoleError
+  }
+})
+
 test('ordinary Control Plane keeps same-ledger trust binding and rejects mismatched catalog', async () => {
   const value = await fixture()
   const service = new PluginControlPlaneService(value.ctx, {

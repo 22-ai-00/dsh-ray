@@ -1,9 +1,14 @@
 import { DatabaseSync } from 'node:sqlite'
+import { join } from 'node:path'
+import type { ForegroundTaskIdentity } from '@dsh-ray/assistant-delivery'
 import { afterEach, expect, test, vi } from 'vitest'
+import { createForegroundDeploymentObserver } from '../src/foreground-deployment-runtime.ts'
+import type { RuntimeObservation } from '../src/runtime-observer-protocol.ts'
 import * as release from '../src/release.ts'
 import { ControlPlaneStore } from '../src/store.ts'
 import { controlPlaneSchemaVersion, openControlPlaneDatabase } from '../src/sqlite.ts'
 import { foregroundDeploymentFixture as fixture, cleanupForegroundDeploymentFixtures } from './helpers/foreground-deployment.ts'
+import { fixture as releaseFixture } from './helpers/source-release-runner.ts'
 
 vi.mock('../src/release.ts', async original => ({ ...await original<typeof release>(), invokeSourceReleaseAdapter: vi.fn() }))
 afterEach(cleanupForegroundDeploymentFixtures)
@@ -52,4 +57,56 @@ test('schema 19 migration preserves adoption and does not backfill historical ta
     expect(migrated.prepare('PRAGMA foreign_key_check').all()).toEqual([])
     expect(migrated.prepare('SELECT activation_plan_id FROM source_adoptions').get()?.activation_plan_id).toBe(f.plan.id)
   } finally { migrated.close() }
+})
+
+test('returns undefined when the profile has no current successful deployment, without masking other deployment errors', async () => {
+  const f = await releaseFixture(true)
+  const profilePath = join(f.root, 'profiles', 'web')
+  const now = Date.now()
+  const sample = vi.fn((challenge: string) => ({
+      schemaVersion: 1,
+      kind: 'dsh-runtime-observation',
+      observerId: '123e4567-e89b-42d3-a456-426614174000',
+      observerConfigDigest: 'a'.repeat(64),
+      challenge,
+      processId: 42,
+      invocationId: 'c'.repeat(32),
+      profilePath,
+      observedAt: Date.now(),
+      entries: [{
+        entryId: 'plugin',
+        module: '@scope/plugin',
+        configDigest: 'd'.repeat(64),
+        active: true,
+        instance: { uid: 7, epoch: 2 },
+        dependencies: [],
+        services: [],
+      }],
+    } satisfies RuntimeObservation))
+  const observer = createForegroundDeploymentObserver({
+    config: { attestorJournalPath: join(f.root, 'reload.sqlite') },
+    profilePath,
+    store: f.store,
+    trust: f.options.trust,
+    sample,
+    assertCurrent: () => {},
+    owner: { ownsForegroundTaskObservationRegistration: () => true },
+  })
+  const baseTask: ForegroundTaskIdentity = {
+    protocol: 'assistant-delivery/foreground-task/v1',
+    inboxId: 'inbox-no-deployment',
+    sessionId: 'session-no-deployment',
+    scope: { workspace: f.root, preset: 'primary' },
+    owner: { principalRecordId: 'record', principalVersion: 1 },
+    binding: { id: 'binding', version: 1, generation: 1 },
+    dispatchedAt: now,
+  }
+  expect(observer.begin(baseTask)).toBeUndefined()
+  expect(sample).not.toHaveBeenCalled()
+  expect(() => observer.begin({ ...baseTask, inboxId: '   ' }))
+    .toThrow('invalid foreground task identity')
+
+  const deployed = await fixture()
+  expect(() => deployed.observer.begin({ ...deployed.task, dispatchedAt: Date.now() + 60_000 }))
+    .toThrow('foreground sample is not current')
 })

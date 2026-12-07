@@ -409,6 +409,25 @@ export function normalizeControlPlaneConfig(input: Config, ctx?: Context): Norma
   return config
 }
 
+function isAutomationsAvailable(ctx: Context): boolean {
+  const service = ctx.get('assistantAutomations' as never) as
+    | { hostAgentAuthorizationVersion?: () => unknown }
+    | undefined
+  if (service === undefined) return false
+  if (typeof service.hostAgentAuthorizationVersion === 'function') {
+    try {
+      service.hostAgentAuthorizationVersion()
+    } catch (error) {
+      if (error instanceof Error
+        && (('code' in error && error.code === 'disposed') || error.message.includes('service is disposed'))) {
+        return false
+      }
+      throw error
+    }
+  }
+  return true
+}
+
 export class PluginControlPlaneService extends Service {
   static Config = schema
   private readonly config: NormalizedControlPlaneConfig
@@ -722,6 +741,7 @@ export class PluginControlPlaneService extends Service {
               if (foregroundTrustSnapshot(this.config.trustPath) !== snapshot) throw new Error('adoption coordinator trust changed')
             },
             inProcessReload: () => createAdoptionReloadHook(),
+            automationsAvailable: () => isAutomationsAvailable(coordinatorCtx),
             automations: {
               registerHostExecutor: input => automations().registerHostExecutor(input),
               reconcileSystem: input => automations().reconcileSystem(input),
@@ -771,6 +791,7 @@ export class PluginControlPlaneService extends Service {
               inspectOwnerRouteState: input => delivery().inspectOwnerRouteState(input),
               inspectOwnerForegroundLearningTask: input => delivery().inspectOwnerForegroundLearningTask(input),
             },
+            automationsAvailable: () => isAutomationsAvailable(observerCtx),
             automations: {
               inspectSystemOwnedRetirement: input => automations().inspectSystemOwnedRetirement(input),
               onSchedulerWake: listener => automations().onSchedulerWake(listener),
@@ -828,6 +849,7 @@ export class PluginControlPlaneService extends Service {
               inspectOwnerRouteState: input => delivery().inspectOwnerRouteState(input),
               inspectOwnerForegroundLearningTask: input => delivery().inspectOwnerForegroundLearningTask(input),
             },
+            automationsAvailable: () => isAutomationsAvailable(observerCtx),
             automations: {
               inspectSystemOwnedRetirement: input => automations().inspectSystemOwnedRetirement(input),
               onSchedulerWake: listener => automations().onSchedulerWake(listener),
@@ -858,7 +880,7 @@ export class PluginControlPlaneService extends Service {
       ...(this.config.creationCapabilities ? ['tools', 'assistantEvaluation', 'assistantPolicy'] as never[] : [])], jobsCtx => {
       jobsCtx.effect(async () => {
         this.abort.signal.throwIfAborted()
-        const current = <K extends keyof SourceJobPorts>(key: K): SourceJobPorts[K] => jobsCtx.get((key === 'automations' ? 'assistantAutomations' : 'assistantDelivery') as never) as unknown as SourceJobPorts[K]
+        const current = <K extends 'automations' | 'delivery'>(key: K): SourceJobPorts[K] => jobsCtx.get((key === 'automations' ? 'assistantAutomations' : 'assistantDelivery') as never) as unknown as SourceJobPorts[K]
         for (const method of ['registerHostExecutor', 'reconcileSystem', 'reconcileSystemExact', 'pauseSystemOwned',
           'inspectSystemOwnedActivation', 'inspectSystemOwned'] as const) {
           if (typeof current('automations')[method] !== 'function') throw new Error(`plugin-control-plane: durable source jobs require assistantAutomations.${method}`)
@@ -1092,6 +1114,7 @@ export class PluginControlPlaneService extends Service {
               inspectSystemOwnedActivation: request => current('automations').inspectSystemOwnedActivation(request),
               inspectSystemOwned: request => current('automations').inspectSystemOwned(request),
             },
+            automationsAvailable: () => isAutomationsAvailable(jobsCtx),
             delivery: { validateOwnerRoute: request => current('delivery').validateOwnerRoute(request) },
           }, withGapSourceFence: (gapId, owner, callback) => this.taskGaps.withCurrent(gapId, owner, callback),
           withWorkItemGrowthRunFence:(run,gapId,owner,generation,callback)=>run.protocol==='assistant-growth/source-run/v3'?this.withWorkItemRevisionFrame(run,gapId,owner,generation,callback):this.withWorkItemGrowthFrame(run,gapId,owner,generation,callback),
