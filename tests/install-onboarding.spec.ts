@@ -1,4 +1,4 @@
-import { chmod, mkdtemp, mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
+import { chmod, mkdtemp, mkdir, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises'
 import { existsSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
@@ -444,5 +444,197 @@ describe('guided onboarding installer dry-run', () => {
     // Unknown extra keys in install-intent.json fail closed.
     await writeFile(join(home, '.dsh-ray', 'install-intent.json'), JSON.stringify({ ...intent, extraKey: 'bad' }) + '\n')
     expect(library('dsh_ray_read_install_intent ' + JSON.stringify(home)).status).toBe(2)
+  })
+
+  test('non-legacy supervised install skips duplicate preset assembly and coalesces model + preset restart', async () => {
+    const home = await temporaryHome()
+    const combined = installer([
+      '--dry-run', '--yes', '--scenario', 'supervised', '--lark', 'configure',
+      '--model-provider', 'deepseek-official', '--model-name', 'deepseek-v4-flash',
+      '--plugin-preset', 'recommended',
+    ], home, { DSH_RAY_PLATFORM_OVERRIDE: 'Linux' })
+    expect(combined.status, combined.stderr).toBe(0)
+    const presetMatches = combined.stdout.match(/dsh-plugin-setup preset recommended --yes/g) ?? []
+    expect(presetMatches).toHaveLength(1)
+    expect(combined.stdout).not.toContain('自治学习装配：')
+    const restartMatches = combined.stdout.match(/systemctl --user restart dsh-profile-web\.service/g) ?? []
+    expect(restartMatches).toHaveLength(1)
+    expect(combined.stdout).toContain('常驻服务：将重启以加载新模型配置与插件预设。')
+
+    // Legacy supervised install still runs the second-pass assembly after owner setup.
+    const legacy = installer([
+      '--dry-run', '--yes', '--scenario', 'supervised', '--legacy-rsi-source', '--lark', 'configure',
+      '--plugin-preset', 'recommended',
+    ], await temporaryHome(), { DSH_RAY_PLATFORM_OVERRIDE: 'Linux' })
+    expect(legacy.status, legacy.stderr).toBe(0)
+    expect(legacy.stdout.match(/dsh-plugin-setup preset recommended --yes/g) ?? []).toHaveLength(2)
+    expect(legacy.stdout).toContain('自治学习装配：owner 学习配置生成后再次应用 recommended 预设')
+
+    // Non-legacy fresh supervised install without --plugin-preset runs assembly once with accurate wording.
+    const implicit = installer([
+      '--dry-run', '--yes', '--scenario', 'supervised', '--lark', 'configure',
+    ], await temporaryHome(), { DSH_RAY_PLATFORM_OVERRIDE: 'Linux' })
+    expect(implicit.status, implicit.stderr).toBe(0)
+    expect(implicit.stdout.match(/dsh-plugin-setup preset recommended --yes/g) ?? []).toHaveLength(1)
+    expect(implicit.stdout).toContain('自治学习装配：应用 recommended 预设')
+    expect(implicit.stdout).not.toContain('owner 学习配置生成后再次应用')
+  })
+
+  test('supervised learning assembly skips only when the same preset already ran without legacy owner setup', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'dsh-assembly-dedup-'))
+    temporaryRoots.push(root)
+    const home = join(root, 'home')
+    const bin = join(home, 'profiles', 'web', 'node_modules', '.bin')
+    await mkdir(bin, { recursive: true })
+    const log = join(root, 'calls.log')
+    await writeFile(log, '')
+    await writeFile(join(bin, 'dsh-plugin-setup'), '#!/bin/bash\nprintf \'%s\\n\' "$*" >> "$ASSEMBLY_LOG"\n', { mode: 0o755 })
+    const run = (args: string) => library(
+      `ASSEMBLY_LOG=${JSON.stringify(log)} dsh_ray_apply_supervised_learning_assembly ${args}`,
+      { PATH: '/usr/bin:/bin' },
+    )
+
+    const skippedDup = run(`web ${JSON.stringify(home)} 0 auto 0 1 recommended 0`)
+    expect(skippedDup.status).toBe(2)
+    expect((await readFile(log, 'utf8')).trim()).toBe('')
+
+    const skippedGuidedExisting = run(`web ${JSON.stringify(home)} 0 auto 0 0 recommended 0`)
+    expect(skippedGuidedExisting.status).toBe(2)
+    expect(skippedGuidedExisting.stdout).not.toContain('保留显式插件配置')
+    expect((await readFile(log, 'utf8')).trim()).toBe('')
+
+    const skippedExplicitDup = run(`web ${JSON.stringify(home)} 0 recommended 0 0 recommended 0`)
+    expect(skippedExplicitDup.status).toBe(2)
+    expect((await readFile(log, 'utf8')).trim()).toBe('')
+
+    const differentPreset = run(`web ${JSON.stringify(home)} 0 dogfood 0 1 recommended 0`)
+    expect(differentPreset.status, differentPreset.stderr).toBe(0)
+    expect((await readFile(log, 'utf8')).trim()).toContain('preset dogfood --yes')
+
+    await writeFile(log, '')
+    const afterOwnerSetup = run(`web ${JSON.stringify(home)} 0 recommended 0 1 recommended 1`)
+    expect(afterOwnerSetup.status, afterOwnerSetup.stderr).toBe(0)
+    expect(afterOwnerSetup.stdout).toContain('owner 学习配置生成后再次应用 recommended 预设')
+    expect((await readFile(log, 'utf8')).trim()).toContain('preset recommended --yes')
+  })
+
+  test('file fingerprint handles missing, regular, modified, directory, and symlink paths', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'dsh-fp-'))
+    temporaryRoots.push(root)
+    const missing = join(root, 'missing.yml')
+    const regular = join(root, 'cordis.patch.yml')
+    const link = join(root, 'link.yml')
+    const dangling = join(root, 'dangling.yml')
+
+    const fpMissing = library(`dsh_ray_file_fingerprint ${JSON.stringify(missing)}`)
+    expect(fpMissing.status).toBe(0)
+    expect(fpMissing.stdout.trim()).toBe('missing')
+
+    await writeFile(regular, '[]\n')
+    const fp1 = library(`dsh_ray_file_fingerprint ${JSON.stringify(regular)}`)
+    const fp2 = library(`dsh_ray_file_fingerprint ${JSON.stringify(regular)}`)
+    expect(fp1.status).toBe(0)
+    expect(fp1.stdout.trim()).toMatch(/^sha256:[0-9a-f]{64}$/u)
+    expect(fp2.stdout.trim()).toBe(fp1.stdout.trim())
+
+    await writeFile(regular, '- id: demo\n')
+    const fp3 = library(`dsh_ray_file_fingerprint ${JSON.stringify(regular)}`)
+    expect(fp3.status).toBe(0)
+    expect(fp3.stdout.trim()).not.toBe(fp1.stdout.trim())
+
+    await symlink(regular, link)
+    await symlink(missing, dangling)
+    expect(library(`dsh_ray_file_fingerprint ${JSON.stringify(link)}`).status).not.toBe(0)
+    expect(library(`dsh_ray_file_fingerprint ${JSON.stringify(dangling)}`).status).not.toBe(0)
+    expect(library(`dsh_ray_file_fingerprint ${JSON.stringify(root)}`).status).not.toBe(0)
+  })
+
+  test('Linux resident service restart resets quiescent failed unit once and fails closed otherwise', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'dsh-restart-'))
+    temporaryRoots.push(root)
+    const bin = join(root, 'bin')
+    await mkdir(bin, { recursive: true })
+    const log = join(root, 'systemctl.log')
+    const stateFile = join(root, 'restarts.count')
+    const fakeSystemctl = `#!/bin/bash
+printf '%s\\n' "$*" >> "$FAKE_LOG"
+case "$2" in
+  cat) exit 0 ;;
+  restart)
+    count=0
+    [[ -f "$FAKE_COUNT" ]] && count="$(cat "$FAKE_COUNT")"
+    count=$((count + 1))
+    printf '%s' "$count" > "$FAKE_COUNT"
+    if [[ "$FAKE_MODE" == 'ok' ]]; then exit 0; fi
+    if [[ "$FAKE_MODE" == 'recover' && "$count" -ge 2 ]]; then exit 0; fi
+    printf 'Job for %s failed because the control process exited with error code.\\n' "$3" >&2
+    exit 1
+    ;;
+  show)
+    printf '%s\\n' "$FAKE_SHOW"
+    exit "\${FAKE_SHOW_STATUS:-0}"
+    ;;
+  reset-failed)
+    exit "\${FAKE_RESET_STATUS:-0}"
+    ;;
+esac
+exit 1
+`
+    await writeFile(join(bin, 'systemctl'), fakeSystemctl, { mode: 0o755 })
+    const runRestart = async (env: Record<string, string>) => {
+      await writeFile(log, '')
+      await rm(stateFile, { force: true })
+      const res = library(
+        'dsh_ray_restart_resident_service web /tmp/home 0 插件预设',
+        {
+          PATH: `${bin}:/usr/bin:/bin`,
+          DSH_RAY_PLATFORM_OVERRIDE: 'Linux',
+          FAKE_LOG: log,
+          FAKE_COUNT: stateFile,
+          ...env,
+        },
+      )
+      const calls = (await readFile(log, 'utf8')).trim().split('\n').filter(Boolean)
+      return { res, calls }
+    }
+
+    // Happy path: only cat + restart.
+    const ok = await runRestart({ FAKE_MODE: 'ok', FAKE_SHOW: '' })
+    expect(ok.res.status, ok.res.stderr).toBe(0)
+    expect(ok.calls).toEqual([
+      '--user cat dsh-profile-web.service',
+      '--user restart dsh-profile-web.service',
+    ])
+
+    // Quiescent failed unit (e.g. StartLimitBurst after SIGINT exit 130): reset-failed + retry succeeds.
+    const quiescentShow = 'LoadState=loaded\nActiveState=failed\nSubState=failed\nMainPID=0\nControlPID=0'
+    const recovered = await runRestart({ FAKE_MODE: 'recover', FAKE_SHOW: quiescentShow })
+    expect(recovered.res.status, recovered.res.stderr).toBe(0)
+    expect(recovered.res.stderr).toBe('')
+    expect(recovered.res.stdout).toContain('已清除 dsh-profile-web.service 的失败/启动频率限制状态并重新启动')
+    expect(recovered.calls).toEqual([
+      '--user cat dsh-profile-web.service',
+      '--user restart dsh-profile-web.service',
+      '--user show dsh-profile-web.service --property=LoadState --property=ActiveState --property=SubState --property=MainPID --property=ControlPID',
+      '--user reset-failed dsh-profile-web.service',
+      '--user restart dsh-profile-web.service',
+    ])
+
+    // Non-quiescent unit (MainPID != 0): never calls reset-failed, surfaces error and returns non-zero.
+    const activePid = await runRestart({
+      FAKE_MODE: 'fail',
+      FAKE_SHOW: 'LoadState=loaded\nActiveState=failed\nSubState=failed\nMainPID=4242\nControlPID=0',
+    })
+    expect(activePid.res.status).toBe(1)
+    expect(activePid.calls.some(call => call.includes('reset-failed'))).toBe(false)
+    expect(activePid.res.stderr).toContain('control process exited with error code')
+    expect(activePid.res.stderr).toContain('systemctl --user reset-failed dsh-profile-web.service')
+
+    // Quiescent failed unit where retry after reset-failed still fails: returns non-zero.
+    const stillFailed = await runRestart({ FAKE_MODE: 'fail', FAKE_SHOW: quiescentShow })
+    expect(stillFailed.res.status).toBe(1)
+    expect(stillFailed.calls.filter(call => call.includes('reset-failed'))).toHaveLength(1)
+    expect(stillFailed.calls.filter(call => call.includes('restart'))).toHaveLength(2)
+    expect(stillFailed.res.stderr).toContain('常驻服务：重启失败')
   })
 })

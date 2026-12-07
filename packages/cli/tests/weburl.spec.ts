@@ -1,4 +1,7 @@
-import { describe, expect, test } from 'vitest'
+import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { afterEach, describe, expect, test } from 'vitest'
 import type { CommandResult, CommandRunner } from '../src/run.ts'
 import { extractWebUrlFromText, formatWebUrlResult, resolveManagedWebUrl, waitForManagedWebUrl } from '../src/weburl.ts'
 
@@ -29,6 +32,10 @@ describe('extractWebUrlFromText', () => {
 })
 
 describe('resolveManagedWebUrl', () => {
+  const roots: string[] = []
+  afterEach(async () => {
+    await Promise.all(roots.splice(0).map(root => rm(root, { recursive: true, force: true })))
+  })
   const quietRunner: CommandRunner = () => ({ status: 0, stdout: '', stderr: '' } satisfies CommandResult)
 
   test('服务未注册时给出指引，不报错也不暴露 URL', async () => {
@@ -45,15 +52,50 @@ describe('resolveManagedWebUrl', () => {
     expect(entry.notice).toMatch(/尚未注册|常驻服务/)
   })
 
-  test('formatWebUrlResult：有 URL 时打印 URL 与来源，notice/error 分别成行', () => {
+  test('formatWebUrlResult：有 URL 时打印 URL 与来源，notice/error 分别成行且不重复 profile 前缀', () => {
     const out = formatWebUrlResult([
-      { profile: 'web', url: 'http://127.0.0.1:1/?token=x', source: 'journalctl --user -u dsh-profile-web.service', errors: [] },
+      { profile: 'web', url: 'http://127.0.0.1:1/?token=x', source: 'journalctl --user -u dsh-profile-web.service', notice: 'web：受管服务当前状态为「failed」', errors: [] },
       { profile: 'lark', notice: '未运行', errors: [] },
-      { profile: 'bad', errors: ['boom'] },
+      { profile: 'bad', errors: ['boom', 'bad：已带前缀错误'] },
     ])
     expect(out).toContain('web：http://127.0.0.1:1/?token=x')
+    expect(out).toContain('web：受管服务当前状态为「failed」')
+    expect(out).not.toContain('web：web：')
     expect(out).toContain('lark：未运行')
     expect(out).toContain('bad：! boom')
+    expect(out).toContain('bad：! 已带前缀错误')
+    expect(out).not.toContain('bad：! bad：')
+  })
+
+  test('Linux failed 服务在有/无日志 URL 时均不重复 profile 前缀或输出矛盾提示', async () => {
+    const home = await mkdtemp(join(tmpdir(), 'dsh-weburl-'))
+    roots.push(home)
+    const unitDir = join(home, '.config', 'systemd', 'user')
+    await mkdir(unitDir, { recursive: true })
+    await writeFile(
+      join(unitDir, 'dsh-profile-web.service'),
+      '[Unit]\nDescription=DeepSeek Harness profile web\n[Service]\nExecStart="/usr/bin/node" "/usr/bin/dsh" --profile web --no-open\n',
+    )
+
+    const withUrl = await resolveManagedWebUrl('linux', home, join(home, '.dsh'), 'web', (cmd) => (
+      cmd === 'systemctl'
+        ? { status: 3, stdout: 'failed\n', stderr: '' }
+        : { status: 0, stdout: 'dsh web: http://127.0.0.1:3080/?token=abc\n', stderr: '' }
+    ))
+    expect(withUrl.url).toBe('http://127.0.0.1:3080/?token=abc')
+    const formattedWithUrl = formatWebUrlResult([withUrl])
+    expect(formattedWithUrl).toContain('web：受管服务当前状态为「failed」')
+    expect(formattedWithUrl).not.toContain('web：web：')
+
+    const withoutUrl = await resolveManagedWebUrl('linux', home, join(home, '.dsh'), 'web', (cmd) => (
+      cmd === 'systemctl'
+        ? { status: 3, stdout: 'failed\n', stderr: '' }
+        : { status: 0, stdout: 'no url yet\n', stderr: '' }
+    ))
+    expect(withoutUrl.url).toBeUndefined()
+    expect(withoutUrl.notice).not.toContain('下面是日志中最近一次的 URL')
+    expect(withoutUrl.notice?.match(/web：/g) ?? []).toHaveLength(1)
+    expect(formatWebUrlResult([withoutUrl])).not.toContain('web：web：')
   })
 
   test('waitForManagedWebUrl：在等待窗口内轮询直到出现 live URL，并在报错时立即中止', async () => {

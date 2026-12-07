@@ -193,6 +193,73 @@ describe('controlManagedService', () => {
     expect(outcome.messages).toEqual([])
   })
 
+  test('Linux：start/restart 遇到静止 failed 单元（如 StartLimitBurst + exit 130）时自动 reset-failed 并重试一次', async () => {
+    await withManagedUnit()
+    const quiescentShow = 'LoadState=loaded\nActiveState=failed\nSubState=failed\nMainPID=0\nControlPID=0\n'
+    for (const action of ['start', 'restart'] as const) {
+      let attempts = 0
+      const calls: string[] = []
+      const runner: CommandRunner = (command, args) => {
+        calls.push([command, ...args].join(' '))
+        if (args[1] === action) {
+          attempts += 1
+          return attempts === 1
+            ? { status: 1, stdout: '', stderr: 'Job for dsh-profile-web.service failed because the control process exited with error code.' }
+            : { status: 0, stdout: '', stderr: '' }
+        }
+        if (args[1] === 'show') return { status: 0, stdout: quiescentShow, stderr: '' }
+        if (args[1] === 'reset-failed') return { status: 0, stdout: '', stderr: '' }
+        return { status: 1, stdout: '', stderr: 'unexpected' }
+      }
+      const outcome = await controlManagedService('linux', home, 'web', action, runner, false)
+      expect(outcome.errors).toEqual([])
+      expect(outcome.messages[0]).toContain('已清除失败/启动频率限制状态')
+      expect(calls).toEqual([
+        `systemctl --user ${action} dsh-profile-web.service`,
+        'systemctl --user show dsh-profile-web.service --property=LoadState --property=ActiveState --property=SubState --property=MainPID --property=ControlPID',
+        'systemctl --user reset-failed dsh-profile-web.service',
+        `systemctl --user ${action} dsh-profile-web.service`,
+      ])
+    }
+  })
+
+  test('Linux：单元未静止或 stop 失败时不执行 reset-failed；重试仍失败时返回错误', async () => {
+    await withManagedUnit()
+    const nonQuiescentCalls: string[] = []
+    const nonQuiescent = await controlManagedService('linux', home, 'web', 'restart', (command, args) => {
+      nonQuiescentCalls.push([command, ...args].join(' '))
+      if (args[1] === 'show') {
+        return { status: 0, stdout: 'LoadState=loaded\nActiveState=failed\nSubState=failed\nMainPID=123\nControlPID=0\n', stderr: '' }
+      }
+      return { status: 1, stdout: '', stderr: 'still stopping' }
+    }, false)
+    expect(nonQuiescent.errors[0]).toMatch(/重启失败：still stopping/)
+    expect(nonQuiescentCalls.some(call => call.includes('reset-failed'))).toBe(false)
+
+    const stopCalls: string[] = []
+    const stopFail = await controlManagedService('linux', home, 'web', 'stop', (command, args) => {
+      stopCalls.push([command, ...args].join(' '))
+      return { status: 1, stdout: '', stderr: 'stop failed' }
+    }, false)
+    expect(stopFail.errors[0]).toMatch(/停止失败：stop failed/)
+    expect(stopCalls).toEqual(['systemctl --user stop dsh-profile-web.service'])
+
+    let retryAttempts = 0
+    const retryFail = await controlManagedService('linux', home, 'web', 'start', (_command, args) => {
+      if (args[1] === 'start') {
+        retryAttempts += 1
+        return { status: 1, stdout: '', stderr: retryAttempts === 1 ? 'first fail' : 'second fail' }
+      }
+      if (args[1] === 'show') {
+        return { status: 0, stdout: 'LoadState=loaded\nActiveState=failed\nSubState=failed\nMainPID=0\nControlPID=0\n', stderr: '' }
+      }
+      return { status: 0, stdout: '', stderr: '' }
+    }, false)
+    expect(retryAttempts).toBe(2)
+    expect(retryFail.errors[0]).toMatch(/启动失败：second fail/)
+    expect(retryFail.messages).toEqual([])
+  })
+
   test('macOS：stop 用 bootout 且保留 plist；未加载时视作已停止', async () => {
     const agents = join(home, 'Library', 'LaunchAgents')
     await mkdir(agents, { recursive: true })

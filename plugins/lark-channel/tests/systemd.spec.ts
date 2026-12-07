@@ -210,6 +210,53 @@ describe('DSH profile systemd user service', () => {
     ])
   })
 
+  test('resets a quiescent failed unit once when restart hits start-limit-hit during reinstall', async () => {
+    const home = await temporaryHome('dsh-systemd-reset-')
+    const dshHome = join(home, '.dsh')
+    await mkdir(join(dshHome, 'profiles', 'web'), { recursive: true })
+    const commands: Array<readonly string[]> = []
+    let restarts = 0
+    const run = vi.fn((command: string, args: readonly string[]) => {
+      commands.push([command, ...args])
+      if (command.endsWith('/loginctl')) return { status: 0, stdout: 'yes\n', stderr: '' }
+      if (args[1] === 'restart') {
+        restarts += 1
+        return restarts === 1
+          ? { status: 1, stdout: '', stderr: 'control process exited with error code' }
+          : { status: 0, stdout: '', stderr: '' }
+      }
+      if (args[1] === 'show') {
+        return { status: 0, stdout: 'LoadState=loaded\nActiveState=failed\nSubState=failed\nMainPID=0\nControlPID=0\n', stderr: '' }
+      }
+      return { status: 0, stdout: '', stderr: '' }
+    })
+
+    await installDshSystemdService({ dshHome, profile: 'web' }, {
+      home, platform: 'linux', nodePath: '/usr/bin/node', dshPath: '/usr/bin/dsh',
+      path: '/usr/bin:/bin', uid: 1000, loginctlPath: '/usr/bin/loginctl', systemctlPath: '/usr/bin/systemctl', run,
+    })
+    expect(commands).toContainEqual(['/usr/bin/systemctl', '--user', 'reset-failed', 'dsh-profile-web.service'])
+    expect(restarts).toBe(2)
+
+    const nonQuiescentCalls: Array<readonly string[]> = []
+    const nonQuiescentRun = vi.fn((command: string, args: readonly string[]) => {
+      nonQuiescentCalls.push([command, ...args])
+      if (command.endsWith('/loginctl')) return { status: 0, stdout: 'yes\n', stderr: '' }
+      if (args[1] === 'restart') return { status: 1, stdout: '', stderr: 'untrusted detail' }
+      if (args[1] === 'show') {
+        return { status: 0, stdout: 'LoadState=loaded\nActiveState=deactivating\nSubState=stop-sigterm\nMainPID=77\nControlPID=0\n', stderr: '' }
+      }
+      return { status: 0, stdout: '', stderr: '' }
+    })
+    const rejected = installDshSystemdService({ dshHome, profile: 'web' }, {
+      home, platform: 'linux', nodePath: '/usr/bin/node', dshPath: '/usr/bin/dsh',
+      path: '/usr/bin:/bin', uid: 1000, loginctlPath: '/usr/bin/loginctl', systemctlPath: '/usr/bin/systemctl', run: nonQuiescentRun,
+    })
+    await expect(rejected).rejects.toThrow('lark-channel setup: systemd user service operation failed')
+    await expect(rejected).rejects.not.toThrow('untrusted detail')
+    expect(nonQuiescentCalls.some(args => args.includes('reset-failed'))).toBe(false)
+  })
+
   test('renders persisted RSI paths in sorted order and preserves them on reinstall', async () => {
     const home = await temporaryHome('dsh-systemd-rsi-')
     const dshHome = join(home, 'dsh 100%')

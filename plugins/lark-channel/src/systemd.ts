@@ -334,6 +334,33 @@ export async function renderDshSystemdService(
   }
 }
 
+function isQuiescentFailedSystemdUnit(
+  systemctlPath: string,
+  unitName: string,
+  run: SystemdCommandRunner,
+): boolean {
+  const snapshot = run(systemctlPath, [
+    '--user', 'show', unitName,
+    '--property=LoadState',
+    '--property=ActiveState',
+    '--property=SubState',
+    '--property=MainPID',
+    '--property=ControlPID',
+  ])
+  if (snapshot.status !== 0 || typeof snapshot.stdout !== 'string') return false
+  const props = new Map<string, string>()
+  for (const line of snapshot.stdout.split(/\r?\n/u)) {
+    const separator = line.indexOf('=')
+    if (separator <= 0) continue
+    props.set(line.slice(0, separator), line.slice(separator + 1).trim())
+  }
+  return props.get('LoadState') === 'loaded'
+    && props.get('ActiveState') === 'failed'
+    && props.get('SubState') === 'failed'
+    && props.get('MainPID') === '0'
+    && props.get('ControlPID') === '0'
+}
+
 export async function installDshSystemdService(
   input: { dshHome: string; profile: string },
   options: SystemdInstallOptions = {},
@@ -361,7 +388,15 @@ export async function installDshSystemdService(
   ]
   for (const args of commands) {
     const result = run(systemctlPath, args)
-    if (result.status !== 0) throw new Error('lark-channel setup: systemd user service operation failed')
+    if (result.status !== 0) {
+      if (args[1] === 'restart' && isQuiescentFailedSystemdUnit(systemctlPath, paths.unitName, run)) {
+        const reset = run(systemctlPath, ['--user', 'reset-failed', paths.unitName])
+        if (reset.status === 0 && run(systemctlPath, ['--user', 'restart', paths.unitName]).status === 0) {
+          continue
+        }
+      }
+      throw new Error('lark-channel setup: systemd user service operation failed')
+    }
   }
   return {
     ...paths,

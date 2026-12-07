@@ -520,12 +520,49 @@ async function controlManagedServiceUnlocked(
   if (!dryRun) {
     const result = runner('systemctl', ['--user', action, unit])
     if (result.status !== 0) {
+      if ((action === 'start' || action === 'restart') && isQuiescentFailedSystemdUnit(unit, runner)) {
+        outcome.actions.push(`systemctl --user reset-failed ${unit}`)
+        const reset = runner('systemctl', ['--user', 'reset-failed', unit])
+        if (reset.status === 0) {
+          outcome.actions.push(`systemctl --user ${action} ${unit}`)
+          const retry = runner('systemctl', ['--user', action, unit])
+          if (retry.status === 0) {
+            outcome.messages.push(actionResult(profile, action, dryRun, '（已清除失败/启动频率限制状态）'))
+            return outcome
+          }
+          outcome.errors.push(`${profile}：${label}失败：${retry.stderr.trim() || result.stderr.trim() || `systemctl 退出码 ${retry.status}`}`)
+          return outcome
+        }
+      }
       outcome.errors.push(`${profile}：${label}失败：${result.stderr.trim() || `systemctl 退出码 ${result.status}`}`)
       return outcome
     }
   }
   outcome.messages.push(actionResult(profile, action, dryRun))
   return outcome
+}
+
+function isQuiescentFailedSystemdUnit(unit: string, runner: CommandRunner): boolean {
+  const snapshot = runner('systemctl', [
+    '--user', 'show', unit,
+    '--property=LoadState',
+    '--property=ActiveState',
+    '--property=SubState',
+    '--property=MainPID',
+    '--property=ControlPID',
+  ])
+  if (snapshot.status !== 0) return false
+  const props = new Map<string, string>()
+  for (const line of snapshot.stdout.split(/\r?\n/u)) {
+    const separator = line.indexOf('=')
+    if (separator <= 0) continue
+    props.set(line.slice(0, separator), line.slice(separator + 1).trim())
+  }
+  return props.get('LoadState') === 'loaded'
+    && props.get('ActiveState') === 'failed'
+    && props.get('SubState') === 'failed'
+    && props.get('MainPID') === '0'
+    && props.get('ControlPID') === '0'
 }
 
 /**

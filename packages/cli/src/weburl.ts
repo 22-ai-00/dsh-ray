@@ -113,8 +113,13 @@ export async function resolveManagedWebUrl(
   if (url !== undefined) {
     result.url = url
   } else {
-    result.notice = (result.notice ? `${result.notice} ` : '')
-      + `${profile}：在最近 ${WEB_URL_LOOKBACK_LINES} 行日志中未找到 \`dsh web:\` 行；服务可能仍在启动，稍后重试或运行 dsh-ray logs --profile ${profile}。`
+    const missingLine = `在最近 ${WEB_URL_LOOKBACK_LINES} 行日志中未找到 \`dsh web:\` 行；服务可能仍在启动，稍后重试或运行 dsh-ray logs --profile ${profile}。`
+    if (result.notice !== undefined) {
+      const base = result.notice.replace(/；下面是日志中最近一次的 URL，重启后会变化。$/u, '。')
+      result.notice = `${base}${missingLine}`
+    } else {
+      result.notice = `${profile}：${missingLine}`
+    }
   }
   return result
 }
@@ -151,6 +156,12 @@ export async function waitForManagedWebUrl(
   return latest
 }
 
+function formatProfileLine(profile: string, text: string, marker = ''): string {
+  const prefix = `${profile}：`
+  const body = text.startsWith(prefix) ? text.slice(prefix.length) : text
+  return `${prefix}${marker}${body}`
+}
+
 export function formatWebUrlResult(entries: readonly ProfileWebUrl[]): string {
   const lines: string[] = []
   for (const entry of entries) {
@@ -158,8 +169,8 @@ export function formatWebUrlResult(entries: readonly ProfileWebUrl[]): string {
       lines.push(`${entry.profile}：${entry.url}`)
       lines.push(`  来源：${entry.source}`)
     }
-    if (entry.notice !== undefined) lines.push(`${entry.profile}：${entry.notice}`)
-    for (const error of entry.errors) lines.push(`${entry.profile}：! ${error}`)
+    if (entry.notice !== undefined) lines.push(formatProfileLine(entry.profile, entry.notice))
+    for (const error of entry.errors) lines.push(formatProfileLine(entry.profile, error, '! '))
   }
   return lines.length > 0 ? lines.join('\n') : 'Web URL：未找到任何 profile。'
 }
