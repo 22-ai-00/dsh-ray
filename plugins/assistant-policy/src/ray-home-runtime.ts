@@ -1303,7 +1303,7 @@ export class RayHomeRuntime {
       `当下阶段目标：\n${goalsText}`,
       ...(topInterests ? [`当下兴趣焦点：${topInterests}`] : []),
       ...(activeWorkersLine ? [activeWorkersLine] : []),
-      ...(workspace ? [`当前工作区：${workspace}`] : []),
+      ...(workspace ? [`当前工作区：${workspace}（Ray OS 沙箱：findmnt ro 属沙箱保护，非宿主机物理磁盘只读）`] : []),
       `精力规则：每日总上限 ${this.kernel.energy.dailyTokenCap} tokens，自由时间占比 ${(this.kernel.energy.freeEnergyRatioBp / 100).toFixed(0)}%，owner 任务永远优先。`,
       this.host.isCapabilityCatalogEnabled?.() === true
         ? '按需索引：capability_catalog（工具/技能/自创插件目录）/ ray_read_self / episode_recall / ticket_list / ticket_dispatch / ticket_followup / ray_reflect / ray_idea_pool / assoc_read / memory_search'

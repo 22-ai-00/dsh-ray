@@ -1071,4 +1071,34 @@ describe('RayHomeRuntime & Body Kernel', () => {
       await ctx.fiber.dispose()
     }
   })
+
+  test('renders sandbox mount clarification in ray:self-state when workspace is active', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'ray-home-sandbox-hint-'))
+    tempDirs.push(root)
+    const rayHome = join(root, 'ray-home')
+    const workspace = join(root, 'workspace')
+
+    const ctx = new Context()
+    await ctx.plugin(SystemPrompt, { personaPrefix: 'You are Ray.' })
+    await ctx.plugin(ToolRuntime)
+    await ctx.plugin(NativeToolExecutor)
+    await ctx.plugin(ApprovalService, { policy: 'never' })
+    const service = new AssistantPolicyService(ctx, {
+      databasePath: join(root, 'policy.sqlite'),
+      rayHome,
+      proposalMaintenanceIntervalMs: 0,
+    })
+    await service.raySelf!.whenReady()
+    service.raySelf!.setSessionRole('ray-sandbox-hint', 'front-consciousness')
+
+    const agent = makeAgent(ctx, 'ray-sandbox-hint', workspace)
+    const assembly = await ctx.systemPrompt.assemble({ scope: agent, agent } as never)
+    const stateCtx = assembly.contexts.find(c => c.name === 'ray:self-state')
+    expect(stateCtx).toBeDefined()
+    expect(stateCtx!.text).toContain(`当前工作区：${workspace}`)
+    expect(stateCtx!.text).toContain('Ray OS 沙箱')
+    expect(stateCtx!.text).toContain('非宿主机物理磁盘只读')
+
+    await ctx.fiber.dispose()
+  })
 })

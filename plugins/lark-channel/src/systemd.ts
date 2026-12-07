@@ -95,8 +95,31 @@ function findExecutable(command: string, pathValue = process.env.PATH): string {
   throw new Error(`lark-channel setup: cannot find ${command} on PATH`)
 }
 
-function servicePath(nodePath: string, dshPath: string, currentPath?: string): string {
-  const values = [dirname(nodePath), dirname(dshPath), ...(currentPath ?? '').split(delimiter), '/usr/bin', '/bin']
+function servicePath(
+  nodePath: string,
+  dshPath: string,
+  currentPath?: string,
+  home?: string,
+): string {
+  const resolvedHome = home !== undefined && isAbsolute(home)
+    ? home
+    : (process.env.HOME && isAbsolute(process.env.HOME) ? process.env.HOME : homedir())
+  const userBins = isAbsolute(resolvedHome)
+    ? [
+        join(resolvedHome, '.local', 'bin'),
+        join(resolvedHome, '.npm-global', 'bin'),
+        join(resolvedHome, '.local', 'share', 'pnpm'),
+      ]
+    : []
+  const values = [
+    dirname(nodePath),
+    dirname(dshPath),
+    ...(currentPath ?? '').split(delimiter),
+    ...userBins,
+    '/usr/local/bin',
+    '/usr/bin',
+    '/bin',
+  ]
     .filter((value, index, all) => value !== '' && isAbsolute(value) && all.indexOf(value) === index)
   return values.join(delimiter)
 }
@@ -323,7 +346,7 @@ export async function renderDshSystemdService(
   await access(profileDirectory, constants.R_OK)
   const nodePath = options.nodePath ?? findExecutable('node', options.path)
   const dshPath = options.dshPath ?? findExecutable('dsh', options.path)
-  const path = servicePath(nodePath, dshPath, options.path ?? process.env.PATH)
+  const path = servicePath(nodePath, dshPath, options.path ?? process.env.PATH, options.home)
   const environment = options.environment ?? await readRsiServiceEnvironment(input.dshHome, input.profile)
   return {
     ...paths,

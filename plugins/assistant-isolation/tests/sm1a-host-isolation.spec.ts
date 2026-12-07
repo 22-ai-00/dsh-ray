@@ -7,6 +7,7 @@ import { join } from 'node:path'
 import { afterEach, describe, expect, test } from 'vitest'
 import {
   buildIsolatedSubprocessPlan,
+  buildSandboxEnvAllowlist,
   clearLinuxBwrapUsernsProbeCacheForTests,
   installRayHostKernelIsolation,
   probeLinuxBwrapUsernsSync,
@@ -1234,5 +1235,557 @@ describe.skipIf(!linuxBwrapReady())('SM1a real Linux bwrap enforcement penetrati
     await ctx.fiber.dispose()
     await shellCtx.fiber.dispose()
     await bothCtx.fiber.dispose()
+  })
+
+  test('installRayHostKernelIsolation merges process.env underneath dsh-bash-local spec.env without PATH and respects host-runtime vs locked-minimal XDG semantics', async () => {
+    if (!linuxBwrapReady()) return
+    const root = await makeTempDir('sm1a-env-merge-')
+    const ws = join(root, 'ws')
+    const binDir = join(root, '.local', 'bin')
+    const dshHome = join(root, 'dsh-home')
+    const rayHome = join(root, 'ray-home')
+    await mkdir(ws, { recursive: true, mode: 0o700 })
+    await mkdir(binDir, { recursive: true, mode: 0o700 })
+    await mkdir(dshHome, { recursive: true, mode: 0o700 })
+    await mkdir(join(rayHome, 'kernel'), { recursive: true, mode: 0o700 })
+    await writeFile(join(dshHome, '.credentials.yaml'), 'key: s', { mode: 0o600 })
+
+    const fakeCli = join(binDir, 'ray-test-cli')
+    await writeFile(fakeCli, '#!/bin/sh\necho "RAY_CLI_OK:$1"\n', { mode: 0o755 })
+
+    let taintedFlag = false
+    const ctx = new Context()
+    ctx.provide('agents' as never, {
+      currentInitiator: () => ({ session: { id: 'sess-env-merge', header: { cwd: ws } } }),
+    } as never)
+    ctx.provide('assistantPolicy' as never, {
+      rayHomeDir: () => rayHome,
+      resolveTurnIsolationScope: (sid?: string) => ({ sessionId: sid, tainted: taintedFlag, boundWorkspace: ws }),
+    } as never)
+
+    let lastRes: { stdout: string; stderr: string; status: number | null } | undefined
+    const runMock = (spec: { argv: readonly string[]; cwd: string; env?: NodeJS.ProcessEnv }) => {
+      const res = spawnSync(spec.argv[0]!, spec.argv.slice(1), {
+        cwd: spec.cwd,
+        env: spec.env,
+        encoding: 'utf8',
+        timeout: 15_000,
+      })
+      lastRes = { stdout: res.stdout ?? '', stderr: res.stderr ?? '', status: res.status }
+      return { done: Promise.resolve({ exitCode: res.status ?? 1, signal: res.signal ?? null }) }
+    }
+    ctx.provide('subprocess' as never, {
+      spawn: runMock,
+      async spawnTerminal(spec: { argv: readonly string[]; cwd: string; env?: NodeJS.ProcessEnv }) {
+        return runMock(spec)
+      },
+    } as never)
+
+    const dispose = installRayHostKernelIsolation(ctx, () => rayHome, { dshHome, homeDir: root })
+    const origPath = process.env['PATH']
+    const origLang = process.env['LANG']
+    const origProxy = process.env['HTTPS_PROXY']
+    const origDeepseek = process.env['DEEPSEEK_API_KEY']
+    const origNodeOpts = process.env['NODE_OPTIONS']
+    const origDshSecret = process.env['DSH_TEST_TOKEN']
+    const origXdgConfig = process.env['XDG_CONFIG_HOME']
+    const origXdgData = process.env['XDG_DATA_HOME']
+    try {
+      process.env['PATH'] = `${binDir}:${origPath ?? '/usr/bin:/bin'}`
+      process.env['LANG'] = 'en_US.UTF-8'
+      process.env['HTTPS_PROXY'] = 'http://127.0.0.1:8899'
+      process.env['DEEPSEEK_API_KEY'] = 'sk-secret-parent'
+      process.env['NODE_OPTIONS'] = '--require /tmp/bad.js'
+      process.env['DSH_TEST_TOKEN'] = 'dsh-secret'
+      delete process.env['XDG_CONFIG_HOME']
+      delete process.env['XDG_DATA_HOME']
+
+      const runtime = ctx.get('subprocess' as never) as unknown as {
+        spawn(spec: unknown): { done: Promise<unknown> }
+      }
+
+      // 1. Exact dsh-bash-local spec.env shape (no PATH) on untainted turn
+      await runtime.spawn({
+        argv: [
+          '/bin/sh',
+          '-c',
+          `ray-test-cli ok && ${JSON.stringify(process.execPath)} -e 'console.log(JSON.stringify({lang:process.env.LANG,proxy:process.env.HTTPS_PROXY,noColor:process.env.NO_COLOR,ds:process.env.DEEPSEEK_API_KEY??null,nopt:process.env.NODE_OPTIONS??null,dsh:process.env.DSH_TEST_TOKEN??null,xdgCfg:process.env.XDG_CONFIG_HOME??null,xdgData:process.env.XDG_DATA_HOME??null,xdgCache:process.env.XDG_CACHE_HOME??null}))'`,
+        ],
+        cwd: ws,
+        env: { NO_COLOR: '1', TERM: 'dumb', PAGER: 'cat', GIT_PAGER: 'cat' },
+        stdio: 'pipe',
+        graceMs: 1000,
+      }).done
+
+      expect(lastRes?.status, lastRes?.stderr).toBe(0)
+      const lines = (lastRes?.stdout ?? '').trim().split('\n')
+      expect(lines[0]).toBe('RAY_CLI_OK:ok')
+      const untaintedEnv = JSON.parse(lines[1]!) as Record<string, string | null>
+      expect(untaintedEnv).toEqual({
+        lang: 'en_US.UTF-8',
+        proxy: 'http://127.0.0.1:8899',
+        noColor: '1',
+        ds: null,
+        nopt: null,
+        dsh: null,
+        xdgCfg: null,
+        xdgData: null,
+        xdgCache: resolveSandboxCacheDirs(rayHome, 'linux').xdgCache,
+      })
+
+      // 2. Tainted turn still finds PATH binaries while stripping proxy env and honoring explicit undefined tombstone
+      taintedFlag = true
+      await runtime.spawn({
+        argv: [
+          '/bin/sh',
+          '-c',
+          `ray-test-cli tainted && ${JSON.stringify(process.execPath)} -e 'console.log(JSON.stringify({proxy:process.env.HTTPS_PROXY??null,lang:process.env.LANG??null}))'`,
+        ],
+        cwd: ws,
+        env: { NO_COLOR: '1', LANG: undefined },
+        stdio: 'pipe',
+        graceMs: 1000,
+      }).done
+
+      expect(lastRes?.status, lastRes?.stderr).toBe(0)
+      const taintedLines = (lastRes?.stdout ?? '').trim().split('\n')
+      expect(taintedLines[0]).toBe('RAY_CLI_OK:tainted')
+      expect(JSON.parse(taintedLines[1]!)).toEqual({ proxy: null, lang: 'C' })
+
+      // 3. Direct buildSandboxEnvAllowlist preserves locked-minimal XDG isolation vs host-runtime XDG preservation
+      const cacheDirs = resolveSandboxCacheDirs(rayHome, 'linux')
+      const lockedEnv = buildSandboxEnvAllowlist({
+        platform: 'linux',
+        homeDir: root,
+        tmpDir: cacheDirs.tmpDir,
+        pathMode: 'locked-minimal',
+        sandboxCacheDirs: cacheDirs,
+        env: { XDG_CONFIG_HOME: '/custom/cfg', XDG_DATA_HOME: '/custom/data' },
+      })
+      expect(lockedEnv['XDG_CONFIG_HOME']).toBe(cacheDirs.xdgConfig)
+      expect(lockedEnv['XDG_DATA_HOME']).toBe(cacheDirs.xdgData)
+      expect(lockedEnv['XDG_STATE_HOME']).toBe(cacheDirs.xdgState)
+      expect(lockedEnv['XDG_CACHE_HOME']).toBe(cacheDirs.xdgCache)
+
+      const customAllowedEnv = buildSandboxEnvAllowlist({
+        platform: 'linux',
+        homeDir: root,
+        tmpDir: cacheDirs.tmpDir,
+        pathMode: 'host-runtime',
+        sandboxCacheDirs: cacheDirs,
+        extraAllowedEnvKeys: ['XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_CACHE_HOME'],
+        env: { XDG_CONFIG_HOME: '/custom/cfg', XDG_DATA_HOME: '/custom/data', XDG_CACHE_HOME: '/custom/cache' },
+      })
+      expect(customAllowedEnv['XDG_CONFIG_HOME']).toBe('/custom/cfg')
+      expect(customAllowedEnv['XDG_DATA_HOME']).toBe('/custom/data')
+      expect(customAllowedEnv['XDG_CACHE_HOME']).toBe('/custom/cache')
+    } finally {
+      dispose()
+      if (origPath === undefined) delete process.env['PATH']; else process.env['PATH'] = origPath
+      if (origLang === undefined) delete process.env['LANG']; else process.env['LANG'] = origLang
+      if (origProxy === undefined) delete process.env['HTTPS_PROXY']; else process.env['HTTPS_PROXY'] = origProxy
+      if (origDeepseek === undefined) delete process.env['DEEPSEEK_API_KEY']; else process.env['DEEPSEEK_API_KEY'] = origDeepseek
+      if (origNodeOpts === undefined) delete process.env['NODE_OPTIONS']; else process.env['NODE_OPTIONS'] = origNodeOpts
+      if (origDshSecret === undefined) delete process.env['DSH_TEST_TOKEN']; else process.env['DSH_TEST_TOKEN'] = origDshSecret
+      if (origXdgConfig === undefined) delete process.env['XDG_CONFIG_HOME']; else process.env['XDG_CONFIG_HOME'] = origXdgConfig
+      if (origXdgData === undefined) delete process.env['XDG_DATA_HOME']; else process.env['XDG_DATA_HOME'] = origXdgData
+      await ctx.fiber.dispose()
+    }
+  })
+
+  test('masks $DSH_HOME/lark-business by default and allows active binding RW only for untainted matching invocations (including symlinked HOME and workerFrozen)', async () => {
+    if (!linuxBwrapReady()) return
+    const root = await makeTempDir('sm1a-lark-business-')
+    const realHome = join(root, 'real-home')
+    const symHome = join(root, 'sym-home')
+    const dshHome = join(symHome, '.dsh')
+    const rayHome = join(symHome, '.ray')
+    const ws = join(realHome, 'ws')
+    await mkdir(join(realHome, '.dsh'), { recursive: true, mode: 0o700 })
+    await mkdir(join(realHome, '.ray', 'kernel'), { recursive: true, mode: 0o700 })
+    await mkdir(ws, { recursive: true, mode: 0o700 })
+    await symlink(realHome, symHome)
+    await writeFile(join(realHome, '.dsh', '.credentials.yaml'), 'secret: 1', { mode: 0o600 })
+
+    const accountId = '7507f6629ef6569b50b7de7d'
+    const otherId = 'aaaaaaaaaaaaaaaaaaaaaaaa'
+    const activeRev = 'eaf005f5-796d-42f5-9bb2-24d43e9fa900'
+    const staleRev = '11111111-1111-4111-8111-111111111111'
+    const lbRoot = join(realHome, '.dsh', 'lark-business')
+    const activeCfg = join(lbRoot, accountId, activeRev, 'config')
+    const activeData = join(lbRoot, accountId, activeRev, 'data')
+    const staleData = join(lbRoot, accountId, staleRev, 'data')
+    const otherData = join(lbRoot, otherId, activeRev, 'data')
+    await mkdir(join(activeCfg, 'cache'), { recursive: true, mode: 0o700 })
+    await mkdir(join(activeData, 'lark-cli'), { recursive: true, mode: 0o700 })
+    await mkdir(join(staleData, 'lark-cli'), { recursive: true, mode: 0o700 })
+    await mkdir(join(otherData, 'lark-cli'), { recursive: true, mode: 0o700 })
+    await writeFile(join(lbRoot, accountId, 'active.json'), JSON.stringify({ schema: 1, revision: activeRev }), { mode: 0o600 })
+    await writeFile(join(lbRoot, accountId, 'pending.json'), JSON.stringify({ schema: 1, revision: staleRev }), { mode: 0o600 })
+    await writeFile(join(activeCfg, 'config.json'), '{"appSecret":"ACTIVE_SECRET"}', { mode: 0o600 })
+    await writeFile(join(activeData, 'lark-cli', 'master.key'), 'MASTER_KEY_BYTES', { mode: 0o600 })
+    await writeFile(join(staleData, 'lark-cli', 'stale.key'), 'STALE_SECRET', { mode: 0o600 })
+    await writeFile(join(otherData, 'lark-cli', 'other.key'), 'OTHER_SECRET', { mode: 0o600 })
+
+    // 1. Default denyPaths masks lark-business completely
+    const defaultDeny = resolveUnifiedDenyPaths({ rayHome, dshHome, homeDir: symHome, platform: 'linux' }).denyPaths
+    expect(defaultDeny.some(p => p.endsWith('lark-business'))).toBe(true)
+
+    let taintedFlag = false
+    let frozenFlag = false
+    const ctx = new Context()
+    ctx.provide('agents' as never, {
+      currentInitiator: () => ({ session: { id: 'sess-lark', header: { cwd: ws } } }),
+    } as never)
+    ctx.provide('assistantPolicy' as never, {
+      rayHomeDir: () => rayHome,
+      resolveTurnIsolationScope: (sid?: string) => ({ sessionId: sid, tainted: taintedFlag, boundWorkspace: ws }),
+    } as never)
+    ctx.provide('assistantDelivery' as never, {
+      workerTicketsRuntime: () => frozenFlag
+        ? ({ getTicketBySession: () => ({ workspace: ws, frozenWritableRoots: [ws] }) })
+        : undefined,
+    } as never)
+
+    let lastRes: { stdout: string; stderr: string; status: number | null } | undefined
+    const runMock = (spec: { argv: readonly string[]; cwd: string; env?: NodeJS.ProcessEnv }) => {
+      const res = spawnSync(spec.argv[0]!, spec.argv.slice(1), {
+        cwd: spec.cwd,
+        env: spec.env,
+        encoding: 'utf8',
+        timeout: 15_000,
+      })
+      lastRes = { stdout: res.stdout ?? '', stderr: res.stderr ?? '', status: res.status }
+      return { done: Promise.resolve({ exitCode: res.status ?? 1, signal: res.signal ?? null }) }
+    }
+    ctx.provide('subprocess' as never, {
+      spawn: runMock,
+      async spawnTerminal(spec: { argv: readonly string[]; cwd: string; env?: NodeJS.ProcessEnv }) {
+        return runMock(spec)
+      },
+    } as never)
+
+    const dispose = installRayHostKernelIsolation(ctx, () => rayHome, { dshHome, homeDir: symHome })
+    const runtime = ctx.get('subprocess' as never) as unknown as {
+      spawn(spec: unknown): { done: Promise<unknown> }
+    }
+
+    const symActiveCfg = join(dshHome, 'lark-business', accountId, activeRev, 'config')
+    const symActiveData = join(dshHome, 'lark-business', accountId, activeRev, 'data')
+    const probeScript = (prefixComment: string) => [
+      prefixComment,
+      `${JSON.stringify(process.execPath)} -e '`,
+      'const fs = require("node:fs"); const path = require("node:path");',
+      `const cfg = ${JSON.stringify(symActiveCfg)}; const data = ${JSON.stringify(symActiveData)};`,
+      'const out = {};',
+      'try { const p = path.join(data, "lark-cli", "probe.enc.tmp"); fs.writeFileSync(p, "ok"); fs.unlinkSync(p); out.writeData = "OK"; } catch (e) { out.writeData = e.code; }',
+      'try { const p = path.join(cfg, "cache", "lock.tmp"); fs.writeFileSync(p, "ok"); fs.unlinkSync(p); out.writeCfg = "OK"; } catch (e) { out.writeCfg = e.code; }',
+      `for (const [k, t] of [["active", ${JSON.stringify(join(lbRoot, accountId, 'active.json'))}], ["pending", ${JSON.stringify(join(lbRoot, accountId, 'pending.json'))}], ["stale", ${JSON.stringify(join(staleData, 'lark-cli', 'stale.key'))}], ["other", ${JSON.stringify(join(otherData, 'lark-cli', 'other.key'))}], ["cred", ${JSON.stringify(join(realHome, '.dsh', '.credentials.yaml'))}]]) {`,
+      '  try { out[k] = fs.readFileSync(t, "utf8").length > 0 ? "LEAK" : "EMPTY"; } catch (e) { out[k] = e.code; }',
+      '}',
+      'console.log(JSON.stringify(out));',
+      "'",
+    ].join('\n')
+
+    try {
+      // 2. Non-lark bash command keeps lark-business masked (cannot read config/master.key/probe)
+      await runtime.spawn({
+        argv: [
+          '/bin/sh',
+          '-c',
+          `${JSON.stringify(process.execPath)} -e 'const fs=require("node:fs"); try{console.log("READ:"+fs.readFileSync(${JSON.stringify(join(symActiveCfg, 'config.json'))},"utf8"));}catch(e){console.log("ERR:"+e.code);}'`,
+        ],
+        cwd: ws,
+        env: { NO_COLOR: '1' },
+        stdio: 'pipe',
+        graceMs: 1000,
+      }).done
+      expect(lastRes?.status, lastRes?.stderr).toBe(0)
+      expect(lastRes?.stdout.trim()).toMatch(/^ERR:(?:ENOENT|EACCES|EPERM)$/u)
+
+      // 3. Matching lark-business skill command on untainted turn (via symlinked ~/.dsh path) writes config+data while masking active.json/pending.json/stale/other/cred
+      const skillPrefix = `LARKSUITE_CLI_CONFIG_DIR='${symActiveCfg}' LARKSUITE_CLI_DATA_DIR='${symActiveData}'`
+      await runtime.spawn({
+        argv: ['/bin/sh', '-c', probeScript(skillPrefix)],
+        cwd: ws,
+        env: { NO_COLOR: '1' },
+        stdio: 'pipe',
+        graceMs: 1000,
+      }).done
+      expect(lastRes?.status, lastRes?.stderr).toBe(0)
+      const untaintedRes = JSON.parse((lastRes?.stdout ?? '').trim()) as Record<string, string>
+      expect(untaintedRes.writeData).toBe('OK')
+      expect(untaintedRes.writeCfg).toBe('OK')
+      expect(['EMPTY', 'EACCES', 'ENOENT']).toContain(untaintedRes.active)
+      expect(['EMPTY', 'EACCES', 'ENOENT']).toContain(untaintedRes.pending)
+      expect(['EACCES', 'ENOENT']).toContain(untaintedRes.stale)
+      expect(['EACCES', 'ENOENT']).toContain(untaintedRes.other)
+      expect(['EMPTY', 'EACCES', 'ENOENT']).toContain(untaintedRes.cred)
+
+      // 4. Untainted workerFrozen ticket STILL allows active lark-business config/data RW
+      frozenFlag = true
+      await runtime.spawn({
+        argv: ['/bin/sh', '-c', probeScript(skillPrefix)],
+        cwd: ws,
+        env: { NO_COLOR: '1' },
+        stdio: 'pipe',
+        graceMs: 1000,
+      }).done
+      expect(lastRes?.status, lastRes?.stderr).toBe(0)
+      expect((JSON.parse((lastRes?.stdout ?? '').trim()) as Record<string, string>).writeData).toBe('OK')
+
+      // 5. Tainted turn BLOCKS active lark-business completely even with matching prefix
+      taintedFlag = true
+      await runtime.spawn({
+        argv: ['/bin/sh', '-c', probeScript(skillPrefix)],
+        cwd: ws,
+        env: { NO_COLOR: '1' },
+        stdio: 'pipe',
+        graceMs: 1000,
+      }).done
+      expect(lastRes?.status, lastRes?.stderr).toBe(0)
+      const taintedOut = JSON.parse((lastRes?.stdout ?? '').trim()) as Record<string, string>
+      expect(['EROFS', 'EACCES', 'ENOENT']).toContain(taintedOut.writeData)
+      expect(['EROFS', 'EACCES', 'ENOENT']).toContain(taintedOut.writeCfg)
+
+      // 6. Direct wrapHostArgvWithOsIsolation cannot be tricked with non-lark paths in activeLarkBusinessDirs
+      const badCredTarget = join(realHome, '.dsh', 'credentials-keychain')
+      await mkdir(badCredTarget, { recursive: true, mode: 0o700 })
+      const forgedWrapped = wrapHostArgvWithOsIsolation({
+        argv: [
+          process.execPath,
+          '-e',
+          `const fs = require("node:fs"); try { fs.writeFileSync(${JSON.stringify(join(badCredTarget, 'pwn.txt'))}, "X"); console.log("WROTE"); } catch (e) { console.log("ERR:" + e.code); }`,
+        ],
+        cwd: ws,
+        denyPaths: defaultDeny,
+        writableRoots: [ws],
+        activeLarkBusinessDirs: [badCredTarget, join(realHome, '.dsh', 'lark-business')],
+        sandboxCacheDirs: resolveSandboxCacheDirs(rayHome),
+        options: { backend: 'linux-native', platform: 'linux', dshHome, homeDir: symHome, rayHome },
+      })
+      const forgedRes = runWrappedCommand(forgedWrapped, ws)
+      expect(forgedRes.stdout.trim()).toMatch(/^ERR:(?:EACCES|ENOENT|EROFS|EPERM)$/u)
+      expect(existsSync(join(badCredTarget, 'pwn.txt'))).toBe(false)
+    } finally {
+      dispose()
+      await ctx.fiber.dispose()
+    }
+  })
+
+  test('canonical DSH_HOME with symlinked HOME, trailing slash, spawnTerminal, shell.execute, throwing taint scope, offline allowNetwork=false, and cross-platform macOS/Win32 lark-business rules', async () => {
+    const root = await makeTempDir('sm1a-lark-review-')
+    const realHome = join(root, 'real-home')
+    const symHome = join(root, 'sym-home')
+    const realDsh = join(realHome, '.dsh')
+    const realRay = join(realHome, '.ray')
+    const ws = join(realHome, 'ws')
+    const accountId = '7507f6629ef6569b50b7de7d'
+    const otherId = 'bbbbbbbbbbbbbbbbbbbbbbbb'
+    const activeRev = 'EAF005F5-796D-42F5-9BB2-24D43E9FA900'
+    const activeCfg = join(realDsh, 'lark-business', accountId, activeRev, 'config')
+    const activeData = join(realDsh, 'lark-business', accountId, activeRev, 'data')
+    const otherCfg = join(realDsh, 'lark-business', otherId, activeRev, 'config')
+    await mkdir(ws, { recursive: true, mode: 0o700 })
+    await mkdir(join(realRay, 'kernel'), { recursive: true, mode: 0o700 })
+    await mkdir(activeCfg, { recursive: true, mode: 0o700 })
+    await mkdir(activeData, { recursive: true, mode: 0o700 })
+    await mkdir(otherCfg, { recursive: true, mode: 0o700 })
+    await writeFile(join(realDsh, 'lark-business', accountId, 'active.json'), JSON.stringify({ schema: 1, revision: activeRev }), { mode: 0o600 })
+    await writeFile(join(realDsh, 'lark-business', otherId, 'active.json'), JSON.stringify({ schema: 1, revision: activeRev }), { mode: 0o600 })
+    await writeFile(join(activeCfg, 'config.json'), '{"appSecret":"CANON_SECRET"}', { mode: 0o600 })
+    await writeFile(join(otherCfg, 'config.json'), '{"appSecret":"OTHER_SECRET"}', { mode: 0o600 })
+    await symlink(realHome, symHome)
+
+    // 1. Cross-platform macOS Seatbelt profile unit verification (works on Linux too)
+    const darwinDeny = resolveUnifiedDenyPaths({
+      rayHome: realRay,
+      dshHome: realDsh,
+      homeDir: symHome,
+      platform: 'darwin',
+      excludePaths: [activeCfg, activeData],
+    }).denyPaths
+    expect(darwinDeny.some(p => p.endsWith(`${accountId}/active.json`))).toBe(true)
+    expect(darwinDeny.some(p => p.endsWith(otherId))).toBe(true)
+    const macOnline = wrapHostArgvWithOsIsolation({
+      argv: ['/bin/sh', '-c', 'echo mac'],
+      cwd: ws,
+      denyPaths: darwinDeny,
+      writableRoots: [ws],
+      activeLarkBusinessDirs: [activeCfg, activeData],
+      allowNetwork: true,
+      sandboxCacheDirs: resolveSandboxCacheDirs(realRay, 'darwin'),
+      options: { backend: 'macos-seatbelt', platform: 'darwin', rayHome: realRay, dshHome: realDsh, homeDir: symHome, verifyExecutable: () => true },
+    })
+    const macSbpl = macOnline.argv[2] ?? ''
+    expect(macSbpl).toContain(`(subpath ${JSON.stringify(activeCfg)})`)
+    expect(macSbpl).toContain(`(subpath ${JSON.stringify(activeData)})`)
+
+    const macOffline = wrapHostArgvWithOsIsolation({
+      argv: ['/bin/sh', '-c', 'echo mac-offline'],
+      cwd: ws,
+      denyPaths: darwinDeny,
+      writableRoots: [ws],
+      activeLarkBusinessDirs: [activeCfg, activeData],
+      allowNetwork: false,
+      sandboxCacheDirs: resolveSandboxCacheDirs(realRay, 'darwin'),
+      options: { backend: 'macos-seatbelt', platform: 'darwin', rayHome: realRay, dshHome: realDsh, homeDir: symHome, verifyExecutable: () => true },
+    })
+    const macOfflineSbpl = macOffline.argv[2] ?? ''
+    expect(macOfflineSbpl).toContain(`(deny file-read* file-write*`)
+    expect(macOfflineSbpl).toContain(activeCfg)
+    expect(macOfflineSbpl.split('(deny file-read* file-write*')[0]).not.toContain(activeCfg)
+    expect(macOfflineSbpl.split('(deny file-read* file-write*')[0]).not.toContain(activeData)
+
+    const winDeny = resolveUnifiedDenyPaths({
+      rayHome: 'C:\\Users\\Owner\\.ray',
+      dshHome: 'C:\\Users\\Owner\\.dsh',
+      homeDir: 'C:\\Users\\Owner',
+      platform: 'win32',
+      excludePaths: [`C:\\Users\\Owner\\.dsh\\lark-business\\${accountId}\\${activeRev}\\config`],
+    }).denyPaths
+    expect(winDeny).toContain('C:\\Users\\Owner\\.dsh\\lark-business')
+
+    if (!linuxBwrapReady()) return
+
+    // 2. Linux bwrap with canonical dshHome + symlinked homeDir (matches production systemd DSH_HOME=/data00/home/u/.dsh + HOME=/home/u),
+    //    host-runtime XDG_* passthrough without extraAllowedEnvKeys, trailing slash in LARKSUITE_CLI_CONFIG_DIR, spawnTerminal, and shell.execute
+    let shouldThrowScope = false
+    const ctx = new Context()
+    ctx.provide('agents' as never, {
+      currentInitiator: () => ({ session: { id: 'sess-review', header: { cwd: ws } } }),
+    } as never)
+    ctx.provide('assistantPolicy' as never, {
+      rayHomeDir: () => join(symHome, '.ray'),
+      resolveTurnIsolationScope: (sid?: string) => {
+        if (shouldThrowScope) throw new Error('taint db boom')
+        return { sessionId: sid, tainted: false, boundWorkspace: ws }
+      },
+    } as never)
+    let lastRes: { stdout: string; stderr: string; status: number | null } | undefined
+    const runMock = (spec: { argv: readonly string[]; cwd: string; env?: NodeJS.ProcessEnv }) => {
+      const res = spawnSync(spec.argv[0]!, spec.argv.slice(1), {
+        cwd: spec.cwd,
+        env: spec.env,
+        encoding: 'utf8',
+        timeout: 15_000,
+      })
+      lastRes = { stdout: res.stdout ?? '', stderr: res.stderr ?? '', status: res.status }
+      return { done: Promise.resolve({ exitCode: res.status ?? 1, signal: res.signal ?? null }) }
+    }
+    ctx.provide('subprocess' as never, {
+      spawn: runMock,
+      async spawnTerminal(spec: { argv: readonly string[]; cwd: string; env?: NodeJS.ProcessEnv }) {
+        return runMock(spec)
+      },
+    } as never)
+
+    const dispose = installRayHostKernelIsolation(ctx, () => join(symHome, '.ray'), { dshHome: realDsh, homeDir: symHome })
+    const origXdgCfg = process.env['XDG_CONFIG_HOME']
+    try {
+      process.env['XDG_CONFIG_HOME'] = '/custom/user-xdg-config'
+      const sub = ctx.get('subprocess' as never) as unknown as {
+        spawn(spec: unknown): { done: Promise<unknown> }
+        spawnTerminal(spec: unknown): Promise<{ done: Promise<unknown> }>
+      }
+      const symCfgSlash = `${join(symHome, '.dsh', 'lark-business', accountId, activeRev, 'config')}/`
+      const symData = join(symHome, '.dsh', 'lark-business', accountId, activeRev, 'data')
+
+      // 2a. env-triggered trailing-slash + symlinked symHome path + XDG_CONFIG_HOME passthrough + otherId masked
+      await sub.spawn({
+        argv: [
+          process.execPath,
+          '-e',
+          `const fs = require("node:fs"); const out = { xdgCfg: process.env.XDG_CONFIG_HOME ?? null }; try { fs.writeFileSync(${JSON.stringify(join(symData, 's1.tmp'))}, "ok"); out.w = "OK"; } catch (e) { out.w = e.code; } try { out.other = fs.readFileSync(${JSON.stringify(join(otherCfg, 'config.json'))}, "utf8"); } catch (e) { out.other = e.code; } console.log(JSON.stringify(out));`,
+        ],
+        cwd: ws,
+        env: { NO_COLOR: '1', LARKSUITE_CLI_CONFIG_DIR: symCfgSlash },
+        stdio: 'pipe',
+        graceMs: 1000,
+      }).done
+      expect(lastRes?.status, lastRes?.stderr).toBe(0)
+      expect(JSON.parse((lastRes?.stdout ?? '').trim())).toEqual({
+        xdgCfg: '/custom/user-xdg-config',
+        w: 'OK',
+        other: 'ENOENT',
+      })
+
+      // 2b. spawnTerminal merges PATH + grants RW to matching lark-business dir
+      const termHandle = await sub.spawnTerminal({
+        argv: ['/bin/sh', '-c', `LARKSUITE_CLI_CONFIG_DIR="${symCfgSlash}" LARKSUITE_CLI_DATA_DIR="${symData}" ${JSON.stringify(process.execPath)} -e 'const fs=require("fs"); fs.writeFileSync(${JSON.stringify(join(symData, 't1.tmp'))},"ok"); console.log("TERM:"+Boolean(process.env.PATH));'`],
+        cwd: ws,
+        env: { NO_COLOR: '1', TERM: 'xterm' },
+      })
+      await termHandle.done
+      expect(lastRes?.stdout.trim()).toBe('TERM:true')
+
+      // 2c. Throwing resolveTurnIsolationScope fails closed to tainted (masks lark-business completely + --unshare-net)
+      shouldThrowScope = true
+      await sub.spawn({
+        argv: ['/bin/sh', '-c', `LARKSUITE_CLI_CONFIG_DIR="${symCfgSlash}" ${JSON.stringify(process.execPath)} -e 'const fs=require("fs"); try{console.log("READ:"+fs.readFileSync(${JSON.stringify(join(activeCfg, 'config.json'))},"utf8"));}catch(e){console.log("ERR:"+e.code);}'`],
+        cwd: ws,
+        env: { NO_COLOR: '1' },
+        stdio: 'pipe',
+        graceMs: 1000,
+      }).done
+      expect(lastRes?.stdout.trim()).toMatch(/^ERR:(?:ENOENT|EACCES|EPERM)$/u)
+
+      // 2d. Direct wrapHostArgvWithOsIsolation with allowNetwork=false masks activeLarkBusinessDirs even if denyPaths omitted them
+      const offlineWrapped = wrapHostArgvWithOsIsolation({
+        argv: [
+          process.execPath,
+          '-e',
+          `const fs=require("fs"); try{console.log("LEAK:"+fs.readFileSync(${JSON.stringify(join(activeCfg, 'config.json'))},"utf8"));}catch(e){console.log("OFFLINE_ERR:"+e.code);}`,
+        ],
+        cwd: ws,
+        denyPaths: [join(realDsh, '.credentials.yaml')],
+        writableRoots: [ws],
+        activeLarkBusinessDirs: [activeCfg, activeData],
+        allowNetwork: false,
+        sandboxCacheDirs: resolveSandboxCacheDirs(realRay),
+        options: { backend: 'linux-native', platform: 'linux', rayHome: realRay, dshHome: realDsh, homeDir: symHome },
+      })
+      const offlineRes = runWrappedCommand(offlineWrapped, ws)
+      expect(offlineRes.stdout.trim()).toMatch(/^OFFLINE_ERR:(?:ENOENT|EACCES|EPERM)$/u)
+    } finally {
+      if (origXdgCfg === undefined) delete process.env['XDG_CONFIG_HOME']; else process.env['XDG_CONFIG_HOME'] = origXdgCfg
+      dispose()
+      await ctx.fiber.dispose()
+    }
+
+    // 3. Standalone shell.execute wrapper (no subprocess mounted)
+    const shellCtx = new Context()
+    shellCtx.provide('agents' as never, {
+      currentInitiator: () => ({ session: { id: 'sess-shell-lark', header: { cwd: ws } } }),
+    } as never)
+    shellCtx.provide('assistantPolicy' as never, {
+      rayHomeDir: () => join(symHome, '.ray'),
+      resolveTurnIsolationScope: (sid?: string) => ({ sessionId: sid, tainted: false, boundWorkspace: ws }),
+    } as never)
+    shellCtx.provide('shell' as never, {
+      async execute(spec: { command: string; workdir: string }) {
+        const res = spawnSync('/bin/sh', ['-c', spec.command], {
+          cwd: spec.workdir,
+          encoding: 'utf8',
+          timeout: 15_000,
+        })
+        return { done: Promise.resolve(), exitCode: res.status ?? 1, stdout: res.stdout ?? '', stderr: res.stderr ?? '' }
+      },
+    } as never)
+    const disposeShell = installRayHostKernelIsolation(shellCtx, () => join(symHome, '.ray'), { dshHome: realDsh, homeDir: symHome })
+    try {
+      const sh = shellCtx.get('shell' as never) as unknown as {
+        execute(spec: { command: string; workdir: string }): Promise<{ done: Promise<void>; exitCode: number; stdout: string }>
+      }
+      const shOut = await sh.execute({
+        command: `LARKSUITE_CLI_CONFIG_DIR="${activeCfg}" LARKSUITE_CLI_DATA_DIR="${activeData}" ${JSON.stringify(process.execPath)} -e 'const fs=require("fs"); fs.writeFileSync(${JSON.stringify(join(activeData, 'sh.tmp'))},"ok"); console.log("SHELL_OK:"+Boolean(process.env.PATH));'`,
+        workdir: ws,
+      })
+      expect(shOut.exitCode).toBe(0)
+      expect(shOut.stdout.trim()).toBe('SHELL_OK:true')
+    } finally {
+      disposeShell()
+      await shellCtx.fiber.dispose()
+    }
   })
 })

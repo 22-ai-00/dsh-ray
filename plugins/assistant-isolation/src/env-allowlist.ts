@@ -123,6 +123,12 @@ const TERMINAL_ALLOWLIST_KEYS = new Set([
   'LINES',
 ])
 
+const HOST_RUNTIME_XDG_KEYS = new Set([
+  'XDG_CONFIG_HOME',
+  'XDG_DATA_HOME',
+  'XDG_STATE_HOME',
+])
+
 const WINDOWS_HOST_ALLOWLIST_KEYS = [
   'ProgramData',
   'ALLUSERSPROFILE',
@@ -302,6 +308,10 @@ export function buildSandboxEnvAllowlist(
         out[upper] = v
         continue
       }
+      if (input.pathMode === 'host-runtime' && HOST_RUNTIME_XDG_KEYS.has(upper) && !hasAsciiControlChar(v)) {
+        out[upper] = v
+        continue
+      }
       if (extraAllowedUpper.has(upper)) {
         out[k] = v
       }
@@ -323,10 +333,20 @@ export function buildSandboxEnvAllowlist(
     out['COREPACK_HOME'] = join(c.cacheRoot, 'corepack')
     out['PIP_CACHE_DIR'] = c.pipCache
     out['UV_CACHE_DIR'] = c.uvCache
-    out['XDG_CACHE_HOME'] = c.xdgCache
-    out['XDG_CONFIG_HOME'] = c.xdgConfig
-    out['XDG_DATA_HOME'] = c.xdgData
-    out['XDG_STATE_HOME'] = c.xdgState
+    if (!extraAllowedUpper.has('XDG_CACHE_HOME') || out['XDG_CACHE_HOME'] === undefined) {
+      out['XDG_CACHE_HOME'] = c.xdgCache
+    }
+    if (input.pathMode !== 'host-runtime') {
+      if (!extraAllowedUpper.has('XDG_CONFIG_HOME') || out['XDG_CONFIG_HOME'] === undefined) {
+        out['XDG_CONFIG_HOME'] = c.xdgConfig
+      }
+      if (!extraAllowedUpper.has('XDG_DATA_HOME') || out['XDG_DATA_HOME'] === undefined) {
+        out['XDG_DATA_HOME'] = c.xdgData
+      }
+      if (!extraAllowedUpper.has('XDG_STATE_HOME') || out['XDG_STATE_HOME'] === undefined) {
+        out['XDG_STATE_HOME'] = c.xdgState
+      }
+    }
   }
 
   return out

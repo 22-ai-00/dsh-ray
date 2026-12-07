@@ -325,6 +325,82 @@ function addProfileConfigDenyPaths(
   }
 }
 
+function pathCompareKey(target: string, platform: NodeJS.Platform): string {
+  if (platform === 'win32') {
+    return win32.resolve(target).toLowerCase()
+  }
+  return target
+}
+
+function addLarkBusinessDenyPaths(
+  dshHome: string,
+  out: Set<string>,
+  excludeSet: ReadonlySet<string>,
+  platform: NodeJS.Platform,
+): void {
+  const pathApi = platform === 'win32' ? win32 : posix
+  const lbRoot = pathApi.join(dshHome, 'lark-business')
+  const realLbRoot = resolvePathAllowMissingLeafStrict(lbRoot, platform)
+  const excludeCompareSet = new Set([...excludeSet].map(p => pathCompareKey(p, platform)))
+  const hasExcludedInsideLb = [...excludeSet].some(ex =>
+    (pathCompareKey(ex, platform) !== pathCompareKey(lbRoot, platform) && isPathWithinOrEqual(ex, lbRoot, platform))
+    || (realLbRoot !== undefined
+      && pathCompareKey(ex, platform) !== pathCompareKey(realLbRoot, platform)
+      && isPathWithinOrEqual(ex, realLbRoot, platform)),
+  )
+  const crossPlatformWin32 = (platform === 'win32') !== (process.platform === 'win32')
+  if (!hasExcludedInsideLb || crossPlatformWin32) {
+    addWithSqliteSidecars(out, lbRoot, platform)
+    return
+  }
+  const isExcludedDescendant = (candidate: string): boolean => {
+    const resolved = resolvePathAllowMissingLeaf(candidate, platform)
+    for (const ex of excludeSet) {
+      if (isPathWithinOrEqual(ex, candidate, platform) || isPathWithinOrEqual(ex, resolved, platform)) {
+        return true
+      }
+    }
+    return false
+  }
+  try {
+    const rootStat = lstatSync(lbRoot)
+    if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
+      addWithSqliteSidecars(out, lbRoot, platform)
+      return
+    }
+    for (const idEntry of readdirSync(lbRoot, { withFileTypes: true })) {
+      const idPath = pathApi.join(lbRoot, idEntry.name)
+      if (idEntry.isSymbolicLink() || !idEntry.isDirectory() || !isExcludedDescendant(idPath)) {
+        addWithSqliteSidecars(out, idPath, platform)
+        continue
+      }
+      for (const subEntry of readdirSync(idPath, { withFileTypes: true })) {
+        const subPath = pathApi.join(idPath, subEntry.name)
+        if (subEntry.isSymbolicLink() || !subEntry.isDirectory() || !isExcludedDescendant(subPath)) {
+          addWithSqliteSidecars(out, subPath, platform)
+          continue
+        }
+        for (const leafEntry of readdirSync(subPath, { withFileTypes: true })) {
+          const leafPath = pathApi.join(subPath, leafEntry.name)
+          const resolvedLeaf = resolvePathAllowMissingLeaf(leafPath, platform)
+          if (
+            leafEntry.isSymbolicLink()
+            || !leafEntry.isDirectory()
+            || (
+              !excludeCompareSet.has(pathCompareKey(leafPath, platform))
+              && !excludeCompareSet.has(pathCompareKey(resolvedLeaf, platform))
+            )
+          ) {
+            addWithSqliteSidecars(out, leafPath, platform)
+          }
+        }
+      }
+    }
+  } catch {
+    addWithSqliteSidecars(out, lbRoot, platform)
+  }
+}
+
 function collectKeyPathsFromRecord(
   value: unknown,
   out: Set<string>,
@@ -489,6 +565,10 @@ export function resolveUnifiedDenyPaths(
   )
 
   const denySet = new Set<string>()
+  const excludeSet = new Set<string>()
+  for (const p of input.excludePaths ?? []) {
+    addWithSqliteSidecars(excludeSet, p, platform)
+  }
 
   // 1. Ray Home paths (when rayHome is present)
   if (input.rayHome && canonicalAbsolutePath(input.rayHome, platform)) {
@@ -557,10 +637,11 @@ export function resolveUnifiedDenyPaths(
         denySet,
         platform,
         3,
-        new Set(['assistant-workspace', 'profiles', 'node_modules', '.git', 'tmp', 'workspaces']),
+        new Set(['assistant-workspace', 'profiles', 'node_modules', '.git', 'tmp', 'workspaces', 'lark-business']),
       )
       addProfileConfigDenyPaths(dh, denySet, platform)
     }
+    addLarkBusinessDenyPaths(dh, denySet, excludeSet, platform)
   }
 
   // 3. Static host/user paths (always enforced even if rayHome is false)
@@ -593,11 +674,7 @@ export function resolveUnifiedDenyPaths(
   }
 
   // 6. Selective excludePaths (e.g., target CLI's own auth file while keeping all other masks)
-  if (input.excludePaths && input.excludePaths.length > 0) {
-    const excludeSet = new Set<string>()
-    for (const p of input.excludePaths) {
-      addWithSqliteSidecars(excludeSet, p, platform)
-    }
+  if (excludeSet.size > 0) {
     for (const ex of excludeSet) {
       denySet.delete(ex)
     }

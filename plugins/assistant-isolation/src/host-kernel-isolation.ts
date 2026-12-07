@@ -16,11 +16,14 @@ import {
   mkdirSync,
   mkdtempSync,
   openSync,
+  readdirSync,
+  readFileSync,
   realpathSync,
   rmSync,
   rmdirSync,
   unlinkSync,
   writeFileSync,
+  type Dirent,
 } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { join, posix, win32 } from 'node:path'
@@ -168,9 +171,282 @@ const PROTECTED_DIR_BASENAMES = new Set([
   'reflections',
   'artifacts',
   'rsi-authorities',
+  'lark-business',
   '.ssh',
   'systemd',
 ])
+
+const LARK_BUSINESS_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/u
+const LARK_BUSINESS_REVISION_RE = /^[A-Fa-f0-9]{8}-[A-Fa-f0-9]{4}-[A-Fa-f0-9]{4}-[A-Fa-f0-9]{4}-[A-Fa-f0-9]{12}$/u
+const LARK_BUSINESS_BINDING_SIZE_LIMIT = 256 * 1024
+const LARK_BUSINESS_ALLOWED_ENV_KEYS = [
+  'LARKSUITE_CLI_CONFIG_DIR',
+  'LARKSUITE_CLI_DATA_DIR',
+  'LARKSUITE_CLI_NO_UPDATE_NOTIFIER',
+  'LARKSUITE_CLI_NO_SKILLS_NOTIFIER',
+] as const
+
+interface ActiveLarkBusinessBinding {
+  readonly id: string
+  readonly revision: string
+  readonly configDir: string
+  readonly dataDir: string
+  readonly realConfigDir: string
+  readonly realDataDir: string
+}
+
+function hostPathCompareKey(target: string, platform: NodeJS.Platform): string {
+  if (platform === 'win32') {
+    return win32.resolve(target).toLowerCase()
+  }
+  return target
+}
+
+function samePlatformPath(left: string, right: string, platform: NodeJS.Platform): boolean {
+  return hostPathCompareKey(left, platform) === hostPathCompareKey(right, platform)
+}
+
+function discoverActiveLarkBusinessBindings(
+  dshHomes: readonly string[],
+  platform: NodeJS.Platform,
+): ActiveLarkBusinessBinding[] {
+  if ((platform === 'win32') !== (process.platform === 'win32')) return []
+  const pathApi = platform === 'win32' ? win32 : posix
+  const seenRoots = new Set<string>()
+  const bindings: ActiveLarkBusinessBinding[] = []
+
+  for (const dh of dshHomes) {
+    if (!canonicalAbsolutePath(dh, platform)) continue
+    const lbRoot = pathApi.join(dh, 'lark-business')
+    let realLbRoot: string
+    try {
+      const rootStat = lstatSync(lbRoot)
+      if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) continue
+      realLbRoot = realpathSync(lbRoot)
+    } catch {
+      continue
+    }
+    if (seenRoots.has(realLbRoot)) continue
+    seenRoots.add(realLbRoot)
+
+    let idEntries: Dirent[]
+    try {
+      idEntries = readdirSync(lbRoot, { withFileTypes: true })
+    } catch {
+      continue
+    }
+    for (const idEntry of idEntries) {
+      if (idEntry.isSymbolicLink() || !idEntry.isDirectory() || !LARK_BUSINESS_ID_RE.test(idEntry.name)) {
+        continue
+      }
+      const idDir = pathApi.join(lbRoot, idEntry.name)
+      const activePath = pathApi.join(idDir, 'active.json')
+      let parsed: unknown
+      try {
+        const activeStat = lstatSync(activePath)
+        if (activeStat.isSymbolicLink() || !activeStat.isFile() || activeStat.size > LARK_BUSINESS_BINDING_SIZE_LIMIT) {
+          continue
+        }
+        parsed = JSON.parse(readFileSync(activePath, 'utf8'))
+      } catch {
+        continue
+      }
+      if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) continue
+      const rec = parsed as Record<string, unknown>
+      if (rec['schema'] !== 1 || typeof rec['revision'] !== 'string' || !LARK_BUSINESS_REVISION_RE.test(rec['revision'])) {
+        continue
+      }
+      const revision = rec['revision']
+      const revDir = pathApi.join(idDir, revision)
+      const configDir = pathApi.join(revDir, 'config')
+      const dataDir = pathApi.join(revDir, 'data')
+      try {
+        const revStat = lstatSync(revDir)
+        const cfgStat = lstatSync(configDir)
+        const dataStat = lstatSync(dataDir)
+        if (
+          revStat.isSymbolicLink() || !revStat.isDirectory()
+          || cfgStat.isSymbolicLink() || !cfgStat.isDirectory()
+          || dataStat.isSymbolicLink() || !dataStat.isDirectory()
+        ) {
+          continue
+        }
+        const realConfigDir = realpathSync(configDir)
+        const realDataDir = realpathSync(dataDir)
+        if (
+          !isPathWithinOrEqual(realConfigDir, realLbRoot, platform)
+          || !isPathWithinOrEqual(realDataDir, realLbRoot, platform)
+        ) {
+          continue
+        }
+        bindings.push({
+          id: idEntry.name,
+          revision,
+          configDir,
+          dataDir,
+          realConfigDir,
+          realDataDir,
+        })
+      } catch {
+        continue
+      }
+    }
+  }
+  return bindings
+}
+
+function resolveRequestedLarkBusinessBinding(input: {
+  readonly dshHomes: readonly string[]
+  readonly platform: NodeJS.Platform
+  readonly tainted: boolean
+  readonly argv: readonly string[]
+  readonly shellCommand?: string
+  readonly env?: NodeJS.ProcessEnv
+}): { readonly dirs: readonly string[]; readonly envTriggered: boolean } {
+  if (input.tainted) return { dirs: [], envTriggered: false }
+  const bindings = discoverActiveLarkBusinessBindings(input.dshHomes, input.platform)
+  if (bindings.length === 0) return { dirs: [], envTriggered: false }
+
+  const pathApi = input.platform === 'win32' ? win32 : posix
+  const matchesEnvPath = (raw: string | undefined, cand: string, real: string): boolean => {
+    if (typeof raw !== 'string' || raw.length === 0 || raw.includes('\0')) return false
+    if (input.platform !== 'win32' && raw.includes('\\')) return false
+    if (!pathApi.isAbsolute(raw)) return false
+    const norm = pathApi.resolve(raw)
+    if (!canonicalAbsolutePath(norm, input.platform)) return false
+    const resolved = resolvePathAllowMissingLeafHost(norm, input.platform)
+    return (
+      samePlatformPath(norm, cand, input.platform)
+      || samePlatformPath(norm, real, input.platform)
+      || samePlatformPath(resolved, cand, input.platform)
+      || samePlatformPath(resolved, real, input.platform)
+    )
+  }
+
+  const commandText = [input.shellCommand, ...input.argv]
+    .filter((part): part is string => typeof part === 'string' && part.length > 0)
+    .join('\n')
+  const hasCliEnvMention =
+    commandText.includes('LARKSUITE_CLI_CONFIG_DIR')
+    || commandText.includes('LARKSUITE_CLI_DATA_DIR')
+
+  const envConfig = input.env?.['LARKSUITE_CLI_CONFIG_DIR']
+  const envData = input.env?.['LARKSUITE_CLI_DATA_DIR']
+  const dirs = new Set<string>()
+  let envTriggered = false
+
+  for (const binding of bindings) {
+    const matchedByEnv =
+      matchesEnvPath(envConfig, binding.configDir, binding.realConfigDir)
+      || matchesEnvPath(envData, binding.dataDir, binding.realDataDir)
+    const matchedByCommand =
+      hasCliEnvMention
+      && commandText.includes(binding.id)
+      && commandText.includes(binding.revision)
+    if (matchedByEnv || matchedByCommand) {
+      dirs.add(binding.configDir)
+      dirs.add(binding.dataDir)
+      if (matchedByEnv) envTriggered = true
+    }
+  }
+
+  return { dirs: [...dirs], envTriggered }
+}
+
+function filterVerifiedActiveLarkBusinessDirs(
+  requested: readonly string[] | undefined,
+  dshHomes: readonly string[],
+  expandedDenyPaths: readonly string[],
+  platform: NodeJS.Platform,
+): string[] {
+  if (!requested || requested.length === 0) return []
+  const bindings = discoverActiveLarkBusinessBindings(dshHomes, platform)
+  if (bindings.length === 0) return []
+
+  const pathApi = platform === 'win32' ? win32 : posix
+  const requestedNorm = new Set<string>()
+  for (const r of requested) {
+    if (typeof r !== 'string' || r.length === 0 || r.includes('\0')) continue
+    if (platform !== 'win32' && r.includes('\\')) continue
+    if (!pathApi.isAbsolute(r)) continue
+    const norm = pathApi.resolve(r)
+    if (!canonicalAbsolutePath(norm, platform)) continue
+    requestedNorm.add(hostPathCompareKey(norm, platform))
+    const resolved = resolvePathAllowMissingLeafHostStrict(norm, platform)
+    if (resolved !== undefined) requestedNorm.add(hostPathCompareKey(resolved, platform))
+  }
+
+  const out = new Set<string>()
+  for (const binding of bindings) {
+    const matchesConfig =
+      requestedNorm.has(hostPathCompareKey(binding.configDir, platform))
+      || requestedNorm.has(hostPathCompareKey(binding.realConfigDir, platform))
+    const matchesData =
+      requestedNorm.has(hostPathCompareKey(binding.dataDir, platform))
+      || requestedNorm.has(hostPathCompareKey(binding.realDataDir, platform))
+    if (!matchesConfig && !matchesData) continue
+    for (const dir of [binding.realConfigDir, binding.realDataDir]) {
+      if (expandedDenyPaths.some(d => isPathWithinOrEqual(dir, d, platform))) {
+        continue
+      }
+      out.add(dir)
+    }
+  }
+  return [...out]
+}
+
+function mergeSubprocessEnv(
+  parentEnv: NodeJS.ProcessEnv,
+  overrideEnv: NodeJS.ProcessEnv | undefined,
+  platform: NodeJS.Platform,
+): NodeJS.ProcessEnv {
+  if (!overrideEnv) return parentEnv
+  const merged: NodeJS.ProcessEnv = { ...parentEnv }
+  for (const [key, value] of Object.entries(overrideEnv)) {
+    if (platform === 'win32') {
+      const upper = key.toUpperCase()
+      for (const existing of Object.keys(merged)) {
+        if (existing.toUpperCase() === upper) {
+          delete merged[existing]
+        }
+      }
+    }
+    if (value === undefined) {
+      delete merged[key]
+    } else {
+      merged[key] = value
+    }
+  }
+  return merged
+}
+
+function resolveInvocationTaintedFlag(ctx: Context | undefined): boolean {
+  if (!ctx) return false
+  let sessionId: string | undefined
+  try {
+    const agents = ctx.get('agents' as never) as {
+      currentInitiator?: () => { session?: { id?: unknown } } | undefined
+    } | undefined
+    const id = agents?.currentInitiator?.()?.session?.id
+    if (id !== undefined) sessionId = String(id)
+  } catch {
+    // Ignore unavailable agents service.
+  }
+  let policy: {
+    resolveTurnIsolationScope?: (sid: string | undefined) => TurnIsolationScope | undefined
+  } | undefined
+  try {
+    policy = ctx.get('assistantPolicy' as never) as typeof policy
+  } catch {
+    return false
+  }
+  if (typeof policy?.resolveTurnIsolationScope !== 'function') return false
+  try {
+    return Boolean(policy.resolveTurnIsolationScope(sessionId)?.tainted)
+  } catch {
+    return true
+  }
+}
 
 function defaultVerifyExec(path: string, platform: NodeJS.Platform): boolean {
   try {
@@ -203,6 +479,7 @@ export function resolveRayHostDenyPaths(
   resolvers: ReadonlySet<RayHomeResolver>,
   ctx?: Context,
   options?: HostKernelIsolationOptions,
+  excludePaths?: readonly string[],
 ): string[] {
   let rayHome: string | undefined
   for (const resolver of resolvers) {
@@ -219,6 +496,7 @@ export function resolveRayHostDenyPaths(
     ...(options?.platform !== undefined ? { platform: options.platform } : {}),
     ...(ctx !== undefined ? { ctx } : {}),
     ...(options?.extraDenyPaths !== undefined ? { extraDenyPaths: options.extraDenyPaths } : {}),
+    ...(excludePaths !== undefined && excludePaths.length > 0 ? { excludePaths } : {}),
   })
   return [...result.denyPaths]
 }
@@ -307,17 +585,29 @@ export function resolveHostIsolationScope(
   }
 
   let turnScope: TurnIsolationScope | undefined
+  let turnScopeLookupFailed = false
   let kernelExtraRoots: readonly string[] = []
   if (ctx) {
+    let policy: {
+      getExtraWritableRoots?: () => readonly string[]
+      resolveTurnIsolationScope?: (sid: string | undefined) => TurnIsolationScope | undefined
+    } | undefined
     try {
-      const policy = ctx.get('assistantPolicy' as never) as {
-        getExtraWritableRoots?: () => readonly string[]
-        resolveTurnIsolationScope?: (sid: string | undefined) => TurnIsolationScope | undefined
-      } | undefined
-      kernelExtraRoots = policy?.getExtraWritableRoots?.() ?? []
-      turnScope = policy?.resolveTurnIsolationScope?.(sessionId)
+      policy = ctx.get('assistantPolicy' as never) as typeof policy
     } catch {
       // Ignore unavailable policy service.
+    }
+    try {
+      kernelExtraRoots = policy?.getExtraWritableRoots?.() ?? []
+    } catch {
+      // Ignore extraWritableRoots lookup failures.
+    }
+    if (typeof policy?.resolveTurnIsolationScope === 'function') {
+      try {
+        turnScope = policy.resolveTurnIsolationScope(sessionId)
+      } catch {
+        turnScopeLookupFailed = true
+      }
     }
   }
 
@@ -374,7 +664,7 @@ export function resolveHostIsolationScope(
     : []
 
   const cacheDirs = resolveSandboxCacheDirs(rayHome ?? dshHome, platform)
-  const tainted = Boolean(turnScope?.tainted)
+  const tainted = Boolean(turnScope?.tainted) || turnScopeLookupFailed
   const workerFrozen = Boolean(workerTicket?.frozenWritableRoots && workerTicket.frozenWritableRoots.length > 0)
   const boundWorkspace = turnScope?.boundWorkspace ?? workerTicket?.workspace ?? agentHeaderCwd ?? defaultWorkspace
 
@@ -566,6 +856,7 @@ export function wrapHostArgvWithOsIsolation(input: {
   cwd: string
   denyPaths: readonly string[]
   writableRoots?: readonly string[]
+  activeLarkBusinessDirs?: readonly string[]
   sandboxCacheDirs?: SandboxCacheDirs
   allowNetwork?: boolean
   env?: Readonly<Record<string, string | undefined>>
@@ -588,16 +879,32 @@ export function wrapHostArgvWithOsIsolation(input: {
     throw new Error(`assistant-isolation: invalid host cwd for isolation: ${input.cwd}`)
   }
   const resolvedCommand = api.isAbsolute(input.argv[0]) ? input.argv[0] : api.resolve(input.cwd, input.argv[0])
-  const expandedDenyPaths = expandHostDenyPaths(input.denyPaths, pathPlatform)
+  const homeDir = options?.homeDir ?? homedir()
+  const dshHome = resolveDshHomeDir(options?.dshHome, homeDir, process.env, pathPlatform)
+  const fallbackDshHome = api.join(homeDir, '.dsh')
+  const dshHomes = dshHome === fallbackDshHome ? [dshHome] : [dshHome, fallbackDshHome]
+  const sandboxCacheDirs = input.sandboxCacheDirs ?? resolveSandboxCacheDirs(dshHome, pathPlatform)
+  const allowNetwork = input.allowNetwork !== false
+  const blockedLarkDirsWhenOffline = !allowNetwork && input.activeLarkBusinessDirs && input.activeLarkBusinessDirs.length > 0
+    ? filterVerifiedActiveLarkBusinessDirs(input.activeLarkBusinessDirs, dshHomes, [], pathPlatform)
+    : []
+  const expandedDenyPaths = expandHostDenyPaths(
+    blockedLarkDirsWhenOffline.length > 0 ? [...input.denyPaths, ...blockedLarkDirsWhenOffline] : input.denyPaths,
+    pathPlatform,
+  )
   if (expandedDenyPaths.length === 0) {
     throw new Error('assistant-isolation: non-empty canonical denyPaths required for host kernel isolation')
   }
   assertNoHostDenyConflict(input.cwd, resolvedCommand, expandedDenyPaths, pathPlatform)
 
-  const homeDir = options?.homeDir ?? homedir()
-  const dshHome = resolveDshHomeDir(options?.dshHome, homeDir, process.env, pathPlatform)
-  const sandboxCacheDirs = input.sandboxCacheDirs ?? resolveSandboxCacheDirs(dshHome, pathPlatform)
-  const allowNetwork = input.allowNetwork !== false
+  const verifiedActiveLarkDirs = allowNetwork
+    ? filterVerifiedActiveLarkBusinessDirs(
+        input.activeLarkBusinessDirs,
+        dshHomes,
+        expandedDenyPaths,
+        pathPlatform,
+      )
+    : []
 
   const scrubbedEnv = buildSandboxEnvAllowlist({
     platform: pathPlatform,
@@ -675,6 +982,17 @@ export function wrapHostArgvWithOsIsolation(input: {
         }
       }
       writableRootSet.add(resolved)
+    }
+    for (const larkDir of verifiedActiveLarkDirs) {
+      if (process.platform === 'linux') {
+        try {
+          const st = lstatSync(larkDir)
+          if (!st.isDirectory()) continue
+        } catch {
+          continue
+        }
+      }
+      writableRootSet.add(larkDir)
     }
     const writableRoots = [...writableRootSet].sort((a, b) => a.length - b.length || a.localeCompare(b))
 
@@ -900,6 +1218,9 @@ export function wrapHostArgvWithOsIsolation(input: {
         macWritableCandidates.push(resolvedW)
       }
     }
+    for (const larkDir of verifiedActiveLarkDirs) {
+      macWritableCandidates.push(larkDir)
+    }
     const resolvedCwd = resolvePathAllowMissingLeafHost(input.cwd, 'darwin')
     const cwdAllowedAsFallback = input.writableRoots === undefined
       && !isOverbroadHostRoot(input.cwd, homeDir, macRayHome, dshHome, 'darwin')
@@ -944,11 +1265,14 @@ export function wrapHostArgvWithOsIsolation(input: {
         ...input.writableRoots,
       ]
     : [input.cwd]
-  const winWritablePaths = [...new Set(winRawCandidates)].filter(w =>
-    canonicalAbsolutePath(w, 'win32')
-    && !isOverbroadHostRoot(w, homeDir, winRayHome, dshHome, 'win32')
-    && !expandedDenyPaths.some(d => isPathWithinOrEqual(w, d, 'win32')),
-  )
+  const winWritablePaths = [...new Set([
+    ...winRawCandidates.filter(w =>
+      canonicalAbsolutePath(w, 'win32')
+      && !isOverbroadHostRoot(w, homeDir, winRayHome, dshHome, 'win32')
+      && !expandedDenyPaths.some(d => isPathWithinOrEqual(w, d, 'win32')),
+    ),
+    ...verifiedActiveLarkDirs,
+  ])]
   const spec = buildWindowsJobSpec({
     workspacePath: input.cwd,
     tmpPath: input.cwd,
@@ -999,15 +1323,40 @@ export function installRayHostKernelIsolation(
     opts: HostKernelIsolationOptions | undefined,
     env: NodeJS.ProcessEnv | undefined,
     isTerminal: boolean,
+    argv: readonly string[],
+    shellCommand?: string,
   ) => {
-    const denyPaths = resolveRayHostDenyPaths(resolvers, ctx, opts)
-    const scope = resolveHostIsolationScope(ctx, resolvers, {
+    const pathPlatform = opts?.platform ?? process.platform
+    const pathApi = pathPlatform === 'win32' ? win32 : posix
+    const homeDir = opts?.homeDir ?? homedir()
+    const dshHome = resolveDshHomeDir(opts?.dshHome, homeDir, process.env, pathPlatform)
+    const fallbackDshHome = pathApi.join(homeDir, '.dsh')
+    const dshHomes = dshHome === fallbackDshHome ? [dshHome] : [dshHome, fallbackDshHome]
+    const mergedEnv = mergeSubprocessEnv(process.env, env, pathPlatform)
+    const prelimTainted = resolveInvocationTaintedFlag(ctx)
+    const requestedLark = resolveRequestedLarkBusinessBinding({
+      dshHomes,
+      platform: pathPlatform,
+      tainted: prelimTainted,
+      argv,
+      ...(shellCommand !== undefined ? { shellCommand } : {}),
+      env: mergedEnv,
+    })
+    let denyPaths = resolveRayHostDenyPaths(resolvers, ctx, opts, requestedLark.dirs)
+    let scope = resolveHostIsolationScope(ctx, resolvers, {
       cwd,
       ...(opts !== undefined ? { options: opts } : {}),
       denyPaths,
     })
-    const pathPlatform = opts?.platform ?? process.platform
-    const dshHome = resolveDshHomeDir(opts?.dshHome, opts?.homeDir ?? homedir(), process.env, pathPlatform)
+    const allowNetwork = !scope.tainted
+    if (requestedLark.dirs.length > 0 && (!allowNetwork || scope.tainted !== prelimTainted)) {
+      denyPaths = resolveRayHostDenyPaths(resolvers, ctx, opts)
+      scope = resolveHostIsolationScope(ctx, resolvers, {
+        cwd,
+        ...(opts !== undefined ? { options: opts } : {}),
+        denyPaths,
+      })
+    }
     let rayHome: string | undefined
     for (const r of resolvers) {
       const c = r()
@@ -1028,13 +1377,18 @@ export function installRayHostKernelIsolation(
           ...(rayHome !== undefined ? { rayHome } : {}),
         }
       : undefined
+    const effectiveLarkDirs = !scope.tainted && allowNetwork ? requestedLark.dirs : []
     return {
       denyPaths,
       writableRoots: scope.writableRoots,
+      ...(effectiveLarkDirs.length > 0 ? { activeLarkBusinessDirs: effectiveLarkDirs } : {}),
+      ...(requestedLark.envTriggered && effectiveLarkDirs.length > 0
+        ? { extraAllowedEnvKeys: LARK_BUSINESS_ALLOWED_ENV_KEYS }
+        : {}),
       sandboxCacheDirs,
-      allowNetwork: !scope.tainted,
+      allowNetwork: !scope.tainted && allowNetwork,
       isTerminal,
-      env: env ?? process.env,
+      env: mergedEnv,
       ...(effectiveOptions !== undefined ? { options: effectiveOptions } : {}),
     }
   }
@@ -1065,7 +1419,7 @@ export function installRayHostKernelIsolation(
           return current.origSpawn.call(callTarget, spec)
         }
         const { resolvers, options: activeOpts } = resolveActiveIsolationConfig(current.entries)
-        const prepared = buildWrappedInput(resolvers, spec.cwd, activeOpts, spec.env, false)
+        const prepared = buildWrappedInput(resolvers, spec.cwd, activeOpts, spec.env, false, spec.argv)
         const wrapped = wrapHostArgvWithOsIsolation({
           argv: spec.argv,
           cwd: spec.cwd,
@@ -1102,7 +1456,7 @@ export function installRayHostKernelIsolation(
             return await origSpawnTerminal.call(callTarget, spec)
           }
           const { resolvers, options: activeOpts } = resolveActiveIsolationConfig(current.entries)
-          const prepared = buildWrappedInput(resolvers, spec.cwd, activeOpts, spec.env, true)
+          const prepared = buildWrappedInput(resolvers, spec.cwd, activeOpts, spec.env, true, spec.argv)
           const wrapped = wrapHostArgvWithOsIsolation({
             argv: spec.argv,
             cwd: spec.cwd,
@@ -1184,9 +1538,10 @@ export function installRayHostKernelIsolation(
           return await current.origExecute.call(callTarget, spec)
         }
         const { resolvers, options: activeOpts } = resolveActiveIsolationConfig(current.entries)
-        const prepared = buildWrappedInput(resolvers, spec.workdir, activeOpts, undefined, false)
+        const shellArgv = ['/bin/sh', '-c', spec.command]
+        const prepared = buildWrappedInput(resolvers, spec.workdir, activeOpts, undefined, false, shellArgv, spec.command)
         const wrapped = wrapHostArgvWithOsIsolation({
-          argv: ['/bin/sh', '-c', spec.command],
+          argv: shellArgv,
           cwd: spec.workdir,
           ...prepared,
         })

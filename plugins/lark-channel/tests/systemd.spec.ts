@@ -318,4 +318,20 @@ describe('DSH profile systemd user service', () => {
     expect(run).not.toHaveBeenCalled()
     await expect(readFile(paths.unitPath, 'utf8')).rejects.toMatchObject({ code: 'ENOENT' })
   })
+
+  test('appends ~/.local/bin, ~/.npm-global/bin, and ~/.local/share/pnpm fallbacks after caller PATH when rendering a systemd unit', async () => {
+    const home = await temporaryHome('dsh-systemd-path-')
+    const dshHome = join(home, '.dsh')
+    await mkdir(join(dshHome, 'profiles', 'web'), { recursive: true })
+    const rendered = await renderDshSystemdService({ dshHome, profile: 'web' }, {
+      home,
+      platform: 'linux',
+      nodePath: '/usr/bin/node',
+      dshPath: '/usr/local/bin/dsh',
+      path: '/custom/bin:/usr/bin:/bin',
+    })
+    expect(rendered.source).toContain(
+      `Environment="PATH=/usr/bin:/usr/local/bin:/custom/bin:/bin:${join(home, '.local', 'bin')}:${join(home, '.npm-global', 'bin')}:${join(home, '.local', 'share', 'pnpm')}"`,
+    )
+  })
 })
