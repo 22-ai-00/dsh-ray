@@ -110,10 +110,10 @@ describe('experimental Web owner installer scenario', () => {
     ], dshHome)
 
     expect(result.status, result.stderr).toBe(0)
-    for (const slug of ['personal-assistant', 'plugin-control-plane', 'assistant-delivery', 'assistant-goals', 'assistant-web-owner']) {
+    for (const slug of ['personal-assistant', 'plugin-control-plane', 'assistant-delivery', 'assistant-goals', 'assistant-web-owner', 'assistant-dreaming', 'assistant-memory-learning', 'preference-learning']) {
       expect(result.stdout).toContain(join(repoRoot, 'plugins', slug))
     }
-    for (const slug of ['lark-channel', 'credentials-keychain', 'preference-learning', 'assistant-heartbeat']) {
+    for (const slug of ['lark-channel', 'credentials-keychain', 'assistant-heartbeat']) {
       expect(result.stdout).not.toContain(join(repoRoot, 'plugins', slug))
     }
     const setup = `${join(dshHome, 'profiles', 'web', 'node_modules', '.bin', 'dsh-web-owner-setup')} --dsh-home ${dshHome} --profile web --workspace ${workspace} --preset reviewer`

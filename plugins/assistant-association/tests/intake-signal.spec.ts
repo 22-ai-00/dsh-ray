@@ -693,4 +693,95 @@ describe('end-to-end integration against real AssistantWorkItemsService & WorkIt
       db.close()
     }
   })
+
+  test('policy.raySelf unblocks default-deny background intake while honoring rule-deny and emergency-stop', () => {
+    const scope = makeScope()
+    const cfg = normalizeAssociationIntakeSignalConfig({ enabled: true })
+    const nowMs = 1_700_000_000_000
+    const goalNode = makeNodeRef(scope, 'a:g-ray', 'goal', 'Keep CI green')
+    const targetNode = makeNodeRef(scope, 'a:e-ray', 'episode', 'Flaky test fix')
+    const db = new DatabaseSync(':memory:')
+    const recorded: unknown[] = []
+    const mockWorkItems: IntakeSignalWorkItemsPeer = {
+      recordIntake: (input) => {
+        recorded.push(input)
+        return {
+          record: {
+            source: input.source,
+            sourceEventId: input.sourceEventId,
+            kind: input.kind,
+            decision: 'stored',
+            strength: 'inferred',
+            strengthReason: 'allowlisted-unaddressed',
+            contentDigest: input.contentDigest,
+          },
+          replayed: false,
+        }
+      },
+    }
+
+    try {
+      const unblocked = emitAssociationIntakeSignal({
+        db,
+        scope,
+        config: cfg,
+        goalNode,
+        targetNode,
+        score: 0.9,
+        inHoldout: false,
+        policy: {
+          getEmergencyStop: () => ({ enabled: false }),
+          authorize: () => ({ effect: 'deny', reasonCode: 'default-deny' }),
+          raySelf: {},
+        },
+        assistantWorkItems: mockWorkItems,
+        nowMs,
+      })
+      expect(unblocked.emitted).toBe(true)
+      expect(unblocked.outcome).toBe('recorded')
+      expect(recorded).toHaveLength(1)
+
+      const ruleDenied = emitAssociationIntakeSignal({
+        db,
+        scope,
+        config: normalizeAssociationIntakeSignalConfig({ enabled: true, cooldownMs: 0 }),
+        goalNode,
+        targetNode,
+        score: 0.9,
+        inHoldout: false,
+        policy: {
+          getEmergencyStop: () => ({ enabled: false }),
+          authorize: () => ({ effect: 'deny', reasonCode: 'rule-deny', ruleId: 'deny-intake' }),
+          raySelf: {},
+        },
+        assistantWorkItems: mockWorkItems,
+        nowMs: nowMs + 1_000,
+      })
+      expect(ruleDenied).toMatchObject({
+        emitted: false,
+        outcome: 'policy-denied',
+        policyReasonCode: 'rule-deny',
+      })
+
+      const stopped = emitAssociationIntakeSignal({
+        db,
+        scope,
+        config: normalizeAssociationIntakeSignalConfig({ enabled: true, cooldownMs: 0 }),
+        goalNode,
+        targetNode,
+        score: 0.9,
+        inHoldout: false,
+        policy: {
+          getEmergencyStop: () => ({ enabled: true }),
+          authorize: () => ({ effect: 'deny', reasonCode: 'default-deny' }),
+          raySelf: {},
+        },
+        assistantWorkItems: mockWorkItems,
+        nowMs: nowMs + 2_000,
+      })
+      expect(stopped).toMatchObject({ emitted: false, outcome: 'emergency-stop' })
+    } finally {
+      db.close()
+    }
+  })
 })

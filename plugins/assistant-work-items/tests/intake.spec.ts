@@ -208,7 +208,7 @@ describe('durable intake ledger', () => {
     expect(service.health().openItems).toBe(0)
     const store = new WorkItemStore(config.databasePath)
     try {
-      expect(store.stats()).toMatchObject({ schemaVersion: 14, items: 0, dispatches: 0 })
+      expect(store.stats()).toMatchObject({ schemaVersion: 15, items: 0, dispatches: 0 })
       expect(store.countIntake()).toEqual({ stored: 1, duplicate: 0, filtered: 0 })
     } finally {
       store.close()
@@ -303,14 +303,14 @@ describe('schema 10 migration', () => {
     db.close()
     const store = new WorkItemStore(config.databasePath)
     try {
-      expect(store.stats().schemaVersion).toBe(14)
+      expect(store.stats().schemaVersion).toBe(15)
       expect(store.countIntake()).toEqual({ stored: 0, duplicate: 0, filtered: 0 })
     } finally {
       store.close()
     }
     const raw = new DatabaseSync(config.databasePath)
     try {
-      expect(raw.prepare("SELECT value FROM work_item_schema_meta WHERE key = 'schema_version'").get()).toEqual({ value: '14' })
+      expect(raw.prepare("SELECT value FROM work_item_schema_meta WHERE key = 'schema_version'").get()).toEqual({ value: '15' })
     } finally {
       raw.close()
     }

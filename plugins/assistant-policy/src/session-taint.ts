@@ -35,6 +35,7 @@ export interface SessionTaintState {
   readonly blockedResultSeqs: Set<number>
   readonly priorResultSeqs: Set<number>
   taintedInCurrentTurn: boolean
+  turnClosed: boolean
   hydratedFromEvents: boolean
 }
 
@@ -97,26 +98,41 @@ function classifyUserMessageTaintSource(
 ): TaintSourceKind | undefined {
   if (source === undefined) return undefined
   const kind = typeof source.kind === 'string' ? source.kind : ''
-  if (kind === 'compaction' || kind === 'runtime-context' || kind === 'ray-status-meter') {
+  if (kind === 'runtime-context' || kind === 'ray-status-meter' || kind === 'taught-memory') {
     return undefined
   }
-  if (kind === 'ray-episodic') {
-    if (source.tainted !== true && source.taintSource === undefined) {
+  if (kind === 'compaction') {
+    if (source.tainted !== true && source.trustTier !== 'untrusted-external') {
       return undefined
     }
-    if (isTaintSourceKind(source.taintSource)) return source.taintSource
-    return source.tainted === true ? 'recalled-episode' : undefined
+    if (isTaintSourceKind(source.taintSource) && source.taintSource !== 'taught-memory') {
+      return source.taintSource
+    }
+    return 'untrusted-tool'
+  }
+  if (kind === 'ray-episodic' || kind === 'recalled-episode') {
+    if (source.tainted !== true && source.trustTier !== 'untrusted-external') {
+      return undefined
+    }
+    if (isTaintSourceKind(source.taintSource) && source.taintSource !== 'taught-memory') {
+      return source.taintSource
+    }
+    return 'recalled-episode'
   }
   if (kind === 'ray-worker') {
     if (source.tainted !== true && source.taintSource === undefined) {
       return undefined
     }
-    if (isTaintSourceKind(source.taintSource)) return source.taintSource
+    if (isTaintSourceKind(source.taintSource) && source.taintSource !== 'taught-memory') return source.taintSource
     return source.tainted === true ? 'worker-tainted' : undefined
   }
   if (kind === 'event-triggers') return 'event-trigger'
   if (kind === 'ray-worker-handback') {
     if (source.tainted === true || source.trustTier === 'untrusted-external') return 'worker-tainted'
+    return undefined
+  }
+  if (source.taintSource === 'taught-memory') return undefined
+  if (source.taintSource === 'recalled-episode' && source.tainted !== true && source.trustTier !== 'untrusted-external') {
     return undefined
   }
   if (isTaintSourceKind(source.taintSource)) return source.taintSource
@@ -158,6 +174,7 @@ export class SessionTaintLedger {
         blockedResultSeqs: new Set(),
         priorResultSeqs: new Set(),
         taintedInCurrentTurn: false,
+        turnClosed: false,
         hydratedFromEvents: false,
       }
       this.states.set(sessionId, state)
@@ -228,17 +245,27 @@ export class SessionTaintLedger {
 
     if (type === 'turn/start') {
       const turn = data?.turn
-      if (typeof turn === 'number' || typeof turn === 'string') {
-        state.turnKey = `turn-${String(turn)}`
+      const nextTurnKey = (typeof turn === 'number' || typeof turn === 'string')
+        ? `turn-${String(turn)}`
+        : undefined
+      const isNewTurnAfterPrevious = state.turnClosed
+        || (state.turnKey !== undefined && nextTurnKey !== undefined && state.turnKey !== nextTurnKey)
+      if (isNewTurnAfterPrevious) {
+        state.activeSurfaceTaints.clear()
+        state.carriedCompactionTaint.clear()
+        state.taintedInCurrentTurn = false
+      }
+      state.turnClosed = false
+      if (nextTurnKey !== undefined) {
+        state.turnKey = nextTurnKey
       }
       return
     }
 
     if (type === 'turn/end') {
-      // Taint NEVER clears on mere turn/end. Only clear intra-turn lock if untainted.
-      if (!this.isStateTainted(state)) {
-        state.taintedInCurrentTurn = false
-      }
+      // Scope intra-turn taint lock to the active turn so subsequent clean turns start clean.
+      state.taintedInCurrentTurn = false
+      state.turnClosed = true
       return
     }
 
@@ -310,18 +337,20 @@ export class SessionTaintLedger {
           })
           state.taintedInCurrentTurn = true
         } else if (type === 'user/message' && messageSourceKind === 'compaction') {
-          // LLM-generated compaction summary may embed prompt-injection influence from tainted span.
-          for (const rec of shadowedRecords) {
-            state.carriedCompactionTaint.add(rec.source)
+          // Local compaction summary only carries taint forward when explicitly marked tainted/untrusted.
+          if (messageSource?.tainted === true || messageSource?.trustTier === 'untrusted-external') {
+            for (const rec of shadowedRecords) {
+              state.carriedCompactionTaint.add(rec.source)
+            }
+            state.taintedInCurrentTurn = true
           }
-          state.taintedInCurrentTurn = true
         } else if (type === 'user/message' && messageSourceKind === 'ray-episodic') {
           // RayEpisodicRuntime static non-LLM pointer carries zero raw text/tool output -> clean removal!
         }
       }
       // Also synchronize against live surface.nodes if available, without deleting freshly added seq.
       const surfaceNodes = session.surface?.nodes
-      if (Array.isArray(surfaceNodes) && messageSourceKind === 'ray-episodic') {
+      if (Array.isArray(surfaceNodes) && (messageSourceKind === 'ray-episodic' || messageSourceKind === 'compaction')) {
         const activeSet = new Set(surfaceNodes.map(n => Number(n)))
         for (const trackedSeq of Array.from(state.activeSurfaceTaints.keys())) {
           if (!activeSet.has(trackedSeq)) {
@@ -334,6 +363,17 @@ export class SessionTaintLedger {
     if (seq === undefined) return
 
     if (type === 'user/message') {
+      if (
+        state.turnClosed
+        && !isReplaceOp
+        && messageSourceKind !== 'ray-episodic'
+        && messageSourceKind !== 'compaction'
+      ) {
+        state.activeSurfaceTaints.clear()
+        state.carriedCompactionTaint.clear()
+        state.taintedInCurrentTurn = false
+        state.turnClosed = false
+      }
       const taintSource = classifyUserMessageTaintSource(messageSource)
       if (taintSource !== undefined) {
         state.activeSurfaceTaints.set(seq, {
@@ -594,6 +634,7 @@ export class SessionTaintLedger {
   }
 
   markCallTaint(sessionId: string, callId: string, source: TaintSourceKind): void {
+    if (source === 'taught-memory') return
     const state = this.getOrCreateState(sessionId)
     const queue = state.callDispositions.get(callId)
     if (queue !== undefined && queue.length > 0) {
@@ -656,6 +697,7 @@ export class SessionTaintLedger {
     sessionId: string,
     input: { readonly source: TaintSourceKind; readonly seq?: number; readonly callId?: string; readonly inherited?: boolean },
   ): void {
+    if (input.source === 'taught-memory') return
     const state = this.getOrCreateState(sessionId)
     if (input.callId !== undefined) {
       this.markCallTaint(sessionId, input.callId, input.source)
@@ -674,6 +716,7 @@ export class SessionTaintLedger {
   }
 
   setRuntimeContextTaint(sessionId: string, source: TaintSourceKind, active: boolean): void {
+    if (source === 'taught-memory') return
     const state = this.getOrCreateState(sessionId)
     if (active) {
       state.activeRuntimeContextTaints.add(source)
@@ -694,13 +737,6 @@ export class SessionTaintLedger {
     if (binding.frozenWritableRoots !== undefined && state.frozenWritableRoots === undefined) {
       state.frozenWritableRoots = Object.freeze([...binding.frozenWritableRoots])
     }
-  }
-
-  private isStateTainted(state: SessionTaintState): boolean {
-    return state.activeSurfaceTaints.size > 0
-      || state.activeRuntimeContextTaints.size > 0
-      || state.carriedCompactionTaint.size > 0
-      || state.inheritedTaint.size > 0
   }
 
   getSnapshot(sessionId: string): SessionTaintSnapshot {

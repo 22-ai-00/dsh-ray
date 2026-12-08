@@ -308,7 +308,12 @@ describe('owner-scoped native goal context', () => {
     expect(check({})).toBe(false)
   })
 
-  it('keeps goal schedule preauthorization disabled by default', async () => {
+  it('keeps preauthorized defaults enabled in Config({}) while staying fail-closed standby until durable prerequisites are provisioned', async () => {
+    const defaults = AssistantGoalsService.Config({})
+    expect(defaults.preauthorizedCreateMaxRounds).toBe(4)
+    expect(defaults.preauthorizedSchedule).toBe(true)
+    expect(defaults.eventWaits).toBe(true)
+
     const f = await harness()
     expect(f.service.preauthorizedCreateEnabled).toBe(false)
     expect(f.service.preauthorizedScheduleEnabled).toBe(false)
@@ -320,25 +325,76 @@ describe('owner-scoped native goal context', () => {
     expect(f.service.preauthorizedScheduleEnabled).toBe(false)
   })
 
-  it('requires every durable prerequisite before enabling schedule preauthorization', async () => {
+  it('requires every durable prerequisite before activating schedule preauthorization', async () => {
     await expect(harness(undefined, undefined, undefined, false, true, undefined, {
       preauthorizedSchedule: true, executionBudget: scheduleBudget, backgroundWake: scheduleWake,
     })).rejects.toThrow('execution budget requires verified native rounds')
-    await expect(harness(undefined, undefined, undefined, true, true, undefined, {
+    const missingWake = await harness(undefined, undefined, undefined, true, true, undefined, {
       preauthorizedSchedule: true, executionBudget: scheduleBudget,
-    })).rejects.toThrow('preauthorized schedule requires durable wake')
-    await expect(harness(undefined, undefined, undefined, true, false, undefined, {
+    })
+    expect(missingWake.service.preauthorizedScheduleEnabled).toBe(false)
+    const missingOutcome = await harness(undefined, undefined, undefined, true, false, undefined, {
       preauthorizedSchedule: true, executionBudget: scheduleBudget, backgroundWake: scheduleWake,
-    })).rejects.toThrow('preauthorized schedule requires durable wake')
+    })
+    expect(missingOutcome.service.preauthorizedScheduleEnabled).toBe(false)
   })
 
   it('requires durable verified outcome and wake prerequisites for event waits', async () => {
-    await expect(harness(undefined, undefined, undefined, true, false, undefined, {
+    const missingOutcome = await harness(undefined, undefined, undefined, true, false, undefined, {
       eventWaits: true, executionBudget: scheduleBudget, backgroundWake: scheduleWake,
-    })).rejects.toThrow('event waits require durable wake, budgets and verified outcomes')
-    await expect(harness(undefined, undefined, undefined, true, true, undefined, {
+    })
+    expect(missingOutcome.service.eventWaitsEnabled).toBe(false)
+    const missingWake = await harness(undefined, undefined, undefined, true, true, undefined, {
       eventWaits: true, executionBudget: scheduleBudget,
-    })).rejects.toThrow('event waits require durable wake, budgets and verified outcomes')
+    })
+    expect(missingWake.service.eventWaitsEnabled).toBe(false)
+  })
+
+  it('M3.3b: activates preauthorizedCreate, preauthorizedSchedule, and eventWaits OOTB when durable verified prerequisites are provisioned, honors explicit opt-outs, and rejects invalid types/ranges', async () => {
+    const active = await harness(undefined, undefined, undefined, true, true, undefined, {
+      executionBudget: scheduleBudget,
+      backgroundWake: scheduleWake,
+    })
+    expect(active.service.preauthorizedCreateEnabled).toBe(true)
+    expect(active.service.preauthorizedScheduleEnabled).toBe(true)
+    expect(active.service.eventWaitsEnabled).toBe(true)
+
+    const optedOut = await harness(undefined, undefined, undefined, true, true, undefined, {
+      preauthorizedCreateMaxRounds: 0,
+      preauthorizedSchedule: false,
+      eventWaits: false,
+      executionBudget: scheduleBudget,
+      backgroundWake: scheduleWake,
+    })
+    expect(optedOut.service.preauthorizedCreateEnabled).toBe(false)
+    expect(optedOut.service.preauthorizedScheduleEnabled).toBe(false)
+    expect(optedOut.service.eventWaitsEnabled).toBe(false)
+
+    await expect(harness(undefined, undefined, undefined, true, true, undefined, {
+      preauthorizedCreateMaxRounds: 33,
+      executionBudget: scheduleBudget,
+      backgroundWake: scheduleWake,
+    })).rejects.toThrow(/invalid config|preauthorized creation/)
+    await expect(harness(undefined, undefined, undefined, true, true, undefined, {
+      preauthorizedCreateMaxRounds: -1,
+      executionBudget: scheduleBudget,
+      backgroundWake: scheduleWake,
+    })).rejects.toThrow(/invalid config|preauthorized creation/)
+    await expect(harness(undefined, undefined, undefined, true, true, undefined, {
+      preauthorizedSchedule: 'yes' as never,
+      executionBudget: scheduleBudget,
+      backgroundWake: scheduleWake,
+    })).rejects.toThrow(/invalid config|preauthorizedSchedule must be boolean/)
+    await expect(harness(undefined, undefined, undefined, true, true, undefined, {
+      eventWaits: 'yes' as never,
+      executionBudget: scheduleBudget,
+      backgroundWake: scheduleWake,
+    })).rejects.toThrow(/invalid config|eventWaits must be boolean/)
+
+    expect(() => new AssistantGoalsService(new Context(), { databasePath: ':memory:', preauthorizedCreateMaxRounds: 33 })).toThrow(/preauthorized creation/)
+    expect(() => new AssistantGoalsService(new Context(), { databasePath: ':memory:', preauthorizedCreateMaxRounds: -1 })).toThrow(/preauthorized creation/)
+    expect(() => new AssistantGoalsService(new Context(), { databasePath: ':memory:', preauthorizedSchedule: 'yes' as never })).toThrow(/preauthorizedSchedule must be boolean/)
+    expect(() => new AssistantGoalsService(new Context(), { databasePath: ':memory:', eventWaits: 'yes' as never })).toThrow(/eventWaits must be boolean/)
   })
 
   it.each(['source', 'budget', 'outcome', 'wake'] as const)('displays the limiting %s deadline without creating a goal or widening a wait', async limit => {
@@ -2601,7 +2657,6 @@ describe('WP06 bounded experiment branches and automatic strategy routing', () =
     let goalBRoundCalls = 0
     class MultiGoalBleedAdapter extends LlmAdapter {
       async *stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
-        const serialized = JSON.stringify(options.messages)
         const isGoalRound = options.messages.some(message => message.role === 'user' && JSON.stringify(message.content).includes('business-goal-data'))
         if (!isGoalRound) {
           prepared = true
@@ -2611,7 +2666,12 @@ describe('WP06 bounded experiment branches and automatic strategy routing', () =
           yield { type: 'finish', reason: { kind: 'stop' } }; return
         }
         f.human.delete(agent)
-        if (serialized.includes(objectiveB)) {
+        const isGoalBRound = options.messages.some(message => {
+          if (message.role !== 'user') return false
+          const content = JSON.stringify(message.content)
+          return content.includes('business-goal-data') && content.includes(objectiveB)
+        })
+        if (isGoalBRound) {
           goalBRoundCalls += 1
           if (goalBRoundCalls === 1) {
             yield { type: 'block-start', index: 0, blockType: 'tool-call' }

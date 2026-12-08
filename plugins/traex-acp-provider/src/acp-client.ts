@@ -3,7 +3,7 @@ import { spawn as nodeSpawn } from 'node:child_process'
 import { isUtf8 } from 'node:buffer'
 import { isAbsolute } from 'node:path'
 import { Readable, Transform, Writable } from 'node:stream'
-import type { TurnIsolationScope } from '@dsh-ray/assistant-isolation'
+import type { IsolationSandboxMode, TurnIsolationScope } from '@dsh-ray/assistant-isolation'
 import { wrapTraexWithOsIsolation } from './isolation.js'
 import {
   ClientSideConnection,
@@ -118,6 +118,8 @@ export interface RunTraexAcpOptions {
   readonly spawn?: SpawnProcess
   readonly sessionId?: string
   readonly turnIsolationScope?: TurnIsolationScope
+  readonly sandboxMode?: IsolationSandboxMode
+  readonly allowNetwork?: boolean
 }
 
 /** Whether the prompt was handed to the ACP stream; the only safe basis for reasoning about replay. */
@@ -446,6 +448,8 @@ export async function* runTraexAcpText(
         env: baseEnv,
         ...(options.sessionId !== undefined ? { sessionId: options.sessionId } : {}),
         ...(options.turnIsolationScope !== undefined ? { turnIsolationScope: options.turnIsolationScope } : {}),
+        ...(options.sandboxMode !== undefined ? { sandboxMode: options.sandboxMode } : {}),
+        ...(options.allowNetwork !== undefined ? { allowNetwork: options.allowNetwork } : {}),
       })
       cleanupIsolation = isolated.cleanup
       child = defaultSpawn(isolated.command, isolated.args, {

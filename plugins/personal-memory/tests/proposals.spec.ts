@@ -129,10 +129,14 @@ describe('approval-gated memory proposals', () => {
     old.close()
     const memory = new MemoryStore({ path: f.memoryPath, now: () => 100_000 })
     const inspect = new DatabaseSync(f.memoryPath)
-    expect(inspect.prepare('PRAGMA user_version').get()).toEqual({ user_version: 7 })
+    expect(inspect.prepare('PRAGMA user_version').get()).toEqual({ user_version: 8 })
     expect(inspect.prepare('SELECT * FROM memory_proposals').all()).toEqual(beforeProposal)
-    expect(inspect.prepare('SELECT * FROM memory_audit').all()).toEqual(beforeAudit)
-    expect(inspect.prepare('SELECT * FROM memory_records').all()).toEqual(beforeRecord.map(row => ({ ...row, knowledge_json: null })))
+    expect(inspect.prepare('SELECT * FROM memory_audit').all()).toEqual(
+      beforeAudit.map(row => ({ ...row, previous_record_json: null, consolidation_id: null, actor: null })),
+    )
+    expect(inspect.prepare('SELECT * FROM memory_records').all()).toEqual(
+      beforeRecord.map(row => ({ ...row, knowledge_json: null, superseded_by: null, superseded_at: null })),
+    )
     inspect.close()
     const manager = new MemoryProposalManager(memory, f.policy)
     expect(manager.propose(input)).toEqual({ ...created, replayed: true })

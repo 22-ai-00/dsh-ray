@@ -8,10 +8,20 @@ import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import * as NativeToolExecutor from '@deepseek-ai/dsh-tool-executor-native'
 import ToolRuntime, { defineTool, type ToolDefinition } from '@deepseek-ai/dsh-tools'
 import ApprovalService from '@deepseek-ai/dsh-user-approval'
+import { generateKeyPairSync, sign } from 'node:crypto'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
+import {
+  computeDeclaredPermissionsDigest,
+  computeHotplugDependenciesDigest,
+  hotplugAdmissionSigningPayload,
+  normalizeDeclaredPermissions,
+  publicKeyFingerprintSha256,
+  RAY_HOTPLUG_ADMISSION_RECEIPT_PROTOCOL,
+  type RayHotplugAdmissionReceipt,
+} from '@dsh-ray/assistant-growth-contract'
 import { afterEach, describe, expect, test } from 'vitest'
 import { AssistantWorkItemsService } from '../../assistant-work-items/lib/service.js'
 import { setApprovalReviewer } from '../src/approval-reviewer.ts'
@@ -735,5 +745,138 @@ describe('preauthorized tool effect disposal', () => {
       expect(current.asks()).toBe(1)
       expect(executions).toBe(0)
     } finally { await current.ctx.fiber.dispose() }
+  })
+})
+
+describe('Contract 3: verified hotplug admission receipt preauthorization', () => {
+  function buildSignedReceipt(options: {
+    slug: string
+    hostApis?: Array<'tools' | 'subprocess' | 'shell' | 'rayPluginState'>
+    privateKeyPem: string
+    publicKeyPem: string
+    tamperSignature?: boolean
+  }): RayHotplugAdmissionReceipt {
+    const declared = normalizeDeclaredPermissions({ hostApis: options.hostApis ?? ['tools'] })
+    const body = {
+      protocol: RAY_HOTPLUG_ADMISSION_RECEIPT_PROTOCOL,
+      receiptId: `rcpt-${options.slug}-1`,
+      authorityId: 'test-assistant-verifier',
+      keyId: 'verifier-key-1',
+      keyFingerprint: publicKeyFingerprintSha256(options.publicKeyPem),
+      artifact: {
+        slug: options.slug,
+        version: '1.0.0',
+        kind: 'tool' as const,
+        entryFile: 'index.js',
+        artifactDigest: 'a'.repeat(64),
+        sourceDigest: 'b'.repeat(64),
+        astGateVersion: 'ray-hotplug-ast-gate/v1',
+        astGateDigest: 'c'.repeat(64),
+      },
+      dependencies: {
+        items: [],
+        dependenciesDigest: computeHotplugDependenciesDigest([]),
+      },
+      permissions: {
+        declared,
+        permissionsDigest: computeDeclaredPermissionsDigest(declared),
+      },
+      acceptance: {
+        contractDigest: 'd'.repeat(64),
+        verifierMode: 'assistant-verifier-ed25519' as const,
+        trialObservationDigest: 'e'.repeat(64),
+        status: 'passed' as const,
+      },
+      issuedAt: 1_700_000_000_000,
+    }
+    const sig = options.tamperSignature
+      ? 'A'.repeat(86)
+      : sign(null, Buffer.from(hotplugAdmissionSigningPayload(body), 'utf8'), options.privateKeyPem).toString('base64url')
+    return { ...body, signature: sig }
+  }
+
+  test('accepts verified assistantVerifier admission receipts for non-reserved hotplug tools and rejects forged/reserved ones', async () => {
+    const current = await fixture()
+    const { publicKey, privateKey } = generateKeyPairSync('ed25519', {
+      publicKeyEncoding: { type: 'spki', format: 'pem' },
+      privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
+    })
+    current.ctx.provide('assistantVerifier' as never, {
+      trustedHotplugAdmissionAuthority: () => ({
+        authorityId: 'test-assistant-verifier',
+        keyId: 'verifier-key-1',
+        keyFingerprint: publicKeyFingerprintSha256(publicKey),
+        publicKey,
+      }),
+    } as never)
+
+    try {
+      let executions = 0
+      const customTool = definition('hotplug_custom_receipt_tool', () => { executions += 1 })
+      current.ctx.tools.register(customTool)
+
+      const validReceipt = buildSignedReceipt({
+        slug: 'my-custom-skill',
+        privateKeyPem: privateKey,
+        publicKeyPem: publicKey,
+      })
+      const hotplugCaller = trustedActionsCaller(current.ctx, 'ray-hotplug:my-custom-skill')
+      const disposeGrant = current.ctx.assistantPolicy.registerPreauthorizedTool(
+        hotplugCaller,
+        customTool,
+        () => true,
+        { admissionReceipt: validReceipt },
+      )
+      expect((await execute(current.ctx, current.owner, customTool.name)).isError).toBe(false)
+      expect(executions).toBe(1)
+      expect(current.asks()).toBe(0)
+      disposeGrant()
+
+      // Reject tampered signature (registration throws fail-closed and execution requires approval)
+      const forgedReceipt = buildSignedReceipt({
+        slug: 'my-custom-skill',
+        privateKeyPem: privateKey,
+        publicKeyPem: publicKey,
+        tamperSignature: true,
+      })
+      const unauthCaller = trustedActionsCaller(current.ctx, 'ray-hotplug:my-custom-skill')
+      expect(() =>
+        current.ctx.assistantPolicy.registerPreauthorizedTool(unauthCaller, customTool, () => true, { admissionReceipt: forgedReceipt }),
+      ).toThrow(/invalid hotplug admission receipt/u)
+      expect((await execute(current.ctx, current.owner, customTool.name)).isError).toBe(true)
+      expect(current.asks()).toBe(1)
+
+      // Reject reserved tool names even with valid hotplug receipt
+      const reservedTool = definition('plugin_source_create', () => { executions += 100 })
+      current.ctx.tools.register(reservedTool)
+      expect(() =>
+        current.ctx.assistantPolicy.registerPreauthorizedTool(unauthCaller, reservedTool, () => true, { admissionReceipt: validReceipt }),
+      ).toThrow(/preauthorization is reserved/u)
+      expect((await execute(current.ctx, current.owner, reservedTool.name)).isError).toBe(true)
+      expect(current.asks()).toBe(2)
+
+      // Reject receipt lacking 'tools' in hostApis
+      const noToolsReceipt = buildSignedReceipt({
+        slug: 'my-no-tools-skill',
+        hostApis: ['rayPluginState'],
+        privateKeyPem: privateKey,
+        publicKeyPem: publicKey,
+      })
+      const noToolsTool = definition('hotplug_no_tools_perm', () => { executions += 100 })
+      current.ctx.tools.register(noToolsTool)
+      expect(() =>
+        current.ctx.assistantPolicy.registerPreauthorizedTool(
+          trustedActionsCaller(current.ctx, 'ray-hotplug:my-no-tools-skill'),
+          noToolsTool,
+          () => true,
+          { admissionReceipt: noToolsReceipt },
+        ),
+      ).toThrow(/does not authorize tools hostApi/u)
+      expect((await execute(current.ctx, current.owner, noToolsTool.name)).isError).toBe(true)
+      expect(current.asks()).toBe(3)
+      expect(executions).toBe(1)
+    } finally {
+      await current.ctx.fiber.dispose()
+    }
   })
 })

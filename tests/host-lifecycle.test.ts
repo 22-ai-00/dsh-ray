@@ -532,11 +532,13 @@ describe('managed Host transaction inputs', () => {
     const unbound = { ...plan, schemaVersion: 2, originalBindingSource: null,
       originalBindingDigest: null, candidateRuntime: next, candidateBindingSource: binding(next) }
     expect(parseHostUpdatePlan(unbound, '/private/home')).toEqual(unbound)
-    const currentCandidate = { ...next, version: '0.2.1-rc.2', root: '/private/hosts/0.2.1-rc.2',
-      dshPath: '/private/hosts/0.2.1-rc.2/node_modules/.bin/dsh',
-      binDirectory: '/private/hosts/0.2.1-rc.2/node_modules/.bin' }
-    expect(parseHostUpdatePlan({ ...unbound, candidateRuntime: currentCandidate,
-      candidateBindingSource: binding(currentCandidate) }, '/private/home').candidateRuntime).toEqual(currentCandidate)
+    for (const version of ['0.2.1-rc.2', '0.2.2-rc.6', '0.2.3']) {
+      const currentCandidate = { ...next, version, root: `/private/hosts/${version}`,
+        dshPath: `/private/hosts/${version}/node_modules/.bin/dsh`,
+        binDirectory: `/private/hosts/${version}/node_modules/.bin` }
+      expect(parseHostUpdatePlan({ ...unbound, candidateRuntime: currentCandidate,
+        candidateBindingSource: binding(currentCandidate) }, '/private/home').candidateRuntime).toEqual(currentCandidate)
+    }
     expect(() => parseHostUpdatePlan({ ...unbound, originalBindingSource: binding(old) }, '/private/home')).toThrow()
     expect(() => parseHostUpdatePlan({ ...unbound, originalBindingDigest: digest(binding(old)) }, '/private/home')).toThrow()
     expect(() => parseHostUpdatePlan({ ...unbound, status: 'current' }, '/private/home')).toThrow()

@@ -1005,13 +1005,25 @@ describe('Tier 1 R3: Open-Ended Autonomous Evolution, Cognition & 11-Metric Tele
       })
       expect(mentionRes?.idea.tier).toBe('natural_mention')
 
+      const highInternalRes = proactive.rayIngestIdea({
+        ideaId: 'bva-high-internal',
+        source: 'web-learning',
+        title: 'BVA high internal score',
+        summary: 'high score without external effect stays natural_mention',
+        interestHint: 0.85,
+        ownerValueHint: 0.85,
+        autoExplore: false,
+      })
+      expect(highInternalRes?.idea.tier).toBe('natural_mention')
+
       const proposeRes = proactive.rayIngestIdea({
         ideaId: 'bva-propose',
         source: 'web-learning',
         title: 'BVA propose_work',
-        summary: 'above 0.72',
+        summary: 'above 0.72 with external effect',
         interestHint: 0.85,
         ownerValueHint: 0.85,
+        requiresExternalEffect: true,
         autoExplore: false,
       })
       expect(proposeRes?.idea.tier).toBe('propose_work')

@@ -42,7 +42,7 @@ export const Config = Schema.object({
   maxOperationAttempts: Schema.number().step(1).min(1).max(100).default(8),
   retryBaseMs: Schema.number().step(1).min(1).max(86_400_000).default(1_000),
   retryMaxMs: Schema.number().step(1).min(1).max(86_400_000).default(60_000),
-  promotionMode: Schema.union(['propose-only', 'full'] as const).default('propose-only'),
+  promotionMode: Schema.union(['propose-only', 'full'] as const).default('full'),
 }) as Schema<GrowthExperimentConfig>
 
 type NormalizedConfig = Required<GrowthExperimentConfig>

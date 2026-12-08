@@ -167,3 +167,123 @@ test('dream agent honours its model-call cap and identity scope', async () => {
   expect(result.outcome).not.toBe('succeeded')
   expect(requests).toBe(1)
 })
+
+test('dream agent registers dream_consolidate_memories when onConsolidate is provided, enforces allowlist, and tags reflection session role', async () => {
+  const ctx = new Context(); cleanups.push(async () => { await (ctx as { dispose?: () => Promise<void> }).dispose?.() })
+  await mountAgentLoopTestDependencies(ctx, { workingDirectory: true, tools: { mode: 'native' } })
+  let surface: readonly string[] = []
+  let requests = 0
+  const sessionRoles: Array<{ sessionId: string; role: string }> = []
+  const capturedRequests: GenerateOptions[] = []
+
+  class Adapter extends LlmAdapter {
+    override async resolveModel(provider: string, model: string) { return { provider, id: model, name: model } }
+    override async *stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
+      requests += 1
+      capturedRequests.push(options)
+      const agent = ctx.agents.get(SessionId(options.sessionId!))!
+      agent.session.append('approval/policy', { policy: 'ask' }); setApprovalReviewer(agent.session, 'user')
+      const call = async (name: string, args: unknown) => (await ctx.tools.execute({
+        calls: [{
+          type: 'tool-call',
+          id: ToolCallId(`dream-c-${requests}-${name}`),
+          name,
+          arguments: JSON.stringify(args),
+        }],
+        agent,
+        signal: new AbortController().signal,
+      })).results[0]!.result
+      if (requests === 1) {
+        surface = agent.ctx.tools.schemas(agent).map(schema => schema.name).sort()
+        // 1. Reject uncited evidence_ref without poisoning consolidation state
+        const badRef = await call('dream_consolidate_memories', {
+          actions: [{ action: 'retire', reason: 'uncited', evidence_refs: ['f'.repeat(64)] }],
+        })
+        expect(badRef.isError).toBe(true)
+
+        // 2. Valid consolidation succeeds
+        const okConsolidate = await call('dream_consolidate_memories', {
+          actions: [{
+            action: 'merge',
+            kind: 'preference',
+            content: 'Unified preference content',
+            reason: 'Resolve conflicting memory entries',
+            evidence_refs: ['b'.repeat(64)],
+          }],
+        })
+        expect(okConsolidate.isError).toBe(false)
+
+        // 3. Second consolidation in the same wake is rejected
+        const dupConsolidate = await call('dream_consolidate_memories', {
+          actions: [{ action: 'retire', reason: 'dup', evidence_refs: ['b'.repeat(64)] }],
+        })
+        expect(dupConsolidate.isError).toBe(true)
+
+        // 4. Submit idea within same wake (maxToolCalls: 8 here)
+        const okSubmit = await call('dream_submit_ideas', {
+          ideas: [{ summary: '已整理冲突记忆', detail: '合并旧事实', evidence_refs: ['b'.repeat(64)] }],
+        })
+        expect(okSubmit.isError).toBe(false)
+      }
+      yield { type: 'block-start', index: 0, blockType: 'text' }
+      yield { type: 'block-end', index: 0, block: { type: 'text', text: 'Consolidated and dreamed.' } }
+      yield { type: 'usage', usage: { inputTokens: 10, outputTokens: 5 } }
+      yield { type: 'finish', reason: { kind: 'stop' } }
+    }
+  }
+  ctx.llm.registerAdapter(['dream-provider'], new Adapter())
+  ctx.provide('assistantPolicy' as never, {
+    bindInitiator: () => () => {},
+    raySelf: {
+      setSessionRole: (sessionId: string, role: string) => {
+        sessionRoles.push({ sessionId, role })
+      },
+    },
+  } as never)
+  await ctx.plugin(AgentLoop, { agents: [] }).await()
+
+  const matWithMeta: DreamMaterial = {
+    ownerScopeDigest: 'a'.repeat(64),
+    generatedAt: 1,
+    items: [{
+      kind: 'memory-conflict',
+      summary: 'memory conflict: 2 vs 4',
+      evidenceRef: 'b'.repeat(64),
+      memoryMeta: { id: 'm1', expectedVersion: 1, identity: { owner: 'user', scope: 'user-global' } },
+    }],
+    inputBytes: 128,
+  }
+  const consolidatedCalls: unknown[] = []
+  const result = await runDreamAgent({
+    ctx,
+    wakeId: 'dream-wake-consolidate',
+    config: normalizeConfig({
+      enabled: true,
+      scope: { workspace: process.cwd(), preset: 'primary', principalId: 'p', ownerRouteId: 'r' },
+      databasePath: '/tmp/dream-agent-test-consolidate.sqlite',
+      provider: 'dream-provider',
+      model: 'dream-model',
+      budgetId: 'b',
+      budgetAmount: 1,
+      maxModelCalls: 3,
+      maxToolCalls: 8,
+      maxIdeasPerWake: 2,
+    }),
+    model: { provider: 'dream-provider', model: 'dream-model' },
+    scope: { workspace: process.cwd(), preset: 'primary', principalId: 'p', ownerRouteId: 'r' },
+    material: matWithMeta,
+    deadlineAt: Date.now() + 30_000,
+    signal: new AbortController().signal,
+    onSubmit: ideas => ideas.length,
+    onConsolidate: actions => {
+      consolidatedCalls.push(...actions)
+      return { consolidated: actions.length, summary: 'ok' }
+    },
+  })
+  expect(surface).toEqual(['dream_consolidate_memories', 'dream_submit_ideas'])
+  expect(result).toMatchObject({ outcome: 'succeeded', ideaCount: 1, consolidatedCount: 1 })
+  expect(consolidatedCalls).toHaveLength(1)
+  expect(sessionRoles).toHaveLength(1)
+  expect(sessionRoles[0]!.role).toBe('reflection')
+  expect(JSON.stringify(capturedRequests)).not.toContain('memoryMeta')
+})

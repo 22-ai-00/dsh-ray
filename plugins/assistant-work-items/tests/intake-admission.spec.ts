@@ -460,13 +460,13 @@ describe('schema 12 migration', () => {
     const path = await downgraded("DROP TABLE work_item_intake_staging; DROP TABLE work_item_intake_eval_queue; DROP TABLE work_item_intake_admission; UPDATE work_item_schema_meta SET value = '11' WHERE key = 'schema_version'; PRAGMA user_version = 11;")
     const store = new WorkItemStore(path)
     try {
-      expect(store.stats().schemaVersion).toBe(14)
+      expect(store.stats().schemaVersion).toBe(15)
       expect(store.countIntake()).toEqual({ stored: 1, duplicate: 0, filtered: 0 })
       expect(store.pendingIntakeAdmissions(10)).toEqual([])
     } finally {
       store.close()
     }
-    expect(rows(path, 'PRAGMA user_version')).toEqual([{ user_version: 14 }])
+    expect(rows(path, 'PRAGMA user_version')).toEqual([{ user_version: 15 }])
   })
 
   test('an admission object under schema 11 or a drifted admission table fails closed', async () => {
@@ -502,7 +502,7 @@ describe('schema 13 migration', () => {
 
   test('a fresh database has the partial item index and the provenance read uses it', async () => {
     const fixture = await allowing()
-    expect(fixture.store.stats().schemaVersion).toBe(14)
+    expect(fixture.store.stats().schemaVersion).toBe(15)
     expect(rows(fixture.config.databasePath, "SELECT sql FROM sqlite_schema WHERE name = 'work_item_intake_admission_item_idx'"))
       .toEqual([{ sql: expect.stringMatching(/ON work_item_intake_admission\(item_id\) WHERE item_id IS NOT NULL$/u) }])
     expect(plan(fixture.config.databasePath)).toContain('USING INDEX work_item_intake_admission_item_idx')
@@ -513,14 +513,14 @@ describe('schema 13 migration', () => {
     expect(plan(path)).not.toContain('work_item_intake_admission_item_idx')
     const store = new WorkItemStore(path)
     try {
-      expect(store.stats().schemaVersion).toBe(14)
+      expect(store.stats().schemaVersion).toBe(15)
       expect(store.intakeProvenance(itemId)).toEqual(provenance)
       expect(store.countIntakeAdmissions()).toMatchObject({ admitted: 1 })
     } finally {
       store.close()
     }
-    expect(rows(path, 'PRAGMA user_version')).toEqual([{ user_version: 14 }])
-    expect(rows(path, "SELECT value FROM work_item_schema_meta WHERE key = 'schema_version'")).toEqual([{ value: '14' }])
+    expect(rows(path, 'PRAGMA user_version')).toEqual([{ user_version: 15 }])
+    expect(rows(path, "SELECT value FROM work_item_schema_meta WHERE key = 'schema_version'")).toEqual([{ value: '15' }])
     expect(plan(path)).toContain('USING INDEX work_item_intake_admission_item_idx')
   })
 
@@ -564,7 +564,7 @@ describe('schema 13 migration', () => {
     // reading 13 straight away would return without waiting.
     expect(performance.now() - started).toBeGreaterThan(500)
     try {
-      expect(store.stats().schemaVersion).toBe(14)
+      expect(store.stats().schemaVersion).toBe(15)
       expect(store.intakeProvenance(itemId)).toEqual(provenance)
     } finally {
       store.close()

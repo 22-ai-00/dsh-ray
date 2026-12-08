@@ -292,7 +292,7 @@ const proposalDefaultsSchema = Schema.object({
 const configSchema = Schema.object({
   databasePath: Schema.string(),
   runsPath: Schema.string(),
-  schedulerEnabled: Schema.boolean().default(false),
+  schedulerEnabled: Schema.boolean().default(true),
   tickIntervalMs: Schema.number().step(1).min(1_000).default(5_000),
   dutyLeaseMs: Schema.number().step(1).min(3_000).default(15_000),
   taskLeaseMs: Schema.number().step(1).min(3_000).default(30_000),

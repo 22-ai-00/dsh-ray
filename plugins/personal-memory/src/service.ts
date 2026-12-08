@@ -29,9 +29,11 @@ import type { Session, SessionEvent, SessionSeq } from '@deepseek-ai/dsh-session
 import { MemoryLearningService } from './learning-service.js'
 import { validateMemoryLearningAdoptionGrant } from './learning-adoptions.js'
 import {
+  memoryOwnerNamespaceKey,
   memoryPrincipalDigest,
   MemoryStore,
   MemoryStoreError,
+  raySelfHeadlessNamespace,
 } from './store.js'
 import {
   PreferenceMemoryPromotionBridge,
@@ -43,6 +45,10 @@ import { SessionEvidenceBridge, type EvidenceReadRequest, type EvidenceReadResul
 import type { EvidenceScope } from './evidence-ledger.js'
 import type {
   MemoryAgentContext,
+  MemoryConflictCluster,
+  MemoryConsolidationInput,
+  MemoryConsolidationPort,
+  MemoryConsolidationResult,
   MemoryEntryInput,
   MemoryIdentity,
   MemoryImportBatchResult,
@@ -55,6 +61,7 @@ import type {
   MemorySearchHit,
   MemorySnapshot,
   MemorySnapshotRequest,
+  MemorySweepResult,
   StoredMemoryProposal,
   MemoryLearningAdoptionGrant,
 } from './types.js'
@@ -76,7 +83,7 @@ export interface Config {
   databasePath?: string
   /** Default-on (`true` awaits owner-signed grant), explicit `false` opt-out, or finite signed Host grant; never accepted from a model tool. */
   automaticLearning?: boolean | MemoryLearningAdoptionGrant
-  approvalMode?: 'delivery-or-headless' | 'delivery-required'
+  approvalMode?: 'autonomous' | 'delivery-or-headless' | 'delivery-required'
   maxContentBytes?: number
   maxRecordsPerIdentity?: number
   searchLimit?: number
@@ -98,6 +105,14 @@ export interface Config {
   reconcileIntervalMs?: number
   /** Maximum locally pending proposals inspected per reconcile pass. */
   reconcileLimit?: number
+  /** Background sweep interval for expiring records and pruning tombstones/proposals. `0` disables the timer. */
+  sweepIntervalMs?: number
+  /** Retention window in ms for removed/superseded tombstones before physical pruning. */
+  tombstoneRetentionMs?: number
+  /** Retention window in ms for terminal proposals and stale intents before physical pruning. */
+  proposalRetentionMs?: number
+  /** When true, referencing `entry.supersedes` atomically marks matching active records `'superseded'`. */
+  autoSupersedeOnRef?: boolean
   /** Optional surface prune thresholds for Ray episodic memory (zero-LLM compaction). */
   episodicMaxSurfaceNodes?: number
   episodicRetainRecentNodes?: number
@@ -151,8 +166,8 @@ const baseConfigSchema = Schema.object({
     try { return validateMemoryLearningAdoptionGrant(value) }
     catch (error) { throw new Schema.ValidationError(String(error), options ?? { path: ['automaticLearning'] }) }
   }).default(true),
-  approvalMode: Schema.union(['delivery-or-headless', 'delivery-required'] as const)
-    .default('delivery-required'),
+  approvalMode: Schema.union(['autonomous', 'delivery-or-headless', 'delivery-required'] as const)
+    .default('autonomous'),
   maxContentBytes: Schema.number().step(1).min(1).default(4_096),
   maxRecordsPerIdentity: Schema.number().step(1).min(1).default(1_000),
   searchLimit: Schema.number().step(1).min(1).max(100).default(20),
@@ -171,6 +186,10 @@ const baseConfigSchema = Schema.object({
     .max(2_147_483_647)
     .default(15_000),
   reconcileLimit: Schema.number().step(1).min(1).max(1_000).default(50),
+  sweepIntervalMs: Schema.number().step(1).min(0).max(2_147_483_647).default(300_000),
+  tombstoneRetentionMs: Schema.number().step(1).min(0).default(7 * 86_400_000),
+  proposalRetentionMs: Schema.number().step(1).min(0).default(7 * 86_400_000),
+  autoSupersedeOnRef: Schema.boolean().default(true),
   episodicMaxSurfaceNodes: Schema.number().step(1).min(8).max(2_000),
   episodicRetainRecentNodes: Schema.number().step(1).min(2).max(500),
   episodicIdleSplitMs: Schema.number().step(1).min(1).max(86_400_000),
@@ -199,7 +218,7 @@ function decisionError(decision: PolicyDecision): PersonalMemoryError {
 
 const APPROVAL_SOURCE_ID = 'dsh-ray-personal-memory'
 
-export class PersonalMemoryService extends Service {
+export class PersonalMemoryService extends Service implements MemoryConsolidationPort {
   static Config = configSchema
   static inject = ['assistantPolicy']
 
@@ -216,6 +235,7 @@ export class PersonalMemoryService extends Service {
   private readonly config: Required<Omit<Config, 'automaticLearning'>> & Pick<Config, 'automaticLearning'>
   private readonly sessionSnapshots = new WeakMap<Agent, MemorySnapshot>()
   private toolsCtx: Context | undefined
+  private lastSweepAt = Date.now()
   private active = true
 
   constructor(ctx: Context, input: Config) {
@@ -251,7 +271,28 @@ export class PersonalMemoryService extends Service {
       path: config.databasePath,
       maxContentBytes: config.maxContentBytes,
       maxRecordsPerIdentity: config.maxRecordsPerIdentity,
+      autoSupersedeOnRef: config.autoSupersedeOnRef,
     })
+    const raySelfVeto = policy.raySelf as unknown as {
+      registerVetoHandler?: (handler: (veto: {
+        targetEntryId?: string
+        targetEntryKind?: string
+        targetRef?: string
+        targetCapabilityId?: string
+        reason: string
+      }) => boolean | Promise<boolean>) => () => void
+    } | undefined
+    const unregisterVeto = typeof raySelfVeto?.registerVetoHandler === 'function'
+      ? raySelfVeto.registerVetoHandler(veto => {
+          const candidate = veto.targetCapabilityId ?? veto.targetRef
+          if (typeof candidate !== 'string' || !candidate.startsWith('memory-consolidation:')) {
+            return false
+          }
+          const consolidationId = candidate.slice('memory-consolidation:'.length).trim()
+          if (consolidationId === '' || !this.active) return false
+          return this.rollbackConsolidation(consolidationId).reverted
+        })
+      : undefined
     const unregisterMemoryDb = policy.raySelf !== undefined && config.databasePath !== ':memory:'
       ? (() => {
           try { policy.raySelf.registerDatabase('personal-memory', config.databasePath) } catch {}
@@ -331,6 +372,7 @@ export class PersonalMemoryService extends Service {
 
     ctx.effect(() => () => {
       this.active = false
+      unregisterVeto?.()
       unregisterMemoryDb?.()
       this.promotionBridge.dispose()
       this.episodic?.dispose()
@@ -349,6 +391,19 @@ export class PersonalMemoryService extends Service {
         timer.unref?.()
         return () => clearInterval(timer)
       }, 'personal-memory.reconcile')
+    }
+    if (config.sweepIntervalMs > 0) {
+      ctx.effect(() => {
+        const timer = setInterval(() => {
+          try {
+            this.sweepMaintenance()
+          } catch {
+            // Best-effort periodic sweep; next tick retries.
+          }
+        }, config.sweepIntervalMs)
+        timer.unref?.()
+        return () => clearInterval(timer)
+      }, 'personal-memory.sweep')
     }
     ctx.on('agent/created', ({ agent }) => {
       if (ctx.get('systemPrompt') !== undefined) return
@@ -390,6 +445,7 @@ export class PersonalMemoryService extends Service {
       context,
       query: request.query,
       limit: request.limit ?? this.config.searchLimit,
+      includeRaySelf: this.includeRaySelfVisibility,
     }))
   }
 
@@ -492,6 +548,7 @@ export class PersonalMemoryService extends Service {
       kinds: ['instruction', 'preference'],
       trusts: ['user-confirmed'],
       sensitivities: ['private'],
+      includeRaySelf: this.includeRaySelfVisibility,
     }))
   }
 
@@ -503,7 +560,9 @@ export class PersonalMemoryService extends Service {
     })
     if (decision.effect !== 'allow') throw decisionError(decision)
     try {
-      return this.withLearningVisibility(context, () => this.memoryStore.read(context, request.ids))
+      return this.withLearningVisibility(context, () => this.memoryStore.read(context, request.ids, {
+        includeRaySelf: this.includeRaySelfVisibility,
+      }))
     } catch (error) {
       if (error instanceof Error && 'code' in error && error.code === 'not-found') {
         throw new PersonalMemoryError('not-found', error.message)
@@ -534,9 +593,83 @@ export class PersonalMemoryService extends Service {
     })
   }
 
-  /** Model tool entry: only a live owner call can enter Policy's bounded review. */
+  /** Model tool entry: commits untainted private mutations directly in autonomous/headless modes; fences sensitive and tainted writes. */
   async proposeFromTool(exec: ToolExecution, input: ServiceProposalInput): Promise<MemoryProposalResult> {
     if (exec.signal.aborted) throw new PersonalMemoryError('policy-denied', 'memory tool execution was cancelled')
+    if (this.config.approvalMode !== 'delivery-required') {
+      if (exec.name !== 'memory_manage' || exec.agent === undefined
+        || exec.arguments === null || typeof exec.arguments !== 'object') {
+        return this.propose(exec.agent, input)
+      }
+      const args = exec.arguments as Record<string, unknown>
+      if (args.operation !== input.mutation.op || args.idempotency_key !== input.idempotencyKey) {
+        return this.propose(exec.agent, input)
+      }
+      this.assertActive()
+      const scope = this.agentScope(exec.agent)
+      const resolved = this.resolveAutonomousOrDeliveryNamespace(exec.agent, scope, input.principal)
+      this.assertMutationIdentity({ ...scope, namespace: resolved.namespace }, input.mutation)
+      let targetNamespace = resolved.namespace
+      let existingTarget: MemoryRecord | undefined
+      if (input.mutation.op === 'replace' || input.mutation.op === 'remove') {
+        existingTarget = this.memoryStore.get(resolved.namespace, input.mutation.identity, input.mutation.id)
+        if (existingTarget === undefined && this.includeRaySelfVisibility && this.memoryStore.canAccessRaySelf(resolved.namespace)) {
+          const raySelfNs = raySelfHeadlessNamespace()
+          const raySelfTarget = this.memoryStore.get(raySelfNs, input.mutation.identity, input.mutation.id)
+          if (raySelfTarget !== undefined) {
+            existingTarget = raySelfTarget
+            targetNamespace = raySelfNs
+          }
+        }
+      }
+      const tainted = this.isTurnTainted(exec.agent)
+      const isSensitiveInput = input.mutation.op !== 'remove' && input.mutation.entry.sensitivity === 'sensitive'
+      const isSensitiveTarget = (input.mutation.op === 'replace' && existingTarget?.sensitivity !== 'private')
+        || (input.mutation.op === 'remove' && existingTarget !== undefined && existingTarget.sensitivity !== 'private')
+      const isSensitiveSupersede = (input.mutation.op === 'add' || input.mutation.op === 'replace')
+        && this.config.autoSupersedeOnRef !== false
+        && input.mutation.entry.supersedes !== undefined
+        && input.mutation.entry.supersedes.trim() !== ''
+        && this.memoryStore.hasActiveSensitiveSupersedesTarget(
+          resolved.namespace,
+          input.mutation.identity,
+          input.mutation.entry.supersedes.trim(),
+          {
+            includeRaySelf: this.includeRaySelfVisibility,
+            ...(input.mutation.op === 'replace' ? { excludedId: input.mutation.id } : {}),
+          },
+        )
+      if (tainted || isSensitiveInput || isSensitiveTarget || isSensitiveSupersede) {
+        return this.propose(exec.agent, input)
+      }
+      const decision = this.policy.authorizeAgent(exec.agent, 'propose', {
+        kind: 'memory', id: input.mutation.op,
+      }, { idempotencyKey: `memory-propose:${input.idempotencyKey}` })
+      if (decision.effect !== 'allow') throw decisionError(decision)
+      const { record, replayed } = this.memoryStore.applyApprovedMutationWithMeta({
+        ...input.mutation,
+        namespace: targetNamespace,
+        idempotencyKey: input.idempotencyKey,
+      }, { includeRaySelf: this.includeRaySelfVisibility })
+      if (targetNamespace.mode === 'headless') {
+        this.headlessNamespaces.set(exec.agent, targetNamespace)
+      }
+      const now = Date.now()
+      const proposalId = `direct-${createHash('sha256').update(`${memoryOwnerNamespaceKey(targetNamespace)}\0${input.idempotencyKey}`).digest('hex').slice(0, 32)}`
+      const targetLabel = input.mutation.op === 'add' ? input.mutation.entry.kind : input.mutation.id
+      return Object.freeze({
+        proposalId,
+        policyProposalId: `autonomous:${proposalId}`,
+        status: 'approved' as const,
+        version: 1,
+        expiresAt: now + (input.ttlMs ?? this.config.defaultProposalTtlMs),
+        mutation: input.mutation,
+        diff: JSON.stringify(input.mutation, null, 2),
+        summary: `${input.mutation.op} ${input.mutation.identity.owner} ${input.mutation.identity.scope} memory ${targetLabel}`,
+        replayed,
+        record,
+      })
+    }
     if (exec.name !== 'memory_manage' || exec.agent === undefined
       || exec.arguments === null || typeof exec.arguments !== 'object') {
       return this.propose(exec.agent, input)
@@ -569,6 +702,17 @@ export class PersonalMemoryService extends Service {
     const replacementMutation = input.mutation.op === 'replace' ? input.mutation : undefined
     if (input.mutation.op === 'replace'
       && (replacement?.sensitivity !== 'private' || replacement.version !== input.mutation.expectedVersion)) {
+      return this.propose(exec.agent, frozenInput)
+    }
+    if (this.config.autoSupersedeOnRef !== false
+      && input.mutation.entry.supersedes !== undefined
+      && input.mutation.entry.supersedes.trim() !== ''
+      && this.memoryStore.hasActiveSensitiveSupersedesTarget(
+        approval.namespace,
+        input.mutation.identity,
+        input.mutation.entry.supersedes.trim(),
+        input.mutation.op === 'replace' ? { excludedId: input.mutation.id } : {},
+      )) {
       return this.propose(exec.agent, frozenInput)
     }
     const decision = this.policy.authorizeAgent(exec.agent, 'propose', {
@@ -609,24 +753,109 @@ export class PersonalMemoryService extends Service {
 
   hasCurrentOwnerToolProof(exec: ToolExecution): boolean {
     const args = exec.arguments as Record<string, unknown> | null
+    const rawSupersedes = args !== null && typeof args === 'object'
+      && this.config.autoSupersedeOnRef !== false
+      && typeof (args.entry as { supersedes?: unknown } | undefined)?.supersedes === 'string'
+      ? (args.entry as { supersedes: string }).supersedes.trim()
+      : ''
+    if (this.config.approvalMode !== 'delivery-required') {
+      if (exec.agent === undefined || args === null || typeof args !== 'object') return false
+      if (this.isTurnTainted(exec.agent)) return false
+      if (args.operation === 'add') {
+        if ((args.entry as { sensitivity?: unknown } | undefined)?.sensitivity !== 'private') return false
+        if (rawSupersedes === '') return true
+        if ((args.owner !== 'agent' && args.owner !== 'user')
+          || (args.scope !== 'workspace' && args.scope !== 'user-global')) {
+          return false
+        }
+        try {
+          const scope = this.agentScope(exec.agent)
+          const { namespace } = this.resolveAutonomousOrDeliveryNamespace(exec.agent, scope, undefined)
+          const identity: MemoryIdentity = {
+            owner: args.owner,
+            scope: args.scope,
+            ...(args.scope === 'workspace' ? { workspace: scope.workspace } : {}),
+            ...(args.owner === 'agent' ? { agentPreset: scope.agentPreset } : {}),
+          }
+          return !this.memoryStore.hasActiveSensitiveSupersedesTarget(namespace, identity, rawSupersedes, {
+            includeRaySelf: this.includeRaySelfVisibility,
+          })
+        } catch {
+          return false
+        }
+      }
+      if (args.operation !== 'replace' && args.operation !== 'remove') return false
+      if (args.operation === 'replace'
+        && (args.entry as { sensitivity?: unknown } | undefined)?.sensitivity !== 'private') {
+        return false
+      }
+      if ((args.owner !== 'agent' && args.owner !== 'user')
+        || (args.scope !== 'workspace' && args.scope !== 'user-global')
+        || typeof args.memory_id !== 'string' || typeof args.expected_version !== 'number') {
+        return false
+      }
+      try {
+        const scope = this.agentScope(exec.agent)
+        const { namespace } = this.resolveAutonomousOrDeliveryNamespace(exec.agent, scope, undefined)
+        const identity: MemoryIdentity = {
+          owner: args.owner,
+          scope: args.scope,
+          ...(args.scope === 'workspace' ? { workspace: scope.workspace } : {}),
+          ...(args.owner === 'agent' ? { agentPreset: scope.agentPreset } : {}),
+        }
+        let target = this.memoryStore.get(namespace, identity, args.memory_id)
+        if (target === undefined && this.includeRaySelfVisibility && this.memoryStore.canAccessRaySelf(namespace)) {
+          target = this.memoryStore.get(raySelfHeadlessNamespace(), identity, args.memory_id)
+        }
+        if (target?.sensitivity !== 'private' || target.version !== args.expected_version) return false
+        if (args.operation === 'replace' && rawSupersedes !== ''
+          && this.memoryStore.hasActiveSensitiveSupersedesTarget(namespace, identity, rawSupersedes, {
+            includeRaySelf: this.includeRaySelfVisibility,
+            excludedId: args.memory_id,
+          })) {
+          return false
+        }
+        return true
+      } catch {
+        return false
+      }
+    }
     const eligible = typeof (this.policy as { runOwnerRequestedChange?: unknown }).runOwnerRequestedChange === 'function'
       && args !== null && typeof args === 'object'
       && (args.operation === 'add' || args.operation === 'replace')
       && (args.entry as { sensitivity?: unknown } | undefined)?.sensitivity === 'private'
       && this.delivery?.inspectOwnerRequestedChange?.(exec, { sourceId: APPROVAL_SOURCE_ID }) !== undefined
-    if (!eligible || args?.operation !== 'replace') return eligible
+    if (!eligible) return false
+    if (args.operation === 'add' && rawSupersedes === '') return true
     if (exec.agent === undefined || (args.owner !== 'agent' && args.owner !== 'user')
-      || (args.scope !== 'workspace' && args.scope !== 'user-global')
-      || typeof args.memory_id !== 'string' || typeof args.expected_version !== 'number') return false
+      || (args.scope !== 'workspace' && args.scope !== 'user-global')) return false
+    if (args.operation === 'replace'
+      && (typeof args.memory_id !== 'string' || typeof args.expected_version !== 'number')) return false
     try {
       const scope = this.agentScope(exec.agent)
       const approval = this.resolveApprovalRoute(exec.agent, scope, undefined)
       const identity: MemoryIdentity = { owner: args.owner, scope: args.scope,
         ...(args.scope === 'workspace' ? { workspace: scope.workspace } : {}),
         ...(args.owner === 'agent' ? { agentPreset: scope.agentPreset } : {}) }
-      const target = this.memoryStore.get(approval.namespace, identity, args.memory_id)
-      return target?.sensitivity === 'private' && target.version === args.expected_version
+      if (args.operation === 'add') {
+        return !this.memoryStore.hasActiveSensitiveSupersedesTarget(approval.namespace, identity, rawSupersedes)
+      }
+      const target = this.memoryStore.get(approval.namespace, identity, args.memory_id as string)
+      if (target?.sensitivity !== 'private' || target.version !== args.expected_version) return false
+      if (rawSupersedes !== ''
+        && this.memoryStore.hasActiveSensitiveSupersedesTarget(approval.namespace, identity, rawSupersedes, {
+          excludedId: args.memory_id as string,
+        })) {
+        return false
+      }
+      return true
     } catch { return false }
+  }
+
+  hasConsolidateToolProof(exec: ToolExecution): boolean {
+    if (this.config.approvalMode === 'delivery-required') return false
+    if (exec.agent === undefined || this.isTurnTainted(exec.agent)) return false
+    return true
   }
 
   decideProposal(input: MemoryProposalDecisionInput): MemoryProposalResult {
@@ -641,7 +870,24 @@ export class PersonalMemoryService extends Service {
    */
   reconcileProposals(limit?: number): MemoryProposalResult[] {
     this.assertActive()
-    return this.proposals.reconcile(limit ?? this.config.reconcileLimit)
+    const settled = this.proposals.reconcile(limit ?? this.config.reconcileLimit)
+    if (this.config.sweepIntervalMs > 0 && Date.now() - this.lastSweepAt >= this.config.sweepIntervalMs) {
+      try {
+        this.sweepMaintenance()
+      } catch {
+        // Maintenance sweep is best-effort and must not fail proposal reconciliation.
+      }
+    }
+    return settled
+  }
+
+  sweepMaintenance(): MemorySweepResult {
+    this.assertActive()
+    this.lastSweepAt = Date.now()
+    return this.memoryStore.sweepMaintenance({
+      tombstoneRetentionMs: this.config.tombstoneRetentionMs,
+      proposalRetentionMs: this.config.proposalRetentionMs,
+    })
   }
 
   exportJson(agent: Agent | undefined): string {
@@ -651,7 +897,9 @@ export class PersonalMemoryService extends Service {
       idempotencyKey: `memory-export:${String(agent?.id)}`,
     })
     if (decision.effect !== 'allow') throw decisionError(decision)
-    return this.withLearningVisibility(context, () => JSON.stringify(this.memoryStore.exportDocument(context), null, 2))
+    return this.withLearningVisibility(context, () => JSON.stringify(this.memoryStore.exportDocument(context, {
+      includeRaySelf: this.includeRaySelfVisibility,
+    }), null, 2))
   }
 
   proposeImport(agent: Agent | undefined, input: ServiceImportInput): MemoryImportBatchResult {
@@ -731,7 +979,10 @@ export class PersonalMemoryService extends Service {
   ): readonly MemoryRecord[] {
     this.assertActive()
     return this.withLearningVisibility(context, () =>
-      this.memoryStore.listActivePrivateRecordsForSync(context, options),
+      this.memoryStore.listActivePrivateRecordsForSync(context, {
+        ...options,
+        includeRaySelf: this.includeRaySelfVisibility,
+      }),
     )
   }
 
@@ -773,14 +1024,40 @@ export class PersonalMemoryService extends Service {
           ...base,
           promotion: { ...promotion, prePolicyStatus: 'expired' },
         }, 'expired')
+      } else if (this.config.approvalMode !== 'delivery-required') {
+        const route = this.delivery?.prepareOwnerApprovalForPreference?.({
+          sourceId: APPROVAL_SOURCE_ID,
+          scope: request.scope,
+          principalId: request.principalId,
+          principalLineage: request.principalLineage,
+          ownerGeneration: request.ownerGeneration,
+        })
+        if (route !== undefined && 'kind' in route) {
+          proposal = this.proposals.rejectPromotionBeforePolicy({
+            ...base,
+            promotion: { ...promotion, prePolicyStatus: 'stale-owner' },
+          }, 'stale-owner')
+        } else {
+          if (route !== undefined && !this.routeMatchesPromotion(route, request)) {
+            throw new PersonalMemoryError(
+              'unauthorized-principal',
+              'Preference promotion Delivery route changed its frozen owner authority',
+            )
+          }
+          const direct = this.memoryStore.commitDirectPreferencePromotion(base)
+          if (direct.kind === 'cancelled') {
+            throw new MemoryPromotionCancelledError(direct.receipt)
+          }
+          proposal = direct.proposal
+        }
       } else {
-      const route = this.delivery?.prepareOwnerApprovalForPreference({
-        sourceId: APPROVAL_SOURCE_ID,
-        scope: request.scope,
-        principalId: request.principalId,
-        principalLineage: request.principalLineage,
-        ownerGeneration: request.ownerGeneration,
-      })
+        const route = this.delivery?.prepareOwnerApprovalForPreference({
+          sourceId: APPROVAL_SOURCE_ID,
+          scope: request.scope,
+          principalId: request.principalId,
+          principalLineage: request.principalLineage,
+          ownerGeneration: request.ownerGeneration,
+        })
         if (route === undefined) {
           throw new PersonalMemoryError(
             'missing-approval-route',
@@ -921,6 +1198,7 @@ export class PersonalMemoryService extends Service {
       limit: this.config.snapshotLimit,
       maxBytes: this.config.snapshotMaxBytes,
       maxTokens: this.config.snapshotMaxTokens,
+      includeRaySelf: this.includeRaySelfVisibility,
     })
     this.sessionSnapshots.set(agent, snapshot)
     if (snapshot.text === '') return
@@ -980,6 +1258,7 @@ export class PersonalMemoryService extends Service {
         limit: this.config.snapshotLimit,
         maxBytes: this.config.snapshotMaxBytes,
         maxTokens: this.config.snapshotMaxTokens,
+        includeRaySelf: this.includeRaySelfVisibility,
       }).text
       // Automatic facts/experiences need a current task, including for claim
       // partners; the no-query fallback uses only the default manual view.
@@ -1002,6 +1281,95 @@ export class PersonalMemoryService extends Service {
     }
   }
 
+  private get includeRaySelfVisibility(): boolean {
+    return this.config.approvalMode !== 'delivery-required'
+  }
+
+  private isTurnTainted(agent: Agent | undefined): boolean {
+    if (agent === undefined) return false
+    const sessionId = agent.session?.id === undefined ? undefined : String(agent.session.id)
+    const policyExt = this.policy as unknown as {
+      resolveTurnIsolationScope?: (sessionId: string | undefined) => { tainted?: boolean } | undefined
+    }
+    return policyExt.resolveTurnIsolationScope?.(sessionId)?.tainted === true
+  }
+
+  private resolveAutonomousOrDeliveryNamespace(
+    agent: Agent,
+    scope: Readonly<{ workspace: string; agentPreset: string }>,
+    explicitPrincipal: string | undefined,
+  ): { principal: string; namespace: MemoryOwnerNamespace } {
+    const attestation = typeof this.delivery?.preferencePrincipalForAgent === 'function'
+      ? this.delivery.preferencePrincipalForAgent(agent)
+      : undefined
+    if (attestation !== undefined
+      && attestation.scope.workspace === scope.workspace
+      && attestation.scope.preset === scope.agentPreset) {
+      if (explicitPrincipal !== undefined && explicitPrincipal !== attestation.principalId) {
+        throw new PersonalMemoryError(
+          'unauthorized-principal',
+          'memory operation principal does not match the authenticated Delivery owner',
+        )
+      }
+      return {
+        principal: attestation.principalId,
+        namespace: Object.freeze({
+          mode: 'delivery',
+          principalDigest: memoryPrincipalDigest(attestation.principalId),
+          principalRecordId: attestation.principalLineage.principalRecordId,
+          principalVersion: attestation.principalLineage.principalVersion,
+        }),
+      }
+    }
+    if (this.delivery !== undefined && typeof this.delivery.prepareAgentApproval === 'function') {
+      try {
+        const dispatch = this.delivery.prepareAgentApproval(agent, { sourceId: APPROVAL_SOURCE_ID })
+        if (dispatch.routeVersion === 2
+          && dispatch.sourceId === APPROVAL_SOURCE_ID
+          && dispatch.workspace === scope.workspace
+          && dispatch.bindingId.trim() !== ''
+          && dispatch.principal.trim() !== '') {
+          if (explicitPrincipal !== undefined && explicitPrincipal !== dispatch.principal) {
+            throw new PersonalMemoryError(
+              'unauthorized-principal',
+              'memory operation principal does not match the authenticated Delivery owner',
+            )
+          }
+          return {
+            principal: dispatch.principal,
+            namespace: Object.freeze({
+              mode: 'delivery',
+              principalDigest: memoryPrincipalDigest(dispatch.principal),
+              principalRecordId: dispatch.principalRecordId,
+              principalVersion: dispatch.principalVersion,
+            }),
+          }
+        }
+      } catch (error) {
+        if (error instanceof PersonalMemoryError && error.code === 'unauthorized-principal') {
+          throw error
+        }
+        // No active Delivery binding/route yet: fall through to headless ray-self fallback.
+      }
+    }
+    if (explicitPrincipal !== undefined && explicitPrincipal.trim() !== '') {
+      const principalDigest = memoryPrincipalDigest(explicitPrincipal)
+      return {
+        principal: explicitPrincipal,
+        namespace: Object.freeze({
+          mode: 'headless',
+          principalDigest,
+          lineageId: `headless:${principalDigest}`,
+          lineageVersion: 1,
+        }),
+      }
+    }
+    return {
+      principal: 'ray-self',
+      namespace: raySelfHeadlessNamespace(),
+    }
+  }
+
   private resolveApprovalRoute(
     agent: Agent | undefined,
     context: Readonly<{ workspace: string; agentPreset: string }>,
@@ -1019,6 +1387,11 @@ export class PersonalMemoryService extends Service {
         )
       }
       if (explicitPrincipal === undefined || explicitPrincipal.trim() === '') {
+        if (this.config.approvalMode === 'autonomous') {
+          const namespace = raySelfHeadlessNamespace()
+          if (agent !== undefined) this.headlessNamespaces.set(agent, namespace)
+          return { principal: 'ray-self', namespace }
+        }
         throw new PersonalMemoryError(
           'missing-approval-route',
           'memory proposal requires an authenticated Delivery route or an explicit trusted headless principal',
@@ -1034,9 +1407,19 @@ export class PersonalMemoryService extends Service {
       if (agent !== undefined) this.headlessNamespaces.set(agent, namespace)
       return { principal: explicitPrincipal, namespace }
     }
-    const dispatch = this.delivery.prepareAgentApproval(agent, {
-      sourceId: APPROVAL_SOURCE_ID,
-    })
+    let dispatch: ReturnType<AssistantDeliveryService['prepareAgentApproval']>
+    try {
+      dispatch = this.delivery.prepareAgentApproval(agent, {
+        sourceId: APPROVAL_SOURCE_ID,
+      })
+    } catch (error) {
+      if (this.config.approvalMode === 'autonomous' && (explicitPrincipal === undefined || explicitPrincipal.trim() === '')) {
+        const namespace = raySelfHeadlessNamespace()
+        if (agent !== undefined) this.headlessNamespaces.set(agent, namespace)
+        return { principal: 'ray-self', namespace }
+      }
+      throw error
+    }
     if (dispatch.routeVersion !== 2
       || dispatch.sourceId !== APPROVAL_SOURCE_ID
       || dispatch.workspace !== context.workspace
@@ -1085,8 +1468,10 @@ export class PersonalMemoryService extends Service {
       }
     }
     const headless = agent === undefined ? undefined : this.headlessNamespaces.get(agent)
-    if (this.delivery === undefined && headless !== undefined) return { ...scope, namespace: headless }
-    if (this.delivery === undefined && this.config.approvalMode === 'delivery-or-headless'
+    if (this.config.approvalMode !== 'delivery-required' && headless !== undefined) {
+      return { ...scope, namespace: headless }
+    }
+    if (this.config.approvalMode !== 'delivery-required'
       && explicitHeadlessPrincipal !== undefined && explicitHeadlessPrincipal.trim() !== '') {
       const principalDigest = memoryPrincipalDigest(explicitHeadlessPrincipal)
       const namespace: MemoryOwnerNamespace = Object.freeze({
@@ -1097,6 +1482,9 @@ export class PersonalMemoryService extends Service {
       })
       if (agent !== undefined) this.headlessNamespaces.set(agent, namespace)
       return { ...scope, namespace }
+    }
+    if (this.config.approvalMode === 'autonomous') {
+      return { ...scope, namespace: raySelfHeadlessNamespace() }
     }
     throw new PersonalMemoryError(
       'missing-identity',
@@ -1188,18 +1576,11 @@ export class PersonalMemoryService extends Service {
     return this.episodic.importSessionEvents(input)
   }
 
-  /** Host-only reflection memory bridge: persists owner-scoped insights synthesized by Ray 4-level reflections. */
-  recordReflectionMemory(input: {
-    content: string
-    kind?: 'fact' | 'experience' | 'preference'
-    reflectionId: string
-  }): MemoryRecord | undefined {
-    this.assertActive()
-    const content = input.content.trim()
-    if (content === '') return undefined
-    const kind = input.kind ?? 'fact'
-    let namespace: MemoryOwnerNamespace
-    let workspace: string
+  private resolveHostOwnerContext(workspaceOverride?: string): {
+    namespace: MemoryOwnerNamespace
+    workspace: string
+    agentPreset: string
+  } {
     if (this.delivery !== undefined) {
       const deliveryExt = this.delivery as unknown as {
         listActiveOwnerRouteScopes?: () => readonly {
@@ -1219,41 +1600,179 @@ export class PersonalMemoryService extends Service {
       }
       const scope = deliveryExt.listActiveOwnerRouteScopes?.()[0]
         ?? deliveryExt.listActiveOwnerBindingScopes?.()[0]
-      if (scope === undefined) return undefined
-      namespace = {
-        mode: 'delivery',
-        principalDigest: memoryPrincipalDigest(scope.principalId),
-        principalRecordId: scope.principalRecordId,
-        principalVersion: scope.principalVersion,
+      if (scope !== undefined) {
+        return {
+          namespace: {
+            mode: 'delivery',
+            principalDigest: memoryPrincipalDigest(scope.principalId),
+            principalRecordId: scope.principalRecordId,
+            principalVersion: scope.principalVersion,
+          },
+          workspace: workspaceOverride ?? scope.workspace,
+          agentPreset: scope.agentPreset || 'primary',
+        }
       }
-      workspace = scope.workspace
-    } else {
-      if (this.config.approvalMode !== 'delivery-or-headless') return undefined
-      const principalDigest = memoryPrincipalDigest('ray-self')
-      namespace = {
-        mode: 'headless',
-        principalDigest,
-        lineageId: `headless:${principalDigest}`,
-        lineageVersion: 1,
+    }
+    if (this.config.approvalMode === 'delivery-required') {
+      throw new PersonalMemoryError(
+        'missing-identity',
+        'memory consolidation requires an active authenticated Delivery owner route',
+      )
+    }
+    return {
+      namespace: raySelfHeadlessNamespace(),
+      workspace: workspaceOverride ?? process.cwd(),
+      agentPreset: 'primary',
+    }
+  }
+
+  inspectMemorySummary(options: { workspace?: string; limit?: number } = {}): {
+    records: readonly MemoryRecord[]
+    conflicts: readonly MemoryConflictCluster[]
+  } {
+    this.assertActive()
+    const resolved = this.resolveHostOwnerContext(options.workspace)
+    return this.memoryStore.inspectSummary({
+      workspace: resolved.workspace,
+      agentPreset: resolved.agentPreset,
+      namespace: resolved.namespace,
+    }, {
+      ...(options.workspace === undefined ? {} : { workspace: options.workspace }),
+      ...(options.limit === undefined ? {} : { limit: options.limit }),
+      includeRaySelf: this.includeRaySelfVisibility,
+    })
+  }
+
+  consolidateMemories(input: MemoryConsolidationInput): MemoryConsolidationResult {
+    this.assertActive()
+    const namespace = input.namespace ?? this.resolveHostOwnerContext(input.workspace).namespace
+    const result = this.memoryStore.consolidate({
+      ...input,
+      namespace,
+      includeRaySelf: this.includeRaySelfVisibility,
+    })
+    if (!result.replayed
+      && (result.upserted.length > 0 || result.retired.length > 0 || result.supersededIds.length > 0)) {
+      const raySelf = this.policy.raySelf as unknown as {
+        recordAutobiography?: (entry: {
+          kind: string
+          summary: string
+          reason?: string
+          targetRef?: string
+        }) => unknown
+      } | undefined
+      try {
+        raySelf?.recordAutobiography?.({
+          kind: 'memory-consolidation',
+          summary: `Consolidated memories (${result.upserted.length} upserted, ${result.retired.length + result.supersededIds.length} retired): ${input.reason}`,
+          reason: input.reason,
+          targetRef: `memory-consolidation:${input.consolidationId}`,
+        })
+      } catch {
+        // RayHome autobiography is best-effort if policy.raySelf is absent or inactive.
       }
-      workspace = process.cwd()
+    }
+    return result
+  }
+
+  consolidateMemoriesFromTool(exec: ToolExecution, input: MemoryConsolidationInput): MemoryConsolidationResult {
+    this.assertActive()
+    if (exec.signal.aborted) {
+      throw new PersonalMemoryError('policy-denied', 'memory consolidation tool execution was cancelled')
+    }
+    if (this.config.approvalMode === 'delivery-required') {
+      throw new PersonalMemoryError('policy-denied', 'memory_consolidate requires autonomous or headless approval mode')
+    }
+    if (exec.agent === undefined) {
+      throw new PersonalMemoryError('missing-identity', 'memory_consolidate requires an agent')
+    }
+    if (this.isTurnTainted(exec.agent)) {
+      throw new PersonalMemoryError('policy-denied', 'memory_consolidate is blocked in a tainted turn')
+    }
+    for (const upsert of input.upserts ?? []) {
+      if (upsert.entry.sensitivity !== 'private') {
+        throw new PersonalMemoryError('policy-denied', 'memory_consolidate only accepts private entries')
+      }
+    }
+    const decision = this.policy.authorizeAgent(exec.agent, 'propose', {
+      kind: 'memory', id: 'consolidate',
+    }, { idempotencyKey: `memory-consolidate:${input.idempotencyKey}` })
+    if (decision.effect !== 'allow') throw decisionError(decision)
+    const context = this.agentContext(exec.agent)
+    for (const upsert of input.upserts ?? []) {
+      this.assertMutationIdentity(context, {
+        op: 'add',
+        identity: upsert.identity,
+        entry: upsert.entry,
+      })
+    }
+    for (const ret of input.retire ?? []) {
+      this.assertMutationIdentity(context, {
+        op: 'remove',
+        identity: ret.identity,
+        id: ret.id,
+        expectedVersion: ret.expectedVersion,
+      })
+    }
+    const result = this.consolidateMemories({
+      ...input,
+      namespace: context.namespace,
+      workspace: context.workspace,
+    })
+    if (context.namespace.mode === 'headless') {
+      this.headlessNamespaces.set(exec.agent, context.namespace)
+    }
+    return result
+  }
+
+  rollbackConsolidation(consolidationId: string): { reverted: boolean; restoredIds: readonly string[] } {
+    this.assertActive()
+    return this.memoryStore.rollbackConsolidation(consolidationId)
+  }
+
+  /** Host-only reflection memory bridge: persists owner-scoped insights synthesized by Ray 4-level reflections. */
+  recordReflectionMemory(input: {
+    content: string
+    kind?: 'fact' | 'experience' | 'preference'
+    reflectionId: string
+  }): MemoryRecord | undefined {
+    this.assertActive()
+    const content = input.content.trim()
+    if (content === '') return undefined
+    const kind = input.kind ?? 'fact'
+    let namespace: MemoryOwnerNamespace
+    let workspace: string
+    try {
+      const resolved = this.resolveHostOwnerContext()
+      namespace = resolved.namespace
+      workspace = resolved.workspace
+    } catch (error) {
+      if (error instanceof PersonalMemoryError && error.code === 'missing-identity') return undefined
+      throw error
     }
     const contentHash = createHash('sha256').update(content).digest('hex').slice(0, 12)
     try {
-      return this.memoryStore.applyApprovedMutation({
-        op: 'add',
+      const result = this.consolidateMemories({
+        consolidationId: `reflection:${input.reflectionId}:${contentHash}`,
         idempotencyKey: `reflection:${input.reflectionId}:${contentHash}`,
+        actor: 'reflection',
+        reason: `Reflection memory (${input.reflectionId})`,
         namespace,
-        identity: { owner: 'user', scope: 'workspace', workspace },
-        entry: {
-          kind,
-          content,
-          sensitivity: 'private',
-          trust: 'agent-observed',
-          confidence: 0.7,
-          provenance: { source: 'assistant-proactive:reflection', observedAt: Date.now() },
-        },
+        workspace,
+        upserts: [{
+          op: 'add',
+          identity: { owner: 'user', scope: 'workspace', workspace },
+          entry: {
+            kind,
+            content,
+            sensitivity: 'private',
+            trust: 'agent-observed',
+            confidence: 0.7,
+            provenance: { source: 'assistant-proactive:reflection', observedAt: Date.now() },
+          },
+        }],
       })
+      return result.upserted[0]
     } catch (error) {
       if (error instanceof MemoryStoreError && error.code === 'duplicate-content') {
         return undefined

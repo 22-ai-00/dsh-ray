@@ -423,7 +423,7 @@ export class AssistantVerifierService extends Service<Config> {
     const config = this.#memoryReviewConfig
     if (!config) return undefined
     return this.#memoryReviewer?.inspectAvailability(input) ?? Object.freeze({ authorityId: config.authorityId,
-      authorityDigest: acceptanceDigest(config), expiresAt: config.expiresAt, remainingReviews: 0, available: false })
+      authorityDigest: acceptanceDigest(config), ...(config.expiresAt === undefined ? {} : { expiresAt: config.expiresAt }), remainingReviews: 0, available: false })
   }
 
   /** Host-only capability probe, including the exact decision directory. */

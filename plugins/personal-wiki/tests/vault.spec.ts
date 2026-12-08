@@ -193,4 +193,66 @@ describe('personal wiki vault', () => {
       derivedFrom: [derived.metadata.id],
     }))).toThrowError(expect.objectContaining<Partial<WikiVaultError>>({ code: 'derived-chain' }))
   })
+
+  test('rollbackWrite unlinks created pages, restores updated pages, and rejects post-commit edits', async () => {
+    const root = join(await temporaryRoot(), 'vault')
+    const vault = new WikiVault({ root, now: () => Date.parse('2026-08-20T00:00:00.000Z') })
+    const events: string[] = []
+    const unsubscribe = vault.onPageChange(event => {
+      events.push(`${event.kind}:${event.pageId}`)
+    })
+
+    const created = vault.applyPreparedWriteWithSnapshot(vault.prepareWrite({
+      op: 'create',
+      input: pageInput('Rollback create'),
+    }))
+    expect(vault.get(created.page.metadata.id)).toBeDefined()
+    vault.rollbackWrite({
+      op: 'create',
+      relativePath: created.page.relativePath,
+      expectedCurrentRevision: created.page.revision,
+    })
+    expect(vault.get(created.page.metadata.id)).toBeUndefined()
+    expect(events).toContain(`deleted:${created.page.metadata.id}`)
+
+    const seed = vault.createPage(pageInput('Rollback update', { body: '# Rollback update\n\nOriginal body.' }))
+    const originalMarkdown = await readFile(join(root, seed.relativePath), 'utf8')
+    const updated = vault.applyPreparedWriteWithSnapshot(vault.prepareWrite({
+      op: 'update',
+      pageId: seed.metadata.id,
+      expectedRevision: seed.revision,
+      input: pageInput('Rollback update', { body: '# Rollback update\n\nNew autonomous body.' }),
+    }))
+    expect(updated.previousRevision).toBe(seed.revision)
+    expect(updated.previousMarkdown).toBe(originalMarkdown)
+    vault.rollbackWrite({
+      op: 'update',
+      relativePath: updated.page.relativePath,
+      expectedCurrentRevision: updated.page.revision,
+      previousMarkdown: updated.previousMarkdown!,
+      previousRevision: updated.previousRevision!,
+    })
+    expect(vault.get(seed.metadata.id)?.revision).toBe(seed.revision)
+    expect(await readFile(join(root, seed.relativePath), 'utf8')).toBe(originalMarkdown)
+    expect(events).toContain(`updated:${seed.metadata.id}`)
+
+    const secondUpdate = vault.applyPreparedWriteWithSnapshot(vault.prepareWrite({
+      op: 'update',
+      pageId: seed.metadata.id,
+      expectedRevision: seed.revision,
+      input: pageInput('Rollback update', { body: '# Rollback update\n\nFirst edit.' }),
+    }))
+    vault.updatePage(seed.metadata.id, secondUpdate.page.revision, pageInput('Rollback update', {
+      body: '# Rollback update\n\nSubsequent edit.',
+    }))
+    expect(() => vault.rollbackWrite({
+      op: 'update',
+      relativePath: secondUpdate.page.relativePath,
+      expectedCurrentRevision: secondUpdate.page.revision,
+      previousMarkdown: secondUpdate.previousMarkdown!,
+      previousRevision: secondUpdate.previousRevision!,
+    })).toThrowError(expect.objectContaining<Partial<WikiVaultError>>({ code: 'revision-conflict' }))
+    expect(vault.get(seed.metadata.id)?.body).toContain('Subsequent edit.')
+    unsubscribe()
+  })
 })

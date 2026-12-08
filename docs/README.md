@@ -20,6 +20,7 @@
 
 - [当前状态](rsi-status.md)：唯一进展入口；汇集 `v0.3.0` 自主成长、三端单活生命流与无损情景记忆全部已验证能力边界，持续追踪发布后日常真实收益。
 - [Ray 自主成长设计](ray-autonomous-self.md)：为生存而主动协作的核心本质、OS 沙箱身体内核、三端永续生命流（前台意识+受控持久 worker）、无损情景记忆、统一点子池与四级反思、分级热插拔及 Ray Home 搬家/传授架构。
+- [自主性优化方案与第一性原理安全边界](autonomy-optimization-plan.md)：全面盘点并裁决全仓审批与约束机制，明确去除认知/操作官僚主义与保留低摩擦结构性底线的原则，以及记忆自主整理、环境去束缚和开箱默认自主的 M2/M3 契约。
 - [双 Host 安装](../plugins/lark-channel/docs/rsi-setup.md)、[有限试用采用](bounded-live-adoption.md)：当前主线部署与采用合同。
 - [Linux 原生运行时](dockerless-runtime.md)：无 Docker 安装、委派 cgroup v1 / 统一 cgroup v2 要求，以及 pre-owner 维护与已有 owner 迁移的不同边界。
 - [持久后台任务](../plugins/assistant-work-items/README.md)：融合 `RayWorkerTicketRuntime` 受控持久 Worker 调度、断点召回、报告回复续办与主人结果反馈。

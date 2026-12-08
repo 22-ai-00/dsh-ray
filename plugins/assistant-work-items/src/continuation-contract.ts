@@ -98,7 +98,7 @@ export interface WorkItemContinuationPlan {
   readonly item:ReturnType<typeof continuationItemBasis>
   readonly source:Readonly<{digest:string;inputSha256:string;inputBytes:number;modelSelection:ContinuationSource['modelSelection']}>
   readonly parent:ContinuationParent
-  readonly authorization:Readonly<{modelOrigin:'current-owner-input';budgetOrigin:'explicit-continuation-authorization';budgetId:string;budgetAmount:number;expiresAt:number}>
+  readonly authorization:Readonly<{modelOrigin:'current-owner-input';budgetOrigin:'explicit-continuation-authorization';budgetId:string;budgetAmount:number;expiresAt?:number}>
   readonly activation:Readonly<ContinuationActivation>
   readonly toolSchemas:readonly {name:string}[]
   readonly contract:Readonly<HostAgentExecutionContract>
@@ -124,7 +124,7 @@ export function createContinuationPlan(item:WorkItemRecord, source:ContinuationS
   const unsigned={protocol:'assistant-work-items/owner-continuation-plan/v1' as const,item:continuationItemBasis(item),
     source:{digest:source.sourceDigest,inputSha256:continuationDigest(source.inputText),inputBytes:Buffer.byteLength(source.inputText),modelSelection:model},parent,
     authorization:{modelOrigin:'current-owner-input' as const,budgetOrigin:'explicit-continuation-authorization' as const,
-      budgetId:settings.budgetId,budgetAmount:settings.budgetAmount,expiresAt:settings.expiresAt},activation,toolSchemas,contract}
+      budgetId:settings.budgetId,budgetAmount:settings.budgetAmount,...(settings.expiresAt===undefined?{}:{expiresAt:settings.expiresAt})},activation,toolSchemas,contract}
   const result={...unsigned,digest:acceptanceDigest(unsigned)}
   return Object.freeze(JSON.parse(continuationCanonical(result)) as WorkItemContinuationPlan)
 }

@@ -186,7 +186,7 @@ executionBudget:
 
 `goal_schedule` 设置 `wake_at`（UTC epoch 毫秒）需要当前认证 owner 的人类回合；省略 `wake_at` 时只检查已有计划。它以原生 revision CAS 暂停目标、完成 Session checkpoint，并为同一业务 Goal、原 Session、原生 GoalId、revision、owner record/version 和定义建立一次性 `at` 意图。恢复仍限定在该原 Session/Goal/revision；没有 recurring、跨目标、跨 owner 或“全部目标”调度。
 
-可选 `preauthorizedSchedule: true` 允许有限隔离作用域中的精确 `goal_schedule` 免逐条审批；默认关闭，不改变工具默认注册或省略 `wake_at` 的检查行为。开启要求持久 `backgroundWake`、累计预算、步骤与全目标独立验收，并在每次调用核对当前 owner 人类回合、原 Session/Goal/revision、剩余预算、精确模型 meter、owner route 和两个隔离验收 profile。免审批参数必须恰为 `goal_id`、`expected_revision`、`wake_at`；验收条件必须覆盖唤醒的有效期限。该只读预检查不创建预算或验收任务，实际执行仍经过 Policy 授权和原有 CAS；它不开放 `goal_control` 或其他目标操作。
+`preauthorizedSchedule` 默认 `true`（未同时满足持久 `backgroundWake`、`executionBudget`、`verifyNativeRounds`、`verifyGoalOutcome` 与非 `:memory:` 持久数据库前置条件时自动保持 fail-closed 安全待命 `preauthorizedScheduleEnabled: false`，可显式设 `false` 关闭），允许有限隔离作用域中的精确 `goal_schedule` 免逐条审批，不改变工具默认注册或省略 `wake_at` 的检查行为。激活后在每次调用核对当前 owner 人类回合、原 Session/Goal/revision、剩余预算、精确模型 meter、owner route 和两个隔离验收 profile。免审批参数必须恰为 `goal_id`、`expected_revision`、`wake_at`；验收条件必须覆盖唤醒的有效期限。该只读预检查不创建预算或验收任务，实际执行仍经过 Policy 授权和原有 CAS；它不开放 `goal_control` 或其他目标操作。
 
 维护者的实际安装/进程重启/撤权拒绝/中断不重放端到端用例是 `pnpm test:autonomy:wake`；该 Playwright harness 仍构造 Docker 时代的 `--isolation-image` 配置，Docker 后端移除后已被 linux-native 校验 fail-closed、不在 CI/`pnpm check` 内，迁移到 prepared LinuxRuntime（`DSH_ISOLATION_TEST_NATIVE_RUNTIME`）属下一批，迁移前此命令不可直接运行。本机 Chromium 可通过 `PLAYWRIGHT_CHROMIUM_EXECUTABLE` 指定。该测试显式添加固定验收条件、精确 owner route、后台 Policy 和确定性模型计量器，不证明默认安装已具备生产模型计量或完整自治能力。
 
@@ -196,7 +196,7 @@ executionBudget:
 
 ## 等待事件后继续原目标（可选）
 
-配置 `eventWaits: true`，并启用持久 `backgroundWake`、`executionBudget`、`verifyNativeRounds` 和 `verifyGoalOutcome`。还须连接本仓库当前版本的 `event-triggers`，配置已有 trigger、对应 automation 和正常的来源观测权限。此功能复用原生 Goal、Session、累计预算及独立验收；不会另起模型循环。
+`eventWaits` 默认 `true`（前置条件齐备后自动激活，未齐备时保持 `eventWaitsEnabled: false` 安全待命，可显式设 `false` 关闭），激活须同时配置持久 `backgroundWake`、`executionBudget`、`verifyNativeRounds` 和 `verifyGoalOutcome`。还须连接本仓库当前版本的 `event-triggers`，配置已有 trigger、对应 automation 和正常的来源观测权限。此功能复用原生 Goal、Session、累计预算及独立验收；不会另起模型循环。
 
 在当前认证 owner 的人类回合中调用：
 
@@ -310,7 +310,7 @@ capability 只能由当前 live Goals service 解析；provider reload 后旧 ob
 
 v4 的 step / whole-goal profile 可引用 Verifier 的 `isolated-process-behavior`。原生回合已持久 acceptance 并完成 dispatch admission 后，Goals 才向 Host Isolation 提供不可变 artifact admission。它不是模型参数，也不是 focus 的历史上下文。回合结束后，step 和 whole-goal 通过独立容器验收；失败反馈可用于后续原生回合修正产物，只有整体条件通过才由既有 Goals 完成判定更新原生目标。
 
-`preauthorizedCreateMaxRounds` 默认 `0`，保持普通审批路径。显式设为 `1–32` 要求同时开启 `verifyNativeRounds`、`verifyGoalOutcome` 和 `executionBudget`；当前精确模型线路还必须已注册可用 Host meter。创建预授权只接受实时 owner 人类 turn、Policy 允许的 scope、精确 objective 对应的两个全 isolated profile，以及不超过配置的 `max_goal_rounds`。省略轮数时采用配置上限；额外参数、不匹配目标或不可用 meter 均不获得预授权。实际执行仍重查 Policy，deny 不会被绕过。
+`preauthorizedCreateMaxRounds` 默认 `4`（`preauthorizedSchedule` 与 `eventWaits` 默认 `true`），但在未同时满足持久前置条件（`verifyNativeRounds`、`verifyGoalOutcome`、`executionBudget`，以及调度/事件等待所需的 `backgroundWake` 与持久非 `:memory:` 数据库）时自动处于 fail-closed 安全待命状态（`preauthorizedCreateEnabled` / `preauthorizedScheduleEnabled` / `eventWaitsEnabled` 均为 `false`），只有前置条件齐备时才开箱自动激活；可显式设为 `0` / `false` 关闭。显式设 `1–32` 仍受同套独立验证、预算与当前精确模型线路 Host meter 约束。创建预授权只接受实时 owner 人类 turn、Policy 允许的 scope、精确 objective 对应的两个全 isolated profile，以及不超过配置的 `max_goal_rounds`。省略轮数时采用配置上限；额外参数、不匹配目标或不可用 meter 均不获得预授权。实际执行仍重查 Policy，deny 不会被绕过。
 
 预授权绑定 shipped Goals 插件注册的 exact `goal_create` 工具，不授予 `goal_control`、其他 shell 或跨 owner 操作权限。其可选 `start_native_rounds` 只接受 boolean：默认 false，创建成功后当前 owner 回合仍可调用 `goal_schedule` 或 `goal_wait_event`；true 仅在成功创建后结束当前 owner 回合，让 Host 的原生 goal driver 接续下一回合，不扩展任何权限。Isolation 管理的 scope 仅为这个已通过预授权的创建调用开放路由。生产计量器与任务验收 profile 仍须由 Host 配置，安装场景不会从任意自然语言自动产生可信成功条件。
 

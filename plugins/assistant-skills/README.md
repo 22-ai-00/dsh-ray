@@ -14,7 +14,7 @@ Configuration:
 - id: dsh-ray-assistant-skills
   config:
     databasePath: /private/state/assistant-skills.sqlite
-    allowedTools: [read, write, edit]
+    allowedTools: [read, glob, grep, write, edit]
     maxDurationMs: 60000
     candidateTtlMs: 86400000
 ```

@@ -266,6 +266,13 @@ describe('web-owner RSI autonomy grants', () => {
       { dshHome: f.dshHome, profile: 'web', memoryLearning: true, dreaming: 'enabled', growth: true, now: fixedNow },
       { readEffectiveSource: () => f.effective },
     )
+    expect(first.leaseDays).toBeUndefined()
+    expect(first.expiresAt).toBeUndefined()
+    expect(first.grants.leaseDays).toBeUndefined()
+    expect(first.grants.expiresAt).toBeUndefined()
+    expect(first.grants.memoryLearning?.expiresAt).toBeUndefined()
+    expect(first.grants.memoryReviews?.expiresAt).toBeUndefined()
+    expect(first.grants.memoryAdoption?.expiresAt).toBeUndefined()
     const second = await applyWebOwnerAutonomySetup(
       { dshHome: f.dshHome, profile: 'web', memoryLearning: true, dreaming: 'enabled', growth: true, now: fixedNow },
       { readEffectiveSource: () => f.effective },

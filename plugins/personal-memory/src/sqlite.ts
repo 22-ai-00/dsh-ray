@@ -4,7 +4,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { memoryKnowledgeText, normalizeMemoryKnowledge } from './knowledge.js'
 import { tokenizeMemory } from './tokenize.js'
 
-export const memorySchemaVersion = 7
+export const memorySchemaVersion = 8
 export const memoryTokenizerIndexVersion = 1
 
 export class MemoryDatabaseError extends Error {
@@ -320,6 +320,7 @@ function createFresh(database: DatabaseSync): void {
   migrateV4ToV5(database)
   migrateV5ToV6(database)
   migrateV6ToV7(database)
+  migrateV7ToV8(database)
   database.exec(`
     INSERT INTO schema_meta(key, value) VALUES ('tokenizer-index-version', '${memoryTokenizerIndexVersion}');
   `)
@@ -386,6 +387,92 @@ function migrateV6ToV7(database: DatabaseSync): void {
       ON memory_learning_adoptions(record_id, record_version) WHERE row_kind = 'operation';
     UPDATE schema_meta SET value = '7' WHERE key = 'schema-version';
     PRAGMA user_version = 7;
+  `)
+}
+
+function migrateV7ToV8(database: DatabaseSync): void {
+  database.exec(`
+    ALTER TABLE memory_records RENAME TO memory_records_v7;
+    ALTER TABLE memory_tokens RENAME TO memory_tokens_v7;
+
+    CREATE TABLE memory_records (
+      id TEXT PRIMARY KEY,
+      ${namespaceColumns},
+      owner TEXT NOT NULL CHECK (owner IN ('user', 'agent')),
+      scope TEXT NOT NULL CHECK (scope IN ('user-global', 'workspace')),
+      workspace TEXT NOT NULL,
+      agent_preset TEXT NOT NULL,
+      kind TEXT NOT NULL CHECK (kind IN ('fact', 'preference', 'instruction', 'experience')),
+      content TEXT NOT NULL,
+      content_hash TEXT NOT NULL,
+      sensitivity TEXT NOT NULL CHECK (sensitivity IN ('private', 'sensitive')),
+      trust TEXT NOT NULL CHECK (trust IN ('user-confirmed', 'agent-observed', 'external')),
+      confidence REAL NOT NULL CHECK (confidence >= 0 AND confidence <= 1),
+      provenance_json TEXT NOT NULL,
+      supersedes TEXT,
+      expires_at INTEGER,
+      status TEXT NOT NULL CHECK (status IN ('active', 'removed', 'superseded')),
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL,
+      version INTEGER NOT NULL CHECK (version >= 1),
+      knowledge_json TEXT,
+      superseded_by TEXT,
+      superseded_at INTEGER,
+      ${namespaceConstraint}
+    ) STRICT;
+
+    CREATE TABLE memory_tokens (
+      memory_id TEXT NOT NULL,
+      token TEXT NOT NULL,
+      weight REAL NOT NULL DEFAULT 1,
+      PRIMARY KEY (memory_id, token),
+      FOREIGN KEY (memory_id) REFERENCES memory_records(id) ON DELETE CASCADE
+    ) STRICT;
+
+    INSERT INTO memory_records(
+      id, namespace_mode, namespace_key, principal_digest, principal_record_id, principal_version,
+      headless_lineage_id, headless_lineage_version, owner, scope, workspace, agent_preset,
+      kind, content, content_hash, sensitivity, trust, confidence, provenance_json, supersedes, expires_at,
+      status, created_at, updated_at, version, knowledge_json, superseded_by, superseded_at
+    ) SELECT
+      id, namespace_mode, namespace_key, principal_digest, principal_record_id, principal_version,
+      headless_lineage_id, headless_lineage_version, owner, scope, workspace, agent_preset,
+      kind, content, content_hash, sensitivity, trust, confidence, provenance_json, supersedes, expires_at,
+      status, created_at, updated_at, version, knowledge_json, NULL, NULL
+    FROM memory_records_v7;
+
+    INSERT INTO memory_tokens(memory_id, token, weight)
+      SELECT memory_id, token, weight FROM memory_tokens_v7;
+
+    DROP TABLE memory_tokens_v7;
+    DROP TABLE memory_records_v7;
+
+    CREATE INDEX IF NOT EXISTS memory_records_scope
+      ON memory_records(namespace_key, owner, scope, workspace, agent_preset, status, updated_at DESC);
+    CREATE INDEX IF NOT EXISTS memory_records_hash
+      ON memory_records(namespace_key, owner, scope, workspace, agent_preset, content_hash, status);
+    CREATE INDEX IF NOT EXISTS memory_records_expires
+      ON memory_records(status, expires_at) WHERE expires_at IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS memory_tokens_token ON memory_tokens(token, memory_id);
+  `)
+  const auditColumns = new Set(
+    (database.prepare('PRAGMA table_info(memory_audit)').all() as Array<{ name: string }>).map(col => col.name),
+  )
+  if (!auditColumns.has('previous_record_json')) {
+    database.exec('ALTER TABLE memory_audit ADD COLUMN previous_record_json TEXT;')
+  }
+  if (!auditColumns.has('consolidation_id')) {
+    database.exec('ALTER TABLE memory_audit ADD COLUMN consolidation_id TEXT;')
+  }
+  if (!auditColumns.has('actor')) {
+    database.exec('ALTER TABLE memory_audit ADD COLUMN actor TEXT;')
+  }
+  database.exec(`
+    CREATE INDEX IF NOT EXISTS memory_audit_consolidation
+      ON memory_audit(consolidation_id) WHERE consolidation_id IS NOT NULL;
+
+    UPDATE schema_meta SET value = '8' WHERE key = 'schema-version';
+    PRAGMA user_version = 8;
   `)
 }
 
@@ -523,7 +610,7 @@ function migrate(database: DatabaseSync): void {
     }
     if (row.user_version === 0) {
       createFresh(database)
-      database.exec('PRAGMA user_version = 7')
+      database.exec('PRAGMA user_version = 8')
     } else {
       if (row.user_version === 1) migrateV1ToV2(database)
       row = database.prepare('PRAGMA user_version').get() as { user_version: number }
@@ -536,6 +623,8 @@ function migrate(database: DatabaseSync): void {
       if (row.user_version === 5) migrateV5ToV6(database)
       row = database.prepare('PRAGMA user_version').get() as { user_version: number }
       if (row.user_version === 6) migrateV6ToV7(database)
+      row = database.prepare('PRAGMA user_version').get() as { user_version: number }
+      if (row.user_version === 7) migrateV7ToV8(database)
     }
     migrateTokenizerIndex(database)
     database.exec('COMMIT')

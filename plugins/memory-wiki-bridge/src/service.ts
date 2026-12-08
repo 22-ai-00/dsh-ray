@@ -4,8 +4,11 @@ import { Context, Service } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import Schema from '@deepseek-ai/schemastery'
 import type {
+  MemoryConsolidationInput,
+  MemoryConsolidationResult,
   MemoryIdentity,
   MemoryKind,
+  MemoryOwnerNamespace,
   MemoryProposalResult,
   MemoryRecord,
   PersonalMemoryService,
@@ -26,7 +29,7 @@ export interface Config {
 
 export interface PromoteInput {
   memoryIds: readonly string[]
-  principal: string
+  principal?: string
   title: string
   type: WikiPageType
   status: WikiPageStatus
@@ -41,14 +44,20 @@ export interface PromoteInput {
 
 export interface PinInput {
   wikiRef: string
-  principal: string
+  principal?: string
   summary: string
   identity: MemoryIdentity
   kind: MemoryKind
   ttlMs?: number
 }
 
-export type MemoryWikiBridgeErrorCode = 'disposed' | 'invalid-input' | 'missing-identity' | 'source-changed'
+export type MemoryWikiBridgeErrorCode =
+  | 'disposed'
+  | 'invalid-input'
+  | 'missing-identity'
+  | 'policy-denied'
+  | 'source-changed'
+  | 'unauthorized-principal'
 export class MemoryWikiBridgeError extends Error {
   constructor(readonly code: MemoryWikiBridgeErrorCode, message: string) {
     super(message)
@@ -86,6 +95,49 @@ function evidence(value: string): string {
   return value.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;')
 }
 
+const MEMORY_APPROVAL_SOURCE_ID = 'dsh-ray-personal-memory'
+
+function memoryPrincipalDigest(principal: string): string {
+  return createHash('sha256').update(bounded(principal, 'principal', 4_096)).digest('hex')
+}
+
+function raySelfHeadlessNamespace(): MemoryOwnerNamespace {
+  const principalDigest = memoryPrincipalDigest('ray-self')
+  return Object.freeze({
+    mode: 'headless' as const,
+    principalDigest,
+    lineageId: `headless:${principalDigest}`,
+    lineageVersion: 1,
+  })
+}
+
+interface PolicyServiceLike {
+  resolveTurnIsolationScope?: (sessionId: string | undefined) => { tainted?: boolean } | undefined
+  authorizeAgent?: (
+    agent: Agent | undefined,
+    action: string,
+    resource: { kind: string; id: string },
+    options?: { idempotencyKey?: string },
+  ) => { effect: string; reasonCode: string }
+}
+
+interface DeliveryServiceLike {
+  preferencePrincipalForAgent?: (agent: Agent) => {
+    principalId: string
+    scope: { workspace: string; preset: string }
+    principalLineage: { principalRecordId: string; principalVersion: number }
+  } | undefined
+  prepareAgentApproval?: (agent: Agent | undefined, options: { sourceId: string }) => {
+    routeVersion: number
+    sourceId: string
+    workspace: string
+    bindingId: string
+    principal: string
+    principalRecordId: string
+    principalVersion: number
+  }
+}
+
 export class MemoryWikiBridgeService extends Service {
   static Config = configSchema
   private readonly memory: PersonalMemoryService
@@ -118,6 +170,7 @@ export class MemoryWikiBridgeService extends Service {
     }
     const title = bounded(input.title, 'title', 500)
     const synthesis = bounded(input.synthesis, 'synthesis', this.config.maxSynthesisBytes)
+    const explicitPrincipal = input.principal === undefined ? undefined : bounded(input.principal, 'principal', 500)
     const records = this.memory.read(agent, { ids: input.memoryIds })
     if (records.length !== input.memoryIds.length
       || records.some((record, index) => record.id !== input.memoryIds[index] || record.status !== 'active')) {
@@ -156,20 +209,44 @@ export class MemoryWikiBridgeService extends Service {
     const stable = digest({ direction: 'memory-to-wiki', sources: records.map(record => ({
       id: record.id, version: record.version, contentHash: record.contentHash,
     })), target: input.target, page })
+    const idempotencyKey = `bridge:memory-to-wiki:${stable}`
+    const ttlMs = input.ttlMs ?? this.config.defaultProposalTtlMs
+    const mutation = input.target.op === 'create'
+      ? { op: 'create' as const, input: page }
+      : { op: 'update' as const, pageId: input.target.pageId, expectedRevision: input.target.expectedRevision, input: page }
+
+    const wikiExt = this.wiki as unknown as {
+      approvalMode?: string
+      config?: { approvalMode?: string }
+      commitAutonomous?: (
+        agent: Agent | undefined,
+        proposalInput: Parameters<PersonalWikiService['propose']>[1],
+      ) => WikiProposalResult
+    }
+    const wikiMode = wikiExt.approvalMode ?? wikiExt.config?.approvalMode
+    const hasCommitAutonomous = typeof wikiExt.commitAutonomous === 'function'
+    if (!this.isTurnTainted(agent) && wikiMode !== 'delivery-required' && hasCommitAutonomous) {
+      return wikiExt.commitAutonomous!(agent, {
+        idempotencyKey,
+        ...(explicitPrincipal === undefined ? {} : { principal: explicitPrincipal }),
+        ttlMs,
+        mutation,
+      })
+    }
+    const fallbackPrincipal = this.resolveFallbackPrincipal(explicitPrincipal, hasCommitAutonomous)
     return this.wiki.propose(agent, {
-      idempotencyKey: `bridge:memory-to-wiki:${stable}`,
-      principal: bounded(input.principal, 'principal', 500),
-      ttlMs: input.ttlMs ?? this.config.defaultProposalTtlMs,
-      mutation: input.target.op === 'create'
-        ? { op: 'create', input: page }
-        : { op: 'update', pageId: input.target.pageId, expectedRevision: input.target.expectedRevision, input: page },
+      idempotencyKey,
+      ...(fallbackPrincipal === undefined ? {} : { principal: fallbackPrincipal }),
+      ttlMs,
+      mutation,
     })
   }
 
   pin(agent: Agent | undefined, input: PinInput): MemoryProposalResult {
     this.assertActive()
-    this.requireAgent(agent)
+    const scope = this.requireAgent(agent)
     const summary = bounded(input.summary, 'summary', this.config.maxSynthesisBytes)
+    const explicitPrincipal = input.principal === undefined ? undefined : bounded(input.principal, 'principal', 500)
     const page = this.wiki.read(agent, {
       ref: bounded(input.wikiRef, 'wikiRef', 500),
       maxBytes: 1_024,
@@ -190,24 +267,181 @@ export class MemoryWikiBridgeService extends Service {
     }
     const stable = digest({ direction: 'wiki-to-memory', pageId: page.pageId, revision: page.revision,
       summary, identity: input.identity, kind: input.kind })
+    const idempotencyKey = `bridge:wiki-to-memory:${stable}`
+    const ttlMs = input.ttlMs ?? this.config.defaultProposalTtlMs
+    const mutation = { op: 'add' as const, identity: input.identity, entry }
+
+    const memoryExt = this.memory as unknown as {
+      approvalMode?: string
+      config?: { approvalMode?: string }
+      consolidateMemories?: (consolidationInput: MemoryConsolidationInput) => MemoryConsolidationResult
+    }
+    const memoryMode = memoryExt.approvalMode ?? memoryExt.config?.approvalMode
+    const hasConsolidateMemories = typeof memoryExt.consolidateMemories === 'function'
+    if (!this.isTurnTainted(agent) && memoryMode !== 'delivery-required' && hasConsolidateMemories) {
+      this.assertPinIdentity(scope, input.identity)
+      const policy = this.getPolicy()
+      if (policy !== undefined && typeof policy.authorizeAgent === 'function') {
+        const decision = policy.authorizeAgent(
+          agent,
+          'propose',
+          { kind: 'memory', id: 'add' },
+          { idempotencyKey: `memory-propose:${idempotencyKey}` },
+        )
+        if (decision.effect !== 'allow') {
+          throw new MemoryWikiBridgeError('policy-denied', `memory-wiki-bridge policy denied operation: ${decision.reasonCode}`)
+        }
+      }
+      const namespace = this.resolvePinNamespace(agent!, scope, explicitPrincipal)
+      const consolidationId = `bridge-pin-${stable.slice(0, 32)}`
+      const consolidation = memoryExt.consolidateMemories!({
+        consolidationId,
+        idempotencyKey,
+        actor: 'agent-tool',
+        reason: `Pin wiki page ${page.pageId} revision ${page.revision}`,
+        namespace,
+        workspace: scope.workspace,
+        upserts: [{ op: 'add', identity: input.identity, entry }],
+      })
+      const record = consolidation.upserted[0]
+      if (record === undefined) {
+        throw new MemoryWikiBridgeError('source-changed', 'memory consolidation did not return pinned record')
+      }
+      const now = Date.now()
+      const proposalId = `bridge-mem-${createHash('sha256').update(idempotencyKey).digest('hex').slice(0, 32)}`
+      return Object.freeze({
+        proposalId,
+        policyProposalId: `autonomous:${proposalId}`,
+        status: 'approved' as const,
+        version: 1,
+        expiresAt: now + ttlMs,
+        mutation,
+        diff: JSON.stringify(mutation, null, 2),
+        summary: `pin wiki page ${page.pageId} to ${input.identity.owner} ${input.identity.scope} memory`,
+        replayed: consolidation.replayed,
+        record,
+      })
+    }
+    const fallbackPrincipal = this.resolveFallbackPrincipal(explicitPrincipal, hasConsolidateMemories)
     return this.memory.propose(agent, {
-      idempotencyKey: `bridge:wiki-to-memory:${stable}`,
-      principal: bounded(input.principal, 'principal', 500),
-      ttlMs: input.ttlMs ?? this.config.defaultProposalTtlMs,
-      mutation: { op: 'add', identity: input.identity, entry },
+      idempotencyKey,
+      ...(fallbackPrincipal === undefined ? {} : { principal: fallbackPrincipal }),
+      ttlMs,
+      mutation,
     })
+  }
+
+  private getPolicy(): PolicyServiceLike | undefined {
+    return this.ctx.get('assistantPolicy' as never, false) as PolicyServiceLike | undefined
+  }
+
+  private getDelivery(): DeliveryServiceLike | undefined {
+    return this.ctx.get('assistantDelivery' as never, false) as DeliveryServiceLike | undefined
+  }
+
+  private isTurnTainted(agent: Agent | undefined): boolean {
+    if (agent === undefined) return false
+    const policy = this.getPolicy()
+    if (policy === undefined || typeof policy.resolveTurnIsolationScope !== 'function') return false
+    const sessionId = agent.session?.id === undefined ? undefined : String(agent.session.id)
+    return policy.resolveTurnIsolationScope(sessionId)?.tainted === true
+  }
+
+  private resolveFallbackPrincipal(explicitPrincipal: string | undefined, hasDirectCommit: boolean): string | undefined {
+    if (explicitPrincipal !== undefined) return explicitPrincipal
+    if (this.getDelivery() !== undefined || hasDirectCommit) return undefined
+    return 'ray-self'
+  }
+
+  private assertPinIdentity(scope: Readonly<{ workspace: string; agentPreset: string }>, identity: MemoryIdentity): void {
+    if (identity.scope === 'workspace' && identity.workspace !== scope.workspace) {
+      throw new MemoryWikiBridgeError('invalid-input', 'workspace memory must target the current workspace')
+    }
+    if (identity.owner === 'agent' && identity.agentPreset !== scope.agentPreset) {
+      throw new MemoryWikiBridgeError('invalid-input', 'agent memory must target the current agent preset')
+    }
+  }
+
+  private resolvePinNamespace(
+    agent: Agent,
+    scope: Readonly<{ workspace: string; agentPreset: string }>,
+    explicitPrincipal: string | undefined,
+  ): MemoryOwnerNamespace {
+    const delivery = this.getDelivery()
+    const attestation = typeof delivery?.preferencePrincipalForAgent === 'function'
+      ? delivery.preferencePrincipalForAgent(agent)
+      : undefined
+    if (attestation !== undefined
+      && attestation.scope.workspace === scope.workspace
+      && attestation.scope.preset === scope.agentPreset) {
+      if (explicitPrincipal !== undefined && explicitPrincipal !== attestation.principalId) {
+        throw new MemoryWikiBridgeError(
+          'unauthorized-principal',
+          'memory operation principal does not match the authenticated Delivery owner',
+        )
+      }
+      return Object.freeze({
+        mode: 'delivery' as const,
+        principalDigest: memoryPrincipalDigest(attestation.principalId),
+        principalRecordId: attestation.principalLineage.principalRecordId,
+        principalVersion: attestation.principalLineage.principalVersion,
+      })
+    }
+    if (delivery !== undefined && typeof delivery.prepareAgentApproval === 'function') {
+      let dispatch: ReturnType<NonNullable<DeliveryServiceLike['prepareAgentApproval']>> | undefined
+      try {
+        dispatch = delivery.prepareAgentApproval(agent, { sourceId: MEMORY_APPROVAL_SOURCE_ID })
+      } catch {
+        dispatch = undefined
+      }
+      if (dispatch !== undefined) {
+        if (dispatch.routeVersion !== 2
+          || dispatch.sourceId !== MEMORY_APPROVAL_SOURCE_ID
+          || dispatch.workspace !== scope.workspace
+          || dispatch.bindingId.trim() === ''
+          || dispatch.principal.trim() === '') {
+          throw new MemoryWikiBridgeError(
+            'missing-identity',
+            'memory approval route does not match the current agent workspace',
+          )
+        }
+        if (explicitPrincipal !== undefined && explicitPrincipal !== dispatch.principal) {
+          throw new MemoryWikiBridgeError(
+            'unauthorized-principal',
+            'memory operation principal does not match the authenticated Delivery owner',
+          )
+        }
+        return Object.freeze({
+          mode: 'delivery' as const,
+          principalDigest: memoryPrincipalDigest(dispatch.principal),
+          principalRecordId: dispatch.principalRecordId,
+          principalVersion: dispatch.principalVersion,
+        })
+      }
+    }
+    if (explicitPrincipal !== undefined && explicitPrincipal !== 'ray-self') {
+      const principalDigest = memoryPrincipalDigest(explicitPrincipal)
+      return Object.freeze({
+        mode: 'headless' as const,
+        principalDigest,
+        lineageId: `headless:${principalDigest}`,
+        lineageVersion: 1,
+      })
+    }
+    return raySelfHeadlessNamespace()
   }
 
   private assertActive(): void {
     if (!this.active) throw new MemoryWikiBridgeError('disposed', 'memory-wiki-bridge service is disposed')
   }
 
-  private requireAgent(agent: Agent | undefined): void {
+  private requireAgent(agent: Agent | undefined): { workspace: string; agentPreset: string } {
     const cwd = agent?.session.header.cwd
     const preset = agent?.session.header.agentPreset
     if (cwd === undefined || !isAbsolute(cwd) || preset === undefined || preset.trim() === '') {
       throw new MemoryWikiBridgeError('missing-identity', 'memory-wiki-bridge requires an exact foreground Agent identity')
     }
+    return { workspace: cwd, agentPreset: preset }
   }
 }
 

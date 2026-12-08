@@ -84,4 +84,36 @@ describe('personal-memory recordReflectionMemory', () => {
     expect(rec).toBeDefined()
     expect(rec?.content).toBe('Headless reflection fact verified')
   })
+
+  test('defaults to autonomous mode and falls back to ray-self via consolidateMemories when Delivery has no active routes', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'pm-reflection-autonomous-'))
+    roots.push(root)
+    const ctx = new Context()
+    contexts.push(ctx)
+
+    ctx.provide('assistantDelivery' as never, {
+      listActiveOwnerRouteScopes: () => [],
+      listActiveOwnerBindingScopes: () => [],
+    } as never)
+
+    const policy = new AssistantPolicyService(ctx, {
+      databasePath: join(root, 'policy.sqlite'),
+      rayHome: join(root, 'ray-home'),
+      proposalMaintenanceIntervalMs: 0,
+    })
+    await ctx.plugin(PersonalMemoryService, {
+      databasePath: join(root, 'memory.sqlite'),
+    })
+    const memory = ctx.get('personalMemory' as never) as unknown as PersonalMemoryService
+
+    const rec = memory.recordReflectionMemory({
+      content: 'Autonomous reflection insight consolidated without active route',
+      kind: 'experience',
+      reflectionId: 'refl-auto-1',
+    })
+    expect(rec).toBeDefined()
+    expect(rec?.content).toBe('Autonomous reflection insight consolidated without active route')
+    const entries = policy.raySelf!.readAutobiography(10)
+    expect(entries.some(e => (e.kind as string) === 'memory-consolidation' && e.targetRef?.startsWith('memory-consolidation:'))).toBe(true)
+  })
 })

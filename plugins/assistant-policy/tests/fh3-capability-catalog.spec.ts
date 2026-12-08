@@ -223,7 +223,7 @@ describe('FH3 O(1) Capability Catalog Pilot (default OFF)', () => {
       },
     })
 
-    // Add action_http_request (gated) + 99 non-resident Ray tools across plugins (total >105 Ray tools)
+    // Add action_http_request (gated) + action_github_inspect + 99 non-resident Ray tools across plugins (total >105 Ray tools)
     const gatedRequestsSeen: string[] = []
     registerCatalogAwareTool(ctx, { plugin: 'assistant-actions', resident: false, gated: true }, defineTool({
       name: 'action_http_request',
@@ -238,6 +238,19 @@ describe('FH3 O(1) Capability Catalog Pilot (default OFF)', () => {
       async execute(args) {
         gatedRequestsSeen.push(String(args.idempotencyKey))
         return { ok: true, url: args.url }
+      },
+    }))
+    registerCatalogAwareTool(ctx, { plugin: 'assistant-actions', resident: false, gated: true }, defineTool({
+      name: 'action_github_inspect',
+      description: 'Read-only GitHub inspect tool.',
+      parameters: {
+        grantId: { type: 'string', required: true },
+        idempotencyKey: { type: 'string', required: true },
+      },
+      output: jsonOutput,
+      async execute(args) {
+        gatedRequestsSeen.push(String(args.idempotencyKey))
+        return { ok: true }
       },
     }))
 
@@ -368,11 +381,11 @@ describe('FH3 O(1) Capability Catalog Pilot (default OFF)', () => {
     expect(searchRes.results[0]?.result.isError).toBe(false)
     expect(JSON.stringify(searchRes.results[0]?.result)).toContain('ray-self-digest')
 
-    // Activate wiki_upsert, action_http_request, hotplug_custom_probe ONLY for ownerAgent
+    // Activate wiki_upsert, action_http_request, action_github_inspect, hotplug_custom_probe ONLY for ownerAgent
     const activateRes = await ctx.tools.execute(
       toolBatch(
         'capability_catalog',
-        { action: 'activate', names: ['wiki_upsert', 'action_http_request', 'hotplug_custom_probe'] },
+        { action: 'activate', names: ['wiki_upsert', 'action_http_request', 'action_github_inspect', 'hotplug_custom_probe'] },
         ownerAgent,
         'activate-1',
         ownerStep1Set,
@@ -447,6 +460,26 @@ describe('FH3 O(1) Capability Catalog Pilot (default OFF)', () => {
     )
     expect(taintedAllowed.results[0]?.result.isError).toBe(false)
     expect(gatedRequestsSeen).toEqual(['k-taint-1'])
+
+    // Contract 3: under taint + reviewer=none, read-only action_http_request (GET) & action_github_inspect are allowed without approval
+    const taintedGet = await ctx.tools.execute(
+      toolBatch('action_http_request', {
+        grantId: 'g1',
+        idempotencyKey: 'k-taint-get-1',
+        method: 'GET',
+        url: 'https://api.example.com/status',
+      }, ownerAgent, 'tainted-get-1', ownerStep2Set),
+    )
+    expect(taintedGet.results[0]?.result.isError).toBe(false)
+    const taintedInspect = await ctx.tools.execute(
+      toolBatch('action_github_inspect', {
+        grantId: 'g1',
+        idempotencyKey: 'k-taint-inspect-1',
+      }, ownerAgent, 'tainted-inspect-1', ownerStep2Set),
+    )
+    expect(taintedInspect.results[0]?.result.isError).toBe(false)
+    expect(gatedRequestsSeen).toEqual(['k-taint-1', 'k-taint-get-1', 'k-taint-inspect-1'])
+
     ownerStep2Set.dispose()
     disposeProbe()
     disposePrincipal()

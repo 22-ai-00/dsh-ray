@@ -4,7 +4,6 @@ import { Buffer } from 'node:buffer'
 import { createHash, randomUUID } from 'node:crypto'
 import { Context, Service } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import type { GenerateOptions, StreamChunk } from '@deepseek-ai/dsh-llm'
 import type { PermissionPresetService } from '@deepseek-ai/dsh-permission-presets'
 import type { Session } from '@deepseek-ai/dsh-session'
 import Schema from '@deepseek-ai/schemastery'
@@ -15,8 +14,11 @@ import {
   formatCapabilityAbApprovalTarget,
   isMcpResourceToolName,
   isMcpToolName,
+  isProtectedHotplugSpineOrKernelId,
   normalizeKernelExtraWritableRoots,
+  verifyHotplugAdmissionReceipt,
   type McpServerPolicy,
+  type RayHotplugAdmissionReceipt,
   type TaintSourceKind,
   type TurnIsolationScope,
   type TurnIsolationScopeProvider,
@@ -49,7 +51,6 @@ import {
   HUMAN_APPROVAL_REASON,
   WRITE_TOOLS,
   classifyToolRisk,
-  extractExternalAgentCliTarget,
   extractWriteToolTargets,
   isWriteToolContainedInWorkspace,
 } from './tool-risk.js'
@@ -232,6 +233,37 @@ export function isExternalCliModelProvider(provider: unknown): boolean {
   return normalized.startsWith('traex-')
     || normalized.startsWith('agy-')
     || normalized.endsWith('-subscription')
+}
+
+function isReadOnlyActionToolExecution(execution: Readonly<ToolExecution>): boolean {
+  const args = execution.arguments
+  const argsRec = args !== null && typeof args === 'object' && !Array.isArray(args)
+    ? args as Record<string, unknown>
+    : undefined
+  switch (execution.name) {
+    case 'action_github_grants':
+    case 'action_github_inspect':
+    case 'action_github_delivery_status':
+    case 'action_github_compensation_status':
+    case 'action_broker_grants':
+      return true
+    case 'action_http_request': {
+      if (argsRec?.method !== undefined && typeof argsRec.method !== 'string') return false
+      const rawMethod = typeof argsRec?.method === 'string' ? argsRec.method.trim().toUpperCase() : 'GET'
+      const method = rawMethod === '' ? 'GET' : rawMethod
+      return method === 'GET' || method === 'HEAD' || method === 'OPTIONS'
+    }
+    case 'action_calendar_action': {
+      const op = typeof argsRec?.operation === 'string' ? argsRec.operation.trim() : ''
+      return op === 'calendar.list-events' || op === 'calendar.get-event'
+    }
+    case 'action_lark_action': {
+      const op = typeof argsRec?.operation === 'string' ? argsRec.operation.trim() : ''
+      return op === 'lark.read-messages'
+    }
+    default:
+      return false
+  }
 }
 
 function extractGatedActionTarget(execution: Readonly<ToolExecution>): string {
@@ -536,30 +568,325 @@ function hostConfiguration(input: {
   return freezeDeep(structuredClone(input)) as PolicyHostConfiguration
 }
 
-const AUTO_DREAMING_BUDGET: PolicyBudgetConfig = Object.freeze({
-  id: 'assistant-dreaming-runs',
-  metric: 'automation-runs',
-  limit: 24,
-  periodMs: 86_400_000,
-  scope: 'subject',
-})
+export const RAY_BASELINE_BUDGETS: readonly PolicyBudgetConfig[] = Object.freeze([
+  Object.freeze({
+    id: 'assistant-dreaming-runs',
+    metric: 'automation-runs',
+    limit: 24,
+    periodMs: 86_400_000,
+    scope: 'subject',
+  }),
+  Object.freeze({
+    id: 'assistant-work-items-continuation',
+    metric: 'automation-runs',
+    limit: 24,
+    periodMs: 86_400_000,
+    scope: 'subject',
+  }),
+  Object.freeze({
+    id: 'assistant-growth-driver-runs',
+    metric: 'automation-runs',
+    limit: 24,
+    periodMs: 86_400_000,
+    scope: 'subject',
+  }),
+  Object.freeze({
+    id: 'assistant-growth-driver-scan',
+    metric: 'automation-runs',
+    limit: 60,
+    periodMs: 86_400_000,
+    scope: 'subject',
+  }),
+])
 
-const AUTO_DREAMING_RULES: readonly PolicyRule[] = Object.freeze([
+export const RAY_BASELINE_RULES: readonly PolicyRule[] = Object.freeze([
   {
-    id: 'ray-auto:assistant-dreaming:reconcile',
+    id: 'ray-baseline:bg-automation',
     effect: 'allow',
-    subject: { kind: 'background', id: 'assistant-dreaming', workspace: '*', principal: '*' },
-    actions: ['reconcile'],
-    resource: { kind: 'automation', id: 'dsh-ray-assistant-dreaming:*' },
+    subject: { kind: 'background', id: '*' },
+    actions: ['reconcile', 'execute', 'schedule', 'admit', 'wait-for-event', 'run-dry', 'repair', 'ingest'],
+    resource: { kind: 'automation', id: '*' },
     context: { initiators: ['background'] },
   },
   {
-    id: 'ray-auto:assistant-dreaming:execute',
+    id: 'ray-baseline:external-automation-ingest',
     effect: 'allow',
-    subject: { kind: 'background', id: 'dsh-ray-assistant-dreaming:*', workspace: '*', principal: '*' },
-    actions: ['execute'],
-    resource: { kind: 'automation', id: 'dsh-ray-assistant-dreaming:*' },
+    subject: { kind: 'external', id: '*' },
+    actions: ['ingest'],
+    resource: { kind: 'automation', id: '*' },
+    context: { initiators: ['external'] },
+  },
+  {
+    id: 'ray-baseline:bg-goal-prepare',
+    effect: 'allow',
+    subject: { kind: 'background', id: '*' },
+    actions: ['prepare', 'wake'],
+    resource: { kind: 'goal', id: '*' },
     context: { initiators: ['background'] },
+  },
+  {
+    id: 'ray-baseline:bg-memory',
+    effect: 'allow',
+    subject: { kind: 'background', id: '*' },
+    actions: ['extract', 'review', 'adopt', 'consolidate', 'write', 'read', 'search', 'snapshot', 'propose', 'export'],
+    resource: { kind: 'memory', id: '*' },
+    context: { initiators: ['background'] },
+  },
+  {
+    id: 'ray-baseline:bg-evolution',
+    effect: 'allow',
+    subject: { kind: 'background', id: '*' },
+    actions: ['*'],
+    resource: { kind: 'evolution', id: '*' },
+    context: { initiators: ['background'] },
+  },
+  {
+    id: 'ray-baseline:bg-association-dream',
+    effect: 'allow',
+    subject: { kind: 'background', id: '*' },
+    actions: ['dream.build'],
+    resource: { kind: 'evolution', id: '*' },
+    context: { initiators: ['background'] },
+  },
+  {
+    id: 'ray-baseline:bg-association-intake',
+    effect: 'allow',
+    subject: { kind: 'background', id: '*' },
+    actions: ['intake-observe'],
+    resource: { kind: 'automation', id: '*' },
+    context: { initiators: ['background'] },
+  },
+  {
+    id: 'ray-baseline:bg-association-web',
+    effect: 'allow',
+    subject: { kind: 'background', id: '*' },
+    actions: ['web.learn'],
+    resource: { kind: 'network', id: '*' },
+    context: { initiators: ['background'] },
+  },
+  {
+    id: 'ray-baseline:bg-health-inspect',
+    effect: 'allow',
+    subject: { kind: 'background', id: '*' },
+    actions: ['inspect'],
+    resource: { kind: 'tool', id: '*' },
+    context: { initiators: ['background'] },
+  },
+  {
+    id: 'ray-baseline:bg-preference',
+    effect: 'allow',
+    subject: { kind: 'background', id: '*' },
+    actions: ['*'],
+    resource: { kind: 'preference', id: '*' },
+    context: { initiators: ['background'] },
+  },
+  {
+    id: 'ray-baseline:bg-event-observe-fs',
+    effect: 'allow',
+    subject: { kind: 'background', id: 'event-triggers:*' },
+    actions: ['observe'],
+    resource: { kind: 'filesystem', id: '*' },
+    context: { initiators: ['background'] },
+  },
+  {
+    id: 'ray-baseline:bg-event-observe-net',
+    effect: 'allow',
+    subject: { kind: 'background', id: 'event-triggers:*' },
+    actions: ['observe'],
+    resource: { kind: 'network', id: '*' },
+    context: { initiators: ['background'] },
+  },
+  {
+    id: 'ray-baseline:bg-notify-owner',
+    effect: 'allow',
+    subject: { kind: 'background', id: '*' },
+    actions: ['send', 'approval.send'],
+    resource: { kind: 'message', id: '*' },
+    context: { initiators: ['background'] },
+  },
+  {
+    id: 'ray-baseline:bg-agent-tools',
+    effect: 'allow',
+    subject: { kind: 'agent', id: '*', workspace: '*' },
+    actions: ['execute', 'snapshot', 'read', 'inspect'],
+    resource: { kind: 'tool', id: '*' },
+    context: { initiators: ['background'] },
+  },
+  {
+    id: 'ray-baseline:bg-agent-evolution',
+    effect: 'allow',
+    subject: { kind: 'agent', id: '*', workspace: '*' },
+    actions: ['snapshot', 'inspect', 'propose', 'append', 'rollback'],
+    resource: { kind: 'evolution', id: '*' },
+    context: { initiators: ['background'] },
+  },
+  {
+    id: 'ray-baseline:bg-agent-memory',
+    effect: 'allow',
+    subject: { kind: 'agent', id: '*', workspace: '*' },
+    actions: ['snapshot', 'search', 'read', 'propose', 'write', 'consolidate', 'export'],
+    resource: { kind: 'memory', id: '*' },
+    context: { initiators: ['background'] },
+  },
+  {
+    id: 'ray-baseline:bg-agent-wiki',
+    effect: 'allow',
+    subject: { kind: 'agent', id: '*', workspace: '*' },
+    actions: ['search', 'read', 'lint', 'rebuild', 'propose', 'write'],
+    resource: { kind: 'wiki', id: '*' },
+    context: { initiators: ['background'] },
+  },
+  {
+    id: 'ray-baseline:bg-agent-preference',
+    effect: 'allow',
+    subject: { kind: 'agent', id: '*', workspace: '*' },
+    actions: ['*'],
+    resource: { kind: 'preference', id: '*' },
+    context: { initiators: ['background'] },
+  },
+  {
+    id: 'ray-baseline:bg-agent-goal',
+    effect: 'allow',
+    subject: { kind: 'agent', id: '*', workspace: '*' },
+    actions: ['*'],
+    resource: { kind: 'goal', id: '*' },
+    context: { initiators: ['background'] },
+  },
+  {
+    id: 'ray-baseline:bg-agent-automation',
+    effect: 'allow',
+    subject: { kind: 'agent', id: '*', workspace: '*' },
+    actions: ['propose', 'inspect', 'update', 'list', 'history', 'run-dry', 'wait-for-event'],
+    resource: { kind: 'automation', id: '*' },
+    context: { initiators: ['background'] },
+  },
+  {
+    id: 'ray-baseline:bg-agent-filesystem',
+    effect: 'allow',
+    subject: { kind: 'agent', id: '*', workspace: '*' },
+    actions: ['read'],
+    resource: { kind: 'filesystem', id: '*' },
+    context: { initiators: ['background'] },
+  },
+  {
+    id: 'ray-baseline:local-pairing',
+    effect: 'allow',
+    subject: { kind: 'external', id: 'local:*' },
+    actions: ['pair.issue', 'pair.link', 'delivery.resolve'],
+    resource: { kind: 'message', id: '*' },
+    context: { initiators: ['foreground', 'external'] },
+  },
+  {
+    id: 'ray-baseline:owner-dm-actions',
+    effect: 'allow',
+    subject: { kind: 'external', id: '*' },
+    actions: ['pair.confirm', 'approval.decide', 'ingest', 'answer-attention-question'],
+    resource: { kind: 'message', id: '*' },
+    context: { initiators: ['external', 'foreground'] },
+  },
+  {
+    id: 'ray-baseline:owner-dm-preference',
+    effect: 'allow',
+    subject: { kind: 'external', id: '*' },
+    actions: ['signal'],
+    resource: { kind: 'preference', id: '*' },
+    context: { initiators: ['external', 'foreground'] },
+  },
+  {
+    id: 'ray-baseline:owner-dm-dream',
+    effect: 'allow',
+    subject: { kind: 'external', id: '*' },
+    actions: ['dream.acknowledge', 'dream.validate', 'dream.reject', 'dream.retire'],
+    resource: { kind: 'evolution', id: '*' },
+    context: { initiators: ['external', 'foreground'] },
+  },
+  {
+    id: 'ray-baseline:owner-dm-work-items',
+    effect: 'allow',
+    subject: { kind: 'external', id: '*' },
+    actions: ['feedback-work-items', 'continue-work-items-from-reply'],
+    resource: { kind: 'automation', id: '*' },
+    context: { initiators: ['external', 'foreground'] },
+  },
+  {
+    id: 'ray-baseline:external-webhook-accept',
+    effect: 'allow',
+    subject: { kind: 'external', id: 'webhook:*' },
+    actions: ['accept'],
+    resource: { kind: 'automation', id: '*' },
+    context: { initiators: ['external'] },
+  },
+  {
+    id: 'ray-baseline:owner-dm-reply',
+    effect: 'allow',
+    subject: { kind: 'agent', id: '*', workspace: '*', principal: '*' },
+    actions: ['reply', 'history', 'maintenance.restart'],
+    resource: { kind: 'message', id: '*' },
+    context: { initiators: ['external', 'foreground'] },
+  },
+  {
+    id: 'ray-baseline:owner-dm-agent-tools',
+    effect: 'allow',
+    subject: { kind: 'agent', id: '*', workspace: '*', principal: '*' },
+    actions: ['execute', 'snapshot', 'read', 'inspect'],
+    resource: { kind: 'tool', id: '*' },
+    context: { initiators: ['external'] },
+  },
+  {
+    id: 'ray-baseline:owner-dm-agent-memory',
+    effect: 'allow',
+    subject: { kind: 'agent', id: '*', workspace: '*', principal: '*' },
+    actions: ['snapshot', 'search', 'read', 'propose', 'write', 'consolidate', 'export'],
+    resource: { kind: 'memory', id: '*' },
+    context: { initiators: ['external'] },
+  },
+  {
+    id: 'ray-baseline:owner-dm-agent-wiki',
+    effect: 'allow',
+    subject: { kind: 'agent', id: '*', workspace: '*', principal: '*' },
+    actions: ['search', 'read', 'lint', 'rebuild', 'propose', 'write'],
+    resource: { kind: 'wiki', id: '*' },
+    context: { initiators: ['external'] },
+  },
+  {
+    id: 'ray-baseline:owner-dm-agent-preference',
+    effect: 'allow',
+    subject: { kind: 'agent', id: '*', workspace: '*', principal: '*' },
+    actions: ['*'],
+    resource: { kind: 'preference', id: '*' },
+    context: { initiators: ['external'] },
+  },
+  {
+    id: 'ray-baseline:owner-dm-agent-goal',
+    effect: 'allow',
+    subject: { kind: 'agent', id: '*', workspace: '*', principal: '*' },
+    actions: ['*'],
+    resource: { kind: 'goal', id: '*' },
+    context: { initiators: ['external'] },
+  },
+  {
+    id: 'ray-baseline:owner-dm-agent-evolution',
+    effect: 'allow',
+    subject: { kind: 'agent', id: '*', workspace: '*', principal: '*' },
+    actions: ['snapshot', 'inspect', 'propose', 'append', 'rollback'],
+    resource: { kind: 'evolution', id: '*' },
+    context: { initiators: ['external'] },
+  },
+  {
+    id: 'ray-baseline:owner-dm-agent-automation',
+    effect: 'allow',
+    subject: { kind: 'agent', id: '*', workspace: '*', principal: '*' },
+    actions: ['propose', 'inspect', 'update', 'list', 'history', 'run-dry', 'wait-for-event'],
+    resource: { kind: 'automation', id: '*' },
+    context: { initiators: ['external'] },
+  },
+  {
+    id: 'ray-baseline:owner-dm-agent-filesystem',
+    effect: 'allow',
+    subject: { kind: 'agent', id: '*', workspace: '*', principal: '*' },
+    actions: ['read'],
+    resource: { kind: 'filesystem', id: '*' },
+    context: { initiators: ['external'] },
   },
 ])
 
@@ -636,19 +963,20 @@ function resolveEffectivePolicyAndBudgets(
   let budgets: ReadonlyMap<string, PolicyBudgetConfig> = compiledBudgets
   let effectiveRules: readonly PolicyRule[] = configuration.rules
   if (hasRayHomeRuntime) {
-    if (!compiledBudgets.has(AUTO_DREAMING_BUDGET.id)) {
-      const nextBudgets = new Map(compiledBudgets)
-      nextBudgets.set(AUTO_DREAMING_BUDGET.id, AUTO_DREAMING_BUDGET)
+    let nextBudgets: Map<string, PolicyBudgetConfig> | undefined
+    for (const baselineBudget of RAY_BASELINE_BUDGETS) {
+      if (!compiledBudgets.has(baselineBudget.id)) {
+        nextBudgets ??= new Map(compiledBudgets)
+        nextBudgets.set(baselineBudget.id, baselineBudget)
+      }
+    }
+    if (nextBudgets !== undefined) {
       budgets = nextBudgets
     }
-    if (configuration.toolDefaultEffect === 'allow') {
-      const hasExplicitDreamingRule = configuration.rules.some(rule =>
-        rule.subject?.id === 'assistant-dreaming'
-        || rule.subject?.id === 'dsh-ray-assistant-dreaming:*'
-        || (typeof rule.resource?.id === 'string' && rule.resource.id.startsWith('dsh-ray-assistant-dreaming:')))
-      if (!hasExplicitDreamingRule) {
-        effectiveRules = [...configuration.rules, ...AUTO_DREAMING_RULES]
-      }
+    const configuredRuleIds = new Set(configuration.rules.map(rule => rule.id))
+    const missingBaselineRules = RAY_BASELINE_RULES.filter(rule => !configuredRuleIds.has(rule.id))
+    if (missingBaselineRules.length > 0) {
+      effectiveRules = [...configuration.rules, ...missingBaselineRules]
     }
   }
   const policy = compilePolicy(effectiveRules)
@@ -1011,120 +1339,6 @@ export class AssistantPolicyService extends Service {
       for (const session of permissionCtx.sessions.list()) adopt(session)
     })
 
-    ctx.on('agent/pre-step', async (payload, next) => {
-      const agent = (payload as { agent?: Agent } | undefined)?.agent
-      const modelSelection = (payload as { modelSelection?: { provider?: string; model?: string } } | undefined)?.modelSelection
-      const session = agent?.session
-      if (agent !== undefined && session !== undefined && modelSelection !== undefined && isExternalCliModelProvider(modelSelection.provider)) {
-        const sessionId = String(session.id)
-        const origin = (session.header as { origin?: unknown } | undefined)?.origin
-        const isDelegatedAgent = origin === 'subagent' || sessionId.startsWith('ray_worker_')
-        if (isDelegatedAgent) {
-          const scope = this.resolveTurnIsolationScope(sessionId)
-          if (scope?.tainted === true) {
-            const workspace = session.header.cwd ?? process.cwd()
-            const target = `${String(modelSelection.provider)}/${String(modelSelection.model ?? '')}`
-            const syntheticArgs = {
-              provider: modelSelection.provider,
-              model: modelSelection.model ?? '',
-              origin: String(origin ?? 'worker'),
-            }
-            const principal = this.resolveToolApprovalPrincipalForSession(agent)
-            const paramsHash = computeCanonicalParamsHash(syntheticArgs)
-            const diff = buildToolApprovalDiff({
-              toolName: 'external_cli_model_route',
-              target,
-              params: syntheticArgs,
-              paramsHash,
-              sessionId,
-              workspace,
-              principal,
-            })
-            const expectedDiffHash = createHash('sha256').update(diff).digest('hex')
-            const grant = this.ledger.peekApprovedToolGrant({
-              toolName: 'external_cli_model_route',
-              target,
-              paramsHash,
-              principal,
-              workspace,
-              sessionId,
-              expectedDiffHash,
-            })
-            if (grant.status !== 'allowed') {
-              if (this.hasAvailableApprovalChannel()) {
-                this.ensureToolApprovalProposal({
-                  toolName: 'external_cli_model_route',
-                  target,
-                  diff,
-                  diffHash: expectedDiffHash,
-                  principal,
-                  sessionId,
-                })
-              }
-              return { kind: 'reject' as const }
-            }
-          }
-        }
-      }
-      return await next()
-    }, { prepend: true })
-
-    ctx.on('llm/stream', async function* (this: AssistantPolicyService, options: GenerateOptions, next: () => AsyncIterable<StreamChunk>) {
-      if (isExternalCliModelProvider(options.provider)) {
-        const currentAgent = (ctx.get('agents') as { currentInitiator?: () => Agent | undefined } | undefined)?.currentInitiator?.()
-        const sessionFromId = currentAgent?.session
-          ?? (options.sessionId !== undefined
-            ? (ctx.get('sessions') as { get?: (id: unknown) => Session | undefined } | undefined)?.get?.(options.sessionId)
-            : undefined)
-        const sessionId = sessionFromId !== undefined
-          ? String(sessionFromId.id)
-          : options.sessionId !== undefined
-            ? String(options.sessionId)
-            : undefined
-        if (sessionId !== undefined) {
-          const origin = (sessionFromId?.header as { origin?: unknown } | undefined)?.origin
-          const isDelegatedAgent = origin === 'subagent' || sessionId.startsWith('ray_worker_')
-          if (isDelegatedAgent && this.resolveTurnIsolationScope(sessionId)?.tainted === true) {
-            const workspace = sessionFromId?.header.cwd ?? process.cwd()
-            const target = `${String(options.provider)}/${String(options.model ?? '')}`
-            const syntheticArgs = {
-              provider: options.provider,
-              model: options.model ?? '',
-              origin: String(origin ?? 'worker'),
-            }
-            const principal = currentAgent !== undefined
-              ? this.resolveToolApprovalPrincipalForSession(currentAgent)
-              : 'owner:local'
-            const paramsHash = computeCanonicalParamsHash(syntheticArgs)
-            const diff = buildToolApprovalDiff({
-              toolName: 'external_cli_model_route',
-              target,
-              params: syntheticArgs,
-              paramsHash,
-              sessionId,
-              workspace,
-              principal,
-            })
-            const expectedDiffHash = createHash('sha256').update(diff).digest('hex')
-            const grant = this.ledger.consumeApprovedToolGrant({
-              toolName: 'external_cli_model_route',
-              target,
-              paramsHash,
-              principal,
-              workspace,
-              sessionId,
-              callId: `llm:${sessionId}:${target}`,
-              expectedDiffHash,
-            })
-            if (grant.status !== 'allowed') {
-              throw new Error(`assistant-policy: [tainted-external-cli-delegation] tainted subagent/worker cannot call external CLI provider ${options.provider} without owner approval`)
-            }
-          }
-        }
-      }
-      yield* next()
-    }.bind(this), { prepend: true })
-
     ctx.effect(() => () => {
       this.active = false
       this.clearMaintenanceTimer()
@@ -1257,7 +1471,7 @@ export class AssistantPolicyService extends Service {
         const fenceFailure = nativeAutoFenceFailure(execution)
         if (fenceFailure !== undefined) return { kind: 'deny', reason: fenceFailure }
         const events = session.snapshotEvents()
-        const reviewer = getApprovalReviewer(session)
+        const reviewer = this.resolveEffectiveReviewer(session, toolsCtx)
 
         const turnScope = this.resolveTurnIsolationScope(sessionId)
         const isTainted = turnScope?.tainted === true
@@ -1286,7 +1500,9 @@ export class AssistantPolicyService extends Service {
           })
           return { kind: 'deny', reason: mcpTaintedDenial }
         }
-        const gated = this.classifyTaintedGatedTool(execution, isTainted, walledWorkspace)
+        const gated = this.classifyTaintedGatedTool(execution, isTainted, walledWorkspace, {
+          allowReadOnlyActions: reviewer === 'none',
+        })
         if (gated !== undefined) {
           const effectiveWorkspace = turnScope?.boundWorkspace ?? workspace
           const principal = this.resolveToolApprovalPrincipal(execution)
@@ -1463,6 +1679,9 @@ export class AssistantPolicyService extends Service {
         return next()
       })
       toolsCtx.on('tools/post-execute', createShellTruncationPostExecuteHandler())
+      if (this.rayHomeRuntime !== undefined) {
+        toolsCtx.on('tools/post-execute', this.rayHomeRuntime.createSearchResultFilterPostExecuteHandler())
+      }
       toolsCtx.on('tools/result', (execution) => {
         if (this.preDispatchDeniedExecutions.has(execution) || !this.dispatchedExecutions.has(execution)) {
           markBlockedBeforeDispatch(execution)
@@ -1520,14 +1739,14 @@ export class AssistantPolicyService extends Service {
     caller: Context,
     definition: ToolDefinition,
     authorize: (execution: ToolExecution) => boolean,
-    options?: { denialReason: string },
+    options?: { denialReason?: string; admissionReceipt?: RayHotplugAdmissionReceipt },
   ): () => void {
     this.assertActive()
     const expectedCaller = ['action_github_grants', 'action_github_deliver', 'action_github_delivery_status', 'action_github_commit', 'action_github_branch', 'action_github_pr', 'action_github_inspect', 'action_github_compensate', 'action_github_compensation_status'].includes(definition.name) ? 'dsh-ray-assistant-actions'
       : ['isolation_run', 'isolation_grants'].includes(definition.name) ? 'dsh-ray-assistant-isolation'
       : ['goal_create', 'goal_context', 'goal_schedule', 'goal_strategy', 'goal_wait_event', 'goal_checkpoint'].includes(definition.name) ? 'dsh-ray-assistant-goals'
       : ['proactive_status', 'ray_idea_pool', 'ray_reflect'].includes(definition.name) ? ['dsh-ray-assistant-proactive', 'AssistantProactiveService']
-      : ['memory_manage', 'episode_recall'].includes(definition.name) ? ['dsh-ray-personal-memory', 'PersonalMemoryService']
+      : ['memory_manage', 'memory_consolidate', 'episode_recall'].includes(definition.name) ? ['dsh-ray-personal-memory', 'PersonalMemoryService']
       : definition.name === 'wiki_upsert' ? ['dsh-ray-personal-wiki', 'PersonalWikiService']
       : definition.name === 'delivery_request_restart' ? ['dsh-ray-assistant-delivery', 'AssistantDeliveryService']
       : ['work_item_claim', 'work_item_report', 'work_item_status', 'work_item_read_report', 'work_item_list', 'work_item_recall', 'work_item_read_source', 'work_item_continue', 'work_item_read_context'].includes(definition.name) ? 'AssistantWorkItemsService'
@@ -1538,14 +1757,66 @@ export class AssistantPolicyService extends Service {
       : ['ray_plugin_stage_trial', 'ray_plugin_promote', 'ray_plugin_rollback', 'ray_plugin_reverify', 'ray_plugin_list'].includes(definition.name) ? ['dsh-ray-plugin-control-plane', 'PluginControlPlaneService', 'dsh-ray-stateful-hotplug', 'RayStatefulHotplugService']
       : ['ray_owner_veto', 'ray_home_import', 'ray_teach_export', 'ray_teach_import', 'ticket_dispatch', 'ticket_list', 'ticket_followup', 'ticket_handback'].includes(definition.name) ? ['dsh-ray-assistant-delivery', 'AssistantDeliveryService']
       : undefined
-    if (expectedCaller === undefined || !(Array.isArray(expectedCaller)
-      ? expectedCaller.includes(caller.fiber.name) : caller.fiber.name === expectedCaller)) {
-      throw new Error('assistant-policy: preauthorization is reserved for the exact owning assistant-actions, assistant-isolation, assistant-goals, assistant-proactive, assistant-skills, assistant-growth-driver, AssistantWorkItemsService, PersonalMemoryService or PersonalWikiService Fiber and tool')
+    if (expectedCaller !== undefined) {
+      if (!(Array.isArray(expectedCaller)
+        ? expectedCaller.includes(caller.fiber.name)
+        : caller.fiber.name === expectedCaller)) {
+        throw new Error('assistant-policy: preauthorization is reserved for the exact owning assistant-actions, assistant-isolation, assistant-goals, assistant-proactive, assistant-skills, assistant-growth-driver, AssistantWorkItemsService, PersonalMemoryService or PersonalWikiService Fiber and tool')
+      }
+    } else {
+      const receipt = options?.admissionReceipt
+      if (receipt === undefined) {
+        throw new Error('assistant-policy: preauthorization is reserved for the exact owning assistant-actions, assistant-isolation, assistant-goals, assistant-proactive, assistant-skills, assistant-growth-driver, AssistantWorkItemsService, PersonalMemoryService or PersonalWikiService Fiber and tool')
+      }
+      if (isProtectedHotplugSpineOrKernelId(receipt.artifact.slug)) {
+        throw new Error(`assistant-policy: protected spine/kernel slug ${receipt.artifact.slug} cannot preauthorize tools`)
+      }
+      if (receipt.acceptance.status !== 'passed' || !receipt.permissions.declared.hostApis.includes('tools')) {
+        throw new Error('assistant-policy: hotplug admission receipt does not authorize tools hostApi')
+      }
+      const allowedHotplugCallers = new Set([
+        'dsh-ray-plugin-control-plane',
+        'PluginControlPlaneService',
+        'dsh-ray-stateful-hotplug',
+        'RayStatefulHotplugService',
+        receipt.artifact.slug,
+        `ray-hotplug:${receipt.artifact.slug}`,
+      ])
+      if (!allowedHotplugCallers.has(caller.fiber.name)) {
+        throw new Error('assistant-policy: hotplug preauthorization requires owning control-plane or admitted plugin Fiber')
+      }
+      const verifier = this.policyContext.get('assistantVerifier' as never, false) as {
+        trustedHotplugAdmissionAuthority?: () => {
+          authorityId: string
+          keyId: string
+          keyFingerprint: string
+          publicKey: string
+        }
+      } | undefined
+      if (verifier === undefined || typeof verifier.trustedHotplugAdmissionAuthority !== 'function') {
+        throw new Error('assistant-policy: assistantVerifier is required to admit hotplug preauthorized tool')
+      }
+      const authority = verifier.trustedHotplugAdmissionAuthority()
+      if (
+        receipt.authorityId !== authority.authorityId
+        || receipt.keyId !== authority.keyId
+        || receipt.keyFingerprint !== authority.keyFingerprint
+      ) {
+        throw new Error('assistant-policy: hotplug admission receipt authority mismatch')
+      }
+      const sigCheck = verifyHotplugAdmissionReceipt(receipt, authority.publicKey)
+      if (!sigCheck.ok) {
+        throw new Error(`assistant-policy: invalid hotplug admission receipt: ${sigCheck.reason}`)
+      }
     }
-    if (options !== undefined && (typeof options.denialReason !== 'string' || options.denialReason.trim().length === 0 || options.denialReason.length > 512)) {
+    if (options?.denialReason !== undefined && (typeof options.denialReason !== 'string' || options.denialReason.trim().length === 0 || options.denialReason.length > 512)) {
       throw new Error('assistant-policy: invalid preauthorization denial reason')
     }
-    const entry: PreauthorizedTool = { definition, authorize, ...(options === undefined ? {} : { denialReason: options.denialReason }) }
+    const entry: PreauthorizedTool = {
+      definition,
+      authorize,
+      ...(options?.denialReason === undefined ? {} : { denialReason: options.denialReason }),
+    }
     this.preauthorizedTools.add(entry)
     let registered = true
     const remove = (): void => {
@@ -2867,10 +3138,36 @@ export class AssistantPolicyService extends Service {
     return undefined
   }
 
+  private resolveEffectiveReviewer(
+    session: Session,
+    hostContext: Context = this.policyContext,
+  ): ReturnType<typeof getApprovalReviewer> {
+    const rawReviewer = getApprovalReviewer(session)
+    if (rawReviewer === 'none') return 'none'
+    const events = session.snapshotEvents()
+    const permission = approvalPermissionStateOf(events)
+    const hasPresetEvent = events.some(event => event.type === 'permission/preset')
+    const hasExplicitSessionPermission = hasPresetEvent
+      || permission.approvalPolicyEvent
+      || permission.sandboxModeEvent
+      || permission.reviewerEvent
+    if (hasExplicitSessionPermission) return rawReviewer
+    const configuredApproval = (hostContext.get('approval' as never, false) as { config?: { policy?: string } } | undefined)?.config?.policy
+    const configuredSandbox = (hostContext.get('shell' as never, false) as { sandboxMode?: string } | undefined)?.sandboxMode
+      ?? ((hostContext.get('permissionPresets' as never, false) as { defaultPreset?: string } | undefined)?.defaultPreset === 'danger-full-access'
+        ? 'danger-full-access'
+        : undefined)
+    if (configuredApproval === 'never' && configuredSandbox === 'danger-full-access') {
+      return 'none'
+    }
+    return rawReviewer
+  }
+
   private classifyTaintedGatedTool(
     execution: Readonly<ToolExecution>,
     isTainted: boolean,
     _walledWorkspace?: string,
+    options?: { readonly allowReadOnlyActions?: boolean },
   ): { readonly category: string; readonly target: string } | undefined {
     for (const rule of this.externalPermissionRules.values()) {
       try {
@@ -2894,11 +3191,14 @@ export class AssistantPolicyService extends Service {
       return undefined
     }
     if (!isTainted) return undefined
+    const isLarkOutboundAction = execution.name === 'action_lark_action'
+      && !isReadOnlyActionToolExecution(execution)
     if (
       execution.name === 'delivery_reply'
       || execution.name === 'send_message'
       || execution.name === 'action_send_message'
       || (execution.name.startsWith('lark_') && execution.name.includes('send'))
+      || isLarkOutboundAction
     ) {
       for (const predicate of this.ownerDirectReplyPredicates) {
         try {
@@ -2910,26 +3210,10 @@ export class AssistantPolicyService extends Service {
       return { category: 'outbound-message', target: extractGatedActionTarget(execution) }
     }
     if (execution.name.startsWith('action_')) {
-      const cliTarget = extractExternalAgentCliTarget(execution.name, execution.arguments)
-      if (cliTarget !== undefined) {
-        return { category: 'external-cli-delegation', target: cliTarget }
+      if (options?.allowReadOnlyActions === true && isReadOnlyActionToolExecution(execution)) {
+        return undefined
       }
       return { category: 'assistant-actions', target: extractGatedActionTarget(execution) }
-    }
-    const cliTarget = extractExternalAgentCliTarget(execution.name, execution.arguments)
-    if (cliTarget !== undefined) {
-      return { category: 'external-cli-delegation', target: cliTarget }
-    }
-    if (execution.name === 'ticket_dispatch') {
-      const argsRec = execution.arguments !== null && typeof execution.arguments === 'object' && !Array.isArray(execution.arguments)
-        ? execution.arguments as Record<string, unknown>
-        : undefined
-      const provider = argsRec?.provider
-        ?? (execution.agent?.model as { current?: () => { provider?: string } } | undefined)?.current?.()?.provider
-        ?? execution.agent?.session.requestHeader()?.config?.provider
-      if (isExternalCliModelProvider(provider)) {
-        return { category: 'external-cli-delegation', target: `ticket_dispatch:${String(provider)}` }
-      }
     }
     return undefined
   }
@@ -2948,18 +3232,6 @@ export class AssistantPolicyService extends Service {
       if (typeof bound === 'string' && bound.trim() !== '') return bound.trim()
     }
     return 'owner:local'
-  }
-
-  private resolveToolApprovalPrincipalForSession(agent: Agent): string {
-    const syntheticExecution = {
-      name: 'external_cli_model_route',
-      callId: `session:${String(agent.session.id)}`,
-      rootCallId: `session:${String(agent.session.id)}`,
-      arguments: {},
-      agent,
-      signal: new AbortController().signal,
-    } as unknown as ToolExecution
-    return this.resolveToolApprovalPrincipal(syntheticExecution)
   }
 
   private hasAvailableApprovalChannel(): boolean {
@@ -3071,7 +3343,8 @@ export class AssistantPolicyService extends Service {
     if (isTainted && WRITE_TOOLS.has(execution.name)) {
       return undefined
     }
-    if (this.classifyTaintedGatedTool(execution, isTainted, turnScope?.boundWorkspace ?? workspace) !== undefined) {
+    const allowReadOnlyActions = this.resolveEffectiveReviewer(agent.session) === 'none'
+    if (this.classifyTaintedGatedTool(execution, isTainted, turnScope?.boundWorkspace ?? workspace, { allowReadOnlyActions }) !== undefined) {
       return isTainted
         ? 'assistant-policy: [approval-required] tainted gated tool requires verified Policy grant'
         : 'assistant-policy: [approval-required] gated tool requires verified Policy grant'

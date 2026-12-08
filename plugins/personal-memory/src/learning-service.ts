@@ -195,7 +195,7 @@ export class MemoryLearningService {
     const request = this.#request(input)
     const prior = this.lookup(request)
     if (prior) return prior
-    if (Date.now() >= this.#grant.expiresAt) throw new Error('memory learning adoption grant expired')
+    if (this.#grant.expiresAt !== undefined && Date.now() >= this.#grant.expiresAt) throw new Error('memory learning adoption grant expired')
     const verifier = this.ctx.get('assistantVerifier') as AssistantVerifierService | undefined
     if (!verifier || typeof verifier.lookupMemoryLearningReview !== 'function') throw new Error('memory learning independent reviewer unavailable')
     // Verifier lookup takes its own producer locks. Complete it before taking

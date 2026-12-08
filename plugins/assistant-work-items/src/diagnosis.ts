@@ -2,7 +2,7 @@ import { randomBytes } from 'node:crypto'
 import type { Context } from '@deepseek-ai/cordis'
 import { acceptanceCanonicalJson, acceptanceDigest } from '@dsh-ray/task-acceptance-contract'
 import type { HostAutomationExecutorInput, HostAutomationExecutorResult } from '@dsh-ray/assistant-automations'
-import type { NormalizedConfig } from './config.js'
+import { minDefinedExpiry, type NormalizedConfig } from './config.js'
 import type { PeerAutomationsService, PeerDeliveryService, PeerForegroundSourceScope, PeerOwnerRouteReceipt } from './peers.js'
 import type { WorkItemAdmission } from './admission.js'
 import type { WorkItemDispatch } from './dispatch.js'
@@ -98,7 +98,8 @@ export class WorkItemDiagnosis {
   }
   private owner(): Readonly<PeerOwnerRouteReceipt> {
     const scope = this.config.scope
-    if (!scope || !this.config.diagnosis || Date.now() >= Math.min(scope.expiresAt, this.config.diagnosis.expiresAt)) diagnosisFail('diagnosis authorization expired')
+    const expiresAt = minDefinedExpiry(scope?.expiresAt, this.config.diagnosis?.expiresAt)
+    if (!scope || !this.config.diagnosis || (expiresAt !== undefined && Date.now() >= expiresAt)) diagnosisFail('diagnosis authorization expired')
     const receipt = this.delivery().validateOwnerRoute({ authorityId: scope.ownerRouteId, principalId: scope.principalId,
       workspace: scope.workspace, agentPreset: scope.preset })
     if (receipt.receiptVersion !== 2 || receipt.authorityId !== scope.ownerRouteId || receipt.principalId !== scope.principalId

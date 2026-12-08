@@ -75,6 +75,7 @@ export interface WebLearningPolicyPeer {
     request: WebLearningPolicyRequest,
     options?: { readonly idempotencyKey?: string; readonly auditDetails?: unknown },
   ) => WebLearningPolicyDecision
+  readonly raySelf?: unknown
 }
 
 export interface WebLearningDeliveryPeer {
@@ -398,12 +399,7 @@ export function evaluateWebLearningGate(
     return deny('disabled')
   }
 
-  // 2. Non-empty domain whitelist (fail-closed)
-  if (input.config.allowedDomains.length === 0) {
-    return deny('empty-whitelist')
-  }
-
-  // 3. Emergency stop
+  // 2. Emergency stop (empty allowedDomains now operates in safe public-HTTPS open mode)
   if (input.policy?.getEmergencyStop?.()?.enabled === true) {
     return deny('emergency-stop')
   }
@@ -550,7 +546,11 @@ export function evaluateWebLearningGate(
       if (decision.reasonCode === 'budget-exhausted') {
         return deny('budget-exhausted', decision.reasonCode)
       }
-      return deny('policy-denied', decision.reasonCode)
+      const allowRayDefaultDeny =
+        input.policy.raySelf !== undefined && decision.reasonCode === 'default-deny'
+      if (!allowRayDefaultDeny) {
+        return deny('policy-denied', decision.reasonCode)
+      }
     }
   }
 

@@ -125,25 +125,42 @@ function cloneRule(rule: PolicyRule, order: number): CompiledPolicyRule {
   const budget = rule.budget === undefined ? undefined : Object.freeze({ ...rule.budget })
   const matchers = [
     subject?.kind,
-    subject?.id,
     subject?.workspace,
     subject?.principal,
-    ...(actions ?? []),
     resource?.kind,
     resource?.id,
-    ...(context?.initiators ?? []),
   ]
   let specificity = matchers.reduce((score, value) => {
-    if (value === undefined || value === '*') return score
-    return score + (value.includes('*') ? 1 : 2)
+    if (value === undefined) return score
+    const normalized = value.replace(/\*+/gu, '*')
+    if (normalized === '*') return score
+    return score + (normalized.includes('*') ? 1 : 2)
   }, 0)
+  // Weight concrete subject.id higher than generic subject.id='*' + context.initiators
+  // so subject-scoped budgeted/constrained rules are never shadowed by baseline wildcards.
+  const normalizedSubjectId = subject?.id?.replace(/\*+/gu, '*')
+  if (normalizedSubjectId !== undefined && normalizedSubjectId !== '*') {
+    specificity += normalizedSubjectId.includes('*') ? 2 : 5
+  }
+  if (actions !== undefined && actions.length > 0) {
+    specificity += actions.reduce((best, value) => {
+      const normalized = value.replace(/\*+/gu, '*')
+      const score = normalized === '*' ? 0 : normalized.includes('*') ? 1 : 2
+      return Math.max(best, score)
+    }, 0)
+  }
+  if (context?.initiators !== undefined && context.initiators.length > 0) {
+    specificity += 2
+  }
   if (destinations !== undefined) {
     const patternScore = destinations.reduce((best, pattern) => {
-      const score = pattern === '*' ? 0 : pattern.includes('*') ? 1 : 2
+      const normalized = pattern.replace(/\*+/gu, '*')
+      const score = normalized === '*' ? 0 : normalized.includes('*') ? 1 : 2
       return Math.max(best, score)
     }, 0)
     specificity += 1 + patternScore
   }
+  if (budget !== undefined) specificity += 1
   if (lease !== undefined) specificity += lease.leaseId === undefined ? 1 : 2
   if (rule.maxSensitivity !== undefined) specificity += 1
   if (rule.monetaryCostCapMicros !== undefined) specificity += 1

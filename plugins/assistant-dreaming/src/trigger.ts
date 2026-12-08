@@ -170,7 +170,7 @@ export const TICKET_MODULUS = 1_000_000
 /** Default rolling window around the draw value in each direction. */
 export const DEFAULT_TICKET_WINDOW = 5_000
 
-export type LotterySubjectKind = 'task-projection' | 'goal' | 'skill' | 'recorded-idea' | 'memory-summary'
+export type LotterySubjectKind = 'task-projection' | 'goal' | 'skill' | 'recorded-idea' | 'memory-summary' | 'memory-conflict'
 
 export interface LotterySubject {
   kind: LotterySubjectKind

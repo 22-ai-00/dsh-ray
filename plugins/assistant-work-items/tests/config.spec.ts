@@ -144,3 +144,78 @@ test('intakeLedger.evaluation.admit stays undefined when omitted, fails closed w
     originBindingId: 'b-1',
   })
 })
+
+test('allows optional expiresAt on scope, diagnosis, and ownerContinuation while omitting undefined keys for canonical JSON', async () => {
+  const { diagnosisConfigurationDigest } = await import('../src/diagnosis-contract.ts')
+  const { continuationConfigurationDigest } = await import('../src/continuation-contract.ts')
+  const { acceptanceCanonicalJson } = await import('@dsh-ray/task-acceptance-contract')
+
+  const nonExpiringScope = {
+    workspace: '/workspace',
+    preset: 'primary',
+    principalId: 'owner',
+    ownerRouteId: 'route',
+  }
+  const nonExpiringContinuation = {
+    enabled: true,
+    automationId: 'continuation-worker',
+    allowedTools: ['work_item_claim', 'work_item_report', 'work_item_read_context'],
+    budgetId: 'assistant-work-items-continuation',
+    budgetAmount: 1,
+    maxModelCalls: 12,
+    maxToolCalls: 24,
+    maxOutputTokens: 4096,
+    timeoutMs: 120_000,
+  }
+  const cfg = normalizeConfig({
+    ...base,
+    enabled: true,
+    mode: 'active',
+    workerAutomationId: 'worker',
+    scope: nonExpiringScope,
+    admission: { allowedKinds: ['foreground-repair', 'owner-continuation'] },
+    ownerContinuation: nonExpiringContinuation,
+  }, 1_000)
+  expect(cfg.scope).not.toBeNull()
+  expect('expiresAt' in cfg.scope!).toBe(false)
+  expect(cfg.ownerContinuation).toBeDefined()
+  expect('expiresAt' in cfg.ownerContinuation!).toBe(false)
+  expect(() => acceptanceCanonicalJson(cfg.scope)).not.toThrow()
+  expect(() => acceptanceCanonicalJson(cfg.ownerContinuation)).not.toThrow()
+  expect(() => diagnosisConfigurationDigest(cfg, [])).not.toThrow()
+  const contSchemas = nonExpiringContinuation.allowedTools.map(name => ({ name }))
+  expect(() => continuationConfigurationDigest(cfg, contSchemas)).not.toThrow()
+
+  const diagCfg = normalizeConfig({
+    ...base,
+    enabled: true,
+    mode: 'active',
+    workerAutomationId: 'worker',
+    scope: nonExpiringScope,
+    admission: { allowedKinds: ['diagnosis'] },
+    sources: { foregroundFailures: { enabled: true, kind: 'diagnosis' } },
+    diagnosis: {
+      enabled: true,
+      budgetId: 'diagnosis-budget',
+      budgetAmount: 1,
+      maxModelCalls: 5,
+      maxToolCalls: 4,
+      maxOutputTokens: 256,
+      timeoutMs: 15_000,
+    },
+  }, 1_000)
+  expect(diagCfg.diagnosis).toBeDefined()
+  expect('expiresAt' in diagCfg.diagnosis!).toBe(false)
+  expect(() => acceptanceCanonicalJson(diagCfg.diagnosis)).not.toThrow()
+  expect(() => diagnosisConfigurationDigest(diagCfg, [])).not.toThrow()
+
+  // Explicit past expiresAt is still rejected
+  expect(() => normalizeConfig({
+    ...base,
+    enabled: true,
+    mode: 'active',
+    workerAutomationId: 'worker',
+    scope: { ...nonExpiringScope, expiresAt: 999 },
+    admission: { allowedKinds: ['repair'] },
+  }, 1_000)).toThrow(/expiresAt/)
+})

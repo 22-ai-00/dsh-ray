@@ -63,6 +63,18 @@ describe('SM2 Owner Console tool.execute approval presentation and NL control ha
       expect(parseOwnerVersionQuery(payload)).toBeUndefined()
       expect(parseOwnerUpdateSlashUsageError(payload)).toBeUndefined()
     }
+    expect(parseOwnerVetoCommand('/veto memory-consolidation:mc-42 bad consolidation')).toEqual({
+      targetEntryId: '',
+      targetCapabilityId: 'memory-consolidation:mc-42',
+      reason: 'bad consolidation',
+      sourceText: '/veto memory-consolidation:mc-42 bad consolidation',
+    })
+    expect(parseOwnerVetoCommand('/veto wiki:note-1:2 revert wiki')).toEqual({
+      targetEntryId: '',
+      targetCapabilityId: 'wiki:note-1:2',
+      reason: 'revert wiki',
+      sourceText: '/veto wiki:note-1:2 revert wiki',
+    })
   })
 
   test('pendingApprovals, waitForApprovalRevision, decideApproval, and approval channel probe sync live Policy revisions', async () => {

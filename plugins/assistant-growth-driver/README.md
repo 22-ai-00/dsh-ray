@@ -19,7 +19,7 @@ dsh plugin --profile web add @dsh-ray/assistant-growth-driver
 dsh --profile web --dump-config
 ```
 
-单独添加本包时，包内 `cordis.patch.yml` 只注册插件、不带任何 `enabled` 配置，所有自迭代开关默认开启并在未配置宿主外部资源（`scope` / `repository` / `usageLearning` 路径与预算等）时**处于安全休眠待命状态**：无 timer、不起 Agent、零写入；显式设 `enabled: false` 可级联关闭。安装器在取得 owner 授权并完成资源准备后生成的原生 RSI 组合会显式固定 owner scope、期限和有限预算，并设置 `intervalMs: 0` 复用原生调度。
+单独添加本包时，包内 `cordis.patch.yml` 只注册插件、不带任何 `enabled` 配置：在独立无 `Ray Home` 模式下，未配置 `scope` / `repository` / `usageLearning` 路径与预算等宿主外部资源时**处于安全休眠待命状态**（无 timer、不起 Agent、零写入）；当 `Ray Home`（`policy.raySelf`）与 `assistant-delivery` 就绪且未显式覆盖或关闭时，驱动会自动推导 `scope`、`budgetId: 'assistant-growth-driver-runs'`（`1`）、`intervalMs: 0` 与 `usageLearning`（`$RAY_HOME/state/assistant-growth-driver/usage-learning.sqlite`、`scanBudgetId: 'assistant-growth-driver-scan'`），并在策略未注册基线预算时安全回退至 `RayEnergyRuntime` 自由精力账本（仍遵守急停、85% `windDown` 与显式 `deny`）；显式设 `enabled: false` 可级联关闭。
 
 ## 工作机制
 
@@ -83,7 +83,7 @@ devDependency 或锁文件变更）。聚焦测试用最小 fake `ctx.ptcRuntime
 | 字段 | 默认 | 说明 |
 | --- | --- | --- |
 | `enabled` | `true` | 默认开启（未配置 `scope` 时安全休眠待命）；显式设 `true` 时必须同时声明 `scope`，显式设 `false` 可级联关闭所有子轨。 |
-| `scope` | 无 | 冻结的 owner 四字段 `workspace` / `preset` / `principalId` / `ownerRouteId`。driver 只在该 scope 内动作，identity 不从模型输出派生。`ownerRouteId` 必须是 Delivery 中既有的、已认证的 owner route id；route 不存在/不匹配时每轮跳过并记 `missing-binding`。 |
+| `scope` | 无（`Ray Home` + `Delivery` 就绪时自动推导） | 冻结的 owner 四字段 `workspace` / `preset` / `principalId` / `ownerRouteId`。独立模式下省略时安全休眠；`Ray Home` 与 `Delivery` 就绪时自动从 `defaultDreamingScopeHint()` / 活跃 owner route 推导，identity 仍不从模型输出派生。`ownerRouteId` 必须是 Delivery 中既有的、已认证的 owner route id；route 不存在/不匹配时每轮跳过并记 `missing-binding`。 |
 | `intervalMs` | `0` | 显式 wake 的可选周期（上限 24h）；启用 `usageLearning` 时必须为 `0`，由 Automations 负责调度。 |
 | `minRepeatedSuccesses` | `3` | Host 侧重复门下限（1–32），模型提交值只允许更高。 |
 | `maxReviewsPerWake` | `10` | 每轮枚举历史 goal 的条数上限（1–50）。 |
@@ -91,7 +91,7 @@ devDependency 或锁文件变更）。聚焦测试用最小 fake `ctx.ptcRuntime
 | `maxModelCalls` / `maxToolCalls` / `maxOutputTokens` | `8` / `24` / `8192` | 单轮预算，到顶即 abort/cancel。 |
 | `maxDurationMs` | `120000` | 单轮墙钟上限，**硬顶 300000ms**（安全根，配置不可越过）。 |
 | `toolPresentation` | `native` | 工具呈现模式：`native` 直接发送冻结 allowlist 的每个 schema；`ptc` 只发送 Host 保留的 `run_code` 传输与生成 SDK（见 [PTC 呈现](#ptc-呈现可选默认-native)）。只改呈现，不改 allowlist/审批/预算/输出上限；开启需满足该节全部前置条件，默认关闭且关闭时行为与旧版完全一致。 |
-| `budgetId` / `budgetAmount` | 均无 | 必须**同时出现**；显式 wake 经 Policy 预留；usage 作业由 Automations 预留，避免重复扣取。已提交的未知消耗不退回。 |
+| `budgetId` / `budgetAmount` | 无（`Ray Home` 就绪时默认 `'assistant-growth-driver-runs'` / `1`） | 显式配置时必须**同时出现**；显式 wake 经 Policy 预留（若基线预算 `assistant-growth-driver-runs` 未在静态账本配置且 `RayEnergyRuntime` 可用，则回退至自由精力账本并继续遵守急停/85% `windDown`/显式 `deny`）；usage 作业由 Automations 预留，避免重复扣取。已提交的未知消耗不退回。 |
 | `provider` / `model` | 继承会话 | 同时配置以固定修复/成长模型；只配置一个会拒绝。不会自动回退到 Day1。 |
 | `reasoningEffort` | 继承会话；固定模型时用供应默认 | 只有同时配置固定 provider/model 时可覆盖。 |
 | `apiKeyEnv` | 随供应 | 可选凭据引用名；未设置时由对应 adapter 管理凭据。引用优先经 credentials 解析，再读同名环境变量；不接受或打印明文 key。 |
@@ -113,11 +113,11 @@ devDependency 或锁文件变更）。聚焦测试用最小 fake `ctx.ptcRuntime
 | `dreamingIdeas.maxIdeasPerWake` | `3` | 单轮最多纳入提示的已验证 dreaming idea 条数上限（1–10）。 |
 | `associationCandidates.enabled` | `true` | 默认开启（可设 `false` 关闭，可选 peer 不可用时安全降级跳过）；只读消费可选 `assistant-association` 服务产出的同 scope `status === 'pending'` 且 `wp04Verified === true` 技能候选，作为背景成长 wake 的有界建议输入（拒绝非 pending、未通过 WP04 校验、摘要不符或跨 scope 候选，且不绕过既有重复门、预算、Policy 与独立验收）。 |
 | `associationCandidates.maxCandidatesPerWake` | `3` | 单轮最多纳入提示的 `assistant-association` 待处理技能候选条数上限（1–10）。 |
-| `usageLearning.enabled` | `true` | 真实任务触发开关（默认开启，未配置 `databasePath`/`scanBudget` 时安全待命；可设 `false` 关闭）；显式启用时要求主开关、owner scope、预算及 Evaluation/Automations 服务。 |
+| `usageLearning.enabled` | `true` | 真实任务触发开关（默认开启，独立模式下未配置 `databasePath`/`scanBudget` 时安全待命；`Ray Home` + `Delivery` 就绪且 `intervalMs === 0` 时自动推导 `$RAY_HOME/state/assistant-growth-driver/usage-learning.sqlite` 与 `scanBudgetId: 'assistant-growth-driver-scan'` / `scanBudgetAmount: 1`；可设 `false` 关闭）；显式启用时要求主开关、owner scope、预算及 Evaluation/Automations 服务。 |
 | `usageLearning.workItemFailures` | `true` | `durable` 创建且 `usageLearning` 启用时默认开启（可设 `false` 关闭；配置 `workItemAuthorities` 时自动生效，仅在实际配置了 pins 时扫描后台 work items）；只允许后台创建/修订走廊，前台 modify 开关不变。 |
 | `usageLearning.workItemAuthorities` | 无 | 后台开关开启时必填的准确四份 pins：sourceJobs（authorityId/authorityDigest/expiresAt）、creationGrant（id/digest/expiresAt）、creationAcceptance（完整独立验收引用）、adoption（authorityId/authorityDigest/expiresAt），外层 protocol 为 `assistant-growth/work-item-authorities/v1`。从已授权当前 CP 免费 readiness 获取并由 owner 显式冻结，不自动补签或扩大旧 grant。 |
 | `usageLearning.workItemRevisionAuthorities` | 无 | 可选修订 pins（protocol `assistant-growth/work-item-revision-authorities/v1`）：sourceJobs、带 `workItemFailures: true` 的 revisionGrant、revisionAcceptance，及可选 revisionRegressionAcceptance/revisionAdoption。要求 durable `allowRevision`；配置后只在修订 peer 在线且目标唯一命中时把作业冻结为 v3 修订走廊，缺失任何一环均回退创建走廊。 |
-| `usageLearning.databasePath` | 无 | 开启时必填的私有 SQLite 绝对路径，保存游标、冻结来源与作业状态。 |
+| `usageLearning.databasePath` | 无（`Ray Home` 就绪时默认 `$RAY_HOME/state/assistant-growth-driver/usage-learning.sqlite`） | 开启时必填的私有 SQLite 绝对路径，保存游标、冻结来源与作业状态。 |
 | `usageLearning.maxPending` | `16` | 同时 queued/running 上限（1–100）；满时保留未消费游标，释放容量后继续。 |
 | `usageLearning.lookbackMs` | `86400000` | 来源结果最大年龄与排队 TTL（1 分钟–7 天）。 |
 

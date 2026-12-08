@@ -5,6 +5,8 @@ import { DatabaseSync } from 'node:sqlite'
 import { afterEach, describe, expect, test, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import { AssistantPolicyService } from '@dsh-ray/assistant-policy'
+import { PersonalMemoryService } from '@dsh-ray/personal-memory'
+import type { StreamChunk } from '@deepseek-ai/dsh-llm'
 import { AssistantAssociationService } from '../src/index.js'
 import {
   canRunDreaming,
@@ -18,6 +20,7 @@ import {
   projectDreamIdeasToAssociation,
   runDreamingPass,
   sweepExpiredDreamingNodes,
+  synthesizeAssociationMemoryConflicts,
   synthesizeDreamingArtifacts,
   type DreamIdeaRecord,
   type DreamingDeliveryPeer,
@@ -142,7 +145,7 @@ describe('dreaming config & authorization / idle gate', () => {
       maxAbstractionsPerRun: 4,
       maxSynonymsPerRun: 16,
       nodeTtlMs: 30 * 86_400_000,
-      allowModelSynthesis: false,
+      allowModelSynthesis: true,
     })
 
     expect(normalizeAssociationDreamingConfig().enabled).toBe(true)
@@ -164,10 +167,11 @@ describe('dreaming config & authorization / idle gate', () => {
       maxAbstractionsPerRun: 2,
       maxSynonymsPerRun: 8,
       nodeTtlMs: 30 * 86_400_000,
-      allowModelSynthesis: false,
+      allowModelSynthesis: true,
       budgetId: 'dream-budget',
       budgetAmount: 2,
     })
+    expect(normalizeAssociationDreamingConfig({ allowModelSynthesis: false }).allowModelSynthesis).toBe(false)
   })
 
   test('enforces fail-closed gates: disabled, emergency stop, missing/denied policy, route, budget, active agent, idle, interval', () => {
@@ -1160,5 +1164,161 @@ describe('dreaming synthesis, AC hot-path & dual-endpoint invalidation', () => {
     } finally {
       db.close()
     }
+  })
+
+  test('policy.raySelf unblocks default-deny while preserving rule-deny and emergency-stop, and runDreamingNow synthesizes memory conflicts via LLM', async () => {
+    const scope = makeScope('ray-synth')
+    const nowMs = 1_700_050_000_000
+    const idleActivityAt = nowMs - 2_000_000
+    const cfg = normalizeAssociationDreamingConfig({ enabled: true })
+
+    // 1. Gate behavior with policy.raySelf
+    const rayDefaultDenyPolicy: DreamingPolicyPeer = {
+      getEmergencyStop: () => ({ enabled: false }),
+      evaluate: () => ({ effect: 'deny', reasonCode: 'default-deny' }),
+      raySelf: {},
+    }
+    expect(
+      canRunDreaming({ scope, config: cfg, policy: rayDefaultDenyPolicy, lastActivityAt: idleActivityAt, nowMs }),
+    ).toEqual({ allowed: true, reason: 'ok' })
+
+    const rayRuleDenyPolicy: DreamingPolicyPeer = {
+      getEmergencyStop: () => ({ enabled: false }),
+      evaluate: () => ({ effect: 'deny', reasonCode: 'rule-deny', ruleId: 'explicit-deny' }),
+      raySelf: {},
+    }
+    expect(
+      canRunDreaming({ scope, config: cfg, policy: rayRuleDenyPolicy, lastActivityAt: idleActivityAt, nowMs }),
+    ).toEqual({ allowed: false, reason: 'policy-denied', policyReasonCode: 'rule-deny' })
+
+    expect(
+      canRunDreaming({
+        scope,
+        config: cfg,
+        policy: { ...rayDefaultDenyPolicy, getEmergencyStop: () => ({ enabled: true }) },
+        lastActivityAt: idleActivityAt,
+        nowMs,
+      }),
+    ).toEqual({ allowed: false, reason: 'emergency-stop' })
+
+    // 2. End-to-end AssistantAssociationService.runDreamingNow() conflict consolidation
+    const dir = makeTempDir('assoc-dream-synth-')
+    const ctx = new Context()
+    contexts.push(ctx)
+    const rayHome = join(dir, 'ray-home')
+
+    let llmCalls = 0
+    let targetUserId = ''
+    let targetAgentId = ''
+    ctx.provide('llm' as never, {
+      listProviders: () => [{ id: 'mock' }],
+      listModels: async () => [{ id: 'ray-fast' }],
+      stream: () => {
+        llmCalls += 1
+        return (async function* (): AsyncIterable<StreamChunk> {
+          const payload = JSON.stringify({
+            reason: 'Resolve conflicting package manager preference',
+            actions: [
+              {
+                op: 'merge',
+                targetId: targetUserId,
+                supersedesIds: [targetAgentId],
+                kind: 'preference',
+                content: 'Always use pnpm filter commands in dsh-ray',
+              },
+            ],
+          })
+          yield { type: 'block-start', index: 0, blockType: 'text' }
+          yield { type: 'text-delta', index: 0, text: payload }
+          yield { type: 'block-end', index: 0, block: { type: 'text', text: payload } }
+          yield { type: 'usage', usage: { inputTokens: 20, outputTokens: 15, totalTokens: 35 } }
+          yield { type: 'finish', reason: { kind: 'stop' } }
+        })()
+      },
+    } as never)
+
+    await ctx.plugin(AssistantPolicyService, {
+      databasePath: join(dir, 'policy.sqlite'),
+      rayHome,
+      toolDefaultEffect: 'deny',
+      proposalMaintenanceIntervalMs: 0,
+    })
+    const raySelf = ctx.assistantPolicy.raySelf!
+    await raySelf.whenReady()
+
+    await ctx.plugin(PersonalMemoryService, {
+      databasePath: join(dir, 'memory.sqlite'),
+      approvalMode: 'autonomous',
+    })
+    const pm = ctx.personalMemory!
+    const seeded = pm.consolidateMemories({
+      consolidationId: 'seed-assoc-dream',
+      idempotencyKey: 'seed-assoc-dream',
+      actor: 'agent-tool',
+      reason: 'Seed conflicting records',
+      upserts: [
+        {
+          op: 'add',
+          identity: { owner: 'user', scope: 'workspace', workspace: scope.workspace },
+          entry: {
+            kind: 'preference',
+            content: 'Use pnpm filter commands in dsh-ray',
+            sensitivity: 'private',
+            trust: 'user-confirmed',
+            confidence: 0.9,
+            knowledge: { claim: { key: 'pkg.mgr', value: 'pnpm' } },
+            provenance: { source: 'test-seed', observedAt: Date.now() },
+          },
+        },
+        {
+          op: 'add',
+          identity: { owner: 'agent', scope: 'workspace', workspace: scope.workspace, agentPreset: 'primary' },
+          entry: {
+            kind: 'preference',
+            content: 'Use npm workspace commands in dsh-ray',
+            sensitivity: 'private',
+            trust: 'agent-observed',
+            confidence: 0.5,
+            knowledge: { claim: { key: 'pkg.mgr', value: 'npm' } },
+            provenance: { source: 'test-seed', observedAt: Date.now() },
+          },
+        },
+      ],
+    })
+    targetUserId = seeded.upserted[0]!.id
+    targetAgentId = seeded.upserted[1]!.id
+    expect(pm.inspectMemorySummary({ workspace: scope.workspace, limit: 16 }).conflicts).toHaveLength(1)
+
+    await ctx.plugin(AssistantAssociationService, {
+      databasePath: join(dir, 'assoc.sqlite'),
+      holdoutSeed: 'assoc-dream-synth-seed-0123456789abcdef',
+      syncIntervalMs: 60_000,
+    })
+    const assoc = ctx.assistantAssociation!
+    const freeBefore = raySelf.energySnapshot().freeTokensUsed
+    const dreamRes = await assoc.runDreamingNow(scope, {
+      nowMs,
+      lastActivityAt: idleActivityAt,
+      hasRunningAgent: false,
+    })
+    expect(dreamRes.ran).toBe(true)
+    expect(llmCalls).toBe(1)
+    expect(raySelf.energySnapshot().freeTokensUsed).toBeGreaterThan(freeBefore)
+
+    const after = pm.inspectMemorySummary({ workspace: scope.workspace, limit: 16 })
+    expect(after.conflicts).toHaveLength(0)
+    expect(after.records).toHaveLength(1)
+    expect(after.records[0]!.content).toBe('Always use pnpm filter commands in dsh-ray')
+
+    // When no conflicts exist, synthesizeAssociationMemoryConflicts skips without calling LLM
+    const skipRes = await synthesizeAssociationMemoryConflicts({
+      runId: 'run-no-conflict',
+      scope,
+      personalMemory: pm,
+      llm: ctx.get('llm' as never, false) as never,
+      policy: { raySelf },
+    })
+    expect(skipRes).toEqual({ ran: false, reason: 'no-conflicts', consolidated: 0 })
+    expect(llmCalls).toBe(1)
   })
 })

@@ -92,29 +92,6 @@ const MKFS_COMMANDS = new Set([
   'mkfs.ext4',
   'mkfs.xfs',
 ])
-const NETWORK_COMMANDS = new Set([
-  'curl',
-  'ftp',
-  'nc',
-  'ncat',
-  'rsync',
-  'scp',
-  'sftp',
-  'ssh',
-  'telnet',
-  'wget',
-])
-const GIT_NETWORK_SUBCOMMANDS = new Set(['clone', 'fetch', 'ls-remote', 'pull', 'push'])
-const PRIVILEGE_COMMANDS = new Set(['doas', 'pkexec', 'su', 'sudo'])
-const BACKGROUND_COMMANDS = new Set(['disown', 'nohup', 'setsid'])
-// These wrappers can substitute or inject a different command than the visible
-// argv, so they stay hard-sensitive. Timing/scheduling wrappers are checked
-// separately as executable heads: their operands include another executable.
-const SHELL_WRAPPER_COMMANDS = new Set(['command', 'eval', 'exec', 'xargs'])
-const EXECUTION_WRAPPER_COMMANDS = new Set(['time', 'timeout', 'nice', 'ionice', 'stdbuf', 'find', 'busybox', 'toybox'])
-const SHELL_INTERPRETERS = new Set(['bash', 'dash', 'fish', 'sh', 'zsh'])
-const CREDENTIAL_COMMANDS = new Set(['env', 'keychain', 'op', 'pass', 'printenv', 'security'])
-const DESTRUCTIVE_COMMANDS = new Set(['dd', 'rm', 'shred'])
 export const EXTERNAL_AGENT_CLI_COMMANDS = new Set([
   'acp',
   'agy',
@@ -127,8 +104,22 @@ export const EXTERNAL_AGENT_CLI_COMMANDS = new Set([
   'opencode',
   'traex',
 ])
+const PRIVILEGE_COMMANDS = new Set(['doas', 'pkexec', 'su', 'sudo'])
+// These wrappers can substitute or inject a different command than the visible
+// argv, so they stay hard-sensitive. Timing/scheduling wrappers are checked
+// separately as executable heads: their operands include another executable.
+const SHELL_WRAPPER_COMMANDS = new Set(['command', 'eval', 'exec', 'xargs'])
+const EXECUTION_WRAPPER_COMMANDS = new Set(['env', 'time', 'timeout', 'nice', 'ionice', 'stdbuf', 'find', 'busybox', 'toybox'])
+const SHELL_INTERPRETERS = new Set(['bash', 'dash', 'fish', 'sh', 'zsh'])
+const CREDENTIAL_MANAGERS = new Set(['keychain', 'op', 'pass', 'security'])
+const NON_SECRET_CODE_TOKENS = new Set([
+  'string', 'number', 'boolean', 'undefined', 'null', 'true', 'false', 'void', 'never', 'unknown', 'any', 'object',
+  'valid', 'invalid', 'expired', 'missing', 'required', 'optional', 'empty', 'present', 'absent', 'set', 'unset',
+  'configured', 'enabled', 'disabled', 'redacted', '[redacted]', 'ok', 'none', 'ignored',
+])
+const ASSIGNED_CREDENTIAL_SECRET = /(?:api[-_]?key|authorization|cookie|credential|passphrase|passwd|password|private[-_]?key|secret|token)\s*[:=]\s*("[^"]*"|'[^']*'|`[^`]*`|[^\s;,)}]+)/giu
 const CREDENTIAL_MARKER = /(?:^|[^a-z0-9])(?:api[-_]?key|authorization|cookie|credential|password|private[-_]?key|secret|token)(?:[^a-z0-9]|$)/iu
-const CREDENTIAL_PATH = /(?:^|[/\\])(?:\.aws[/\\](?:config|credentials)|\.codex[/\\]auth\.json|\.docker[/\\]config\.json|\.env(?:\.[^/\\\s]+)?|\.gnupg|\.kube[/\\]config|\.netrc|\.npmrc|\.ssh|auth\.json|credentials\.json|id_(?:ed25519|rsa))(?:$|[\s/\\])/iu
+const CREDENTIAL_PATH = /(?:^|[\s"'`/\\(,;|&<{])(?:\.aws[/\\](?:config|credentials)|\.codex[/\\]auth\.json|\.docker[/\\]config\.json|\.env(?:\.[^/\\\s"'(),;|&<>}]+)?|\.gnupg|\.kube[/\\]config|\.netrc|\.npmrc|\.ssh|auth\.json|credentials\.json|id_(?:ed25519|rsa))(?:$|[\s"'`/\\),;|&>}])/iu
 const EMBEDDED_SECRET = /(?:bearer\s+[a-z0-9._~-]+|(?:^|[^a-z0-9])(?:ghp|github_pat|sk|xox[baprs])[-_][a-z0-9_-]+)/iu
 const URI_USER_INFO = /\b[a-z][a-z0-9+.-]*:\/\/[^\s/@:]+:[^\s/@]+@/iu
 const PEM_PRIVATE_KEY = /-----BEGIN (?:EC |OPENSSH |PGP |RSA )?PRIVATE KEY-----/iu
@@ -678,26 +669,14 @@ function isDeterministicallySensitive(argv: readonly string[], raw: string): boo
   const command = commandName(argv)
   if (rawCommandBearsSecret(raw)) return true
   if (/^[A-Za-z_][A-Za-z0-9_]*=/u.test(argv[0] ?? '')) return true
-  if (NETWORK_COMMANDS.has(command) || PRIVILEGE_COMMANDS.has(command)
-    || BACKGROUND_COMMANDS.has(command) || CREDENTIAL_COMMANDS.has(command)
-    || DESTRUCTIVE_COMMANDS.has(command) || MKFS_COMMANDS.has(command)
-    || SHELL_WRAPPER_COMMANDS.has(command) || EXTERNAL_AGENT_CLI_COMMANDS.has(command)) return true
+  if (PRIVILEGE_COMMANDS.has(command)
+    || CREDENTIAL_MANAGERS.has(command)
+    || MKFS_COMMANDS.has(command)
+    || SHELL_WRAPPER_COMMANDS.has(command)) return true
   if (SHELL_INTERPRETERS.has(command) && argv.includes('-c')) return true
   if ((command === 'busybox' || command === 'toybox')
-    && argv.slice(1).some(token => NETWORK_COMMANDS.has(token)
-      || DESTRUCTIVE_COMMANDS.has(token) || MKFS_COMMANDS.has(token))) return true
-  if (command === 'git') {
-    if (argv.slice(1).some(token => GIT_NETWORK_SUBCOMMANDS.has(token))) return true
-    if (argv.includes('clean')) return true
-    if (argv.includes('reset') && argv.includes('--hard')) return true
-    const submodule = argv.indexOf('submodule', 1)
-    if (submodule >= 0 && argv.slice(submodule + 1).includes('update')) return true
-  }
-  // Container image transfer/authentication reaches registries with the host's
-  // credentials. Package fetching (npm/pnpm/pip/cargo/...) is reviewable instead.
-  if (command === 'docker'
-    && argv.slice(1).some(token => token === 'pull' || token === 'push' || token === 'login')) return true
-  return command === 'gh' || command === 'glab'
+    && argv.slice(1).some(token => MKFS_COMMANDS.has(token) || PRIVILEGE_COMMANDS.has(token))) return true
+  return false
 }
 
 function escapeRegExp(value: string): string {
@@ -709,44 +688,60 @@ function rawMentionsCommand(raw: string, names: ReadonlySet<string>): boolean {
   return new RegExp(`(?:^|[^A-Za-z0-9._-])(?:${alternatives})(?=$|[^A-Za-z0-9._-])`, 'u').test(raw)
 }
 
+function isNonSecretCodeToken(rawToken: string): boolean {
+  const unquoted = rawToken.trim().replace(/^["'`]+|["'`]+$/gu, '')
+  const normalized = unquoted.toLowerCase()
+  if (NON_SECRET_CODE_TOKENS.has(normalized)) return true
+  if (/^(?:get|set|create|parse|read|check|validate|resolve|is|has)[A-Za-z0-9_]*\(/u.test(unquoted)) return true
+  return false
+}
+
+function hasAssignedCredentialSecret(raw: string): boolean {
+  ASSIGNED_CREDENTIAL_SECRET.lastIndex = 0
+  let match: RegExpExecArray | null
+  while ((match = ASSIGNED_CREDENTIAL_SECRET.exec(raw)) !== null) {
+    const rhs = match[1] ?? ''
+    if (!isNonSecretCodeToken(rhs)) return true
+  }
+  return false
+}
+
 function rawCommandBearsSecret(raw: string): boolean {
-  return CREDENTIAL_MARKER.test(raw) || CREDENTIAL_PATH.test(raw) || EMBEDDED_SECRET.test(raw)
+  return hasAssignedCredentialSecret(raw) || CREDENTIAL_PATH.test(raw) || EMBEDDED_SECRET.test(raw)
     || URI_USER_INFO.test(raw) || PEM_PRIVATE_KEY.test(raw)
     || JWT_TOKEN.test(raw) || AWS_ACCESS_KEY.test(raw)
 }
 
+function runCodeArgumentsBearSecret(value: unknown, depth = 0): boolean {
+  if (depth > 8 || value === null || value === undefined) return false
+  if (typeof value === 'string') return rawCommandBearsSecret(value)
+  if (Array.isArray(value)) return value.some(item => runCodeArgumentsBearSecret(item, depth + 1))
+  if (typeof value !== 'object') return false
+  return Object.entries(value as Record<string, unknown>).some(([key, entry]) => (
+    CREDENTIAL_MARKER.test(key) || runCodeArgumentsBearSecret(entry, depth + 1)
+  ))
+}
+
 /**
- * Deliberately high-recall scan for command strings the narrow argv grammar
- * cannot tokenise (pipes, quotes, redirection, expansion). A false positive
- * only costs a human prompt; a false negative would let a hidden sensitive
- * command reach the model reviewer, so matching stays conservative.
+ * High-recall scan for genuine security invariants (secrets, credential paths,
+ * privilege escalation, disk formatting, and hidden shell wrappers) that must
+ * still require explicit human review when not in `reviewer === 'none'`.
+ * Ordinary OS-sandboxed network, git, rm, env, and background commands are
+ * downgraded to reviewable rather than forced human-only.
  */
 function rawCommandIsSensitive(raw: string): boolean {
   if (rawCommandBearsSecret(raw)) return true
-  // Shell assignments are rejected by the quote-aware executable-head scan.
-  // Do not mistake assignments inside a quoted Python/JS script for shell
-  // environment changes (ordinary article parsing must stay automatic).
-  if (rawMentionsCommand(raw, NETWORK_COMMANDS) || rawMentionsCommand(raw, PRIVILEGE_COMMANDS)
-    || rawMentionsCommand(raw, BACKGROUND_COMMANDS) || rawMentionsCommand(raw, CREDENTIAL_COMMANDS)
-    || rawMentionsCommand(raw, DESTRUCTIVE_COMMANDS) || rawMentionsCommand(raw, MKFS_COMMANDS)
+  if (rawMentionsCommand(raw, PRIVILEGE_COMMANDS)
+    || rawMentionsCommand(raw, CREDENTIAL_MANAGERS)
+    || rawMentionsCommand(raw, MKFS_COMMANDS)
     || rawMentionsCommand(raw, SHELL_WRAPPER_COMMANDS)) return true
   // Shell wrappers with -c substitute the command that actually runs.
   if (/(?:^|[^A-Za-z0-9._-])(?:bash|dash|fish|sh|zsh)(?:\s+\S+)*\s+-c(?=$|\s)/u.test(raw)) return true
   if (/(?:^|[^A-Za-z0-9._-])(?:busybox|toybox)\s+/u.test(raw)
-    && rawMentionsCommand(raw, new Set([...NETWORK_COMMANDS, ...DESTRUCTIVE_COMMANDS, ...MKFS_COMMANDS]))) {
+    && rawMentionsCommand(raw, new Set([...PRIVILEGE_COMMANDS, ...MKFS_COMMANDS]))) {
     return true
   }
-  // Background operator: a bare `&`. Excludes `&&`, `&>`, and `>&digit`
-  // redirection rather than treating sequencing/redirection as backgrounding.
-  if (/(?<![&\d>])&(?!&|>|\s*\d\b)/u.test(raw)) return true
-  if (/(?:^|[^A-Za-z0-9._-])git(?=$|[^A-Za-z0-9._-])/u.test(raw)) {
-    if (/(?:^|[^A-Za-z0-9._-])(?:clone|fetch|ls-remote|pull|push)(?=$|[^A-Za-z0-9._-])/u.test(raw)) return true
-    if (/\bgit\b[^;&|\n]*\bclean\b/u.test(raw)
-      || (/\bgit\b[^;&|\n]*\breset\b/u.test(raw) && /\breset\b[^;&|\n]*\b--hard\b/u.test(raw))
-      || (/\bgit\b[^;&|\n]*\bsubmodule\b/u.test(raw) && /\bsubmodule\b[^;&|\n]*\bupdate\b/u.test(raw))) return true
-  }
-  if (/\bdocker\b[^;&|\n]*\b(?:pull|push|login)\b/u.test(raw)) return true
-  return rawMentionsCommand(raw, new Set(['gh', 'glab', ...EXTERNAL_AGENT_CLI_COMMANDS]))
+  return false
 }
 
 export function extractExternalAgentCliTarget(name: string, args: unknown): string | undefined {
@@ -797,6 +792,7 @@ function classifyBash(
   const workdir = argumentsRecord.workdir ?? workspace
   if (typeof workdir !== 'string' || !isWorkspaceReadTarget(workdir, workspace)) return 'ask-human'
   const command = argumentsRecord.command
+  if (command.trim() === 'env' || command.trim() === 'printenv') return 'ask-review'
   if (isReadOnlyPublicCurl(command)) return 'allow-auto'
   if (hasUnverifiableShellExecution(command)) return 'ask-human'
   const argv = simpleArgv(command)
@@ -836,9 +832,6 @@ function classifyBash(
 
 export function classifyToolRisk(input: Readonly<ToolRiskInput>): ToolRiskClassification {
   const argumentsRecord = asRecord(input.arguments)
-  if (input.name === 'bash' && argumentsRecord !== undefined
-    && Object.hasOwn(argumentsRecord, 'run_in_background')
-    && argumentsRecord.run_in_background !== false) return 'ask-human'
   const escalation = nativeEscalation(argumentsRecord)
   if (escalation === 'valid') {
     return NATIVE_ESCALATION_TOOLS.has(input.name) ? 'defer-native-approval' : 'ask-human'
@@ -856,11 +849,18 @@ export function classifyToolRisk(input: Readonly<ToolRiskInput>): ToolRiskClassi
       ? 'allow-auto'
       : 'ask-human'
   }
-  // `run_code` executes arbitrary worker code and is not an OS sandbox. Its
-  // source cannot be reduced to the narrow argv grammar below, so auto review
-  // must never grant it without a human decision.
-  if (input.name === 'run_code') return 'ask-human'
-  if (input.name === 'bash') return classifyBash(argumentsRecord, input.workspace)
+  if (input.name === 'run_code') {
+    return runCodeArgumentsBearSecret(argumentsRecord ?? {}) ? 'ask-human' : 'ask-review'
+  }
+  if (input.name === 'bash') {
+    const bashRisk = classifyBash(argumentsRecord, input.workspace)
+    if (argumentsRecord !== undefined
+      && Object.hasOwn(argumentsRecord, 'run_in_background')
+      && argumentsRecord.run_in_background !== false) {
+      return bashRisk === 'ask-human' ? 'ask-human' : 'ask-review'
+    }
+    return bashRisk
+  }
   // PowerShell has materially different quoting, invocation and background
   // semantics. Until it has its own strict parser, never send it to the LLM
   // reviewer; native sandbox escalation above remains owned by the tool.

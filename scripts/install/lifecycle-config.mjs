@@ -50,9 +50,22 @@ const comparePrerelease = (left, right) => {
   return 0
 }
 
+const LEGACY_02_HOST_VERSIONS = new Set(['0.2.0-rc.2', '0.2.1-rc.2', '0.2.2-rc.1', '0.2.2-rc.3'])
+const isSupported02HostVersion = value => {
+  if (typeof value !== 'string') return false
+  if (LEGACY_02_HOST_VERSIONS.has(value)) return true
+  const match = /^(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})(?:-rc\.(0|[1-9][0-9]{0,5}))?$/u.exec(value)
+  if (match === null) return false
+  const major = Number(match[1]), minor = Number(match[2]), patch = Number(match[3])
+  const rc = match[4] === undefined ? undefined : Number(match[4])
+  if (major !== 0 || minor !== 2 || patch < 2) return false
+  if (patch === 2) return rc === undefined || rc >= 5
+  return true
+}
+
 const compatibleHostVersion = value => {
   if (typeof value !== 'string') return false
-  if (['0.2.0-rc.2', '0.2.1-rc.2', '0.2.2-rc.1', '0.2.2-rc.3', '0.2.2-rc.5'].includes(value)) return true
+  if (isSupported02HostVersion(value)) return true
   const match = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/u.exec(value)
   if (match === null) return false
   const [, major, minor, patch, prerelease] = match
@@ -173,7 +186,7 @@ async function repositoryParser() {
 async function hostParser(dshExecutable) {
   const host = await hostRequire(dshExecutable)
   const closureRoot = dependencyClosureRoot(host.manifestPath)
-  if (['0.2.0-rc.2', '0.2.1-rc.2', '0.2.2-rc.1', '0.2.2-rc.3', '0.2.2-rc.5'].includes(host.version)) {
+  if (isSupported02HostVersion(host.version)) {
     if (host.dependencies?.['@deepseek-ai/dsh-plugin-manager'] !== host.version) throw new Error('unverified Host parser dependency')
     const managerPath = await realpath(host.require.resolve('@deepseek-ai/dsh-plugin-manager/package.json'))
     if (!inside(await realpath(closureRoot), managerPath)) throw new Error('Host parser dependency escapes its installation')

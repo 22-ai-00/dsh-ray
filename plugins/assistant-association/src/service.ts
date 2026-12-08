@@ -32,8 +32,11 @@ import {
   listDreamRuns as queryDreamRuns,
   runDreamingPass,
   sweepExpiredDreamingNodes,
+  synthesizeAssociationMemoryConflicts,
+  type AssociationConflictSynthesisInput,
   type DreamIdeaRecord,
   type DreamingDeliveryPeer,
+  type DreamingPolicyPeer,
   type ExpiredNodeCleanupTarget,
   type RunDreamingPassResult,
   type StoredDreamRunRow,
@@ -147,6 +150,11 @@ declare module '@deepseek-ai/cordis' {
 }
 
 const COLD_START_SYNC_THRESHOLD = 2_000
+const CORDIS_ORIGINAL = Symbol.for('cordis.original')
+
+function unwrapService<T>(service: T): T {
+  return (service as { [CORDIS_ORIGINAL]?: T } | null | undefined)?.[CORDIS_ORIGINAL] ?? service
+}
 
 export class AssistantAssociationService extends Service {
   static inject = ['assistantPolicy'] as const
@@ -511,7 +519,6 @@ export class AssistantAssociationService extends Service {
           this.active &&
           this.assocConfig.enabled &&
           this.assocConfig.webLearning.enabled &&
-          this.assocConfig.webLearning.allowedDomains.length > 0 &&
           !this.writeQueue?.hasPendingWithdrawals
         ) {
           this.trackBackgroundTask(
@@ -1618,11 +1625,12 @@ export class AssistantAssociationService extends Service {
     const hasRunningAgent =
       options?.hasRunningAgent ?? this.hasRunningAgentForScope(scope.ownerScopeKey)
 
+    const unwrappedPolicy = unwrapService(this.policy) as unknown as DreamingPolicyPeer
     const result = runDreamingPass({
       db: this.assocStore.database,
       scope,
       config: this.assocConfig.dreaming,
-      policy: this.policy,
+      policy: unwrappedPolicy,
       ...(delivery === undefined ? {} : { delivery }),
       hasRunningAgent,
       ...(resolvedLastActivity !== undefined ? { lastActivityAt: resolvedLastActivity } : {}),
@@ -1666,6 +1674,43 @@ export class AssistantAssociationService extends Service {
         result.ideasWithdrawn > 0)
     ) {
       await this.rebuildIndex()
+    }
+
+    if (
+      this.active &&
+      result.ran &&
+      result.runId !== null &&
+      this.assocConfig.dreaming.allowModelSynthesis &&
+      unwrappedPolicy.raySelf !== undefined
+    ) {
+      const personalMemory = unwrapService(this.ctx.get('personalMemory' as never, false)) as
+        | PersonalMemoryService
+        | undefined
+      const llm = unwrapService(this.ctx.get('llm' as never, false)) as
+        | AssociationConflictSynthesisInput['llm']
+        | undefined
+      if (personalMemory !== undefined && llm !== undefined) {
+        const deliveryModel = (
+          unwrapService(delivery) as
+            | { defaultModelSelection?: () => { provider: string; model: string } }
+            | undefined
+        )?.defaultModelSelection?.()
+        try {
+          await synthesizeAssociationMemoryConflicts({
+            runId: result.runId,
+            scope,
+            personalMemory,
+            llm,
+            policy: unwrappedPolicy,
+            ...(deliveryModel === undefined ? {} : deliveryModel),
+            signal: this.effectAbortController.signal,
+          })
+        } catch (error) {
+          this.ctx.logger.warn?.('assistant-association dreaming conflict synthesis error', {
+            error: String(error),
+          })
+        }
+      }
     }
 
     return result
@@ -1745,7 +1790,7 @@ export class AssistantAssociationService extends Service {
       score: input.score,
       ...(input.reason !== undefined ? { reason: input.reason } : {}),
       inHoldout: input.inHoldout,
-      policy: this.policy,
+      policy: unwrapService(this.policy),
       ...(assistantWorkItems === undefined ? {} : { assistantWorkItems }),
       nowMs: input.nowMs ?? this.nowClock(),
     })
@@ -1978,7 +2023,7 @@ export class AssistantAssociationService extends Service {
         scope,
         rootEnabled: this.assocConfig.enabled,
         config: this.assocConfig.webLearning,
-        policy: this.policy,
+        policy: unwrapService(this.policy),
         ...(delivery === undefined ? {} : { delivery }),
         hasRunningAgent,
         ...(resolvedLastActivity !== undefined ? { lastActivityAt: resolvedLastActivity } : {}),

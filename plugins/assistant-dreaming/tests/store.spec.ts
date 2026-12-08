@@ -255,8 +255,39 @@ describe('audit trail, withdrawals, cold-start anchor and memory tickets (schema
     expect(migrated.idea('idea-1')).toMatchObject({ id: 'idea-1', state: 'recorded' })
     expect(migrated.listTickets()).toHaveLength(1)
     migrated.upsertTicket({ subjectKind: 'memory-summary', subjectKey: 'mem-1', value: 22, digest: DIGEST(2), now: 6 })
-    expect(migrated.listTickets().map(item => item.subjectKind)).toEqual(['goal', 'memory-summary'])
+    migrated.upsertTicket({ subjectKind: 'memory-conflict', subjectKey: 'conflict-1', value: 33, digest: DIGEST(3), now: 7 })
+    expect(migrated.listTickets().map(item => item.subjectKind)).toEqual(['goal', 'memory-summary', 'memory-conflict'])
     expect(migrated.ensureColdStartAnchor(500)).toBe(500)
+    migrated.close()
+  })
+
+  test('migrates a schema 3 ledger to schema 4 and accepts memory-conflict tickets', async () => {
+    const { store, path } = await makeStore()
+    store.upsertTicket({ subjectKind: 'memory-summary', subjectKey: 'mem-1', value: 11, digest: DIGEST(1), now: 5 })
+    store.close()
+
+    const v3 = new DatabaseSync(path)
+    v3.exec(`
+      BEGIN IMMEDIATE;
+      CREATE TABLE dream_tickets_legacy_v3 (
+        subject_kind TEXT NOT NULL CHECK(subject_kind IN ('task-projection','goal','skill','recorded-idea','memory-summary')),
+        subject_key TEXT NOT NULL CHECK(length(subject_key) > 0 AND length(subject_key) <= 500),
+        ticket_value INTEGER NOT NULL CHECK(ticket_value >= 0 AND ticket_value < 1000000),
+        ticket_digest TEXT NOT NULL CHECK(length(ticket_digest) = 64 AND ticket_digest NOT GLOB '*[^a-f0-9]*'),
+        created_at INTEGER NOT NULL CHECK(created_at > 0),
+        PRIMARY KEY (subject_kind, subject_key)
+      ) STRICT, WITHOUT ROWID;
+      INSERT INTO dream_tickets_legacy_v3 SELECT subject_kind, subject_key, ticket_value, ticket_digest, created_at FROM dream_tickets;
+      DROP TABLE dream_tickets;
+      ALTER TABLE dream_tickets_legacy_v3 RENAME TO dream_tickets;
+      PRAGMA user_version = 3;
+      COMMIT;
+    `)
+    v3.close()
+
+    const migrated = new DreamStore(path, 'test-lane')
+    migrated.upsertTicket({ subjectKind: 'memory-conflict', subjectKey: 'conf-1', value: 44, digest: DIGEST(4), now: 8 })
+    expect(migrated.listTickets().map(item => item.subjectKind)).toEqual(['memory-summary', 'memory-conflict'])
     migrated.close()
   })
 })

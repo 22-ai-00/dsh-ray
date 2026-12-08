@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import { afterEach, describe, expect, test, vi } from 'vitest'
 import { withPreferenceMemoryPromotionCancellationDigest } from '@dsh-ray/assistant-growth-contract'
 import {
+  detectConflictClusters,
   hashMemoryProposalIntent,
   hashMemoryMutation,
   memoryOwnerNamespaceKey,
@@ -12,6 +13,7 @@ import {
   MemoryStore,
   MemoryStoreError,
   missingPolicyProposalId,
+  raySelfHeadlessNamespace,
 } from '../src/store.ts'
 import { openMemoryDatabase } from '../src/sqlite.ts'
 import type {
@@ -145,7 +147,7 @@ describe('personal memory store', () => {
       WHERE type = 'table' AND name NOT LIKE 'sqlite_%'
       ORDER BY name
     `).all() as { name: string }[]
-    expect(version.user_version).toBe(7)
+    expect(version.user_version).toBe(8)
     expect(tables.map(table => table.name)).toEqual([
       'memory_audit',
       'memory_evidence_anchors',
@@ -163,6 +165,15 @@ describe('personal memory store', () => {
       const columns = database.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>
       expect(columns.map(column => column.name)).not.toContain('owner_generation')
     }
+    const recordCols = (database.prepare('PRAGMA table_info(memory_records)').all() as Array<{ name: string }>)
+      .map(c => c.name)
+    expect(recordCols).toEqual(expect.arrayContaining(['superseded_by', 'superseded_at']))
+    const auditCols = (database.prepare('PRAGMA table_info(memory_audit)').all() as Array<{ name: string }>)
+      .map(c => c.name)
+    expect(auditCols).toEqual(expect.arrayContaining(['previous_record_json', 'consolidation_id', 'actor']))
+    const indexes = (database.prepare("SELECT name FROM sqlite_master WHERE type = 'index'").all() as Array<{ name: string }>)
+      .map(idx => idx.name)
+    expect(indexes).toEqual(expect.arrayContaining(['memory_records_expires', 'memory_audit_consolidation']))
     expect((database.prepare('PRAGMA table_info(memory_promotion_results)').all() as Array<{ name: string }>)
       .map(column => column.name)).toContain('owner_generation')
     expect((database.prepare('PRAGMA table_info(memory_promotion_cancellations)').all() as Array<{ name: string }>)
@@ -335,9 +346,9 @@ describe('personal memory store', () => {
     store.close()
 
     const migrated = new DatabaseSync(path)
-    expect((migrated.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(7)
+    expect((migrated.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(8)
     expect(migrated.prepare('SELECT value FROM schema_meta WHERE key = ?').get('schema-version'))
-      .toEqual({ value: '7' })
+      .toEqual({ value: '8' })
     expect(migrated.prepare('SELECT value FROM legacy_marker').get()).toEqual({ value: 'preserved' })
     expect(migrated.prepare(`
       SELECT namespace_mode, namespace_key FROM memory_records WHERE id = 'legacy-memory'
@@ -695,5 +706,638 @@ describe('personal memory store', () => {
     await chmod(`${sidecarPath}-wal`, 0o644)
     expect(() => new MemoryStore({ path: sidecarPath }))
       .toThrowError(expect.objectContaining<Partial<MemoryStoreError>>({ code: 'unsafe-file' }))
+  })
+
+  test('migrates a genuine v7 database to v8 preserving records, tokens, foreign keys, and enabling superseded status', async () => {
+    const path = await temporaryPath('v7-to-v8.sqlite')
+    const store = new MemoryStore({ path, now: () => 50_000 })
+    const existing = store.applyApprovedMutation({
+      op: 'add',
+      idempotencyKey: 'v7-existing',
+      namespace: namespaceA,
+      identity: userGlobal,
+      entry: entry('Legacy v7 Helix note'),
+    })
+    store.close()
+
+    // Downgrade the physical schema to exact v7 layout (no superseded_by/superseded_at,
+    // CHECK (status IN ('active', 'removed')), no v8 memory_audit columns).
+    const v7 = new DatabaseSync(path)
+    v7.exec('PRAGMA foreign_keys = OFF; BEGIN IMMEDIATE;')
+    v7.exec(`
+      ALTER TABLE memory_records RENAME TO memory_records_v8;
+      ALTER TABLE memory_tokens RENAME TO memory_tokens_v8;
+      ALTER TABLE memory_audit RENAME TO memory_audit_v8;
+      CREATE TABLE memory_records (
+        id TEXT PRIMARY KEY,
+        namespace_mode TEXT NOT NULL, namespace_key TEXT NOT NULL, principal_digest TEXT,
+        principal_record_id TEXT, principal_version INTEGER, headless_lineage_id TEXT, headless_lineage_version INTEGER,
+        owner TEXT NOT NULL, scope TEXT NOT NULL, workspace TEXT NOT NULL, agent_preset TEXT NOT NULL,
+        kind TEXT NOT NULL, content TEXT NOT NULL, content_hash TEXT NOT NULL,
+        sensitivity TEXT NOT NULL, trust TEXT NOT NULL, confidence REAL NOT NULL,
+        provenance_json TEXT NOT NULL, supersedes TEXT, expires_at INTEGER,
+        status TEXT NOT NULL CHECK (status IN ('active', 'removed')),
+        created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, version INTEGER NOT NULL, knowledge_json TEXT
+      ) STRICT;
+      CREATE TABLE memory_tokens (
+        memory_id TEXT NOT NULL, token TEXT NOT NULL, weight REAL NOT NULL DEFAULT 1,
+        PRIMARY KEY (memory_id, token),
+        FOREIGN KEY (memory_id) REFERENCES memory_records(id) ON DELETE CASCADE
+      ) STRICT;
+      CREATE TABLE memory_audit (
+        sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+        namespace_mode TEXT NOT NULL, namespace_key TEXT NOT NULL, principal_digest TEXT,
+        principal_record_id TEXT, principal_version INTEGER, headless_lineage_id TEXT, headless_lineage_version INTEGER,
+        idempotency_key TEXT NOT NULL, mutation_hash TEXT NOT NULL,
+        operation TEXT NOT NULL, memory_id TEXT NOT NULL, result_version INTEGER NOT NULL, occurred_at INTEGER NOT NULL
+      ) STRICT;
+      INSERT INTO memory_records SELECT
+        id, namespace_mode, namespace_key, principal_digest, principal_record_id, principal_version,
+        headless_lineage_id, headless_lineage_version, owner, scope, workspace, agent_preset,
+        kind, content, content_hash, sensitivity, trust, confidence, provenance_json, supersedes, expires_at,
+        status, created_at, updated_at, version, knowledge_json
+      FROM memory_records_v8;
+      INSERT INTO memory_tokens SELECT memory_id, token, weight FROM memory_tokens_v8;
+      INSERT INTO memory_audit SELECT
+        sequence, namespace_mode, namespace_key, principal_digest, principal_record_id, principal_version,
+        headless_lineage_id, headless_lineage_version, idempotency_key, mutation_hash,
+        operation, memory_id, result_version, occurred_at
+      FROM memory_audit_v8;
+      DROP TABLE memory_tokens_v8;
+      DROP TABLE memory_records_v8;
+      DROP TABLE memory_audit_v8;
+      UPDATE schema_meta SET value = '7' WHERE key = 'schema-version';
+      PRAGMA user_version = 7;
+      COMMIT;
+    `)
+    v7.close()
+
+    const reopened = new MemoryStore({ path, now: () => 60_000 })
+    expect(reopened.get(namespaceA, userGlobal, existing.id)).toEqual(existing)
+    expect(reopened.search({ context: { workspace: '/work/alpha', agentPreset: 'primary', namespace: namespaceA }, query: 'Helix' }))
+      .toHaveLength(1)
+    const newer = reopened.applyApprovedMutation({
+      op: 'add',
+      idempotencyKey: 'v8-supersede',
+      namespace: namespaceA,
+      identity: userGlobal,
+      entry: entry('Updated v8 Neovim note', { supersedes: existing.id }),
+    })
+    expect(reopened.get(namespaceA, userGlobal, existing.id)).toBeUndefined()
+    const allRows = reopened.list(namespaceA, userGlobal, { includeRemoved: true })
+    expect(allRows.find(r => r.id === existing.id)).toMatchObject({
+      status: 'superseded',
+      supersededBy: newer.id,
+      supersededAt: 60_000,
+    })
+    reopened.close()
+
+    const inspect = new DatabaseSync(path, { readOnly: true })
+    expect(inspect.prepare('PRAGMA user_version').get()).toEqual({ user_version: 8 })
+    inspect.close()
+  })
+
+  test('atomically supersedes referenced active records, deletes tokens, emits remove events, and honors autoSupersedeOnRef=false', async () => {
+    const events: Array<{ op: string; id: string; status: string }> = []
+    const store = new MemoryStore({ path: await temporaryPath('auto-supersede.sqlite'), now: () => 25_000 })
+    store.onRecordChange(event => { events.push({ op: event.op, id: event.record.id, status: event.record.status }) })
+    const first = store.applyApprovedMutation({
+      op: 'add',
+      idempotencyKey: 'sup:1',
+      namespace: namespaceA,
+      identity: userGlobal,
+      entry: entry('Primary database engine is PostgreSQL'),
+    })
+    const second = store.applyApprovedMutation({
+      op: 'add',
+      idempotencyKey: 'sup:2',
+      namespace: namespaceA,
+      identity: userGlobal,
+      entry: entry('Primary database engine is SQLite', { supersedes: first.contentHash }),
+    })
+    expect(store.get(namespaceA, userGlobal, first.id)).toBeUndefined()
+    expect(store.list(namespaceA, userGlobal).map(r => r.id)).toEqual([second.id])
+    expect(store.search({ context: { workspace: '/work/alpha', agentPreset: 'primary', namespace: namespaceA }, query: 'PostgreSQL' }))
+      .toEqual([])
+    expect(events).toEqual([
+      { op: 'add', id: first.id, status: 'active' },
+      { op: 'remove', id: first.id, status: 'superseded' },
+      { op: 'add', id: second.id, status: 'active' },
+    ])
+    store.close()
+
+    const passiveStore = new MemoryStore({
+      path: await temporaryPath('passive-supersede.sqlite'),
+      autoSupersedeOnRef: false,
+      now: () => 25_000,
+    })
+    const a = passiveStore.applyApprovedMutation({
+      op: 'add', idempotencyKey: 'p:1', namespace: namespaceA, identity: userGlobal,
+      entry: entry('Passive old fact'),
+    })
+    const b = passiveStore.applyApprovedMutation({
+      op: 'add', idempotencyKey: 'p:2', namespace: namespaceA, identity: userGlobal,
+      entry: entry('Passive new fact', { supersedes: a.id }),
+    })
+    expect(passiveStore.list(namespaceA, userGlobal).map(r => r.id).sort()).toEqual([a.id, b.id].sort())
+    passiveStore.close()
+  })
+
+  test('detectConflictClusters identifies both claim-key and semantic-overlap conflicts', async () => {
+    const store = new MemoryStore({ path: await temporaryPath('conflicts.sqlite'), now: () => 30_000 })
+    const claimA = store.applyApprovedMutation({
+      op: 'add', idempotencyKey: 'c:1', namespace: namespaceA, identity: userGlobal,
+      entry: entry('Deploy target is staging', { knowledge: { claim: { key: 'deploy.env', value: 'staging' } } }),
+    })
+    const claimB = store.applyApprovedMutation({
+      op: 'add', idempotencyKey: 'c:2', namespace: namespaceA, identity: userGlobal,
+      entry: entry('Deploy target is production', { knowledge: { claim: { key: 'deploy.env', value: 'production' } } }),
+    })
+    const semA = store.applyApprovedMutation({
+      op: 'add', idempotencyKey: 's:1', namespace: namespaceA, identity: userWorkspace,
+      entry: entry('Preferred editor for TypeScript projects is Vim'),
+    })
+    const semB = store.applyApprovedMutation({
+      op: 'add', idempotencyKey: 's:2', namespace: namespaceA, identity: userWorkspace,
+      entry: entry('Preferred editor for TypeScript projects is Helix'),
+    })
+    store.applyApprovedMutation({
+      op: 'add', idempotencyKey: 'u:1', namespace: namespaceA, identity: userWorkspace,
+      entry: entry('Weekly backup runs every Sunday at midnight'),
+    })
+
+    const summary = store.inspectSummary({ workspace: '/work/alpha', agentPreset: 'primary', namespace: namespaceA })
+    expect(summary.conflicts.some(c =>
+      c.kind === 'claim-key' && c.key === 'deploy.env'
+      && c.recordIds.includes(claimA.id) && c.recordIds.includes(claimB.id))).toBe(true)
+    expect(summary.conflicts.some(c =>
+      c.kind === 'semantic-overlap' && (c.similarity ?? 0) >= 0.45
+      && c.recordIds.includes(semA.id) && c.recordIds.includes(semB.id))).toBe(true)
+    expect(detectConflictClusters([claimA, claimB]).map(c => c.kind)).toEqual(['claim-key'])
+    store.close()
+  })
+
+  test('consolidate and rollbackConsolidation execute atomically and restore prior state', async () => {
+    const path = await temporaryPath('consolidate.sqlite')
+    const store = new MemoryStore({ path, now: () => 40_000 })
+    const old1 = store.applyApprovedMutation({
+      op: 'add', idempotencyKey: 'seed:1', namespace: namespaceA, identity: userWorkspace,
+      entry: entry('Preferred editor is Vim'),
+    })
+    const old2 = store.applyApprovedMutation({
+      op: 'add', idempotencyKey: 'seed:2', namespace: namespaceA, identity: userWorkspace,
+      entry: entry('Preferred editor is Emacs'),
+    })
+
+    const res = store.consolidate({
+      consolidationId: 'cons-editor-1',
+      idempotencyKey: 'cons-editor-key-1',
+      actor: 'dreaming',
+      reason: 'Merge conflicting editor memories',
+      namespace: namespaceA,
+      upserts: [{
+        op: 'add',
+        identity: userWorkspace,
+        supersedesIds: [old1.id],
+        entry: entry('Preferred editor is Helix'),
+      }],
+      retire: [{
+        identity: userWorkspace,
+        id: old2.id,
+        expectedVersion: old2.version,
+        status: 'removed',
+      }],
+    })
+    expect(res.replayed).toBe(false)
+    expect(res.upserted).toHaveLength(1)
+    expect(res.retired).toHaveLength(1)
+    expect(res.supersededIds).toEqual([old1.id])
+    expect(store.list(namespaceA, userWorkspace).map(r => r.content)).toEqual(['Preferred editor is Helix'])
+
+    const replay = store.consolidate({
+      consolidationId: 'cons-editor-1',
+      idempotencyKey: 'cons-editor-key-1',
+      actor: 'dreaming',
+      reason: 'Merge conflicting editor memories',
+      namespace: namespaceA,
+      upserts: [{
+        op: 'add',
+        identity: userWorkspace,
+        supersedesIds: [old1.id],
+        entry: entry('Preferred editor is Helix'),
+      }],
+      retire: [{
+        identity: userWorkspace,
+        id: old2.id,
+        expectedVersion: old2.version,
+        status: 'removed',
+      }],
+    })
+    expect(replay.replayed).toBe(true)
+    expect(replay.upserted.map(r => r.id)).toEqual(res.upserted.map(r => r.id))
+
+    const rolledBack = store.rollbackConsolidation('cons-editor-1')
+    expect(rolledBack.reverted).toBe(true)
+    expect([...rolledBack.restoredIds].sort()).toEqual([old1.id, old2.id].sort())
+    expect(store.list(namespaceA, userWorkspace).map(r => r.content).sort())
+      .toEqual(['Preferred editor is Emacs', 'Preferred editor is Vim'])
+    expect(store.rollbackConsolidation('cons-editor-1')).toEqual({ reverted: false, restoredIds: [] })
+    store.close()
+  })
+
+  test('sweepMaintenance expires due records, emits remove events, and prunes aged tombstones/proposals', async () => {
+    let clock = 100_000
+    const path = await temporaryPath('sweep.sqlite')
+    const events: string[] = []
+    const store = new MemoryStore({ path, now: () => clock })
+    store.onRecordChange(event => { events.push(`${event.op}:${event.record.id}:${event.record.status}`) })
+
+    const expiring = store.applyApprovedMutation({
+      op: 'add', idempotencyKey: 'exp:1', namespace: namespaceA, identity: userGlobal,
+      entry: entry('Short-lived memory', { expiresAt: 105_000 }),
+    })
+    const kept = store.applyApprovedMutation({
+      op: 'add', idempotencyKey: 'keep:1', namespace: namespaceA, identity: userGlobal,
+      entry: entry('Durable memory'),
+    })
+    const removed = store.applyApprovedMutation({
+      op: 'add', idempotencyKey: 'rem:1', namespace: namespaceA, identity: userGlobal,
+      entry: entry('To remove early'),
+    })
+    store.applyApprovedMutation({
+      op: 'remove', idempotencyKey: 'rem:2', namespace: namespaceA, identity: userGlobal,
+      id: removed.id, expectedVersion: removed.version,
+    })
+
+    clock = 106_000
+    const firstSweep = store.sweepMaintenance({ tombstoneRetentionMs: 5_000, proposalRetentionMs: 5_000 })
+    expect(firstSweep.expiredCount).toBe(1)
+    expect(firstSweep.prunedTombstones).toBe(1) // removed at 100_000 < 106_000 - 5_000
+    expect(events).toContain(`remove:${expiring.id}:removed`)
+    expect(store.list(namespaceA, userGlobal).map(r => r.id)).toEqual([kept.id])
+
+    clock = 112_000
+    const secondSweep = store.sweepMaintenance({ tombstoneRetentionMs: 5_000, proposalRetentionMs: 5_000 })
+    expect(secondSweep.prunedTombstones).toBe(1) // expired row from 106_000 is now pruned
+    store.close()
+  })
+
+  test('bridges headless:ray-self visibility to first local single-owner Delivery namespace without leaking to another principal', async () => {
+    const store = new MemoryStore({ path: await temporaryPath('ray-self-bridge.sqlite'), now: () => 50_000 })
+    const raySelfNs = raySelfHeadlessNamespace()
+    const prePaired = store.applyApprovedMutation({
+      op: 'add',
+      idempotencyKey: 'pre-paired',
+      namespace: raySelfNs,
+      identity: userGlobal,
+      entry: entry('Pre-paired ray-self insight'),
+    })
+
+    const ctxA = { workspace: '/work/alpha', agentPreset: 'primary', namespace: namespaceA }
+    const ctxB = { workspace: '/work/alpha', agentPreset: 'primary', namespace: namespaceB }
+
+    expect(store.search({ context: ctxA, query: 'insight', includeRaySelf: true }).map(h => h.record.id))
+      .toEqual([prePaired.id])
+    expect(store.search({ context: ctxB, query: 'insight', includeRaySelf: true })).toEqual([])
+    expect(store.search({ context: ctxA, query: 'insight', includeRaySelf: false })).toEqual([])
+    store.close()
+  })
+
+  test('supersedeByRef isolates across identity scopes and blocks unapproved superseding of sensitive records', async () => {
+    const store = new MemoryStore({ path: await temporaryPath('supersede-isolation.sqlite'), now: () => 55_000 })
+    const userBeta: MemoryIdentity = { owner: 'user', scope: 'workspace', workspace: '/work/beta' }
+
+    const alphaRecord = store.applyApprovedMutation({
+      op: 'add',
+      idempotencyKey: 'iso:alpha',
+      namespace: namespaceA,
+      identity: userWorkspace,
+      entry: entry('Alpha workspace build target'),
+    })
+    const globalRecord = store.applyApprovedMutation({
+      op: 'add',
+      idempotencyKey: 'iso:global',
+      namespace: namespaceA,
+      identity: userGlobal,
+      entry: entry('User global editor preference'),
+    })
+    const sensitiveRecord = store.applyApprovedMutation({
+      op: 'add',
+      idempotencyKey: 'iso:sensitive',
+      namespace: namespaceA,
+      identity: userWorkspace,
+      entry: entry('Alpha sensitive token', { sensitivity: 'sensitive' }),
+    })
+
+    // Cross-workspace and cross-scope entry.supersedes must not affect other identities.
+    store.applyApprovedMutation({
+      op: 'add',
+      idempotencyKey: 'iso:beta-add',
+      namespace: namespaceA,
+      identity: userBeta,
+      entry: entry('Beta note referencing alpha', { supersedes: alphaRecord.id }),
+    })
+    store.applyApprovedMutation({
+      op: 'add',
+      idempotencyKey: 'iso:beta-hash',
+      namespace: namespaceA,
+      identity: userBeta,
+      entry: entry('Beta note referencing global hash', { supersedes: globalRecord.contentHash }),
+    })
+    expect(store.get(namespaceA, userWorkspace, alphaRecord.id)?.status).toBe('active')
+    expect(store.get(namespaceA, userGlobal, globalRecord.id)?.status).toBe('active')
+
+    // Default allowSensitiveTargets=false must not supersede sensitive records by id or contentHash.
+    store.applyApprovedMutation({
+      op: 'add',
+      idempotencyKey: 'iso:sens-id',
+      namespace: namespaceA,
+      identity: userWorkspace,
+      entry: entry('Private note citing sensitive id', { supersedes: sensitiveRecord.id }),
+    })
+    store.applyApprovedMutationWithMeta({
+      op: 'add',
+      idempotencyKey: 'iso:sens-hash',
+      namespace: namespaceA,
+      identity: userWorkspace,
+      entry: entry('Private note citing sensitive hash', { supersedes: sensitiveRecord.contentHash }),
+    })
+    expect(store.get(namespaceA, userWorkspace, sensitiveRecord.id)?.status).toBe('active')
+    expect(store.search({
+      context: { workspace: '/work/alpha', agentPreset: 'primary', namespace: namespaceA },
+      query: 'token',
+    })).toHaveLength(1)
+
+    // Consolidate explicitly rejects entry.supersedes referencing an active sensitive record by id or contentHash.
+    expect(() => store.consolidate({
+      consolidationId: 'cons-sens-id',
+      idempotencyKey: 'cons-sens-id-key',
+      actor: 'dreaming',
+      reason: 'Attempt supersede sensitive by id',
+      namespace: namespaceA,
+      upserts: [{
+        op: 'add',
+        identity: userWorkspace,
+        entry: entry('Replacement by id', { supersedes: sensitiveRecord.id }),
+      }],
+    })).toThrowError(expect.objectContaining({ code: 'invalid-entry' }))
+
+    expect(() => store.consolidate({
+      consolidationId: 'cons-sens-hash',
+      idempotencyKey: 'cons-sens-hash-key',
+      actor: 'dreaming',
+      reason: 'Attempt supersede sensitive by hash',
+      namespace: namespaceA,
+      upserts: [{
+        op: 'add',
+        identity: userWorkspace,
+        entry: entry('Replacement by hash', { supersedes: sensitiveRecord.contentHash }),
+      }],
+    })).toThrowError(expect.objectContaining({ code: 'invalid-entry' }))
+    expect(store.get(namespaceA, userWorkspace, sensitiveRecord.id)?.status).toBe('active')
+
+    // Explicit allowSensitiveTargets=true (used by owner-approved proposal settlement) is permitted.
+    store.applyApprovedMutation({
+      op: 'add',
+      idempotencyKey: 'iso:sens-approved',
+      namespace: namespaceA,
+      identity: userWorkspace,
+      entry: entry('Owner-approved replacement for sensitive token', { supersedes: sensitiveRecord.id }),
+    }, { allowSensitiveTargets: true })
+    expect(store.get(namespaceA, userWorkspace, sensitiveRecord.id)).toBeUndefined()
+    expect(store.list(namespaceA, userWorkspace, { includeRemoved: true }).find(r => r.id === sensitiveRecord.id)?.status)
+      .toBe('superseded')
+    store.close()
+  })
+
+  test('consolidate supersedesIds isolates across workspace, agentPreset, and scope while superseding same-identity private records', async () => {
+    const store = new MemoryStore({ path: await temporaryPath('consolidate-supersedes-ids-isolation.sqlite'), now: () => 60_000 })
+    const userBeta: MemoryIdentity = { owner: 'user', scope: 'workspace', workspace: '/work/beta' }
+    const agentAlphaGlobal: MemoryIdentity = { owner: 'agent', scope: 'user-global', agentPreset: 'preset-alpha' }
+    const agentBetaGlobal: MemoryIdentity = { owner: 'agent', scope: 'user-global', agentPreset: 'preset-beta' }
+
+    const alphaWs = store.applyApprovedMutation({
+      op: 'add',
+      idempotencyKey: 'cid:alpha-ws',
+      namespace: namespaceA,
+      identity: userWorkspace,
+      entry: entry('Alpha workspace toolchain note'),
+    })
+    const betaWs = store.applyApprovedMutation({
+      op: 'add',
+      idempotencyKey: 'cid:beta-ws',
+      namespace: namespaceA,
+      identity: userBeta,
+      entry: entry('Beta old toolchain note'),
+    })
+    const globalRec = store.applyApprovedMutation({
+      op: 'add',
+      idempotencyKey: 'cid:user-global',
+      namespace: namespaceA,
+      identity: userGlobal,
+      entry: entry('User global coding convention'),
+    })
+    const presetAlphaRec = store.applyApprovedMutation({
+      op: 'add',
+      idempotencyKey: 'cid:preset-alpha',
+      namespace: namespaceA,
+      identity: agentAlphaGlobal,
+      entry: entry('Preset alpha agent tactic'),
+    })
+    const betaSensitive = store.applyApprovedMutation({
+      op: 'add',
+      idempotencyKey: 'cid:beta-sensitive',
+      namespace: namespaceA,
+      identity: userBeta,
+      entry: entry('Beta sensitive credential note', { sensitivity: 'sensitive' }),
+    })
+
+    const wsRes = store.consolidate({
+      consolidationId: 'cons-iso-ws',
+      idempotencyKey: 'cons-iso-ws-key',
+      actor: 'agent-tool',
+      reason: 'Consolidate beta workspace memory only',
+      namespace: namespaceA,
+      upserts: [{
+        op: 'add',
+        identity: userBeta,
+        supersedesIds: [alphaWs.id, globalRec.id, presetAlphaRec.id, betaWs.id],
+        entry: entry('Beta consolidated toolchain note'),
+      }],
+    })
+    expect(wsRes.supersededIds).toEqual([betaWs.id])
+    expect(store.get(namespaceA, userWorkspace, alphaWs.id)?.status).toBe('active')
+    expect(store.get(namespaceA, userGlobal, globalRec.id)?.status).toBe('active')
+    expect(store.get(namespaceA, agentAlphaGlobal, presetAlphaRec.id)?.status).toBe('active')
+    expect(store.get(namespaceA, userBeta, betaWs.id)).toBeUndefined()
+    expect(store.search({
+      context: { workspace: '/work/alpha', agentPreset: 'preset-alpha', namespace: namespaceA },
+      query: 'toolchain',
+    }).map(h => h.record.id)).toEqual([alphaWs.id])
+    expect(store.search({
+      context: { workspace: '/work/alpha', agentPreset: 'preset-alpha', namespace: namespaceA },
+      query: 'convention',
+    }).map(h => h.record.id)).toEqual([globalRec.id])
+
+    const presetRes = store.consolidate({
+      consolidationId: 'cons-iso-preset',
+      idempotencyKey: 'cons-iso-preset-key',
+      actor: 'agent-tool',
+      reason: 'Consolidate preset-beta memory only',
+      namespace: namespaceA,
+      upserts: [{
+        op: 'add',
+        identity: agentBetaGlobal,
+        supersedesIds: [presetAlphaRec.id, globalRec.id],
+        entry: entry('Preset beta agent tactic'),
+      }],
+    })
+    expect(presetRes.supersededIds).toEqual([])
+    expect(store.get(namespaceA, agentAlphaGlobal, presetAlphaRec.id)?.status).toBe('active')
+    expect(store.get(namespaceA, userGlobal, globalRec.id)?.status).toBe('active')
+    expect(store.search({
+      context: { workspace: '/work/alpha', agentPreset: 'preset-alpha', namespace: namespaceA },
+      query: 'tactic',
+    }).map(h => h.record.id)).toEqual([presetAlphaRec.id])
+
+    // Same-identity sensitive target must still reject explicitly.
+    expect(() => store.consolidate({
+      consolidationId: 'cons-iso-sensitive',
+      idempotencyKey: 'cons-iso-sensitive-key',
+      actor: 'agent-tool',
+      reason: 'Attempt superseding same-identity sensitive record',
+      namespace: namespaceA,
+      upserts: [{
+        op: 'add',
+        identity: userBeta,
+        supersedesIds: [betaSensitive.id],
+        entry: entry('Should fail on sensitive target'),
+      }],
+    })).toThrowError(expect.objectContaining({ code: 'invalid-entry' }))
+    expect(store.get(namespaceA, userBeta, betaSensitive.id)?.status).toBe('active')
+    store.close()
+  })
+
+  test('Tier 5: rollbackConsolidation does not create duplicate active records when an identical active memory was added post-consolidation', async () => {
+    const dbPath = await temporaryPath('rollback-dedup.sqlite')
+    const store = new MemoryStore({ path: dbPath, now: () => 70_000 })
+
+    const recA = store.applyApprovedMutation({
+      op: 'add',
+      idempotencyKey: 'dedup:a',
+      namespace: namespaceA,
+      identity: userWorkspace,
+      entry: entry('User prefers dark mode always'),
+    })
+    const recB = store.applyApprovedMutation({
+      op: 'add',
+      idempotencyKey: 'dedup:b',
+      namespace: namespaceA,
+      identity: userWorkspace,
+      entry: entry('User dislikes bright themes'),
+    })
+
+    const cons = store.consolidate({
+      consolidationId: 'consol-dedup-1',
+      idempotencyKey: 'consol-dedup-1-key',
+      actor: 'dreaming',
+      reason: 'Consolidate dark mode preferences',
+      namespace: namespaceA,
+      upserts: [{
+        op: 'add',
+        identity: userWorkspace,
+        supersedesIds: [recA.id, recB.id],
+        entry: entry('User strongly prefers dark mode over bright themes'),
+      }],
+    })
+    expect(cons.upserted).toHaveLength(1)
+    expect(cons.supersededIds).toEqual([recA.id, recB.id])
+    const recC = cons.upserted[0]!
+
+    // Add D with exact same content/scope/identity/namespace as retired A
+    const recD = store.applyApprovedMutation({
+      op: 'add',
+      idempotencyKey: 'dedup:d',
+      namespace: namespaceA,
+      identity: userWorkspace,
+      entry: entry('User prefers dark mode always'),
+    })
+    expect(recD.id).not.toBe(recA.id)
+
+    const rollback = store.rollbackConsolidation('consol-dedup-1')
+    expect(rollback.reverted).toBe(true)
+    expect(rollback.restoredIds).toEqual([recB.id])
+    expect(store.get(namespaceA, userWorkspace, recC.id)).toBeUndefined()
+    expect(store.get(namespaceA, userWorkspace, recB.id)?.status).toBe('active')
+    expect(store.get(namespaceA, userWorkspace, recD.id)?.status).toBe('active')
+
+    // Assert directly against SQLite that at most 1 active row exists for recA's contentHash + namespace + identity
+    store.close()
+    const db = new DatabaseSync(dbPath)
+    const activeRows = db.prepare(`
+      SELECT id, content, status FROM memory_records
+      WHERE content_hash = ? AND namespace_key = ? AND owner = ? AND scope = ? AND workspace = ? AND agent_preset = ?
+        AND status = 'active'
+    `).all(
+      recA.contentHash,
+      memoryOwnerNamespaceKey(namespaceA),
+      userWorkspace.owner,
+      userWorkspace.scope,
+      userWorkspace.workspace ?? '',
+      userWorkspace.agentPreset ?? '',
+    ) as Array<{ id: string; content: string; status: string }>
+    db.close()
+    expect(activeRows).toHaveLength(1)
+    expect(activeRows[0]!.id).toBe(recD.id)
+  })
+
+  test('Tier 5: rollbackConsolidation retires in-place replaced record instead of creating duplicate active row when identical memory exists', async () => {
+    const dbPath = await temporaryPath('rollback-replace-dedup.sqlite')
+    const store = new MemoryStore({ path: dbPath, now: () => 80_000 })
+
+    const recA = store.applyApprovedMutation({
+      op: 'add',
+      idempotencyKey: 'rdedup:a',
+      namespace: namespaceA,
+      identity: userWorkspace,
+      entry: entry('Legacy preference value'),
+    })
+    store.consolidate({
+      consolidationId: 'consol-replace-dedup',
+      idempotencyKey: 'consol-replace-dedup-key',
+      actor: 'dreaming',
+      reason: 'In-place replace',
+      namespace: namespaceA,
+      upserts: [{
+        op: 'replace',
+        identity: userWorkspace,
+        id: recA.id,
+        expectedVersion: recA.version,
+        entry: entry('Consolidated preference value'),
+      }],
+    })
+    const recD = store.applyApprovedMutation({
+      op: 'add',
+      idempotencyKey: 'rdedup:d',
+      namespace: namespaceA,
+      identity: userWorkspace,
+      entry: entry('Legacy preference value'),
+    })
+
+    const rollback = store.rollbackConsolidation('consol-replace-dedup')
+    expect(rollback.reverted).toBe(true)
+    expect(rollback.restoredIds).toEqual([])
+    expect(store.get(namespaceA, userWorkspace, recA.id)).toBeUndefined()
+    expect(store.get(namespaceA, userWorkspace, recD.id)?.content).toBe('Legacy preference value')
+
+    store.close()
+    const db = new DatabaseSync(dbPath)
+    const activeRows = db.prepare(`
+      SELECT id FROM memory_records
+      WHERE content_hash = ? AND namespace_key = ? AND status = 'active'
+    `).all(recA.contentHash, memoryOwnerNamespaceKey(namespaceA)) as Array<{ id: string }>
+    db.close()
+    expect(activeRows).toHaveLength(1)
+    expect(activeRows[0]!.id).toBe(recD.id)
   })
 })

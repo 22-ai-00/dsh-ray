@@ -57,6 +57,46 @@ describe('RSI memory learning setup admission', () => {
     expect(() => validateRsiMemoryLearningSetup(input, owner, 100_000)).toThrow('limits')
   })
 
+  test('requires finite expiry on learning, review, and adoption grants and rejects non-finite or expired bounds', () => {
+    for (const key of ['learning', 'reviews', 'adoption'] as const) {
+      const missing = setup()
+      delete missing[key].expiresAt
+      if (key === 'reviews') {
+        missing.adoption.reviewAuthorityDigest = growthObjectDigest(missing.reviews)
+        missing.learning.reviewAuthorityDigest = growthObjectDigest(missing.reviews)
+      } else if (key === 'adoption') {
+        missing.learning.adoptionGrantDigest = growthObjectDigest(missing.adoption)
+      }
+      expect(() => validateRsiMemoryLearningSetup(missing, owner, 100_000)).toThrow('expiry')
+
+      const base = setup()
+      const explicitUndefined = { ...base, [key]: { ...base[key], expiresAt: undefined } }
+      if (key === 'reviews') {
+        explicitUndefined.adoption.reviewAuthorityDigest = growthObjectDigest(missing.reviews)
+        explicitUndefined.learning.reviewAuthorityDigest = growthObjectDigest(missing.reviews)
+      } else if (key === 'adoption') {
+        explicitUndefined.learning.adoptionGrantDigest = growthObjectDigest(missing.adoption)
+      }
+      expect(() => validateRsiMemoryLearningSetup(explicitUndefined, owner, 100_000)).toThrow('expiry')
+    }
+
+    const expiredReview = setup()
+    expiredReview.reviews.expiresAt = 100_000
+    expiredReview.adoption.reviewAuthorityDigest = growthObjectDigest(expiredReview.reviews)
+    expiredReview.learning.reviewAuthorityDigest = growthObjectDigest(expiredReview.reviews)
+    expect(() => validateRsiMemoryLearningSetup(expiredReview, owner, 100_000)).toThrow('expiry')
+
+    const expiredAdoption = setup()
+    expiredAdoption.adoption.expiresAt = 100_000
+    expiredAdoption.learning.adoptionGrantDigest = growthObjectDigest(expiredAdoption.adoption)
+    expect(() => validateRsiMemoryLearningSetup(expiredAdoption, owner, 100_000)).toThrow('expiry')
+
+    const outlivesAdoption = setup()
+    outlivesAdoption.adoption.expiresAt = 150_000
+    outlivesAdoption.learning.adoptionGrantDigest = growthObjectDigest(outlivesAdoption.adoption)
+    expect(() => validateRsiMemoryLearningSetup(outlivesAdoption, owner, 100_000)).toThrow('expiry')
+  })
+
   test('rejects hidden limits fields, getters, and a run cost greater than the finite period limit', () => {
     const hidden = setup()
     Object.defineProperty(hidden.limits, 'hidden', { value: 1, enumerable: false })

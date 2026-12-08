@@ -1166,6 +1166,108 @@ export class RayCognitiveLoopRuntime {
     if (this.closed || this.abortController.signal.aborted) return
     const route = await this.resolveLlmRoute()
     if (route === undefined) return
+
+    interface ReflectionMemoryIdentity {
+      owner: 'agent' | 'user'
+      scope: 'user-global' | 'workspace'
+      workspace?: string
+      agentPreset?: string
+    }
+    interface ReflectionMemoryRecord {
+      id: string
+      version: number
+      kind: 'fact' | 'experience' | 'preference' | 'instruction'
+      content: string
+      sensitivity?: 'private' | 'sensitive'
+      owner?: 'agent' | 'user'
+      scope?: 'user-global' | 'workspace'
+      workspace?: string
+      agentPreset?: string
+      status?: string
+    }
+    interface ReflectionMemoryConflictCluster {
+      kind: string
+      key: string
+      reason: string
+      recordIds: readonly string[]
+      records: readonly ReflectionMemoryRecord[]
+    }
+    interface ReflectionPersonalMemoryPort {
+      inspectMemorySummary?: (options?: { workspace?: string; limit?: number }) => {
+        records: readonly ReflectionMemoryRecord[]
+        conflicts: readonly ReflectionMemoryConflictCluster[]
+      }
+      consolidateMemories?: (input: {
+        consolidationId: string
+        idempotencyKey: string
+        actor: 'reflection'
+        reason: string
+        workspace?: string
+        upserts?: readonly unknown[]
+        retire?: readonly unknown[]
+      }) => unknown
+      recordReflectionMemory?: (input: {
+        content: string
+        kind?: 'fact' | 'experience' | 'preference'
+        reflectionId: string
+      }) => unknown
+      episodicRuntime?: () => {
+        recall?: (args: { query?: string; limit?: number }) => {
+          episodes?: readonly { episodeId?: string; title?: string; summary?: string }[]
+          turns?: readonly { role?: string; text?: string; channel?: string; tainted?: boolean }[]
+        }
+      } | undefined
+    }
+
+    const personalMemory = this.ctx.get('personalMemory' as never, false) as ReflectionPersonalMemoryPort | undefined
+    const memoryById = new Map<string, ReflectionMemoryRecord>()
+    const inspectedRecords: ReflectionMemoryRecord[] = []
+    const inspectedConflicts: ReflectionMemoryConflictCluster[] = []
+    try {
+      const inspected = personalMemory?.inspectMemorySummary?.({ limit: 24 })
+      if (inspected !== undefined) {
+        for (const rec of inspected.records ?? []) {
+          if (rec !== null && typeof rec === 'object' && rec.sensitivity === 'private' && typeof rec.id === 'string') {
+            memoryById.set(rec.id, rec)
+            inspectedRecords.push(rec)
+          }
+        }
+        for (const cluster of inspected.conflicts ?? []) {
+          if (cluster !== null && typeof cluster === 'object') {
+            const privateClusterRecords = (cluster.records ?? []).filter(
+              (rec): rec is ReflectionMemoryRecord =>
+                rec !== null && typeof rec === 'object' && rec.sensitivity === 'private' && typeof rec.id === 'string',
+            )
+            for (const rec of privateClusterRecords) {
+              memoryById.set(rec.id, rec)
+            }
+            if (privateClusterRecords.length >= 2) {
+              inspectedConflicts.push({ ...cluster, records: privateClusterRecords })
+            }
+          }
+        }
+      }
+    } catch { /* best-effort memory inspection */ }
+
+    const recalledEpisodes: string[] = []
+    const recalledTurns: string[] = []
+    try {
+      const recall = personalMemory?.episodicRuntime?.()?.recall?.({ limit: 8 })
+      for (const ep of recall?.episodes ?? []) {
+        const title = typeof ep.title === 'string' ? ep.title.trim() : ''
+        if (title !== '') {
+          recalledEpisodes.push(`[${ep.episodeId ?? 'ep'}] ${title.slice(0, 120)}`)
+        }
+      }
+      for (const turn of recall?.turns ?? []) {
+        if (turn.tainted === true) continue
+        const text = typeof turn.text === 'string' ? turn.text.replace(/\s+/gu, ' ').trim() : ''
+        if (text !== '') {
+          recalledTurns.push(`[${turn.role ?? 'turn'}] ${text.slice(0, 180)}`)
+        }
+      }
+    } catch { /* best-effort episodic recall */ }
+
     const wisdomQuery = [
       record.cadence,
       promptContext.conversationNote ?? '',
@@ -1188,6 +1290,18 @@ export class RayCognitiveLoopRuntime {
       ...(promptContext.conversationNote ? [`近期对话线索：${promptContext.conversationNote}`] : []),
       ...(promptContext.outcomesSummary ? [`近 200 条候选演进结果核对：${promptContext.outcomesSummary}`] : []),
       `客观成长指标：tasks=${promptContext.growth.ownerService.totalOwnerTasks}, corrections=${promptContext.growth.ownerService.correctionCount}, newly_regressed=${promptContext.growth.ownerService.newlyRegressedCount}, persistent_gap=${promptContext.growth.ownerService.persistentGapCount}`,
+      ...(inspectedRecords.length > 0
+        ? [`现有活跃私有记忆（${inspectedRecords.length} 项）：${inspectedRecords.slice(0, 24).map(r => `[id=${r.id} v=${r.version} ${r.kind}] ${r.content.slice(0, 180)}`).join('；')}`]
+        : []),
+      ...(inspectedConflicts.length > 0
+        ? [`待消解记忆冲突簇（${inspectedConflicts.length} 组）：${inspectedConflicts.map(c => `[${c.kind}:${c.key}] ${c.reason}（涉及: ${c.records.map(r => `${r.id}: ${r.content.slice(0, 100)}`).join(' | ')}）`).join('；')}`]
+        : []),
+      ...(recalledEpisodes.length > 0
+        ? [`近期情景片段标题（${recalledEpisodes.length} 项）：${recalledEpisodes.slice(0, 4).join('；')}`]
+        : []),
+      ...(recalledTurns.length > 0
+        ? [`近期情景对话回溯（${recalledTurns.length} 条）：${recalledTurns.slice(0, 8).join('；')}`]
+        : []),
       ...(promptContext.recentIdeas.length > 0
         ? [`近期点子池（${promptContext.recentIdeas.length} 项）：${promptContext.recentIdeas.map(i => `[${i.source}] ${i.title}`).join('；')}`]
         : []),
@@ -1197,12 +1311,12 @@ export class RayCognitiveLoopRuntime {
       ...(taughtMemories.length > 0
         ? [`可参考的跨机传授经验记忆（${taughtMemories.length} 项）：${taughtMemories.map(m => `[传授自 ${formatTeacher(m.provenance)} | ${m.kind}] ${m.content.slice(0, 240)}`).join('；')}`]
         : []),
-      `可返回纯文本洞见，或返回 JSON（{ "summary": "...", "memories": [{ "content": "..." }], "skillDraft": { "slug": "...", "title": "...", "instructions": "..." }, "pluginCandidate": { "slug": "...", "description": "..." }, "ideas": [{ "title": "...", "summary": "..." }] }）。`,
+      `可返回纯文本洞见，或返回 JSON（{ "summary": "...", "memories": [{ "content": "..." }], "memoryActions": [{ "op": "add|replace|supersede|remove|merge", "targetId": "可选旧记录ID", "supersedesIds": ["可选被取代ID"], "kind": "fact|experience|preference|instruction", "content": "...", "reason": "..." }], "skillDraft": { "slug": "...", "title": "...", "instructions": "..." }, "pluginCandidate": { "slug": "...", "description": "..." }, "ideas": [{ "title": "...", "summary": "..." }] }）。若存在记忆冲突或过期记忆，优先在 memoryActions 中直接归并、取代或清理。`,
     ].join('\n')
 
     const result = await this.streamTextWithLlm(
       route,
-      '你是 Ray 的四级自主反思与联想引擎。结合客观验证结果与近期线索沉淀真实洞见，仅在确有价值时建议记忆、技能或插件草案。',
+      '你是 Ray 的四级自主反思与联想引擎。结合客观验证结果、活跃私有记忆、记忆冲突簇与近期情景线索沉淀真实洞见，主动通过 memoryActions 消解冲突、整合冗余并淘汰过期记忆。',
       prompt,
       1024,
     )
@@ -1217,6 +1331,7 @@ export class RayCognitiveLoopRuntime {
     let parsed: {
       summary?: unknown
       memories?: unknown
+      memoryActions?: unknown
       skillDraft?: unknown
       pluginCandidate?: unknown
       ideas?: unknown
@@ -1265,15 +1380,244 @@ export class RayCognitiveLoopRuntime {
     })
 
     if (parsed !== undefined && !this.closed) {
-      if (Array.isArray(parsed.memories)) {
-        const personalMemory = this.ctx.get('personalMemory' as never, false) as {
-          recordReflectionMemory?: (input: {
-            content: string
-            kind?: 'fact' | 'experience' | 'preference'
-            reflectionId: string
-          }) => unknown
-        } | undefined
-        for (const mem of parsed.memories) {
+      const ALLOWED_KINDS = new Set(['fact', 'experience', 'preference', 'instruction'])
+      const normalizeKind = (raw: unknown): 'fact' | 'experience' | 'preference' | 'instruction' =>
+        typeof raw === 'string' && ALLOWED_KINDS.has(raw)
+          ? (raw as 'fact' | 'experience' | 'preference' | 'instruction')
+          : 'fact'
+      const identityFromRecord = (rec: ReflectionMemoryRecord): ReflectionMemoryIdentity => {
+        const owner = rec.owner === 'agent' ? 'agent' : 'user'
+        const scope = rec.scope === 'workspace' && typeof rec.workspace === 'string' && rec.workspace.startsWith('/')
+          ? 'workspace'
+          : 'user-global'
+        return {
+          owner,
+          scope,
+          ...(scope === 'workspace' ? { workspace: rec.workspace } : {}),
+          ...(owner === 'agent' ? { agentPreset: rec.agentPreset?.trim() || 'primary' } : {}),
+        }
+      }
+      const sameIdentity = (a: ReflectionMemoryIdentity, b: ReflectionMemoryIdentity): boolean =>
+        a.owner === b.owner
+        && a.scope === b.scope
+        && (a.workspace ?? '') === (b.workspace ?? '')
+        && (a.agentPreset ?? '') === (b.agentPreset ?? '')
+
+      const rawActions = Array.isArray(parsed.memoryActions) ? parsed.memoryActions : []
+      const rawMemories = Array.isArray(parsed.memories) ? parsed.memories : []
+
+      if (typeof personalMemory?.consolidateMemories === 'function') {
+        const nowObs = Date.now()
+        const upserts: unknown[] = []
+        const retire: unknown[] = []
+        const mutatedIds = new Set<string>()
+        const validOps = new Set(['add', 'replace', 'supersede', 'remove', 'merge'])
+
+        const resolveAvailable = (id: unknown): ReflectionMemoryRecord | undefined => {
+          if (typeof id !== 'string') return undefined
+          const clean = id.trim()
+          if (clean === '' || mutatedIds.has(clean)) return undefined
+          const rec = memoryById.get(clean)
+          if (rec === undefined || rec.sensitivity !== 'private') return undefined
+          return rec
+        }
+
+        for (const item of rawActions) {
+          if (item === null || typeof item !== 'object' || Array.isArray(item)) continue
+          const act = item as {
+            op?: unknown
+            targetId?: unknown
+            supersedesIds?: unknown
+            kind?: unknown
+            content?: unknown
+          }
+          if (typeof act.op !== 'string' || !validOps.has(act.op)) continue
+          const op = act.op as 'add' | 'replace' | 'supersede' | 'remove' | 'merge'
+          const kind = normalizeKind(act.kind)
+          const content = typeof act.content === 'string' ? act.content.trim() : ''
+          const extraIds = Array.isArray(act.supersedesIds) ? act.supersedesIds : []
+
+          if (op === 'remove') {
+            const removeCandidates = [act.targetId, ...extraIds]
+            for (const candidateId of removeCandidates) {
+              const target = resolveAvailable(candidateId)
+              if (target === undefined) continue
+              mutatedIds.add(target.id)
+              retire.push({
+                identity: identityFromRecord(target),
+                id: target.id,
+                expectedVersion: target.version,
+                status: 'removed',
+              })
+            }
+            continue
+          }
+
+          if (content === '') continue
+          const entry = {
+            kind,
+            content,
+            sensitivity: 'private' as const,
+            trust: 'agent-observed' as const,
+            confidence: 0.75,
+            provenance: {
+              source: `reflection:${record.reflectionId}`,
+              observedAt: nowObs,
+            },
+          }
+
+          if (op === 'replace') {
+            const primary = resolveAvailable(act.targetId)
+            if (primary === undefined) continue
+            mutatedIds.add(primary.id)
+            const primaryIdentity = identityFromRecord(primary)
+            const sameIdentitySupersedes: string[] = []
+            for (const supId of extraIds) {
+              const supTarget = resolveAvailable(supId)
+              if (supTarget === undefined) continue
+              mutatedIds.add(supTarget.id)
+              const supIdentity = identityFromRecord(supTarget)
+              if (sameIdentity(supIdentity, primaryIdentity)) {
+                sameIdentitySupersedes.push(supTarget.id)
+              } else {
+                retire.push({
+                  identity: supIdentity,
+                  id: supTarget.id,
+                  expectedVersion: supTarget.version,
+                  status: 'superseded',
+                  supersededBy: primary.id,
+                })
+              }
+            }
+            upserts.push({
+              op: 'replace',
+              identity: primaryIdentity,
+              id: primary.id,
+              expectedVersion: primary.version,
+              ...(sameIdentitySupersedes.length > 0 ? { supersedesIds: sameIdentitySupersedes } : {}),
+              entry,
+            })
+            continue
+          }
+
+          if (op === 'merge') {
+            const candidates: ReflectionMemoryRecord[] = []
+            for (const cid of [act.targetId, ...extraIds]) {
+              const target = resolveAvailable(cid)
+              if (target !== undefined) {
+                mutatedIds.add(target.id)
+                candidates.push(target)
+              }
+            }
+            const primary = candidates[0]
+            if (primary !== undefined) {
+              const primaryIdentity = identityFromRecord(primary)
+              const sameIdentitySupersedes: string[] = []
+              for (const other of candidates.slice(1)) {
+                const otherIdentity = identityFromRecord(other)
+                if (sameIdentity(otherIdentity, primaryIdentity)) {
+                  sameIdentitySupersedes.push(other.id)
+                } else {
+                  retire.push({
+                    identity: otherIdentity,
+                    id: other.id,
+                    expectedVersion: other.version,
+                    status: 'superseded',
+                    supersededBy: primary.id,
+                  })
+                }
+              }
+              upserts.push({
+                op: 'replace',
+                identity: primaryIdentity,
+                id: primary.id,
+                expectedVersion: primary.version,
+                ...(sameIdentitySupersedes.length > 0 ? { supersedesIds: sameIdentitySupersedes } : {}),
+                entry,
+              })
+            } else {
+              upserts.push({
+                op: 'add',
+                identity: { owner: 'user', scope: 'user-global' },
+                entry,
+              })
+            }
+            continue
+          }
+
+          // 'add' or 'supersede'
+          const supCandidates: ReflectionMemoryRecord[] = []
+          const supInputIds = op === 'supersede' ? [act.targetId, ...extraIds] : extraIds
+          for (const cid of supInputIds) {
+            const target = resolveAvailable(cid)
+            if (target !== undefined) {
+              mutatedIds.add(target.id)
+              supCandidates.push(target)
+            }
+          }
+          const primaryIdentity: ReflectionMemoryIdentity = supCandidates[0] !== undefined
+            ? identityFromRecord(supCandidates[0])
+            : { owner: 'user', scope: 'user-global' }
+          const sameIdentitySupersedes: string[] = []
+          for (const sup of supCandidates) {
+            const supIdentity = identityFromRecord(sup)
+            if (sameIdentity(supIdentity, primaryIdentity)) {
+              sameIdentitySupersedes.push(sup.id)
+            } else {
+              retire.push({
+                identity: supIdentity,
+                id: sup.id,
+                expectedVersion: sup.version,
+                status: 'superseded',
+              })
+            }
+          }
+          upserts.push({
+            op: 'add',
+            identity: primaryIdentity,
+            ...(sameIdentitySupersedes.length > 0 ? { supersedesIds: sameIdentitySupersedes } : {}),
+            entry,
+          })
+        }
+
+        for (const mem of rawMemories) {
+          if (mem !== null && typeof mem === 'object' && typeof (mem as { content?: unknown }).content === 'string') {
+            const content = (mem as { content: string }).content.trim()
+            if (content !== '') {
+              const kind = normalizeKind((mem as { kind?: unknown }).kind)
+              upserts.push({
+                op: 'add',
+                identity: { owner: 'user', scope: 'user-global' },
+                entry: {
+                  kind,
+                  content,
+                  sensitivity: 'private',
+                  trust: 'agent-observed',
+                  confidence: 0.7,
+                  provenance: {
+                    source: `reflection:${record.reflectionId}`,
+                    observedAt: nowObs,
+                  },
+                },
+              })
+            }
+          }
+        }
+
+        if (upserts.length > 0 || retire.length > 0) {
+          try {
+            personalMemory.consolidateMemories({
+              consolidationId: `reflection:${record.reflectionId}`,
+              idempotencyKey: `reflection:${record.reflectionId}`,
+              actor: 'reflection',
+              reason: synthesizedSummary.slice(0, 240) || `Reflection consolidation (${record.cadence})`,
+              upserts,
+              retire,
+            })
+          } catch { /* ignore */ }
+        }
+      } else {
+        for (const mem of rawMemories) {
           if (mem !== null && typeof mem === 'object' && typeof (mem as { content?: unknown }).content === 'string') {
             const content = (mem as { content: string }).content.trim()
             if (content !== '') {
@@ -1286,6 +1630,22 @@ export class RayCognitiveLoopRuntime {
               } catch { /* ignore */ }
             }
           }
+        }
+        for (const item of rawActions) {
+          if (item === null || typeof item !== 'object' || Array.isArray(item)) continue
+          const act = item as { op?: unknown; kind?: unknown; content?: unknown }
+          if (act.op === 'remove' || typeof act.content !== 'string') continue
+          const content = act.content.trim()
+          if (content === '') continue
+          const rawKind = normalizeKind(act.kind)
+          const fallbackKind = rawKind === 'instruction' ? 'fact' : rawKind
+          try {
+            personalMemory?.recordReflectionMemory?.({
+              content,
+              kind: fallbackKind,
+              reflectionId: record.reflectionId,
+            })
+          } catch { /* ignore */ }
         }
       }
 
@@ -1589,7 +1949,7 @@ export class RayCognitiveLoopRuntime {
     requiresExternalEffect: boolean
     internalOnly?: boolean
   }): RayIdeaTier {
-    if (input.requiresExternalEffect || (!input.internalOnly && input.combinedScore >= this.tuning.proposeWorkThreshold)) {
+    if (input.requiresExternalEffect) {
       return 'propose_work'
     }
     if (!input.internalOnly && input.combinedScore >= this.tuning.naturalMentionThreshold) {
@@ -1652,7 +2012,11 @@ export class RayCognitiveLoopRuntime {
     )
 
     let explorationConsumed = false
-    if (tier === 'silent_explore' && input.autoExplore !== false) {
+    if (
+      !requiresExternalEffect
+      && input.autoExplore !== false
+      && (tier === 'silent_explore' || (tier === 'natural_mention' && combinedScore >= this.tuning.silentExploreThreshold))
+    ) {
       const explored = this.exploreIdea(ideaId, 300)
       explorationConsumed = explored.explored
     }

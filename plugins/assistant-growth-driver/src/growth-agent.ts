@@ -1411,6 +1411,8 @@ export async function runGrowthAgent(ctx: Context, input: GrowthAgentInput): Pro
       releasePreauthorizationEffect = ctx.effect(() => closePreauthorization, 'assistant-growth-driver.work-item-preauthorization')
       combined.addEventListener('abort', closePreauthorization, { once: true })
     }
+    ;(policy as { raySelf?: { setSessionRole?: (id: string, role: string) => void } })
+      .raySelf?.setSessionRole?.(String(sessionId), 'worker-free')
     handle = await agents.create({
       sessionId,
       meta: { cwd: authority.scope.workspace, agentPreset: authority.scope.preset },

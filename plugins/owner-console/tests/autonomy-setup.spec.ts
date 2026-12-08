@@ -1,6 +1,6 @@
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { Context } from '@deepseek-ai/cordis'
 import TypertRegistry from '@deepseek-ai/dsh-typert-registry'
@@ -1537,5 +1537,48 @@ describe('autonomy-setup wizard', () => {
     expect(written).toContain(join(dshHome, 'assistant-memory-learning', 'web.sqlite'))
     expect(written).toContain(join(dshHome, 'assistant-dreaming', 'web.sqlite'))
     expect(written).toContain(join(dshHome, 'assistant-growth-driver', 'web-usage.sqlite'))
+  })
+
+  it('reports overallReady=true under active Ray Home without static budgets, wizard rules, or 3 signed authorities, while keeping strict checks for rayHome=false', async () => {
+    const { root, dshHome, profileDir, workspace } = createTempProfile()
+    dirs.push(root)
+    const rayHome = join(root, 'ray-home')
+    const deliveryDb = join(rayHome, 'state', 'assistant-delivery', 'state.sqlite')
+    mkdirSync(dirname(deliveryDb), { recursive: true })
+    seedDeliveryOwnerSqlite(deliveryDb, 'web', 'principal_ootb', 1)
+    const patchPath = join(profileDir, 'cordis.patch.yml')
+    writeFileSync(patchPath, [
+      '- id: dsh-ray-personal-assistant',
+      '  name: "@dsh-ray/personal-assistant"',
+      '  config:',
+      '    assistantPolicy:',
+      `      rayHome: ${JSON.stringify(rayHome)}`,
+      '    assistantAutomations:',
+      '      schedulerEnabled: true',
+      '- id: dsh-ray-assistant-delivery',
+      '  name: "@dsh-ray/assistant-delivery"',
+      '  config:',
+      '    ownerRoutes:',
+      `      - ${JSON.stringify(makeWebOwnerRoute('web', workspace))}`,
+      '',
+    ].join('\n'), 'utf8')
+
+    const { host } = createHostContext({
+      dshHome,
+      profileDir,
+      descriptors: [{ ns: 'agent-default-model', value: { provider: 'deepseek-official', model: 'deepseek-chat' } }],
+    })
+    const ootbStatus = await inspectAutonomyWizardStatus(host, { env: { RAY_HOME: rayHome } })
+    expect(ootbStatus.rayHomeActive).toBe(true)
+    expect(ootbStatus.grants.memoryLearning.threeAuthoritiesIndependent).toBe(false)
+    expect(ootbStatus.grants.assistantPolicy.ready).toBe(true)
+    expect(ootbStatus.overallReady).toBe(true)
+
+    const disabledRayPatch = readFileSync(patchPath, 'utf8').replace(`rayHome: ${JSON.stringify(rayHome)}`, 'rayHome: false')
+    writeFileSync(patchPath, disabledRayPatch, 'utf8')
+    const strictStatus = await inspectAutonomyWizardStatus(host, { env: { RAY_HOME: 'false' } })
+    expect(strictStatus.rayHomeActive).toBe(false)
+    expect(strictStatus.grants.assistantPolicy.ready).toBe(false)
+    expect(strictStatus.overallReady).toBe(false)
   })
 })

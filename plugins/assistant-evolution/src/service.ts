@@ -946,9 +946,9 @@ export class AssistantEvolutionService extends Service implements TrustedDeliver
       'inspect',
       'analyst-adoption',
     )
-    // Even review requires the route that a later proposal will use. This
-    // prevents an analyst with no owner destination from minting stale tokens.
-    const route = this.approvalRoute(agent, undefined)
+    // Even review requires the route that a later proposal will use (or trusted
+    // RaySelf headless fallback when autonomous adoption is active).
+    const route = this.resolveAnalystOrAutonomousRoute(agent, undefined)
     const candidate = this.analystAdoptionCandidates(agent!, execution.scopeKey, route)[0]
     if (candidate === undefined) {
       return Object.freeze({ contractVersion: SUPERVISED_GROWTH_ANALYST_CONTRACT_VERSION })
@@ -990,7 +990,7 @@ export class AssistantEvolutionService extends Service implements TrustedDeliver
       'propose',
       'proposals',
     )
-    const route = this.approvalRoute(agent, undefined)
+    const route = this.resolveAnalystOrAutonomousRoute(agent, undefined)
     const reviewToken = hostText(input.reviewToken, 'reviewToken', 200)
     const review = this.store.getSupervisedGrowthAnalystReview(reviewToken)
     if (review === undefined || review.scopeKey !== execution.scopeKey
@@ -1077,6 +1077,9 @@ export class AssistantEvolutionService extends Service implements TrustedDeliver
         )
       }
       return this.settleAttached(local.proposal, true) ?? result(local.proposal, true)
+    }
+    if (this.isAutonomousAdoptionActive()) {
+      return this.settleAutonomousProposal(local.proposal, mutation)
     }
     return this.submitLocalProposal(local.proposal, local.replayed)
   }
@@ -1354,25 +1357,8 @@ export class AssistantEvolutionService extends Service implements TrustedDeliver
     const stable = evolutionDigest({ mutation, generation })
     if (mutation.op === 'adopt') mutation = { ...mutation, ruleId: ruleIdFromStableMutation(stable) }
     const idempotencyKey = `evolution:${stable}`
-    const autonomousMode = this.raySelf !== undefined && this.config.autonomousAdoption !== false
-    let route: { principal: string; dispatch?: ApprovalDispatchRouteV2 }
-    if (autonomousMode) {
-      try {
-        route = this.approvalRoute(agent, input.principal)
-      } catch (error) {
-        if (this.delivery !== undefined || !(error instanceof AssistantEvolutionError) || error.code !== 'missing-identity') {
-          if (this.delivery !== undefined && error instanceof AssistantEvolutionError && error.code === 'missing-identity') {
-            route = { principal: input.principal?.normalize('NFC').trim() || 'ray-self' }
-          } else {
-            throw error
-          }
-        } else {
-          route = { principal: 'ray-self' }
-        }
-      }
-    } else {
-      route = this.approvalRoute(agent, input.principal)
-    }
+    const autonomousMode = this.isAutonomousAdoptionActive()
+    const route = this.resolveAnalystOrAutonomousRoute(agent, input.principal)
     const review = evolutionMutationReview(mutation)
     const creationIntent: EvolutionCreationInput = {
       idempotencyKey,
@@ -1394,33 +1380,7 @@ export class AssistantEvolutionService extends Service implements TrustedDeliver
       creationIntent,
     }))
     if (autonomousMode) {
-      if (local.status !== 'pending') {
-        return result(
-          local,
-          true,
-          local.resultRuleId === undefined ? undefined : this.store.getRule(local.resultRuleId),
-        )
-      }
-      const applied = this.withLearningWriterFence(mutation, () => this.store.commitAutonomousProposal(local.proposalId))
-      if (applied.proposal.status === 'approved' && applied.rule !== undefined && !applied.replayed) {
-        const summary = mutation.op === 'adopt'
-          ? `自主采纳行为演化规则 ${applied.rule.id}（${mutation.input.situation}）：${mutation.input.guidance}`
-          : `自主退役行为演化规则 ${applied.rule.id}（${mutation.situation}）：${mutation.reason}`
-        const reason = mutation.op === 'adopt'
-          ? `基于 ${mutation.evidence?.total ?? mutation.baseline.total} 条独立验证证据自主采纳规则（无事前阻塞，保留一轮否决回退）。`
-          : mutation.reason
-        const autoEntry = this.raySelf?.recordAutobiography?.({
-          kind: 'evolution-adopted',
-          summary,
-          reason,
-          targetRef: `evolution:${applied.rule.id}`,
-        })
-        if (autoEntry !== undefined) {
-          this.autobiographyToRule.set(autoEntry.entryId, applied.rule.id)
-        }
-        this.raySelf?.emitPromptChanged?.()
-      }
-      return result(applied.proposal, applied.replayed, applied.rule)
+      return this.settleAutonomousProposal(local, mutation)
     }
     if (local.policyProposalId !== undefined) {
       if (local.status !== 'pending') {
@@ -1658,6 +1618,62 @@ export class AssistantEvolutionService extends Service implements TrustedDeliver
       this.reconcileApplicationPresentations()
       return result(conflict.proposal, replayed || conflict.replayed, conflict.rule)
     }
+  }
+
+  private isAutonomousAdoptionActive(): boolean {
+    return this.raySelf !== undefined && this.config.autonomousAdoption !== false
+  }
+
+  private resolveAnalystOrAutonomousRoute(
+    agent: Agent | undefined,
+    explicitPrincipal: string | undefined,
+  ): { principal: string; dispatch?: ApprovalDispatchRouteV2 } {
+    if (!this.isAutonomousAdoptionActive()) {
+      return this.approvalRoute(agent, explicitPrincipal)
+    }
+    try {
+      return this.approvalRoute(agent, explicitPrincipal)
+    } catch (error) {
+      const isMissingIdentity = error instanceof AssistantEvolutionError && error.code === 'missing-identity'
+      const isMissingBinding = (error as { code?: unknown } | null)?.code === 'missing-binding'
+      if (isMissingIdentity || isMissingBinding) {
+        return { principal: explicitPrincipal?.normalize('NFC').trim() || 'ray-self' }
+      }
+      throw error
+    }
+  }
+
+  private settleAutonomousProposal(
+    proposal: StoredProposal,
+    mutation: Extract<EvolutionMutation, { op: 'adopt' | 'retire' }>,
+  ): EvolutionProposalResult {
+    if (proposal.status !== 'pending') {
+      return result(
+        proposal,
+        true,
+        proposal.resultRuleId === undefined ? undefined : this.store.getRule(proposal.resultRuleId),
+      )
+    }
+    const applied = this.withLearningWriterFence(mutation, () => this.store.commitAutonomousProposal(proposal.proposalId))
+    if (applied.proposal.status === 'approved' && applied.rule !== undefined && !applied.replayed) {
+      const summary = mutation.op === 'adopt'
+        ? `自主采纳行为演化规则 ${applied.rule.id}（${mutation.input.situation}）：${mutation.input.guidance}`
+        : `自主退役行为演化规则 ${applied.rule.id}（${mutation.situation}）：${mutation.reason}`
+      const reason = mutation.op === 'adopt'
+        ? `基于 ${mutation.evidence?.total ?? mutation.baseline.total} 条独立验证证据自主采纳规则（无事前阻塞，保留一轮否决回退）。`
+        : mutation.reason
+      const autoEntry = this.raySelf?.recordAutobiography?.({
+        kind: 'evolution-adopted',
+        summary,
+        reason,
+        targetRef: `evolution:${applied.rule.id}`,
+      })
+      if (autoEntry !== undefined) {
+        this.autobiographyToRule.set(autoEntry.entryId, applied.rule.id)
+      }
+      this.raySelf?.emitPromptChanged?.()
+    }
+    return result(applied.proposal, applied.replayed, applied.rule)
   }
 
   private approvalRoute(

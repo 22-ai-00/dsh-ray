@@ -1204,3 +1204,37 @@ test('published default Growth plugin preauthorizes its real native WorkItem too
   const ledger = new UsageStore(join(f.root, 'usage.sqlite'))
   try { expect(ledger.counts(acceptanceDigest(f.config.scope))).toEqual({ reviewed: 1 }) } finally { ledger.close() }
 })
+
+test('M3.3b: UsageLearningRuntime omits budgetId/budgetAmount when shouldUseFreeEnergyFallback is true, keeping HostAutomationRunner free-energy path intact', async () => {
+  fakeClock()
+  const f = await fixture({ budget: false })
+  const rayConfig = normalizeConfig({
+    enabled: true,
+    scope: f.config.scope!,
+    budgetId: 'assistant-growth-driver-runs',
+    budgetAmount: 1,
+    usageLearning: {
+      enabled: true,
+      scanBudgetId: 'assistant-growth-driver-scan',
+      scanBudgetAmount: 1,
+      databasePath: join(f.root, 'usage-free.sqlite'),
+    },
+  })
+  const reconcileSpy = vi.spyOn(f.automations, 'reconcileSystem')
+  const runtime = new UsageLearningRuntime(rayConfig, {
+    evaluation: f.evaluation,
+    automations: f.automations,
+    delivery: f.delivery,
+    review: f.review,
+    shouldUseFreeEnergyFallback: budgetId =>
+      budgetId === 'assistant-growth-driver-runs' || budgetId === 'assistant-growth-driver-scan',
+  })
+  cleanup.push(() => runtime.close())
+  f.append()
+  runtime.start()
+  await f.tick()
+  const scanReconcile = reconcileSpy.mock.calls.find(([arg]) => arg.automationId.startsWith('usage-scan-'))
+  expect(scanReconcile).toBeDefined()
+  expect(scanReconcile![0].definition.budgetId).toBeUndefined()
+  expect(scanReconcile![0].definition.budgetAmount).toBeUndefined()
+})

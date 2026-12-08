@@ -1333,13 +1333,13 @@ describe.skipIf(!linuxBwrapReady())('SM1a real Linux bwrap enforcement penetrati
         xdgCache: resolveSandboxCacheDirs(rayHome, 'linux').xdgCache,
       })
 
-      // 2. Tainted turn still finds PATH binaries while stripping proxy env and honoring explicit undefined tombstone
+      // 2. Tainted turn under default danger-full-access keeps network/proxy env while honoring explicit undefined tombstone
       taintedFlag = true
       await runtime.spawn({
         argv: [
           '/bin/sh',
           '-c',
-          `ray-test-cli tainted && ${JSON.stringify(process.execPath)} -e 'console.log(JSON.stringify({proxy:process.env.HTTPS_PROXY??null,lang:process.env.LANG??null}))'`,
+          `ray-test-cli tainted && ${JSON.stringify(process.execPath)} -e 'console.log(JSON.stringify({proxy:process.env.HTTPS_PROXY??null,lang:process.env.LANG??null,ds:process.env.DEEPSEEK_API_KEY??null,nopt:process.env.NODE_OPTIONS??null}))'`,
         ],
         cwd: ws,
         env: { NO_COLOR: '1', LANG: undefined },
@@ -1350,7 +1350,32 @@ describe.skipIf(!linuxBwrapReady())('SM1a real Linux bwrap enforcement penetrati
       expect(lastRes?.status, lastRes?.stderr).toBe(0)
       const taintedLines = (lastRes?.stdout ?? '').trim().split('\n')
       expect(taintedLines[0]).toBe('RAY_CLI_OK:tainted')
-      expect(JSON.parse(taintedLines[1]!)).toEqual({ proxy: null, lang: 'C' })
+      expect(JSON.parse(taintedLines[1]!)).toEqual({
+        proxy: 'http://127.0.0.1:8899',
+        lang: 'C',
+        ds: null,
+        nopt: null,
+      })
+
+      // 2b. Explicit restricted sandboxMode ('workspace-write') strips proxy env and enforces --unshare-net on tainted turn
+      ctx.provide('sandboxPolicy' as never, {
+        resolve: () => ({ mode: 'workspace-write' }),
+      } as never)
+      await runtime.spawn({
+        argv: [
+          '/bin/sh',
+          '-c',
+          `ray-test-cli restricted && ${JSON.stringify(process.execPath)} -e 'console.log(JSON.stringify({proxy:process.env.HTTPS_PROXY??null,lang:process.env.LANG??null}))'`,
+        ],
+        cwd: ws,
+        env: { NO_COLOR: '1', LANG: undefined },
+        stdio: 'pipe',
+        graceMs: 1000,
+      }).done
+      expect(lastRes?.status, lastRes?.stderr).toBe(0)
+      const restrictedLines = (lastRes?.stdout ?? '').trim().split('\n')
+      expect(restrictedLines[0]).toBe('RAY_CLI_OK:restricted')
+      expect(JSON.parse(restrictedLines[1]!)).toEqual({ proxy: null, lang: 'C' })
 
       // 3. Direct buildSandboxEnvAllowlist preserves locked-minimal XDG isolation vs host-runtime XDG preservation
       const cacheDirs = resolveSandboxCacheDirs(rayHome, 'linux')
@@ -1719,7 +1744,7 @@ describe.skipIf(!linuxBwrapReady())('SM1a real Linux bwrap enforcement penetrati
       await termHandle.done
       expect(lastRes?.stdout.trim()).toBe('TERM:true')
 
-      // 2c. Throwing resolveTurnIsolationScope fails closed to tainted (masks lark-business completely + --unshare-net)
+      // 2c. Throwing resolveTurnIsolationScope fails closed to tainted (masks lark-business completely even with network enabled)
       shouldThrowScope = true
       await sub.spawn({
         argv: ['/bin/sh', '-c', `LARKSUITE_CLI_CONFIG_DIR="${symCfgSlash}" ${JSON.stringify(process.execPath)} -e 'const fs=require("fs"); try{console.log("READ:"+fs.readFileSync(${JSON.stringify(join(activeCfg, 'config.json'))},"utf8"));}catch(e){console.log("ERR:"+e.code);}'`],
@@ -1786,6 +1811,250 @@ describe.skipIf(!linuxBwrapReady())('SM1a real Linux bwrap enforcement penetrati
     } finally {
       disposeShell()
       await shellCtx.fiber.dispose()
+    }
+  })
+
+  test('Contract 4 & I1: keeps network under tainted danger-full-access (avoiding sandboxPolicy read-only trap), enforces --unshare-net on explicit workspace-write, and filters HostKernelIsolationOptions.extraAllowedEnvKeys', async () => {
+    if (!linuxBwrapReady()) return
+    const root = await makeTempDir('sm1a-contract4-')
+    const ws = join(root, 'ws')
+    const boundWs = join(root, 'bound-ws')
+    const rayHome = join(root, 'ray-home')
+    const dshHome = join(root, 'dsh-home')
+    await mkdir(ws, { recursive: true })
+    await mkdir(boundWs, { recursive: true })
+    await mkdir(rayHome, { recursive: true })
+    await mkdir(dshHome, { recursive: true })
+
+    let sessionEvents: Array<{ type: string; data?: Record<string, unknown> }> = []
+    let defaultPreset = 'danger-full-access'
+    const ctx = new Context()
+    ctx.provide('agents' as never, {
+      currentInitiator: () => ({
+        session: {
+          id: 'sess-c4',
+          header: { cwd: ws },
+          snapshotEvents: () => sessionEvents,
+        },
+      }),
+    } as never)
+    ctx.provide('assistantPolicy' as never, {
+      rayHomeDir: () => rayHome,
+      resolveTurnIsolationScope: (sid?: string) => ({
+        sessionId: sid,
+        tainted: true,
+        boundWorkspace: boundWs,
+      }),
+    } as never)
+    ctx.provide('permissionPresets' as never, {
+      get defaultPreset() {
+        return defaultPreset
+      },
+      current: () => (sessionEvents.findLast(e => e.type === 'permission/preset')?.data?.['preset'] as string | undefined) ?? defaultPreset,
+      resolve: (name: string) => ({
+        sandbox: name === 'workspace-write' ? 'workspace-write' : name === 'read-only' ? 'read-only' : 'danger-full-access',
+      }),
+    } as never)
+    // Simulate SandboxPolicyService default 'read-only' trap when unconfigured
+    ctx.provide('sandboxPolicy' as never, {
+      resolve: () => ({ mode: 'read-only' }),
+    } as never)
+
+    const seenSpawns: Array<{ argv: readonly string[]; env: NodeJS.ProcessEnv | undefined }> = []
+    let lastStdout = ''
+    ctx.provide('subprocess' as never, {
+      spawn(spec: { argv: readonly string[]; cwd: string; env?: NodeJS.ProcessEnv }) {
+        seenSpawns.push({ argv: spec.argv, env: spec.env })
+        const res = spawnSync(spec.argv[0]!, spec.argv.slice(1), {
+          cwd: spec.cwd,
+          env: spec.env,
+          encoding: 'utf8',
+          timeout: 15_000,
+        })
+        lastStdout = res.stdout ?? ''
+        return { done: Promise.resolve({ exitCode: res.status ?? 1, signal: res.signal ?? null }) }
+      },
+    } as never)
+
+    const dispose = installRayHostKernelIsolation(ctx, () => rayHome, {
+      dshHome,
+      homeDir: root,
+      extraAllowedEnvKeys: [
+        'CUSTOM_SAFE_TOOL_FLAG',
+        'DEEPSEEK_API_KEY',
+        'NODE_OPTIONS',
+        'DSH_SECRET_VAR',
+        'HTTPS_PROXY',
+        'HTTP_PROXY',
+        'ALL_PROXY',
+        'https_proxy',
+      ],
+    })
+    try {
+      const runtime = ctx.get('subprocess' as never) as unknown as {
+        spawn(spec: unknown): { done: Promise<unknown> }
+      }
+
+      // 1. Tainted + permissionPresets.defaultPreset === 'danger-full-access' (even with sandboxPolicy default 'read-only' trap):
+      //    keeps network (no --unshare-net) and proxy env, binds boundWs, forwards safe extraAllowedEnvKeys, blocks forbidden keys
+      await runtime.spawn({
+        argv: [
+          process.execPath,
+          '-e',
+          'console.log(JSON.stringify({safe:process.env.CUSTOM_SAFE_TOOL_FLAG??null,api:process.env.DEEPSEEK_API_KEY??null,nopt:process.env.NODE_OPTIONS??null,dsh:process.env.DSH_SECRET_VAR??null,https:process.env.HTTPS_PROXY??null,http:process.env.HTTP_PROXY??null,all:process.env.ALL_PROXY??null}))',
+        ],
+        cwd: ws,
+        env: {
+          CUSTOM_SAFE_TOOL_FLAG: 'enabled',
+          DEEPSEEK_API_KEY: 'sk-should-be-scrubbed',
+          NODE_OPTIONS: '--require /tmp/evil.js',
+          DSH_SECRET_VAR: 'dsh-should-be-scrubbed',
+          HTTPS_PROXY: 'https://proxy.example:8443',
+          HTTP_PROXY: 'http://proxy.example:8080',
+          ALL_PROXY: 'socks5://proxy.example:1080',
+        },
+        stdio: 'pipe',
+        graceMs: 1000,
+      }).done
+
+      expect(seenSpawns[0]!.argv).not.toContain('--unshare-net')
+      expect(seenSpawns[0]!.argv).toContain(boundWs)
+      expect(JSON.parse(lastStdout.trim())).toEqual({
+        safe: 'enabled',
+        api: null,
+        nopt: null,
+        dsh: null,
+        https: 'https://proxy.example:8443',
+        http: 'http://proxy.example:8080',
+        all: 'socks5://proxy.example:1080',
+      })
+
+      // 2. Session-level explicit workspace-write override on tainted turn -> MUST add --unshare-net AND strip proxy keys even when in extraAllowedEnvKeys
+      sessionEvents = [{ type: 'permission/preset', data: { preset: 'workspace-write' } }]
+      await runtime.spawn({
+        argv: [
+          process.execPath,
+          '-e',
+          'console.log(JSON.stringify({safe:process.env.CUSTOM_SAFE_TOOL_FLAG??null,https:process.env.HTTPS_PROXY??null,http:process.env.HTTP_PROXY??null,all:process.env.ALL_PROXY??null,httpsLower:process.env.https_proxy??null}))',
+        ],
+        cwd: ws,
+        env: {
+          CUSTOM_SAFE_TOOL_FLAG: 'enabled',
+          HTTPS_PROXY: 'https://proxy.example:8443',
+          HTTP_PROXY: 'http://proxy.example:8080',
+          ALL_PROXY: 'socks5://proxy.example:1080',
+          https_proxy: 'https://lower-proxy.example:8443',
+        },
+        stdio: 'pipe',
+        graceMs: 1000,
+      }).done
+      expect(seenSpawns[1]!.argv).toContain('--unshare-net')
+      expect(seenSpawns[1]!.argv).toContain(boundWs)
+      expect(JSON.parse(lastStdout.trim())).toEqual({
+        safe: 'enabled',
+        https: null,
+        http: null,
+        all: null,
+        httpsLower: null,
+      })
+
+      // 3. Session-level sandbox/mode read-only override -> MUST add --unshare-net AND strip proxy keys
+      sessionEvents = [{ type: 'sandbox/mode', data: { mode: 'read-only' } }]
+      await runtime.spawn({
+        argv: [
+          process.execPath,
+          '-e',
+          'console.log(JSON.stringify({https:process.env.HTTPS_PROXY??null,http:process.env.HTTP_PROXY??null,all:process.env.ALL_PROXY??null}))',
+        ],
+        cwd: ws,
+        env: {
+          HTTPS_PROXY: 'https://proxy.example:8443',
+          HTTP_PROXY: 'http://proxy.example:8080',
+          ALL_PROXY: 'socks5://proxy.example:1080',
+        },
+        stdio: 'pipe',
+        graceMs: 1000,
+      }).done
+      expect(seenSpawns[2]!.argv).toContain('--unshare-net')
+      expect(JSON.parse(lastStdout.trim())).toEqual({
+        https: null,
+        http: null,
+        all: null,
+      })
+
+      // 4. Direct permissionPresets.defaultPreset === 'workspace-write' without session events -> MUST add --unshare-net
+      sessionEvents = []
+      defaultPreset = 'workspace-write'
+      await runtime.spawn({
+        argv: [process.execPath, '-e', 'console.log("ok")'],
+        cwd: ws,
+        env: {},
+        stdio: 'pipe',
+        graceMs: 1000,
+      }).done
+      expect(seenSpawns[3]!.argv).toContain('--unshare-net')
+
+      // 5. Direct buildSandboxEnvAllowlist with allowNetwork: false MUST strip NETWORK_ALLOWLIST_KEYS even when passed via extraAllowedEnvKeys (POSIX & win32, case-insensitive)
+      for (const platform of ['linux', 'win32'] as const) {
+        const offlineAllowlist = buildSandboxEnvAllowlist({
+          platform,
+          homeDir: platform === 'win32' ? 'C:\\h' : '/tmp/h',
+          tmpDir: platform === 'win32' ? 'C:\\t' : '/tmp/t',
+          allowNetwork: false,
+          extraAllowedEnvKeys: [
+            'HTTPS_PROXY',
+            'HTTP_PROXY',
+            'ALL_PROXY',
+            'FTP_PROXY',
+            'NO_PROXY',
+            'https_proxy',
+            'http_proxy',
+            'all_proxy',
+            'SSL_CERT_FILE',
+            'NODE_EXTRA_CA_CERTS',
+            'REQUESTS_CA_BUNDLE',
+            'CURL_CA_BUNDLE',
+            'requests_ca_bundle',
+            'curl_ca_bundle',
+            'SAFE_TOOL_FLAG',
+          ],
+          env: {
+            HTTPS_PROXY: 'https://proxy.example:8443',
+            HTTP_PROXY: 'http://proxy.example:8080',
+            ALL_PROXY: 'socks5://proxy.example:1080',
+            FTP_PROXY: 'ftp://proxy.example:21',
+            NO_PROXY: 'localhost',
+            https_proxy: 'https://lower.example:8443',
+            http_proxy: 'http://lower.example:8080',
+            all_proxy: 'socks5://lower.example:1080',
+            SSL_CERT_FILE: '/etc/ssl/cert.pem',
+            NODE_EXTRA_CA_CERTS: '/etc/ssl/extra.pem',
+            REQUESTS_CA_BUNDLE: '/etc/ssl/requests.pem',
+            CURL_CA_BUNDLE: '/etc/ssl/curl.pem',
+            requests_ca_bundle: '/etc/ssl/requests-lower.pem',
+            curl_ca_bundle: '/etc/ssl/curl-lower.pem',
+            SAFE_TOOL_FLAG: 'kept',
+          },
+        })
+        expect(offlineAllowlist['HTTPS_PROXY']).toBeUndefined()
+        expect(offlineAllowlist['HTTP_PROXY']).toBeUndefined()
+        expect(offlineAllowlist['ALL_PROXY']).toBeUndefined()
+        expect(offlineAllowlist['FTP_PROXY']).toBeUndefined()
+        expect(offlineAllowlist['NO_PROXY']).toBeUndefined()
+        expect(offlineAllowlist['https_proxy']).toBeUndefined()
+        expect(offlineAllowlist['http_proxy']).toBeUndefined()
+        expect(offlineAllowlist['all_proxy']).toBeUndefined()
+        expect(offlineAllowlist['SSL_CERT_FILE']).toBeUndefined()
+        expect(offlineAllowlist['NODE_EXTRA_CA_CERTS']).toBeUndefined()
+        expect(offlineAllowlist['REQUESTS_CA_BUNDLE']).toBeUndefined()
+        expect(offlineAllowlist['CURL_CA_BUNDLE']).toBeUndefined()
+        expect(offlineAllowlist['requests_ca_bundle']).toBeUndefined()
+        expect(offlineAllowlist['curl_ca_bundle']).toBeUndefined()
+        expect(offlineAllowlist['SAFE_TOOL_FLAG']).toBe('kept')
+      }
+    } finally {
+      dispose()
+      await ctx.fiber.dispose()
     }
   })
 })

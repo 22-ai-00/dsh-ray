@@ -29,12 +29,12 @@ type Automations = Pick<AssistantAutomationsService, 'inspectSystemOwnedRetireme
 type Target = LearningSnapshot['targets'][number]
 interface Memory {
   listLearningTargets(input: { owner: LearningConfig['owner']; limit?: number }): readonly Target[]
-  inspectLearningAdoptionAvailability(input: { owner: LearningConfig['owner'] }): Readonly<{ authorityId: string; grantDigest: string; expiresAt: number; remainingMutations: number; remainingContentBytes: number; available: boolean; workItemExperiences?: true }>
+  inspectLearningAdoptionAvailability(input: { owner: LearningConfig['owner'] }): Readonly<{ authorityId: string; grantDigest: string; expiresAt?: number; remainingMutations: number; remainingContentBytes: number; available: boolean; workItemExperiences?: true }>
   lookupLearningAdoption(input: { request: MemoryLearningReviewRequest }): Readonly<{ receiptDigest: string }> | undefined
   adoptReviewedLearning(input: { request: MemoryLearningReviewRequest }): Readonly<{ receiptDigest: string }>
 }
 interface Verifier {
-  inspectMemoryLearningReviewAvailability(input: { owner: LearningConfig['owner'] }): Readonly<{ authorityId: string; authorityDigest: string; expiresAt: number; remainingReviews: number; available: boolean; workItemExperiences?: true }> | undefined
+  inspectMemoryLearningReviewAvailability(input: { owner: LearningConfig['owner'] }): Readonly<{ authorityId: string; authorityDigest: string; expiresAt?: number; remainingReviews: number; available: boolean; workItemExperiences?: true }> | undefined
   reviewMemoryLearning(request: MemoryLearningReviewRequest, signal?: AbortSignal): Promise<MemoryReviewReceipt>
   lookupMemoryLearningReview(request: MemoryLearningReviewRequest): Readonly<MemoryReviewReceipt> | undefined
 }
@@ -238,7 +238,8 @@ export class MemoryLearningRuntime {
     this.owner(); this.policy()
     const review = this.ports.verifier.inspectMemoryLearningReviewAvailability({ owner: this.config.owner })
     const memory = this.ports.memory.inspectLearningAdoptionAvailability({ owner: this.config.owner })
-    return Date.now() < this.config.expiresAt && (claimed || this.store.availability().available) && review?.available === true
+    return (this.config.expiresAt === undefined || Date.now() < this.config.expiresAt)
+      && (claimed || this.store.availability().available) && review?.available === true
       && review.authorityId === this.config.reviewAuthorityId && review.authorityDigest === this.config.reviewAuthorityDigest
       && (!workItem || review.workItemExperiences === true && memory.workItemExperiences === true)
       && memory.available && memory.authorityId === this.config.adoptionAuthorityId && memory.grantDigest === this.config.adoptionGrantDigest
@@ -256,7 +257,7 @@ export class MemoryLearningRuntime {
     const intent = job.intent
     if (intent.sourceKind !== 'work-item' || !this.config.workItemExperiences
       || intent.configDigest !== this.configDigest || !same(intent.owner, this.config.owner)
-      || Date.now() >= Math.min(intent.expiresAt, this.config.expiresAt)) throw new SourceObsolete('work-item learning authority expired')
+      || Date.now() >= (this.config.expiresAt === undefined ? intent.expiresAt : Math.min(intent.expiresAt, this.config.expiresAt))) throw new SourceObsolete('work-item learning authority expired')
     const owner = this.config.owner
     const scope = this.ports.evaluation.canonicalHostScope({ workspace: owner.workspace, preset: owner.agentPreset })
     const current = this.ports.evaluation.getTrustedWorkItemLearningProjection({ scope, itemId: intent.itemId })
@@ -293,7 +294,7 @@ export class MemoryLearningRuntime {
     if (job.intent.sourceKind === 'work-item') throw new Error('foreground source required')
     this.abort.signal.throwIfAborted(); this.owner(); this.policy()
     if (job.intent.configDigest !== this.configDigest || !same(job.intent.owner, this.config.owner)
-      || Date.now() >= Math.min(job.intent.expiresAt, this.config.expiresAt)) throw new SourceObsolete('learning authority or source window expired')
+      || Date.now() >= (this.config.expiresAt === undefined ? job.intent.expiresAt : Math.min(job.intent.expiresAt, this.config.expiresAt))) throw new SourceObsolete('learning authority or source window expired')
     const metadata = this.ports.delivery.inspectOwnerForegroundTaskSource({ ...this.scope(), inboxId: job.intent.inboxId! })
     if (!metadata) throw new SourcePending('completed source unavailable')
     if (job.intent.expectedSourceDigest && metadata.sourceDigest !== job.intent.expectedSourceDigest
@@ -361,7 +362,7 @@ export class MemoryLearningRuntime {
             && now - at <= this.config.lookbackMs && source.execution.modelSelectionState === 'frozen'
           const intent = eligible ? { configDigest: this.configDigest, owner, kind: 'fact' as const, subject: source.inboxId,
             inboxId: source.inboxId, expectedSourceDigest: source.sourceDigest, createdAt: now,
-            expiresAt: Math.min(this.config.expiresAt, now + this.config.lookbackMs) } : undefined
+            expiresAt: this.config.expiresAt === undefined ? now + this.config.lookbackMs : Math.min(this.config.expiresAt, now + this.config.lookbackMs) } : undefined
           if (!this.store.stage({ lane: this.lane, feed: 'delivery', cursor: { ...page.nextCursor, sequence: source.completionSequence },
             sequence: source.completionSequence, subject: source.inboxId, ...(intent ? { intent } : {}), maxPending: this.config.maxPending })) { stopped = true; break }
         }
@@ -384,7 +385,7 @@ export class MemoryLearningRuntime {
             subject: canonical.projection.subjectRef, inboxId: canonical.projection.subjectRef,
             canonical: { outcomeId: canonical.triggerOutcomeId, version: canonical.projection.version,
               digest: canonical.projection.digest, objectiveStatus: status }, createdAt: now,
-            expiresAt: Math.min(this.config.expiresAt, now + this.config.lookbackMs) } : undefined
+            expiresAt: this.config.expiresAt === undefined ? now + this.config.lookbackMs : Math.min(this.config.expiresAt, now + this.config.lookbackMs) } : undefined
           // No Delivery or Memory calls under this Evaluation lock.
           const result = this.ports.evaluation.withTrustedCanonicalScopeWriterFence({ scope, scopeWatermark: page.scopeWatermark }, () =>
             this.store.stage({ lane: this.lane, feed: 'evaluation', cursor: { scopeKey: page.nextCursor.scopeKey, watermark: item.watermark },
@@ -410,7 +411,7 @@ export class MemoryLearningRuntime {
               sourceKind: 'work-item' as const, itemId: canonical.projection.subjectRef, subject,
               canonical: { outcomeId: canonical.objective!.outcomeId, version: canonical.projection.version,
                 digest: canonical.projection.digest, objectiveStatus: status }, createdAt: now,
-              expiresAt: Math.min(this.config.expiresAt, now + this.config.lookbackMs) } : undefined
+              expiresAt: this.config.expiresAt === undefined ? now + this.config.lookbackMs : Math.min(this.config.expiresAt, now + this.config.lookbackMs) } : undefined
             const result = this.ports.evaluation.withTrustedCanonicalScopeWriterFence({ scope, scopeWatermark: page.scopeWatermark }, () =>
               this.store.stage({ lane: this.lane, feed: 'evaluation-work-items', cursor: { scopeKey: page.nextCursor.scopeKey, watermark: item.watermark },
                 sequence: item.watermark, subject, ...(intent ? { intent } : {}), maxPending: this.config.maxPending, supersede: workItem }))
@@ -547,7 +548,7 @@ export class MemoryLearningRuntime {
       this.withCurrentSource(queued, () => { claimed = this.store.claim(queued.id, input.definitionHash, input.occurrenceId) })
       const job = claimed!
       const signal = AbortSignal.any([input.signal, this.abort.signal, AbortSignal.timeout(Math.max(1,
-        Math.min(this.config.timeoutMs + 310_000, job.intent.expiresAt - Date.now(), this.config.expiresAt - Date.now())))])
+        Math.min(this.config.timeoutMs + 310_000, job.intent.expiresAt - Date.now(), ...(this.config.expiresAt === undefined ? [] : [this.config.expiresAt - Date.now()]))))])
       const assertCurrent = (): void => {
         signal.throwIfAborted()
         const current = this.store.get(job.id)

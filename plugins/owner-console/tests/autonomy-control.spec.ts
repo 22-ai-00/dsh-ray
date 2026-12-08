@@ -132,6 +132,18 @@ describe('parseOwnerVetoCommand', () => {
     expect(parseOwnerVetoCommand('/veto-other foo')).toBeUndefined()
     expect(parseOwnerVetoCommand('please /veto plugin:foo')).toBeUndefined()
     expect(parseOwnerVetoCommand('/VETO plugin:foo')).toBeUndefined()
+    expect(parseOwnerVetoCommand('/veto memory-consolidation:mc-1 wrong merge')).toEqual({
+      targetEntryId: '',
+      targetCapabilityId: 'memory-consolidation:mc-1',
+      reason: 'wrong merge',
+      sourceText: '/veto memory-consolidation:mc-1 wrong merge',
+    })
+    expect(parseOwnerVetoCommand('/veto wiki:page-1:3 stale edit')).toEqual({
+      targetEntryId: '',
+      targetCapabilityId: 'wiki:page-1:3',
+      reason: 'stale edit',
+      sourceText: '/veto wiki:page-1:3 stale edit',
+    })
   })
 })
 
@@ -376,9 +388,29 @@ describe('handleOwnerConsoleControlAction', () => {
       expect(row?.disabled).not.toBe(true)
       expect(row?.config?.enabled).toBe(true)
     }
+
+    // M3.4: enableSelfIteration activates assistant-dreaming even without the 9 legacy manual fields.
+    const minimalDreamRows = [
+      { id: 'dsh-ray-assistant-dreaming', name: '@dsh-ray/assistant-dreaming', disabled: true, config: { enabled: false, retired: true } },
+    ]
+    writeFileSync(patchPath, `${JSON.stringify(minimalDreamRows, null, 2)}\n`, 'utf8')
+    const reenabled = await handleOwnerConsoleControlAction(ctx, {
+      dshHome,
+      ownerAuthorized: true,
+      action: 'enableSelfIteration',
+      now: 3000,
+    })
+    expect(reenabled.ok).toBe(true)
+    const afterMinimalDream = parseDocument(readFileSync(patchPath, 'utf8')).toJS() as Array<{
+      id: string; disabled?: boolean; config?: Record<string, unknown>
+    }>
+    const dreamRow = afterMinimalDream.find(r => r.id === 'dsh-ray-assistant-dreaming')
+    expect(dreamRow?.disabled).toBeUndefined()
+    expect(dreamRow?.config?.enabled).toBe(true)
+    expect(dreamRow?.config?.retired).toBeUndefined()
   })
 
-  it('keeps assistant-dreaming enabled: false on enableSelfIteration when 6 prerequisite fields are incomplete, while clearing retired', async () => {
+  it('activates assistant-dreaming enabled: true on enableSelfIteration even when legacy prerequisite fields are incomplete, while clearing retired', async () => {
     const { dshHome, profileDir, patchPath } = makeTempHome()
     mkdirSync(profileDir, { recursive: true, mode: 0o700 })
     writeFileSync(patchPath, [
@@ -411,18 +443,18 @@ describe('handleOwnerConsoleControlAction', () => {
     }>
     const dreaming = rows.find(r => r.id === 'dsh-ray-assistant-dreaming')!
     expect(dreaming.disabled).toBeUndefined()
-    expect(dreaming.config?.enabled).toBe(false)
+    expect(dreaming.config?.enabled).toBe(true)
     expect(dreaming.config).not.toHaveProperty('retired')
     expect(rows.find(r => r.id === 'dsh-ray-assistant-work-items')?.config?.enabled).toBe(true)
   })
 
-  it('rejects string scope, relative/non-canonical paths, and out-of-range budgetAmount for dreaming while cleaning up retired: false and allowing !!js paths', async () => {
+  it('activates dreaming and cleans up retired: false across OOTB and !!js path configs', async () => {
     const { dshHome, profileDir, patchPath } = makeTempHome()
     mkdirSync(profileDir, { recursive: true, mode: 0o700 })
 
-    const invalidDreamConfigs = [
+    const partialDreamConfigs = [
       {
-        label: 'string scope + retired: false',
+        label: 'minimal dormant + retired: false',
         yaml: [
           '- id: dsh-ray-assistant-dreaming',
           '  name: "@dsh-ray/assistant-dreaming"',
@@ -430,16 +462,10 @@ describe('handleOwnerConsoleControlAction', () => {
           '  config:',
           '    enabled: false',
           '    retired: false',
-          '    scope: owner-scope',
-          '    databasePath: /tmp/dreaming.sqlite',
-          '    provider: openai',
-          '    model: gpt-5',
-          '    budgetId: dreaming-daily',
-          '    budgetAmount: 5000',
         ].join('\n') + '\n',
       },
       {
-        label: 'relative paths',
+        label: 'custom budget + retired: false',
         yaml: [
           '- id: dsh-ray-assistant-dreaming',
           '  name: "@dsh-ray/assistant-dreaming"',
@@ -447,41 +473,13 @@ describe('handleOwnerConsoleControlAction', () => {
           '  config:',
           '    enabled: false',
           '    retired: false',
-          '    scope:',
-          '      workspace: relative/ws',
-          '      preset: standard',
-          '      principalId: web/local/default/owner',
-          '      ownerRouteId: owner-web-primary',
-          '    databasePath: relative/dreaming.sqlite',
           '    provider: openai',
           '    model: gpt-5',
-          '    budgetId: dreaming-daily',
-          '    budgetAmount: 5000',
-        ].join('\n') + '\n',
-      },
-      {
-        label: 'non-canonical path and budgetAmount > 10_000_000',
-        yaml: [
-          '- id: dsh-ray-assistant-dreaming',
-          '  name: "@dsh-ray/assistant-dreaming"',
-          '  disabled: true',
-          '  config:',
-          '    enabled: false',
-          '    scope:',
-          '      workspace: /tmp/ws/',
-          '      preset: standard',
-          '      principalId: web/local/default/owner',
-          '      ownerRouteId: owner-web-primary',
-          '    databasePath: /tmp/dreaming.sqlite',
-          '    provider: openai',
-          '    model: gpt-5',
-          '    budgetId: dreaming-daily',
-          '    budgetAmount: 10000001',
         ].join('\n') + '\n',
       },
     ]
 
-    for (const item of invalidDreamConfigs) {
+    for (const item of partialDreamConfigs) {
       writeFileSync(patchPath, item.yaml, 'utf8')
       const res = await handleOwnerConsoleControlAction(new Context(), {
         dshHome,
@@ -497,7 +495,7 @@ describe('handleOwnerConsoleControlAction', () => {
       }>
       const dreaming = rows.find(r => r.id === 'dsh-ray-assistant-dreaming')!
       expect(dreaming.disabled, item.label).toBeUndefined()
-      expect(dreaming.config?.enabled, item.label).toBe(false)
+      expect(dreaming.config?.enabled, item.label).toBe(true)
       expect(dreaming.config, item.label).not.toHaveProperty('retired')
     }
 

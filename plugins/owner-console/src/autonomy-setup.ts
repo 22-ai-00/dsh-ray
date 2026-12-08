@@ -791,14 +791,15 @@ export function inspectOwnerRoute(
           workspace,
           agentPreset: preset,
         })
-        if (inspected?.status === 'active') {
+        const inspectedObj = typeof inspected === 'object' && inspected !== null ? inspected : undefined
+        if ((inspected as unknown) === 'active' || inspectedObj?.status === 'active') {
           routeActiveFromService = true
-          if (typeof inspected.receipt?.principalRecordId === 'string') principalRecordId = inspected.receipt.principalRecordId
-          else if (typeof inspected.owner?.id === 'string') principalRecordId = inspected.owner.id
-          if (typeof inspected.receipt?.principalVersion === 'number') principalVersion = inspected.receipt.principalVersion
-          else if (typeof inspected.owner?.version === 'number') principalVersion = inspected.owner.version
-          if (typeof inspected.receipt?.authorityHash === 'string' && /^[0-9a-f]{64}$/u.test(inspected.receipt.authorityHash)) {
-            serviceAuthorityHash = inspected.receipt.authorityHash
+          if (typeof inspectedObj?.receipt?.principalRecordId === 'string') principalRecordId = inspectedObj.receipt.principalRecordId
+          else if (typeof inspectedObj?.owner?.id === 'string') principalRecordId = inspectedObj.owner.id
+          if (typeof inspectedObj?.receipt?.principalVersion === 'number') principalVersion = inspectedObj.receipt.principalVersion
+          else if (typeof inspectedObj?.owner?.version === 'number') principalVersion = inspectedObj.owner.version
+          if (typeof inspectedObj?.receipt?.authorityHash === 'string' && /^[0-9a-f]{64}$/u.test(inspectedObj.receipt.authorityHash)) {
+            serviceAuthorityHash = inspectedObj.receipt.authorityHash
           }
         }
       } catch {
@@ -1150,11 +1151,14 @@ export async function inspectAutonomyWizardStatus(
     }
   }
 
+  const rayHomeActive = canonicalRayHome !== null && !rayHomeInfo.disabled
   const rulesArr = Array.isArray(pp.policyCfg['rules']) ? pp.policyCfg['rules'] : []
   const budgetsArr = Array.isArray(pp.policyCfg['budgets']) ? pp.policyCfg['budgets'] : []
   const schedulerEnabled = pp.automationsCfg['schedulerEnabled'] === true
   const allowUnbudgetedExecution = pp.automationsCfg['allowUnbudgetedExecution'] === true
-  const policyReady = schedulerEnabled && !allowUnbudgetedExecution && budgetsArr.length > 0 && rulesArr.length > 0
+  const policyReady = rayHomeActive
+    ? (schedulerEnabled && !allowUnbudgetedExecution)
+    : (schedulerEnabled && !allowUnbudgetedExecution && budgetsArr.length > 0 && rulesArr.length > 0)
 
   const { activeTier, activeBudgets } = detectTierFromBudgets(pp.policyCfg, dreamCfg, memCfg, growthCfg)
 
@@ -1172,7 +1176,7 @@ export async function inspectAutonomyWizardStatus(
     && ownerRoute.active
     && modelRoute.ready
     && policyReady
-    && (memEnabled || dreamEnabled || growthEnabled)
+    && (rayHomeActive || memEnabled || dreamEnabled || growthEnabled)
 
   const restartCommand = paths.dshHome !== null
     ? `DSH_HOME=${JSON.stringify(paths.dshHome)} dsh --profile ${paths.profileName}`
@@ -1249,6 +1253,7 @@ export async function inspectAutonomyWizardStatus(
     }),
     activeTier,
     activeBudgets,
+    rayHomeActive,
     overallReady,
     blockingReasons: blockingReasons.slice(0, 32),
   })

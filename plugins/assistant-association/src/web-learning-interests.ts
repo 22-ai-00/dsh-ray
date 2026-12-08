@@ -4939,7 +4939,7 @@ export function extractWebLearningInterests(
   const discoverLinks = options?.discoverLinks ?? cfg.discoverLinks
   const nowMs = options?.nowMs ?? Date.now()
 
-  if (maxInterests === 0 || allowedDomains.length === 0) {
+  if (maxInterests === 0) {
     return {
       interests: [],
       targets: [],

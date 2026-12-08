@@ -73,7 +73,7 @@ describe('detached lifecycle YAML parser', () => {
     expect(rejectedEscape.stderr).toContain('resolves outside canonical DSH_HOME')
   })
 
-  test.each(['0.2.1-rc.2', '0.2.2-rc.1', '0.2.2-rc.3', '0.2.2-rc.5'])('uses the %s Host parser from its matching plugin manager', async version => {
+  test.each(['0.2.1-rc.2', '0.2.2-rc.1', '0.2.2-rc.3', '0.2.2-rc.5', '0.2.2-rc.6', '0.2.2', '0.2.3-rc.1', '0.2.3'])('uses the %s Host parser from its matching plugin manager', async version => {
     const input = await fixture()
     for (const file of [join(input.host, 'package.json'), join(input.manager, 'package.json')]) {
       const manifest = JSON.parse(await readFile(file, 'utf8'))
@@ -85,6 +85,21 @@ describe('detached lifecycle YAML parser', () => {
     }
     const result = run(input, "- id: first-party\n  name: '@dsh-ray/assistant-web-owner'\n")
     expect(result.status, result.stderr).toBe(0)
+  })
+
+  test.each(['0.2.2-rc.4', '0.2.3-rc', '0.2.2-rc.a', '0.2.3-alpha.1', '0.2.2+build', '0.3.0'])('rejects unsupported Host %s even with matching plugin manager', async version => {
+    const input = await fixture()
+    for (const file of [join(input.host, 'package.json'), join(input.manager, 'package.json')]) {
+      const manifest = JSON.parse(await readFile(file, 'utf8'))
+      manifest.version = version
+      if (manifest.dependencies?.['@deepseek-ai/dsh-plugin-manager']) {
+        manifest.dependencies['@deepseek-ai/dsh-plugin-manager'] = version
+      }
+      await writeFile(file, JSON.stringify(manifest))
+    }
+    const result = run(input, "- id: first-party\n  name: '@dsh-ray/assistant-web-owner'\n")
+    expect(result.status).toBe(1)
+    expect(result.stderr).toContain('canonical DSH executable')
   })
 
   test('rejects a mismatched Host or parser dependency rather than using ambient YAML', async () => {

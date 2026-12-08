@@ -289,7 +289,7 @@ const DEFAULT_SKILLS_DB_PATH = resolveDefaultRayStatePath(undefined, 'assistant-
 
 export const Config: Schema<Config> = Schema.object({
   databasePath: Schema.string().default(DEFAULT_SKILLS_DB_PATH),
-  allowedTools: Schema.array(Schema.string()).default(['read', 'write', 'edit']),
+  allowedTools: Schema.array(Schema.string()).default(['read', 'glob', 'grep', 'write', 'edit']),
   comparisons: Schema.array(Schema.any()).default([]),
   externalHoldouts: Schema.array(Schema.any()).default([]),
   repairProfiles: Schema.array(Schema.any()).default([]),
@@ -604,7 +604,7 @@ export class AssistantSkillsService extends Service {
   #active = true
   constructor(ctx: Context, config: Config = {}) {
     super(ctx, 'assistantSkills')
-    this.#allowed = Object.freeze([...(config.allowedTools ?? ['read', 'write', 'edit'])])
+    this.#allowed = Object.freeze([...(config.allowedTools ?? ['read', 'glob', 'grep', 'write', 'edit'])])
     this.#duration = config.maxDurationMs ?? 60000
     this.#candidateTtl = config.candidateTtlMs ?? 86400000
     if (!Number.isSafeInteger(this.#duration) || this.#duration < 1000 || this.#duration > 300000

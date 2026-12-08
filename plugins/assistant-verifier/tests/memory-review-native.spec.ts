@@ -144,3 +144,86 @@ test('work-item native review separates machine materials from authenticated own
   const user = JSON.stringify(call.messages.filter(message => message.role === 'user'))
   expect(user).toContain('taskBrief'); expect(user).toContain('workerReport'); expect(user).not.toContain('ownerStatement')
 })
+
+test('evaluates replacement/removal via semantic contradiction and isolates optional conflictContext in user JSON', async () => {
+  const f = await fixture()
+  const request: MemoryLearningReviewRequest = {
+    ...f.input.request,
+    mutation: {
+      op: 'replace',
+      id: 'mem-disk-1',
+      expectedVersion: 1,
+      entry: { kind: 'fact', content: 'Build cache uses remote S3 instead of local disk.' },
+    },
+    evidenceQuote: 'We switched build cache to remote S3.',
+  }
+  const source = {
+    ownerStatement: 'We switched build cache to remote S3.',
+    assistantReply: 'Noted.',
+  }
+  const target = {
+    id: 'mem-disk-1',
+    version: 1,
+    managed: true as const,
+    kind: 'fact' as const,
+    content: 'Build cache uses local disk.',
+  }
+  const conflictContext = {
+    conflicts: [{
+      kind: 'semantic-overlap',
+      key: 'build-cache',
+      reason: 'Local disk conflicts with remote S3 statement.',
+      recordIds: ['mem-disk-1', 'mem-s3-prev'],
+    }],
+    relatedRecords: [{
+      id: 'mem-s3-prev',
+      version: 2,
+      kind: 'fact',
+      content: 'Remote S3 bucket cache-east is configured.',
+      owner: 'user',
+    }],
+  }
+
+  expect((await runNativeMemoryReview(f.ctx, { ...f.input, request, source, target, conflictContext })).status).toBe('approved')
+  const call = f.adapter.requests[0]!
+  expect(call.tools ?? []).toEqual([])
+  const system = JSON.stringify(call.messages.filter(message => message.role === 'system'))
+  expect(system).toContain('semantic contradiction or superseding fact/outcome')
+  expect(system).toContain('Multi-turn consolidation and conflict context is supplied in conflictContext')
+  expect(system).not.toContain('mem-s3-prev')
+  expect(system).not.toContain('Remote S3 bucket cache-east')
+  const user = JSON.stringify(call.messages.filter(message => message.role === 'user'))
+  expect(user).toContain('conflictContext')
+  expect(user).toContain('mem-s3-prev')
+
+  // Without conflictContext, multi-turn conflict instruction is omitted while semantic contradiction guidance remains.
+  const fNoCtx = await fixture()
+  expect((await runNativeMemoryReview(fNoCtx.ctx, { ...fNoCtx.input, request, source, target })).status).toBe('approved')
+  const systemNoCtx = JSON.stringify(fNoCtx.adapter.requests[0]!.messages.filter(m => m.role === 'system'))
+  expect(systemNoCtx).toContain('semantic contradiction or superseding fact/outcome')
+  expect(systemNoCtx).not.toContain('Multi-turn consolidation and conflict context is supplied in conflictContext')
+})
+
+test('still rejects unsupported replacement even when conflictContext is provided', async () => {
+  const f = await fixture('rejected')
+  const request: MemoryLearningReviewRequest = {
+    ...f.input.request,
+    mutation: { op: 'remove', id: 'mem-disk-1', expectedVersion: 1 },
+    evidenceQuote: 'The weather looks sunny today.',
+  }
+  const source = {
+    ownerStatement: 'The weather looks sunny today.',
+    assistantReply: 'Indeed.',
+  }
+  const target = {
+    id: 'mem-disk-1',
+    version: 1,
+    managed: true as const,
+    kind: 'fact' as const,
+    content: 'Build cache uses local disk.',
+  }
+  const conflictContext = {
+    conflicts: [{ kind: 'semantic-overlap', key: 'build-cache', reason: 'Overlap', recordIds: ['mem-disk-1'] }],
+  }
+  expect((await runNativeMemoryReview(f.ctx, { ...f.input, request, source, target, conflictContext })).status).toBe('rejected')
+})

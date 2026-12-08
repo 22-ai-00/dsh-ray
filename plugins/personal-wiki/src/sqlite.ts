@@ -2,7 +2,7 @@ import { chmodSync, mkdirSync } from 'node:fs'
 import { dirname, isAbsolute } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 
-export const wikiSchemaVersion = 4
+export const wikiSchemaVersion = 5
 
 export class WikiDatabaseError extends Error {
   constructor(readonly code: 'invalid-path' | 'schema-too-new', message: string) {
@@ -59,7 +59,20 @@ function migrate(database: DatabaseSync): void {
       INSERT OR IGNORE INTO wiki_reconcile_cursor(
         singleton, created_at, proposal_id, boundary_created_at, boundary_proposal_id
       ) VALUES (1, -9007199254740991, '', -9007199254740991, '');
-      PRAGMA user_version = 4;
+      CREATE TABLE wiki_rollback_snapshots (
+        target_ref TEXT PRIMARY KEY,
+        proposal_id TEXT NOT NULL UNIQUE,
+        op TEXT NOT NULL CHECK (op IN ('create', 'update')),
+        page_id TEXT NOT NULL,
+        relative_path TEXT NOT NULL,
+        target_revision TEXT NOT NULL,
+        previous_revision TEXT,
+        previous_markdown TEXT,
+        created_at INTEGER NOT NULL,
+        reverted_at INTEGER
+      ) STRICT;
+      CREATE INDEX wiki_rollback_snapshots_page ON wiki_rollback_snapshots(page_id, created_at DESC);
+      PRAGMA user_version = 5;
       COMMIT;
     `)
     return
@@ -97,6 +110,26 @@ function migrate(database: DatabaseSync): void {
       ALTER TABLE wiki_reconcile_cursor
         ADD COLUMN boundary_proposal_id TEXT NOT NULL DEFAULT '';
       PRAGMA user_version = 4;
+      COMMIT;
+    `)
+  }
+  if (row.user_version <= 4) {
+    database.exec(`
+      BEGIN IMMEDIATE;
+      CREATE TABLE IF NOT EXISTS wiki_rollback_snapshots (
+        target_ref TEXT PRIMARY KEY,
+        proposal_id TEXT NOT NULL UNIQUE,
+        op TEXT NOT NULL CHECK (op IN ('create', 'update')),
+        page_id TEXT NOT NULL,
+        relative_path TEXT NOT NULL,
+        target_revision TEXT NOT NULL,
+        previous_revision TEXT,
+        previous_markdown TEXT,
+        created_at INTEGER NOT NULL,
+        reverted_at INTEGER
+      ) STRICT;
+      CREATE INDEX IF NOT EXISTS wiki_rollback_snapshots_page ON wiki_rollback_snapshots(page_id, created_at DESC);
+      PRAGMA user_version = 5;
       COMMIT;
     `)
   }

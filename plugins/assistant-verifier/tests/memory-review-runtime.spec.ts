@@ -183,3 +183,46 @@ test('configuration and explicit model overrides are immutable across review res
   await expect(f.open().run(f.request)).rejects.toThrow('differs')
   await expect(f.open({ expiresAt: 1 }).run(f.request)).rejects.toThrow('expired')
 })
+
+test('attaches conflictContext when inspectMemorySummary reports matching conflicts and fences changes during review', async () => {
+  const f = await fixture()
+  f.content.input.text = 'We switched to pnpm across all packages.'
+  f.request.evidenceQuote = f.content.input.text
+  f.request.mutation = {
+    op: 'replace',
+    id: f.target.id,
+    expectedVersion: f.target.version,
+    entry: { kind: 'fact', content: 'The project uses pnpm.' },
+  }
+  let conflictReason = 'Package manager claim disagreement'
+  const inspectMemorySummary = vi.fn(() => ({
+    records: [
+      { id: f.target.id, version: f.target.version, kind: 'fact', content: f.target.content, owner: 'user' },
+      { id: 'memory:2', version: 3, kind: 'fact', content: 'Workspace uses pnpm lockfile.', owner: 'agent' },
+      { id: 'memory:unrelated', version: 1, kind: 'fact', content: 'Unrelated fact.', owner: 'user' },
+    ],
+    conflicts: [
+      { kind: 'claim-key', key: 'pkg-mgr', reason: conflictReason, recordIds: [f.target.id, 'memory:2'] },
+      { kind: 'semantic-overlap', key: 'other', reason: 'Unrelated conflict', recordIds: ['memory:unrelated'] },
+    ],
+  }))
+  ;(f.memory as Record<string, unknown>).inspectMemorySummary = inspectMemorySummary
+
+  const runtime = f.open({ maxReviews: 2 })
+  const receipt = await runtime.run(f.request)
+  expect(receipt.status).toBe('approved')
+  expect(inspectMemorySummary).toHaveBeenCalledWith({ workspace: f.owner.workspace, limit: 50 })
+  const passedInput = vi.mocked(runNativeMemoryReview).mock.calls[0]![1]
+  expect(passedInput.conflictContext).toEqual({
+    conflicts: [{ kind: 'claim-key', key: 'pkg-mgr', reason: 'Package manager claim disagreement', recordIds: [f.target.id, 'memory:2'] }],
+    relatedRecords: [{ id: 'memory:2', version: 3, kind: 'fact', content: 'Workspace uses pnpm lockfile.', owner: 'agent' }],
+  })
+
+  // Changes to conflictContext mid-review trigger the pre-commit fence and leave status unknown.
+  vi.mocked(runNativeMemoryReview).mockImplementationOnce(async () => {
+    conflictReason = 'Mutated mid-review'
+    return { status: 'approved', reason: 'Changed conflict context', outputDigest: 'f'.repeat(64) }
+  })
+  const fenced = await runtime.run({ ...f.request, operationId: 'operation:conflict-fence' })
+  expect(fenced.status).toBe('unknown')
+})

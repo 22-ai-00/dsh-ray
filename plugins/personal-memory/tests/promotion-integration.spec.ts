@@ -157,7 +157,9 @@ function agent(sessionId = `memory-promotion-integration-${Math.random()}`): Age
   }
 }
 
-async function realDeliveryMemoryHarness() {
+async function realDeliveryMemoryHarness(
+  approvalMode: 'autonomous' | 'delivery-required' = 'delivery-required',
+) {
   const root = await mkdtemp(join(tmpdir(), 'memory-promotion-real-delivery-'))
   roots.push(root)
   const ctx = new Context()
@@ -184,8 +186,9 @@ async function realDeliveryMemoryHarness() {
   })
   const memory = new PersonalMemoryService(ctx, {
     databasePath: join(root, 'memory.sqlite'),
-    approvalMode: 'delivery-required',
+    approvalMode,
     reconcileIntervalMs: 0,
+    sweepIntervalMs: 0,
   })
   const deliveryStore = (delivery as unknown as { deliveryStore: {
     handoffOwner(input: ExternalPrincipalKey): DeliveryPrincipal
@@ -439,5 +442,48 @@ describe('preference Memory cross-instance and owner integration', () => {
       .toEqual([expect.objectContaining({ id: confirmedA1.record!.id })])
     expect(memoryStore.list(namespace(ownerA3.id, ownerA3.version), promotionInput.mutation.identity)).toEqual([])
     expect(memoryStore.listPendingPromotionResults(10)[0]).toMatchObject({ status: 'stale-owner' })
+  })
+
+  test('commits T2 promotion directly when approvalMode is autonomous and still protects against stale-owner', async () => {
+    const { delivery, deliveryStore, memory, memoryStore } = await realDeliveryMemoryHarness('autonomous')
+    void delivery
+    const ownerA1 = deliveryStore.handoffOwner(principalKey)
+    const bindingA1 = deliveryStore.createBinding({
+      conversation, principal: principalKey, workspace: scope.workspace, agentPreset: scope.preset,
+      sessionId: 'memory-auto-promo-a1', policyRef: 'owner-dm',
+    })
+    const req = withPreferenceMemoryPromotionRequestDigest({
+      contractVersion: 1 as const,
+      promotionId: 'auto-promo-1',
+      promotionGeneration: 1,
+      idempotencyKey: 'auto-promo-key-1',
+      scope,
+      principalId: principal,
+      principalLineage: { principalRecordId: ownerA1.id, principalVersion: ownerA1.version },
+      ownerGeneration: bindingA1.generation,
+      hypothesis: {
+        id: 'hyp-auto-1',
+        key: 'memory.retention' as const,
+        value: 'long-term' as const,
+        version: 1,
+        confidenceBps: 9_000,
+        contradictionBps: 0,
+        supportingSignals: 3,
+        distinctSignalSources: 2,
+        evidenceMass: 3,
+      },
+      rendererId: PREFERENCE_MEMORY_PROMOTION_RENDERER_ID,
+      observedAt: Date.now() - 100,
+      deadlineAt: Date.now() + 60_000,
+    })
+    const receipt = (memory as unknown as {
+      submitPreferencePromotion: (r: typeof req) => { outcome: string; memoryProposalId: string }
+    }).submitPreferencePromotion(req)
+    expect(receipt.outcome).toBe('accepted')
+    expect(memoryStore.listPendingProposals(10)).toEqual([])
+    expect(memoryStore.listPendingPromotionResults(10)[0]).toMatchObject({
+      status: 'confirmed',
+      memoryProposalId: receipt.memoryProposalId,
+    })
   })
 })

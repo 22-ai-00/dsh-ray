@@ -3,7 +3,7 @@ import { cp, mkdtemp, mkdir, readFile, readdir, realpath, rm, symlink, writeFile
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, test } from 'vitest'
-import { prepareManagedHostRuntime, readManagedHostRuntime, type ManagedHostRuntimePorts } from '../src/host-runtime.ts'
+import { isSupportedCandidateVersion, prepareManagedHostRuntime, readManagedHostRuntime, type ManagedHostRuntimePorts } from '../src/host-runtime.ts'
 
 const SHA_A = `sha512-${Buffer.alloc(64, 1).toString('base64')}`
 const SHA_B = `sha512-${Buffer.alloc(64, 2).toString('base64')}`
@@ -108,7 +108,15 @@ describe('private managed DSH runtime', () => {
     expect(f.counts()).toEqual({ viewCount: 2, installCount: 1 })
   })
 
-  test.each(['0.2.3-rc.1', '0.2.2', '0.3.0'])('latest ahead of the validated candidate (%s) pins the validated candidate', async ahead => {
+  test.each(['0.2.3-rc.1', '0.2.2'])('latest within supported range >=0.2.2-rc.5 <0.3.0 (%s) is selected directly', async compatible => {
+    const f = await fixture()
+    f.setLatest(compatible)
+    const selected = await prepareManagedHostRuntime({ root: f.root }, f.ports)
+    expect(selected.version).toBe(compatible)
+    expect(f.counts()).toEqual({ viewCount: 1, installCount: 1 })
+  })
+
+  test.each(['0.3.0-rc.1', '0.3.0'])('latest ahead of the supported range (%s) pins the validated baseline', async ahead => {
     const f = await fixture()
     f.setLatest(ahead)
     const pinned = await prepareManagedHostRuntime({ root: f.root }, f.ports)
@@ -116,11 +124,11 @@ describe('private managed DSH runtime', () => {
     expect(f.counts()).toEqual({ viewCount: 2, installCount: 1 })
   })
 
-  test('an explicit supported version is resolved and installed without following latest', async () => {
+  test.each(['0.2.2-rc.5', '0.2.2', '0.2.3-rc.1'])('explicit supported version %s is resolved and installed without following latest', async selector => {
     const f = await fixture()
     f.setLatest('0.1.5-rc.4')
-    const exact = await prepareManagedHostRuntime({ root: f.root, selector: '0.2.2-rc.5' }, f.ports)
-    expect(exact.version).toBe('0.2.2-rc.5')
+    const exact = await prepareManagedHostRuntime({ root: f.root, selector }, f.ports)
+    expect(exact.version).toBe(selector)
     expect(f.counts()).toEqual({ viewCount: 1, installCount: 1 })
   })
 
@@ -153,12 +161,24 @@ describe('private managed DSH runtime', () => {
 
   test('rejects beta, next and unvalidated versions before installing', async () => {
     const f = await fixture()
-    for (const selector of ['next', '0.1.5-rc.3', '0.1.5', '0.1.7-rc.2', '0.2.0-alpha.1', '0.2.0-rc.1', '0.2.0-rc.3', '0.2.0', '0.3.0-rc.1']) {
+    for (const selector of ['next', '0.1.5-rc.3', '0.1.5', '0.1.7-rc.2', '0.2.0-alpha.1', '0.2.0-rc.1', '0.2.0-rc.3', '0.2.0', '0.2.2-rc.4', '0.2.3-alpha.1', '0.3.0-rc.1', '0.3.0']) {
       await expect(prepareManagedHostRuntime({ root: f.root, selector }, f.ports)).rejects.toThrow(/unsupported DSH version/u)
     }
     f.setLatest('0.1.7-rc.2')
     await expect(prepareManagedHostRuntime({ root: f.root }, f.ports)).rejects.toThrow(/unsupported DSH version/u)
     expect(f.counts().installCount).toBe(0)
+  })
+
+  test('enforces strict SemVer >=0.2.2-rc.5 <0.3.0 edge matrix without leading zeros, bare rc, non-numeric rc, or build metadata', () => {
+    for (const valid of ['0.2.2-rc.5', '0.2.2-rc.6', '0.2.2', '0.2.3-rc.1', '0.2.3', '0.2.10']) {
+      expect(isSupportedCandidateVersion(valid), valid).toBe(true)
+    }
+    for (const invalid of [
+      '0.2.2-rc.05', '0.02.2', '0.2.02', '0.2.3-rc', '0.2.2-rc', '0.2.2-rc.a',
+      '0.2.3-alpha.1', '0.2.2+build', '0.2.2-rc.5+build', '0.2.2-rc.4', '0.3.0-rc.1', '0.3.0', 'invalid',
+    ]) {
+      expect(isSupportedCandidateVersion(invalid), invalid).toBe(false)
+    }
   })
 
   test('detects changed package bytes and changed registry integrity without repairing existing version', async () => {

@@ -677,4 +677,99 @@ describe('built-in webhook HTTP listener', () => {
     })
     expect(res.status).toBe(202)
   })
+
+  test('authorizes webhook accept and external ingest via M3.1 ray-baseline rules without custom webhook rules', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'event-triggers-ray-baseline-webhook-'))
+    roots.push(root)
+    const credPolicyCtx = new Context()
+    contexts.push(credPolicyCtx)
+    const policyWithCred = new AssistantPolicyService(credPolicyCtx, {
+      databasePath: join(root, 'policy-cred.sqlite'),
+      rayHome: join(root, 'ray-home-cred'),
+      rules: [{
+        id: 'cred-use',
+        effect: 'allow',
+        subject: { kind: 'background', id: 'dsh-ray-event-triggers' },
+        actions: ['credential.use'],
+        resource: { kind: 'credential', id: '*' },
+        context: { initiators: ['background'] },
+      }],
+    })
+    await policyWithCred.raySelf!.whenReady()
+    await credPolicyCtx.plugin(AssistantAutomationsService, {
+      databasePath: join(root, 'automations2.sqlite'),
+      runsPath: join(root, 'runs2'),
+      schedulerEnabled: false,
+      reconcileIntervalMs: 0,
+      allowUnbudgetedExecution: true,
+    })
+    credPolicyCtx.assistantAutomations.reconcileSystem({
+      owner: 'assistant-heartbeat',
+      automationId: 'baseline-auto',
+      idempotencyKey: 'baseline-auto-v1',
+      desiredStatus: 'active',
+      definition: {
+        name: 'Baseline webhook target',
+        schedule: { kind: 'at', at: '2030-01-01T00:00:00.000Z' },
+        workspace: root,
+        agentPreset: 'primary',
+        provider: 'mock',
+        model: 'mock',
+        prompt: 'Handle webhook.',
+        allowedTools: [],
+        timeoutMs: 60_000,
+        maxOutputTokens: 256,
+        maxToolCalls: 0,
+        misfire: { kind: 'latest' },
+        overlap: 'skip',
+        retrySafety: 'never',
+        maxRetries: 0,
+        principal: 'owner:test',
+      },
+    })
+    await credPolicyCtx.plugin({
+      name: 'webhook-creds-baseline-2',
+      apply(runtime: Context) {
+        new CredentialsKeychainService(runtime, {
+          databasePath: join(root, 'credentials2.sqlite'),
+          handles: [{
+            id: 'hook-secret', provider: 'environment', environmentName: 'WEBHOOK_SECRET',
+            consumers: ['dsh-ray-event-triggers'], purposes: ['verify-webhook'], maxLeaseMs: 30_000,
+          }],
+        }, { env: { WEBHOOK_SECRET: 'baseline-secret' } })
+      },
+    })
+    let service!: EventTriggersService
+    await credPolicyCtx.plugin({
+      name: 'dsh-ray-event-triggers',
+      apply(runtime: Context) {
+        service = new EventTriggersService(runtime, {
+          databasePath: join(root, 'events2.sqlite'),
+          pollerEnabled: false,
+          webhookListen: { enabled: true, host: '127.0.0.1', port: 0, basePath: '/webhooks' },
+          triggers: [{
+            id: 'baseline-hook',
+            kind: 'webhook',
+            automationId: 'baseline-auto',
+            credentialHandle: 'hook-secret',
+            authMode: 'bearer',
+            maxSkewMs: 60_000,
+            cooldownMs: 0,
+            maxFires: 10,
+          }],
+        })
+      },
+    })
+    const addr = await service.whenWebhookListening()
+    expect(addr).toBeDefined()
+    const res = await fetch(`http://${addr!.host}:${addr!.port}/webhooks/baseline-hook`, {
+      method: 'POST',
+      headers: { authorization: 'Bearer baseline-secret', 'x-dsh-nonce': 'baseline-1' },
+      body: '{"hello":"ray"}',
+    })
+    expect(res.status).toBe(202)
+    await service.flushPending()
+    expect(service.health().deliveredEvents).toBe(1)
+    expect(credPolicyCtx.assistantAutomations.health().activeAutomations).toBe(1)
+  })
 })

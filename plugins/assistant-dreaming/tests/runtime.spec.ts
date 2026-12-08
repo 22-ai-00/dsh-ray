@@ -1,6 +1,8 @@
 import { Context } from '@deepseek-ai/cordis'
 import type { HostAutomationDefinition, HostAutomationExecutor, HostAutomationExecutorInput,
   HostAutomationExecutorResult, SystemAutomationReconcileInput } from '@dsh-ray/assistant-automations'
+import { AssistantPolicyService } from '@dsh-ray/assistant-policy'
+import { PersonalMemoryService } from '@dsh-ray/personal-memory'
 import { acceptanceDigest } from '@dsh-ray/task-acceptance-contract'
 import { createHash } from 'node:crypto'
 import { existsSync, mkdtempSync, rmSync } from 'node:fs'
@@ -169,7 +171,7 @@ function fakeContext(options: FakeContextOptions = {}): { ctx: Context; fakes: F
     inspectOwnerActiveSkills: () => [], inspectOwnerSkillCandidates: () => [],
   } as never)
   ctx.provide('agents' as never, fakes.agents as never)
-  ctx.provide('sessions' as never, { flush: async () => {} } as never)
+  ctx.provide('sessions' as never, { flush: async () => {}, list: () => [] } as never)
   ctx.provide('tools' as never, { schemas: () => [] } as never)
   return { ctx, fakes }
 }
@@ -1035,5 +1037,251 @@ describe('cold start, pre-gates, personalMemory recall and owner idea transition
     expect(optedOut.fakes.automations.reconciles).toHaveLength(0)
     expect(optedOut.fakes.automations.executors).toHaveLength(0)
     expect(existsSync(optedOutDb)).toBe(false)
+  })
+
+  test('falls back to RayEnergyRuntime free energy for assistant-dreaming-runs while enforcing windDown, emergencyStop, and explicit rule-deny', async () => {
+    const workspace = root()
+    const rayHome = join(workspace, 'ray-home')
+    const databasePath = join(workspace, 'dream-ray-energy.sqlite')
+    const seedStore = new DreamStore(databasePath, laneOf(workspace, databasePath))
+    seedStore.ensureColdStartAnchor(Date.now() - 3_600_000)
+    seedStore.close()
+
+    const { ctx, fakes } = fakeContext()
+    const evidenceRef = acceptanceDigest(fakes.projection!).slice(0, 64)
+    fakes.agents.create = (dreamingAgents({ workspace, preset: 'primary', evidenceRef }).create) as never
+
+    const policyCtx = new Context()
+    contexts.push(policyCtx)
+    policyCtx.provide('sessions' as never, { flush: async () => {}, list: () => [] } as never)
+    await policyCtx.plugin(AssistantPolicyService, {
+      databasePath: join(workspace, 'policy-energy.sqlite'),
+      rayHome,
+      toolDefaultEffect: 'deny',
+      proposalMaintenanceIntervalMs: 0,
+    })
+    const raySelf = policyCtx.assistantPolicy.raySelf!
+    await raySelf.whenReady()
+
+    // Ensure default-deny policy + missing static budget config still allow dreaming via raySelf fallback
+    const policySvc = policyCtx.assistantPolicy
+    const policyStub: {
+      getEmergencyStop: () => { enabled: boolean }
+      getBudgetConfig: () => undefined
+      evaluate: () => { effect: string; reasonCode: string }
+      authorize: () => { effect: string; reasonCode: string }
+      raySelf: typeof raySelf
+    } = {
+      getEmergencyStop: () => ({ enabled: policySvc.getEmergencyStop().enabled }),
+      getBudgetConfig: () => undefined,
+      evaluate: () => ({ effect: 'deny', reasonCode: 'default-deny' }),
+      authorize: () => ({ effect: 'allow', reasonCode: 'ok' }),
+      raySelf,
+    }
+    ctx.provide('assistantPolicy' as never, policyStub as never)
+
+    await ctx.plugin(AssistantDreamingService, enabledConfig(workspace, databasePath, {
+      budgetId: 'assistant-dreaming-runs',
+      budgetAmount: 1,
+      runProbabilityPpm: 1_000_000,
+      lotteryWindow: 500_000,
+    }))
+    expect(ctx.assistantDreaming.health()).toMatchObject({ scheduler: 'active', lastSkipReason: null })
+    const executor = fakes.automations.executors[0]!
+
+    const okRes = await executor.execute(executorInput(fakes, 'occ-energy-ok'))
+    expect(okRes).toMatchObject({ outcome: 'succeeded', sideEffectState: 'possible' })
+
+    // Explicit rule-deny is STILL enforced even with raySelf fallback
+    policyStub.evaluate = () => ({ effect: 'deny', reasonCode: 'rule-deny' })
+    const ruleDenied = await executor.execute(executorInput(fakes, 'occ-rule-deny'))
+    expect(ruleDenied).toMatchObject({
+      outcome: 'failed',
+      failureClass: 'policy',
+      failureCode: 'dream-policy-denied',
+    })
+    policyStub.evaluate = () => ({ effect: 'deny', reasonCode: 'default-deny' })
+
+    // Emergency stop is STILL enforced
+    policyStub.getEmergencyStop = () => ({ enabled: true })
+    const stopped = await executor.execute(executorInput(fakes, 'occ-estop'))
+    expect(stopped).toMatchObject({
+      outcome: 'failed',
+      failureClass: 'policy',
+      failureCode: 'dream-policy-denied',
+    })
+    policyStub.getEmergencyStop = () => ({ enabled: false })
+
+    // Exhaust owner energy -> windDown blocks dreaming (Invariant I3)
+    const cap = raySelf.energySnapshot().dailyTokenCap
+    raySelf.energy.consumeOwnerEnergy(Math.ceil(cap * 0.9), 'heavy-turn')
+    expect(raySelf.energySnapshot().windDown).toBe(true)
+    const windDownRes = await executor.execute(executorInput(fakes, 'occ-wind-down'))
+    expect(windDownRes).toMatchObject({
+      outcome: 'failed',
+      failureClass: 'budget',
+      failureCode: 'dream-budget-unavailable',
+    })
+  })
+
+  test('consolidates memory conflicts end-to-end with PersonalMemoryService during dreaming wake and surfaces version-conflict cleanly', async () => {
+    const workspace = root()
+    const rayHome = join(workspace, 'ray-home-mem')
+    const databasePath = join(workspace, 'dream-consolidate.sqlite')
+    const seedStore = new DreamStore(databasePath, laneOf(workspace, databasePath))
+    seedStore.ensureColdStartAnchor(Date.now() - 3_600_000)
+    seedStore.close()
+
+    const { ctx, fakes } = fakeContext({ withProjection: false })
+    await ctx.plugin(AssistantPolicyService, {
+      databasePath: join(workspace, 'policy-mem.sqlite'),
+      rayHome,
+      toolDefaultEffect: 'allow',
+      proposalMaintenanceIntervalMs: 0,
+    })
+    await ctx.assistantPolicy.raySelf!.whenReady()
+
+    await ctx.plugin(PersonalMemoryService, {
+      databasePath: join(workspace, 'memory.sqlite'),
+      approvalMode: 'autonomous',
+    })
+    const pm = ctx.personalMemory!
+    const seeded = pm.consolidateMemories({
+      consolidationId: 'seed-dream-conflict',
+      idempotencyKey: 'seed-dream-conflict',
+      actor: 'agent-tool',
+      reason: 'Seed conflicting records for dreaming wake',
+      upserts: [
+        {
+          op: 'add',
+          identity: { owner: 'user', scope: 'workspace', workspace },
+          entry: {
+            kind: 'preference',
+            content: 'Use single quotes in TS',
+            sensitivity: 'private',
+            trust: 'user-confirmed',
+            confidence: 0.9,
+            knowledge: { claim: { key: 'ts.quotes', value: 'single' } },
+            provenance: { source: 'test-seed', observedAt: Date.now() },
+          },
+        },
+        {
+          op: 'add',
+          identity: { owner: 'agent', scope: 'workspace', workspace, agentPreset: 'primary' },
+          entry: {
+            kind: 'preference',
+            content: 'Use double quotes in TS',
+            sensitivity: 'private',
+            trust: 'agent-observed',
+            confidence: 0.6,
+            knowledge: { claim: { key: 'ts.quotes', value: 'double' } },
+            provenance: { source: 'test-seed', observedAt: Date.now() },
+          },
+        },
+      ],
+    })
+    expect(pm.inspectMemorySummary({ workspace, limit: 16 }).conflicts).toHaveLength(1)
+
+    let capturedPrompt = ''
+    let capturedToolResult: unknown
+    fakes.agents.create = (async (createOptions: {
+      setup: (agentCtx: unknown, agent: unknown) => Promise<void>
+    }) => {
+      const registeredTools = new Map<string, { execute: (args: unknown, exec: { signal: AbortSignal }) => Promise<unknown> }>()
+      const agentCtx = {
+        effect: (callback: () => unknown) => { callback(); return () => {} },
+        on: () => () => {},
+        tools: {
+          register: (definition: { name: string; execute: (args: unknown, exec: { signal: AbortSignal }) => Promise<unknown> }) => {
+            registeredTools.set(definition.name, definition)
+          },
+          restrict: () => {},
+          schemas: () => [...registeredTools.keys()].map(name => ({ name })),
+          guard: () => {},
+        },
+      }
+      const agent = {
+        session: {
+          id: 'dream-consolidate-session',
+          header: { cwd: workspace, agentPreset: 'primary' },
+          snapshotEvents: () => [{ type: 'turn/end', data: { reason: { kind: 'completed' } } }],
+        },
+        model: { current: () => ({ provider: 'test-provider', model: 'test-model' }), select: () => {} },
+        followup: (prompt: unknown) => {
+          const blocks = (prompt as { content?: Array<{ text?: string }> }).content
+          capturedPrompt = blocks?.map(b => b.text ?? '').join('\n') ?? JSON.stringify(prompt)
+        },
+        whenIdle: async () => {
+          const jsonStart = capturedPrompt.indexOf('{"ownerScopeDigest"')
+          expect(jsonStart).toBeGreaterThan(-1)
+          const parsedMaterial = JSON.parse(capturedPrompt.slice(jsonStart)) as {
+            items: Array<{ kind: string; summary: string; evidenceRef: string }>
+          }
+          const conflictItem = parsedMaterial.items.find(i => i.kind === 'memory-conflict')
+          expect(conflictItem).toBeDefined()
+          const consolidateTool = registeredTools.get('dream_consolidate_memories')
+          expect(consolidateTool).toBeDefined()
+          capturedToolResult = await consolidateTool!.execute({
+            actions: [{
+              action: 'merge',
+              kind: 'preference',
+              content: 'Always use single quotes in TS',
+              reason: 'Merged conflicting quote style preferences',
+              evidence_refs: [conflictItem!.evidenceRef],
+            }],
+          }, { signal: new AbortController().signal })
+          await registeredTools.get('dream_submit_ideas')!.execute({
+            ideas: [{ summary: '已消解引号风格记忆冲突', detail: '保留单引号偏好', evidence_refs: [conflictItem!.evidenceRef] }],
+          }, { signal: new AbortController().signal })
+        },
+        cancel: () => {},
+      }
+      await createOptions.setup(agentCtx, agent)
+      return { agent, dispose: async () => {} }
+    }) as never
+
+    await ctx.plugin(AssistantDreamingService, enabledConfig(workspace, databasePath, {
+      budgetId: 'assistant-dreaming-runs',
+      budgetAmount: 1,
+      runProbabilityPpm: 1_000_000,
+      lotteryWindow: 500_000,
+      idleMinMs: 300_000,
+    }))
+    const res = await fakes.automations.executors[0]!.execute(executorInput(fakes, 'occ-mem-consolidate'))
+    assertHostExecutorContract(res)
+    expect(res).toMatchObject({ outcome: 'succeeded', sideEffectState: 'possible' })
+    expect(JSON.stringify(capturedToolResult)).toContain('Consolidated')
+    const after = pm.inspectMemorySummary({ workspace, limit: 16 })
+    expect(after.conflicts).toHaveLength(0)
+    expect(after.records).toHaveLength(1)
+    const survivor = after.records[0]!
+    expect(survivor.content).toBe('Always use single quotes in TS')
+    expect([seeded.upserted[0]!.id, seeded.upserted[1]!.id]).toContain(survivor.id)
+
+    // Verify stale expectedVersion fails closed with version-conflict without corrupting state
+    const survivorIdentity = survivor.owner === 'agent'
+      ? { owner: 'agent' as const, scope: 'workspace' as const, workspace, agentPreset: survivor.agentPreset! }
+      : { owner: 'user' as const, scope: 'workspace' as const, workspace }
+    expect(() => pm.consolidateMemories({
+      consolidationId: 'stale-version-dream',
+      idempotencyKey: 'stale-version-dream',
+      actor: 'dreaming',
+      reason: 'Stale expectedVersion check',
+      upserts: [{
+        op: 'replace',
+        identity: survivorIdentity,
+        id: survivor.id,
+        expectedVersion: survivor.version - 1,
+        entry: {
+          kind: 'preference',
+          content: 'Should not overwrite newer version',
+          sensitivity: 'private',
+          trust: 'agent-observed',
+          confidence: 0.7,
+          provenance: { source: 'dreaming:stale', observedAt: Date.now() },
+        },
+      }],
+    })).toThrow(/version/i)
+    expect(pm.inspectMemorySummary({ workspace, limit: 16 }).records[0]!.content).toBe('Always use single quotes in TS')
   })
 })

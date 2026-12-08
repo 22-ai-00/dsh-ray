@@ -75,6 +75,7 @@ export class UsageLearningRuntime {
     inspectWorkItemRevisionReadiness?(input: { owner: WorkItemUsageSource['task']['owner'] }): import('./work-item-source.js').WorkItemRevisionReadiness | undefined
     inspectWorkItemRevisionTargets?(): readonly RevisionTargetCandidate[]
     review(input: UsageReviewInput): Promise<UsageReviewResult>
+    shouldUseFreeEnergyFallback?(budgetId: string): boolean
     inspectCreationAcceptanceAuthority?(): CreationAcceptanceAuthorityRef | undefined
     inspectRevisionAcceptanceAuthority?(): RevisionAcceptanceAuthorityRef | undefined
     inspectRevisionRegressionAcceptanceAuthority?(): RevisionRegressionAcceptanceAuthorityRef | undefined
@@ -621,13 +622,15 @@ export class UsageLearningRuntime {
 
   private definition(job?: UsageJob): HostAutomationDefinition {
     const scope = this.config.scope!
+    const targetBudgetId = job ? this.config.budgetId! : this.config.usageLearning.scanBudgetId!
+    const targetBudgetAmount = job ? this.config.budgetAmount! : this.config.usageLearning.scanBudgetAmount!
+    const useFreeEnergy = this.ports.shouldUseFreeEnergyFallback?.(targetBudgetId) === true
     return { name: job ? 'Review real task feedback' : 'Discover real task feedback',
       schedule: job ? { kind: 'at', at: new Date(job.intent.createdAt + 1000).toISOString() }
         : { kind: 'cron', expression: '* * * * *', timezone: 'UTC' },
       workspace: scope.workspace, agentPreset: scope.preset, timeoutMs: job ? this.config.maxDurationMs + 5000 : 30_000,
       misfire: { kind: 'latest' }, overlap: 'skip', retrySafety: 'never', maxRetries: 0, principal: scope.principalId,
-      ...(job ? { budgetId: this.config.budgetId!, budgetAmount: this.config.budgetAmount! }
-        : { budgetId: this.config.usageLearning.scanBudgetId!, budgetAmount: this.config.usageLearning.scanBudgetAmount! }),
+      ...(useFreeEnergy ? {} : { budgetId: targetBudgetId, budgetAmount: targetBudgetAmount }),
       execution: { kind: 'host', executorId: EXECUTOR, executorContractVersion: 1, runbookId: job ? 'review' : 'scan',
         runbookVersion: 1, catalogDigest: CATALOG, targetScope: { workspace: scope.workspace, preset: scope.preset },
         scopeDigest: acceptanceDigest([scope.workspace, scope.preset]), ownerRouteId: scope.ownerRouteId,

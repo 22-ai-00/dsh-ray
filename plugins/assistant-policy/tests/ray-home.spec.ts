@@ -6,7 +6,7 @@ import { Session, SessionId, SESSION_FORMAT_VERSION } from '@deepseek-ai/dsh-ses
 import { createScope } from '@deepseek-ai/dsh-scope'
 import SystemPrompt, { renderContextSnapshot, renderPrompt } from '@deepseek-ai/dsh-system-prompt'
 import * as NativeToolExecutor from '@deepseek-ai/dsh-tool-executor-native'
-import ToolRuntime from '@deepseek-ai/dsh-tools'
+import ToolRuntime, { defineTool } from '@deepseek-ai/dsh-tools'
 import ApprovalService from '@deepseek-ai/dsh-user-approval'
 import { createHash } from 'node:crypto'
 import { existsSync, lstatSync, mkdirSync, statSync, symlinkSync } from 'node:fs'
@@ -507,10 +507,11 @@ describe('RayHomeRuntime & Body Kernel', () => {
     expect(guard(makeExec('bash', { command: 'cd ../ray && cat kernel/kernel.json' }))).toContain('ray-kernel-protected')
     expect(guard(makeExec('bash', { command: 'env -C ../ray cat kernel/kernel.json' }))).toContain('ray-kernel-protected')
     expect(guard(makeExec('glob', { path: rayHome, pattern: 'kernel/*' }))).toContain('ray-kernel-protected')
-    expect(guard(makeExec('glob', { path: rayHome, pattern: '**/*.json' }))).toContain('ray-kernel-protected')
-    expect(guard(makeExec('grep', { path: rayHome, pattern: 'strictOwnerPrecedence' }))).toContain('ray-kernel-protected')
-    expect(guard(makeExec('grep', { paths: [rayHome], pattern: 'strictOwnerPrecedence' }))).toContain('ray-kernel-protected')
-    expect(guard(makeExec('grep', { dir_path: rayHome, pattern: 'strictOwnerPrecedence' }))).toContain('ray-kernel-protected')
+    // Recursive searches rooted at rayHome root are allowed pre-execute (post-execute filters protected subpaths)
+    expect(guard(makeExec('glob', { path: rayHome, pattern: '**/*.json' }))).toBeUndefined()
+    expect(guard(makeExec('grep', { path: rayHome, pattern: 'strictOwnerPrecedence' }))).toBeUndefined()
+    expect(guard(makeExec('grep', { paths: [rayHome], pattern: 'strictOwnerPrecedence' }))).toBeUndefined()
+    expect(guard(makeExec('grep', { dir_path: rayHome, pattern: 'strictOwnerPrecedence' }))).toBeUndefined()
     // Non-protected subdir under rayHome (state/) remains searchable
     expect(service.raySelf!.inspectToolExecutionForKernel(makeExec('glob', { path: join(rayHome, 'state'), pattern: '**/*.json' }) as never)).toBeUndefined()
     expect(service.raySelf!.inspectToolExecutionForKernel(makeExec('grep', { paths: [join(rayHome, 'state')], pattern: 'hello' }) as never)).toBeUndefined()
@@ -594,7 +595,7 @@ describe('RayHomeRuntime & Body Kernel', () => {
             pattern: 'strictOwnerPrecedence',
           }) as never),
           `${label}:grep-tilde-ancestor`,
-        ).toContain('RAY_KERNEL_WRITE_DENIED')
+        ).toBeUndefined()
 
         await ctx.fiber.dispose()
       }
@@ -1100,5 +1101,514 @@ describe('RayHomeRuntime & Body Kernel', () => {
     expect(stateCtx!.text).toContain('非宿主机物理磁盘只读')
 
     await ctx.fiber.dispose()
+  })
+
+  test('Contract 5: filters protected $RAY_HOME subpaths from glob/grep/list_dir tools/post-execute results across shapes & symlinks', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'ray-home-post-filter-'))
+    tempDirs.push(root)
+    const rayHome = join(root, 'ray-home')
+    const workspace = join(root, 'workspace')
+    mkdirSync(workspace, { recursive: true })
+    mkdirSync(join(rayHome, 'reflections'), { recursive: true })
+    await writeFile(join(rayHome, 'reflections', 'note.md'), 'Keep body kernel immutable.\n', 'utf8')
+    const symlinkIntoKernel = join(workspace, 'kernel-leak-link')
+    symlinkSync(join(rayHome, 'kernel', 'kernel.json'), symlinkIntoKernel)
+
+    const ctx = new Context()
+    await ctx.plugin(SystemPrompt)
+    await ctx.plugin(ToolRuntime)
+    await ctx.plugin(NativeToolExecutor)
+    await ctx.plugin(ApprovalService, { policy: 'never' })
+    await ctx.plugin(AssistantPolicyService, {
+      databasePath: join(root, 'policy.sqlite'),
+      rayHome,
+      toolDefaultEffect: 'allow',
+      proposalMaintenanceIntervalMs: 0,
+    })
+    await ctx.assistantPolicy.raySelf!.whenReady()
+
+    ctx.tools.register(defineTool({
+      name: 'glob',
+      description: 'glob fixture',
+      parameters: { path: { type: 'string' }, pattern: { type: 'string' } },
+      output: {
+        schema: {
+          type: 'object',
+          properties: { files: { type: 'array', items: { type: 'string' }, required: true } },
+          additionalProperties: false,
+        },
+        render: (_args, value) => [{ type: 'text', text: value.files.join('\n') }],
+      },
+      async execute() {
+        return {
+          files: [
+            join(rayHome, 'kernel', 'kernel.json'),
+            'energy/energy.sqlite',
+            'credentials/token.json',
+            'credentials-keychain/secret.key',
+            '.env.local',
+            symlinkIntoKernel,
+            join(rayHome, 'reflections', 'note.md'),
+            'self/self-model.json',
+          ],
+        }
+      },
+    }))
+
+    ctx.tools.register(defineTool({
+      name: 'grep',
+      description: 'grep fixture',
+      parameters: { path: { type: 'string' }, pattern: { type: 'string' } },
+      output: {
+        schema: { type: 'string' },
+        render: (_args, value) => [{ type: 'text', text: value }],
+      },
+      async execute() {
+        return [
+          `${join(rayHome, 'kernel', 'kernel.json')}:2:  "strictOwnerPrecedence": true`,
+          'energy/energy.sqlite-wal:1:secret-wal',
+          'reflections/note.md:1:Keep body kernel immutable.',
+        ].join('\n')
+      },
+    }))
+
+    ctx.tools.register(defineTool({
+      name: 'list_dir',
+      description: 'list_dir fixture',
+      parameters: { path: { type: 'string' } },
+      output: {
+        schema: {
+          type: 'object',
+          properties: { entries: { type: 'array', items: { type: 'object', additionalProperties: true }, required: true } },
+          additionalProperties: false,
+        },
+        render: (_args, value) => [{ type: 'text', text: JSON.stringify(value.entries) }],
+      },
+      async execute() {
+        return {
+          entries: [
+            { name: 'kernel/', type: 'dir' },
+            { name: 'energy', type: 'dir' },
+            { name: 'credentials/', type: 'dir' },
+            { name: 'credentials-keychain', type: 'dir' },
+            { filepath: join(rayHome, 'kernel', 'kernel.json') },
+            { name: 'reflections/', type: 'dir' },
+            { name: 'self/', type: 'dir' },
+          ],
+        }
+      },
+    }))
+
+    ctx.tools.register(defineTool({
+      name: 'search_files',
+      description: 'formatted text search fixture',
+      parameters: { path: { type: 'string' }, pattern: { type: 'string' } },
+      output: {
+        schema: { type: 'string' },
+        render: (_args, value) => [{ type: 'text', text: value }],
+      },
+      async execute() {
+        return [
+          '[DIR] kernel/',
+          '- energy/',
+          'd credentials',
+          '  ./kernel/kernel.json',
+          '["self/a.md","kernel/kernel.json"]',
+          '{"filepath":"kernel/kernel.json"}',
+          '["self/a.md","energy/ledger.db"]',
+          '{"filepath":"credentials/token.json"}',
+          'self/a.md,credentials-keychain/entry',
+          'self/a.md,kernel/kernel.json',
+          '[FILE] <kernel/kernel.json>',
+          `Match in ${join(rayHome, 'self', 'notes.md')}:12: ${join(rayHome, 'kernel', 'kernel.json')}`,
+          `safe=${join(rayHome, 'self', 'a.md')} leak=${join(rayHome, 'kernel', 'kernel.json')}`,
+          `${join(rayHome, 'self', 'notes.md')} -> ${join(rayHome, 'kernel', 'kernel.json')}`,
+          `${join(rayHome, 'self', 'notes.md')}:12:check ${join(rayHome, 'kernel', 'kernel.json')}`,
+          `self/notes.md:12:check ${join(rayHome, 'kernel', 'kernel.json')}`,
+          '[FILE] self/notes.md',
+        ].join('\n')
+      },
+    }))
+
+    const agent = makeAgent(ctx, 'ray-post-filter-sess', workspace)
+    const rayCwdAgent = makeAgent(ctx, 'ray-post-filter-ray-cwd', rayHome)
+    const globBatch = await ctx.tools.execute({
+      calls: [{
+        type: 'tool-call',
+        id: ToolCallId('glob-1'),
+        name: 'glob',
+        arguments: JSON.stringify({ path: rayHome, pattern: '**/*' }),
+      }],
+      agent,
+      signal: new AbortController().signal,
+    })
+    const globRes = globBatch.results[0]!.result
+    expect(globRes.isError).toBe(false)
+    expect(globRes.value).toEqual({
+      files: [join(rayHome, 'reflections', 'note.md'), 'self/self-model.json'],
+    })
+    expect(JSON.stringify(globRes.content)).not.toContain('kernel.json')
+    expect(JSON.stringify(globRes.content)).not.toContain('energy.sqlite')
+    expect(JSON.stringify(globRes.content)).not.toContain('credentials')
+    expect(JSON.stringify(globRes.content)).not.toContain('.env.local')
+
+    // grep with pattern='kernel' succeeds even when session.header.cwd === rayHome
+    const grepRayCwdBatch = await ctx.tools.execute({
+      calls: [{
+        type: 'tool-call',
+        id: ToolCallId('grep-ray-cwd'),
+        name: 'grep',
+        arguments: JSON.stringify({ path: rayHome, pattern: 'kernel' }),
+      }],
+      agent: rayCwdAgent,
+      signal: new AbortController().signal,
+    })
+    expect(grepRayCwdBatch.results[0]!.result.isError).toBe(false)
+    expect(grepRayCwdBatch.results[0]!.result.value).toBe('reflections/note.md:1:Keep body kernel immutable.')
+
+    // Direct protected path on grep remains blocked
+    const grepDirectProtectedBatch = await ctx.tools.execute({
+      calls: [{
+        type: 'tool-call',
+        id: ToolCallId('grep-protected'),
+        name: 'grep',
+        arguments: JSON.stringify({ path: join(rayHome, 'kernel'), pattern: 'strict' }),
+      }],
+      agent: rayCwdAgent,
+      signal: new AbortController().signal,
+    })
+    expect(grepDirectProtectedBatch.results[0]!.result.isError).toBe(true)
+    expect(JSON.stringify(grepDirectProtectedBatch.results[0]!.result)).toContain('RAY_KERNEL_WRITE_DENIED')
+
+    // Formatted list_dir / multi-path lines and lowercase filepath keys are scrubbed, while genuine <safe-file>:<line>:<content> hits survive
+    const formattedSearchBatch = await ctx.tools.execute({
+      calls: [{
+        type: 'tool-call',
+        id: ToolCallId('search-formatted'),
+        name: 'search_files',
+        arguments: JSON.stringify({ path: rayHome, pattern: 'kernel' }),
+      }],
+      agent: rayCwdAgent,
+      signal: new AbortController().signal,
+    })
+    const formattedRes = formattedSearchBatch.results[0]!.result
+    expect(formattedRes.isError).toBe(false)
+    expect(formattedRes.value).toBe([
+      `${join(rayHome, 'self', 'notes.md')}:12:check ${join(rayHome, 'kernel', 'kernel.json')}`,
+      `self/notes.md:12:check ${join(rayHome, 'kernel', 'kernel.json')}`,
+      '[FILE] self/notes.md',
+    ].join('\n'))
+
+    const grepBatch = await ctx.tools.execute({
+      calls: [{
+        type: 'tool-call',
+        id: ToolCallId('grep-1'),
+        name: 'grep',
+        arguments: JSON.stringify({ path: rayHome, pattern: 'kernel' }),
+      }],
+      agent,
+      signal: new AbortController().signal,
+    })
+    const grepRes = grepBatch.results[0]!.result
+    expect(grepRes.isError).toBe(false)
+    expect(grepRes.value).toBe('reflections/note.md:1:Keep body kernel immutable.')
+
+    const listBatch = await ctx.tools.execute({
+      calls: [{
+        type: 'tool-call',
+        id: ToolCallId('list-1'),
+        name: 'list_dir',
+        arguments: JSON.stringify({ path: rayHome }),
+      }],
+      agent,
+      signal: new AbortController().signal,
+    })
+    const listRes = listBatch.results[0]!.result
+    expect(listRes.isError).toBe(false)
+    expect(listRes.value).toEqual({
+      entries: [
+        { name: 'reflections/', type: 'dir' },
+        { name: 'self/', type: 'dir' },
+      ],
+    })
+
+    await ctx.fiber.dispose()
+  })
+
+  test('Contract 5: evolveSelfModel allows 0, 1, and 5 active stageGoals while rejecting empty title/completionCriteria', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'ray-home-stage-goals-'))
+    tempDirs.push(root)
+    const rayHome = join(root, 'ray-home')
+    const ctx = new Context()
+    const policy = new AssistantPolicyService(ctx, {
+      databasePath: join(root, 'policy.sqlite'),
+      rayHome,
+      proposalMaintenanceIntervalMs: 0,
+    })
+    const raySelf = policy.raySelf!
+    await raySelf.whenReady()
+    const now = Date.now()
+    const makeGoal = (n: number) => ({
+      id: `goal-${n}`,
+      title: `Goal ${n}`,
+      completionCriteria: `Criteria ${n}`,
+      targetHorizonDays: 7,
+      status: 'active' as const,
+      createdAt: now,
+      updatedAt: now,
+    })
+
+    expect(raySelf.evolveSelfModel({ reason: 'Cold start 0 goals', stageGoals: [] }).selfModel.stageGoals).toHaveLength(0)
+    expect(raySelf.evolveSelfModel({ reason: 'Single focus goal', stageGoals: [makeGoal(1)] }).selfModel.stageGoals).toHaveLength(1)
+    expect(raySelf.evolveSelfModel({
+      reason: 'Five concurrent goals',
+      stageGoals: [1, 2, 3, 4, 5].map(makeGoal),
+    }).selfModel.stageGoals).toHaveLength(5)
+    expect(() => raySelf.evolveSelfModel({
+      reason: 'Invalid empty title',
+      stageGoals: [{ ...makeGoal(1), title: '   ' }],
+    })).toThrow(/title and completionCriteria/u)
+    expect(() => raySelf.evolveSelfModel({
+      reason: 'Invalid empty criteria',
+      stageGoals: [{ ...makeGoal(1), completionCriteria: '   ' }],
+    })).toThrow(/title and completionCriteria/u)
+
+    await ctx.fiber.dispose()
+  })
+
+  test('Contract 5: vetoByOwner supports memory-consolidation: and wiki: targets for 1-turn rollback and idempotent double-veto', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'ray-home-veto-mc-wiki-'))
+    tempDirs.push(root)
+    const rayHome = join(root, 'ray-home')
+    const ctx = new Context()
+    const policy = new AssistantPolicyService(ctx, {
+      databasePath: join(root, 'policy.sqlite'),
+      rayHome,
+      proposalMaintenanceIntervalMs: 0,
+    })
+    const raySelf = policy.raySelf!
+    await raySelf.whenReady()
+
+    const revertedTargets: string[] = []
+    const activeConsolidations = new Set(['mc-100'])
+    const activeWikiRevisions = new Set(['wiki:arch:2'])
+    const disposeHandler = raySelf.registerVetoHandler(async (input) => {
+      const ref = input.targetRef ?? input.targetCapabilityId ?? ''
+      if (ref.startsWith('memory-consolidation:')) {
+        const id = ref.slice('memory-consolidation:'.length)
+        if (!activeConsolidations.has(id)) return false
+        activeConsolidations.delete(id)
+        revertedTargets.push(ref)
+        return true
+      }
+      if (ref.startsWith('wiki:')) {
+        if (!activeWikiRevisions.has(ref)) return false
+        activeWikiRevisions.delete(ref)
+        revertedTargets.push(ref)
+        return true
+      }
+      return false
+    })
+
+    const mcEntry = raySelf.recordAutobiography({
+      kind: 'memory-consolidation',
+      summary: 'Merged conflicting preference memories',
+      reason: 'Autonomous reflection consolidation',
+      targetRef: 'memory-consolidation:mc-100',
+    })
+    const wikiEntry = raySelf.recordAutobiography({
+      kind: 'wiki-update',
+      summary: 'Updated arch page rev 2',
+      reason: 'Autonomous wiki synthesis',
+      targetRef: 'wiki:arch:2',
+    })
+
+    // 1. Bare /veto reverts latest revocable entry (wiki:arch:2)
+    const bareVeto = await raySelf.vetoByOwner({
+      ownerProof: 'owner:test',
+      reason: 'Revert latest wiki update',
+    })
+    expect(bareVeto.ok).toBe(true)
+    expect(bareVeto.vetoedEntryId).toBe(wikiEntry.entryId)
+    expect(revertedTargets).toContain('wiki:arch:2')
+    expect(activeWikiRevisions.has('wiki:arch:2')).toBe(false)
+
+    // 2. Prefix lookup by capability target `memory-consolidation:mc-100`
+    const mcVeto = await raySelf.vetoByOwner({
+      targetCapabilityId: 'memory-consolidation:mc-100',
+      ownerProof: 'owner:test',
+      reason: 'Revert memory consolidation',
+    })
+    expect(mcVeto.ok).toBe(true)
+    expect(mcVeto.vetoedEntryId).toBe(mcEntry.entryId)
+    expect(revertedTargets).toContain('memory-consolidation:mc-100')
+    expect(activeConsolidations.has('mc-100')).toBe(false)
+
+    // 3. Double veto is idempotent no-op
+    const doubleVeto = await raySelf.vetoByOwner({
+      targetEntryId: mcEntry.entryId,
+      ownerProof: 'owner:test',
+    })
+    expect(doubleVeto.ok).toBe(false)
+
+    // 4. Page-level wiki:<pageId> targetCapabilityId matches wiki:<pageId>:<rev>
+    activeWikiRevisions.add('wiki:arch:3')
+    const wikiRev3 = raySelf.recordAutobiography({
+      kind: 'wiki-update',
+      summary: 'Updated arch page rev 3',
+      reason: 'Follow-up wiki update',
+      targetRef: 'wiki:arch:3',
+    })
+    const wikiPageVeto = await raySelf.vetoByOwner({
+      targetCapabilityId: 'wiki:arch',
+      ownerProof: 'owner:test',
+      reason: 'Revert arch page update',
+    })
+    expect(wikiPageVeto.ok).toBe(true)
+    expect(wikiPageVeto.vetoedEntryId).toBe(wikiRev3.entryId)
+    expect(activeWikiRevisions.has('wiki:arch:3')).toBe(false)
+
+    // 5. Repeat targetCapabilityId veto is idempotent even with a stateless true-returning handler
+    disposeHandler()
+    let statelessCalls = 0
+    const disposeStateless = raySelf.registerVetoHandler(async () => {
+      statelessCalls += 1
+      return true
+    })
+    raySelf.recordAutobiography({
+      kind: 'wiki-update',
+      summary: 'Updated page-abc rev 1',
+      reason: 'Autonomous wiki synthesis',
+      targetRef: 'wiki:page-abc:rev-1',
+    })
+    const firstStatelessVeto = await raySelf.vetoByOwner({
+      targetCapabilityId: 'wiki:page-abc',
+      ownerProof: 'owner:test',
+    })
+    expect(firstStatelessVeto.ok).toBe(true)
+    expect(statelessCalls).toBe(1)
+
+    const secondStatelessVeto = await raySelf.vetoByOwner({
+      targetCapabilityId: 'wiki:page-abc',
+      ownerProof: 'owner:test',
+    })
+    expect(secondStatelessVeto.ok).toBe(false)
+    expect(statelessCalls).toBe(1)
+
+    disposeStateless()
+    await ctx.fiber.dispose()
+  })
+
+  test('Tier 5: blocks file://localhost, percent-encoded kernel paths, and args.cwd/working_dir relative kernel paths across all tools', async () => {
+    const tmpRoot = await mkdtemp(join(tmpdir(), 'ray-t5-kernel-'))
+    tempDirs.push(tmpRoot)
+    const rayHome = join(tmpRoot, 'ray-home')
+    const workspace = join(tmpRoot, 'workspace')
+    mkdirSync(workspace, { recursive: true })
+    const ctx = new Context()
+    try {
+      await ctx.plugin(AssistantPolicyService, {
+        rayHome,
+        databasePath: join(tmpRoot, 'policy.sqlite'),
+        proposalMaintenanceIntervalMs: 0,
+        rules: [],
+      })
+      const rhr = ctx.assistantPolicy.raySelf!
+      const execFor = (name: string, callId: string, args: Record<string, unknown>) => ({
+        name,
+        callId: ToolCallId(callId),
+        rootCallId: ToolCallId(callId),
+        token: {} as never,
+        arguments: args,
+        signal: new AbortController().signal,
+        agent: { session: { header: { cwd: workspace } } } as never,
+      })
+
+      const encodedDenied = rhr.inspectToolExecutionForKernel(execFor('read_file', 'k-enc', {
+        file_path: `file://${rayHome}/%6b%65%72%6e%65%6c/kernel.json`,
+      }))
+      expect(encodedDenied).toBeTruthy()
+
+      const localhostDenied = rhr.inspectToolExecutionForKernel(execFor('read_file', 'k-localhost', {
+        file_path: `file://localhost${rayHome}/%6b%65%72%6e%65%6c/kernel.json`,
+      }))
+      expect(localhostDenied).toBeTruthy()
+
+      const malformedPercentSafe = rhr.inspectToolExecutionForKernel(execFor('read_file', 'k-malformed', {
+        file_path: `${workspace}/100%ZZ-safe.txt`,
+      }))
+      expect(malformedPercentSafe).toBeUndefined()
+
+      for (const baseKey of ['cwd', 'working_dir', 'workingDirectory', 'dir', 'directory', 'root', 'base_dir', 'basedir']) {
+        const denied = rhr.inspectToolExecutionForKernel(execFor('read_file', `k-${baseKey}`, {
+          [baseKey]: rayHome,
+          file_path: 'kernel/kernel.json',
+        }))
+        expect(denied, `${baseKey} should block relative kernel path`).toBeTruthy()
+      }
+
+      const patchDenied = rhr.inspectToolExecutionForKernel(execFor('apply_patch', 'k-patch-cwd', {
+        workingDirectory: rayHome,
+        patch: '*** Begin Patch\n*** Update File: kernel/kernel.json\n@@\n*** End Patch',
+      }))
+      expect(patchDenied).toBeTruthy()
+
+      const safeCwdAllowed = rhr.inspectToolExecutionForKernel(execFor('read_file', 'k-safe-cwd', {
+        cwd: rayHome,
+        file_path: 'memories/safe.md',
+      }))
+      expect(safeCwdAllowed).toBeUndefined()
+    } finally {
+      await ctx.fiber.dispose()
+    }
+  })
+
+  test('Tier 5: filters protected Ray Home entries when search tools use search_path/search_directory/target_dir/target_directory/folder/base_dir/basedir/working_dir/workingDirectory', async () => {
+    const tmpRoot = await mkdtemp(join(tmpdir(), 'ray-t5-search-'))
+    tempDirs.push(tmpRoot)
+    const rayHome = join(tmpRoot, 'ray-home')
+    const workspace = join(tmpRoot, 'workspace')
+    mkdirSync(join(rayHome, 'memories'), { recursive: true })
+    mkdirSync(workspace, { recursive: true })
+    const ctx = new Context()
+    try {
+      await ctx.plugin(AssistantPolicyService, {
+        rayHome,
+        databasePath: join(tmpRoot, 'policy.sqlite'),
+        proposalMaintenanceIntervalMs: 0,
+        rules: [],
+      })
+      const filterHandler = ctx.assistantPolicy.raySelf!.createSearchResultFilterPostExecuteHandler()
+      for (const key of [
+        'search_path',
+        'search_directory',
+        'target_dir',
+        'target_directory',
+        'folder',
+        'base_dir',
+        'basedir',
+        'working_dir',
+        'workingDirectory',
+      ]) {
+        const exec = {
+          name: 'glob',
+          callId: ToolCallId(`c-${key}`),
+          rootCallId: ToolCallId(`c-${key}`),
+          token: {} as never,
+          arguments: { [key]: rayHome, pattern: '**/*' },
+          signal: new AbortController().signal,
+          agent: { session: { header: { cwd: workspace } } },
+        } as never
+        const result = {
+          isError: false as const,
+          value: ['kernel/kernel.json', 'energy/ledger.json', 'credentials/secrets.json', 'memories/safe.md'],
+          content: [{ type: 'text' as const, text: 'kernel/kernel.json\nmemories/safe.md' }],
+        }
+        const out = await filterHandler(exec, result, async () => ({ kind: 'accept', value: result.value }))
+        expect((out as { value?: unknown[] }).value, `key ${key} leaked protected paths`).toEqual(['memories/safe.md'])
+      }
+    } finally {
+      await ctx.fiber.dispose()
+    }
   })
 })

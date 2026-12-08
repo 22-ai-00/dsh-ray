@@ -1,9 +1,21 @@
 import { Service, type Context } from '@deepseek-ai/cordis'
+import { resolveConfiguredRayHome } from '@dsh-ray/assistant-growth-contract'
 import type {} from '@dsh-ray/personal-memory'
-import { Config, DEFAULT_LEARNING_OPERATIONAL_CONFIG, parseLearningServiceConfig, validateLearningConfig } from './config.js'
+import { AutonomousLocalLearningRuntime } from './autonomous-local.js'
+import {
+  Config,
+  DEFAULT_LEARNING_OPERATIONAL_CONFIG,
+  parseLearningServiceConfig,
+  resolveAutonomousLocalConfig,
+  validateLearningConfig,
+} from './config.js'
 import { MemoryLearningRuntime } from './runtime.js'
 import { runNativeMemoryExtraction } from './extractor.js'
-import type { DormantLearningServiceConfig, LearningServiceConfig, LearningState } from './types.js'
+import type {
+  DormantLearningServiceConfig,
+  LearningServiceConfig,
+  LearningState,
+} from './types.js'
 import { version } from './version.js'
 
 declare module '@deepseek-ai/cordis' {
@@ -23,20 +35,66 @@ const ZERO_COUNTS: Readonly<Record<LearningState, number>> = Object.freeze({
 function isDormantConfig(value: unknown): value is DormantLearningServiceConfig {
   return value !== null && typeof value === 'object' && 'configured' in value && (value as { configured?: unknown }).configured === false
 }
+function unwrapService<T>(value: T): T {
+  if (value !== null && typeof value === 'object') {
+    const orig = (value as Record<symbol, unknown>)[Symbol.for('cordis.original')]
+    if (orig !== undefined) return orig as T
+  }
+  return value
+}
 export const name = 'dsh-ray-assistant-memory-learning'
-export { Config, DEFAULT_LEARNING_OPERATIONAL_CONFIG, version, validateLearningConfig }
-export type { DormantLearningServiceConfig, LearningConfig, LearningConfigInput, LearningServiceConfig } from './types.js'
+export { Config, DEFAULT_LEARNING_OPERATIONAL_CONFIG, resolveAutonomousLocalConfig, version, validateLearningConfig }
+export type {
+  AutonomousExtractionOperation,
+  AutonomousExtractionResult,
+  AutonomousLocalLearningConfig,
+  DormantLearningServiceConfig,
+  LearningConfig,
+  LearningConfigInput,
+  LearningServiceConfig,
+} from './types.js'
 export class AssistantMemoryLearningService extends Service {
   static inject = ['assistantDelivery', 'assistantEvaluation', 'assistantAutomations', 'personalMemory',
     'assistantVerifier', 'assistantPolicy', 'agents', 'sessions', 'tools', 'llm', 'systemPrompt']
   static Config = Config
   private runtime: MemoryLearningRuntime | undefined
+  private autonomousRuntime: AutonomousLocalLearningRuntime | undefined
   private readonly enabled: boolean
   private readonly configured: boolean
   constructor(ctx: Context, input: LearningServiceConfig = {}) {
     const parsed = parseLearningServiceConfig(input)
     super(ctx, 'assistantMemoryLearning')
     if (isDormantConfig(parsed)) {
+      if (!parsed.enabled) {
+        this.enabled = false
+        this.configured = false
+        return
+      }
+      const policy = unwrapService(ctx.get('assistantPolicy' as never, false)) as {
+        raySelf?: { rayHome?: string }
+        rayHomeDir?: () => string | undefined
+      } | undefined
+      const rayHome = policy?.raySelf !== undefined
+        ? (policy.rayHomeDir?.() ?? policy.raySelf.rayHome ?? resolveConfiguredRayHome(undefined))
+        : undefined
+      if (policy?.raySelf !== undefined && rayHome) {
+        const localConfig = resolveAutonomousLocalConfig({
+          rayHome,
+          workItemExperiences: parsed.workItemExperiences,
+        })
+        this.enabled = true
+        this.configured = true
+        ctx.effect(() => {
+          const runtime = new AutonomousLocalLearningRuntime(ctx, localConfig)
+          runtime.start()
+          this.autonomousRuntime = runtime
+          return async () => {
+            this.autonomousRuntime = undefined
+            await runtime.close()
+          }
+        }, 'assistant-memory-learning.autonomous-local')
+        return
+      }
       this.enabled = parsed.enabled
       this.configured = false
       return
@@ -58,6 +116,12 @@ export class AssistantMemoryLearningService extends Service {
     }, 'assistant-memory-learning.runtime')
   }
   health() {
+    if (this.autonomousRuntime) {
+      return {
+        configured: true,
+        ...this.autonomousRuntime.health(),
+      }
+    }
     if (!this.runtime) {
       return {
         enabled: this.enabled,

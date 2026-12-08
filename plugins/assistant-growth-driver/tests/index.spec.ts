@@ -296,6 +296,7 @@ interface MountOptions {
    * grant it (README precondition), so tests opt in explicitly.
    */
   allowRunCodeTool?: boolean
+  deliveryOverride?: Record<string, unknown>
 }
 
 const contexts: Context[] = []
@@ -337,13 +338,13 @@ async function mount(opts: MountOptions = {}): Promise<Harness> {
   })
   const modelSelection = vi.fn(() => ({ provider: 'test-provider', model: 'test-model' }))
   const learningSource = vi.fn()
-  ctx.provide('assistantDelivery' as never, {
+  ctx.provide('assistantDelivery' as never, (opts.deliveryOverride ?? {
     validateOwnerRoute: receipts,
     inspectOwnerRouteState: () => ({ status: 'active', receipt: receipts() }),
     inspectOwnerModelSelection: modelSelection,
     inspectOwnerForegroundLearningTask: learningSource,
     commitOwnerAnchoredWorkflowTrace: ownerAnchoredCommit,
-  } as never)
+  }) as never)
 
   const goalsApi = {
     inspectOwnerGoals: vi.fn(() => opts.ownerAnchoredGoals
@@ -2649,5 +2650,188 @@ describe('opt-in plugin source proposals', () => {
     expect(() => normalizeConfig(driverConfig('/tmp', {
       pluginSourceProposals: { enabled: true, target: 'ray-home', repository: '/abs/repo' },
     }))).toThrow(/repository|target/)
+  })
+
+  it('M3.3b: auto-provisions scope, baseline budgets, usageLearning paths, and worker-free role OOTB under RayHome + Delivery, including dynamic route refresh', async () => {
+    const adapter = new ScriptedAdapter([])
+    let activeRouteReady = false
+    const dynamicRouteId = 'owner-route-paired'
+    let workspaceRoot = ''
+    const currentReceipt = () => ({
+      receiptVersion: 2 as const,
+      authorityId: activeRouteReady ? dynamicRouteId : OWNER_ROUTE,
+      authorityHash: 'a'.repeat(64),
+      principalId: PRINCIPAL,
+      principalRecordId: RECORD_ID,
+      principalVersion: 1,
+      workspace: workspaceRoot,
+      agentPreset: PRESET,
+      bindingVersion: 1,
+      generation: 1,
+    })
+    const h = await mount({
+      adapter,
+      withPolicy: false,
+      deliveryOverride: {
+        validateOwnerRoute: (input: { authorityId: string }) => {
+          if (activeRouteReady && input.authorityId !== dynamicRouteId) {
+            throw new Error('stale initial route')
+          }
+          return currentReceipt()
+        },
+        inspectOwnerRouteState: (input: { authorityId: string }) => {
+          if (!activeRouteReady) return { status: 'unavailable' as const, reason: 'owner-unavailable' }
+          if (input.authorityId !== dynamicRouteId) return { status: 'unavailable' as const, reason: 'stale-route' }
+          return { status: 'active' as const, receipt: currentReceipt() }
+        },
+        inspectOwnerModelSelection: () => ({ provider: 'test-provider', model: 'test-model' }),
+        inspectOwnerForegroundLearningTask: () => undefined,
+        commitOwnerAnchoredWorkflowTrace: vi.fn(async () => ({ outcome: 'trace-recorded' as const, revision: 1, template: {}, replayed: false })),
+        defaultDreamingScopeHint: () => ({
+          workspace: workspaceRoot,
+          preset: PRESET,
+          principalId: PRINCIPAL,
+          ownerRouteId: activeRouteReady ? dynamicRouteId : OWNER_ROUTE,
+          activeRoute: activeRouteReady,
+        }),
+        listActiveOwnerRouteScopes: () => activeRouteReady
+          ? [{ workspace: workspaceRoot, agentPreset: PRESET, principalId: PRINCIPAL, authorityId: dynamicRouteId }]
+          : [],
+      },
+    })
+    workspaceRoot = h.root
+    const rayHome = join(h.root, 'ray-home')
+    await h.ctx.plugin(AssistantPolicyService, {
+      databasePath: join(h.root, 'policy-ray.sqlite'),
+      rayHome,
+      proposalMaintenanceIntervalMs: 0,
+    })
+    const policy = (h.ctx.get('assistantPolicy' as never) as unknown as { [CORDIS_ORIGINAL]: AssistantPolicyService })[CORDIS_ORIGINAL]
+    await policy.raySelf!.whenReady()
+    const setSessionRoleSpy = vi.spyOn(policy.raySelf!, 'setSessionRole')
+
+    await h.ctx.plugin(AssistantEvaluationService, { databasePath: join(h.root, 'eval.sqlite'), projectionIntervalMs: 0 })
+    await h.ctx.plugin(AssistantAutomationsService, {
+      databasePath: join(h.root, 'automations.sqlite'), runsPath: join(h.root, 'runs'), schedulerEnabled: true, reconcileIntervalMs: 0,
+    })
+
+    const driver = new AssistantGrowthDriverService(h.ctx, {})
+    await new Promise(resolve => setImmediate(resolve))
+
+    // Simulate owner pairing completing after boot
+    activeRouteReady = true
+    await driver.wake()
+    const health = driver.health()
+    expect(health.outcome).toBe('ran')
+    expect(health.reason).toBe('succeeded')
+    expect(setSessionRoleSpy).toHaveBeenCalledWith(expect.stringMatching(/^growth-/), 'worker-free')
+    expect(driver.usageHealth().enabled).toBe(true)
+  })
+
+  it('M3.3b: falls back to RayEnergyRuntime free energy when baseline budget config is missing, while preserving emergencyStop, 85% windDown, explicit deny, custom budgets, and explicit opt-outs', async () => {
+    const adapter = new ScriptedAdapter([])
+    let workspaceRoot = ''
+    const receipts = vi.fn(() => buildReceipt(workspaceRoot, 1))
+    const h = await mount({
+      adapter,
+      withPolicy: false,
+      deliveryOverride: {
+        validateOwnerRoute: receipts,
+        inspectOwnerRouteState: () => ({ status: 'active', receipt: buildReceipt(workspaceRoot, 1) }),
+        inspectOwnerModelSelection: () => ({ provider: 'test-provider', model: 'test-model' }),
+        inspectOwnerForegroundLearningTask: () => undefined,
+        commitOwnerAnchoredWorkflowTrace: vi.fn(async () => ({ outcome: 'trace-recorded' as const, revision: 1, template: {}, replayed: false })),
+        defaultDreamingScopeHint: () => ({
+          workspace: workspaceRoot, preset: PRESET, principalId: PRINCIPAL, ownerRouteId: OWNER_ROUTE, activeRoute: true,
+        }),
+      },
+    })
+    workspaceRoot = h.root
+    const rayHome = join(h.root, 'ray-home')
+    await h.ctx.plugin(AssistantPolicyService, {
+      databasePath: join(h.root, 'policy-ray.sqlite'),
+      rayHome,
+      proposalMaintenanceIntervalMs: 0,
+    })
+    const policy = (h.ctx.get('assistantPolicy' as never) as unknown as { [CORDIS_ORIGINAL]: AssistantPolicyService })[CORDIS_ORIGINAL]
+    await policy.raySelf!.whenReady()
+    const consumeSpy = vi.spyOn(policy.raySelf!, 'tryConsumeFreeEnergy')
+
+    // 1. Missing getBudgetConfig -> falls back to RayEnergyRuntime free energy and consumes 1 token fallback on 0-token run
+    const origGetBudgetConfig = policy.getBudgetConfig.bind(policy)
+    vi.spyOn(policy, 'getBudgetConfig').mockImplementation((id: string) =>
+      id === 'assistant-growth-driver-runs' ? undefined : origGetBudgetConfig(id))
+    const driver = new AssistantGrowthDriverService(h.ctx, {})
+    await driver.wake()
+    expect(driver.health()).toMatchObject({ outcome: 'ran', reason: 'succeeded' })
+    expect(consumeSpy).toHaveBeenCalledWith(1, expect.stringMatching(/^assistant-growth-driver:/), expect.stringMatching(/^growth-/))
+
+    // 2. Explicit custom budgetId still fails closed when missing (does NOT bypass via free energy)
+    const customBudgetDriver = new AssistantGrowthDriverService(h.ctx.isolate('assistantGrowthDriver' as never), { budgetId: 'custom-missing-budget', budgetAmount: 1 })
+    await customBudgetDriver.wake()
+    expect(customBudgetDriver.health()).toMatchObject({ outcome: 'skipped', reason: expect.stringMatching(/^budget:/) })
+
+    // 3. Explicit deny rule skips wake
+    const denyCtx = new Context()
+    contexts.push(denyCtx)
+    await mountAgentLoopTestDependencies(denyCtx, { systemPrompt: { personaPrefix: '' } })
+    denyCtx.llm.registerAdapter(['test-provider'], new ScriptedAdapter([]))
+    await denyCtx.plugin(AgentLoop, { agents: [] })
+    await denyCtx.plugin(AssistantPolicyService, {
+      databasePath: join(h.root, 'policy-deny.sqlite'),
+      rayHome,
+      proposalMaintenanceIntervalMs: 0,
+      rules: [{
+        id: 'explicit-deny-growth-driver',
+        effect: 'deny',
+        subject: { kind: 'background', id: '*', workspace: h.root, principal: PRINCIPAL },
+        actions: ['execute'],
+        resource: { kind: 'automation', id: 'assistant-growth-driver-runs' },
+        context: { initiators: ['background'] },
+      }],
+    })
+    const denyPolicy = (denyCtx.get('assistantPolicy' as never) as unknown as { [CORDIS_ORIGINAL]: AssistantPolicyService })[CORDIS_ORIGINAL]
+    await denyPolicy.raySelf!.whenReady()
+    denyCtx.provide('assistantDelivery' as never, {
+      validateOwnerRoute: receipts,
+      inspectOwnerRouteState: () => ({ status: 'active', receipt: buildReceipt(h.root, 1) }),
+      inspectOwnerModelSelection: () => ({ provider: 'test-provider', model: 'test-model' }),
+      inspectOwnerForegroundLearningTask: () => undefined,
+      commitOwnerAnchoredWorkflowTrace: vi.fn(async () => ({ outcome: 'trace-recorded' as const, revision: 1, template: {}, replayed: false })),
+      defaultDreamingScopeHint: () => ({
+        workspace: h.root, preset: PRESET, principalId: PRINCIPAL, ownerRouteId: OWNER_ROUTE, activeRoute: true,
+      }),
+    } as never)
+    denyCtx.provide('assistantGoals' as never, h.goalsApi as never)
+    denyCtx.provide('assistantSkills' as never, h.skills as never)
+    const denyDriver = new AssistantGrowthDriverService(denyCtx, {})
+    await denyDriver.wake()
+    expect(denyDriver.health()).toMatchObject({ outcome: 'skipped', reason: 'policy:rule-deny' })
+    await denyCtx.fiber.dispose()
+
+    // 4. Emergency stop skips wake
+    policy.setEmergencyStop({ enabled: true, actor: 'owner:test', reason: 'halt growth' })
+    await driver.wake()
+    expect(driver.health()).toMatchObject({ outcome: 'skipped', reason: 'policy:emergency-stop' })
+    policy.setEmergencyStop({ enabled: false, actor: 'owner:test', reason: 'resume growth' })
+
+    // 5. 85% windDown skips wake
+    const energy = policy.raySelf!.energy
+    const cap = energy.snapshot().dailyTokenCap
+    const needed = Math.max(0, Math.floor(cap * 0.85) - energy.snapshot().totalTokensUsed)
+    if (needed > 0) energy.consumeOwnerEnergy(needed, 'test-wind-down')
+    await driver.wake()
+    expect(driver.health()).toMatchObject({ outcome: 'skipped', reason: 'budget:daily-energy-wind-down' })
+
+    // 6. Explicit opt-outs under active RayHome remain honored
+    const disabledDriver = new AssistantGrowthDriverService(h.ctx.isolate('assistantGrowthDriver' as never), { enabled: false })
+    await disabledDriver.wake()
+    expect(disabledDriver.health()).toMatchObject({ outcome: 'never-run', reason: null })
+
+    const noUsageDriver = new AssistantGrowthDriverService(h.ctx.isolate('assistantGrowthDriver' as never), { usageLearning: { enabled: false } })
+    expect(noUsageDriver.usageHealth()).toMatchObject({ enabled: false, connected: false })
+
+    const intervalDriver = new AssistantGrowthDriverService(h.ctx.isolate('assistantGrowthDriver' as never), { intervalMs: 60_000 })
+    expect(intervalDriver.usageHealth()).toMatchObject({ enabled: true, connected: false })
   })
 })

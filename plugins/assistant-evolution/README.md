@@ -19,7 +19,7 @@ Evaluation 账本时**拒绝加载**，而不是降级为无治理运行。
 `@dsh-ray/assistant-delivery` 是可选 peer：存在时，插件从当前 Agent 的 authenticated owner route
 派生 principal，并让 Policy 在创建提案的同一事务中保存 dispatch；不存在时只允许可信 headless 调用方
 通过 Service API 显式传 principal。模型工具永远不能选择 principal 或审批期限。
-独立 supervised-growth analyst 必须有 Delivery owner route，因此不使用 headless 降级。规则结算时生成的
+独立 supervised-growth analyst 在存在 Delivery 时优先从 authenticated owner route 派生 principal 并保留 `goal-definition:` 等完整 lineage；当 `Ray Home` 活跃且 `autonomousAdoption` 开启而 Delivery 不可用或尚未配对绑定时，`reviewSupervisedGrowthAdoption` 与 `proposeSupervisedGrowthAdoption` 自动回退至 `'ray-self'` 无头自主采纳（保留 1 轮 `/veto` 与急停边界），否则仍 fail closed。规则结算时生成的
 application receipt 即使 Delivery 暂时不可用也会留在 Evolution 自己的 durable outbox，恢复后原位更新原审批卡。
 该 presentation 不是公开 Delivery service 方法：Delivery 只向当前 Evolution producer generation 签发私有、
 可撤销的进程内 capability。registration 不进入 Agent、tool schema、proposal payload 或 read API；服务替换、
@@ -129,7 +129,7 @@ v9 开始只接受 Evaluation 的 versioned task projection；v10 增加按 prod
 | `reconcileIntervalMs` | 15000 | 提交延迟审批的轮询间隔；`0` 关闭定时器 |
 | `reconcileLimit` | 50 | 每轮检查的待决提案上限 |
 | `autonomousRollback` | `true` | 默认开启的低风险自动回滚通道（仅能 retire exact guidance，可通过设为 `false` 关闭）；仍需 Policy 单独允许 exact `rollback` action |
-| `autonomousAdoption` | `true` | 当 `Ray Home` 活跃且未显式设 `false` 时，Evolution 可在 Body Kernel 之外自主通过 `propose()` 采用/退役顾问性 guidance（同步写入 `evolution-adopted` 自传，并通过可选 `systemPrompt.context` 即时注入后续轮次），保留 1 轮 `/veto` 即时撤销；`Ray Home` 未启用（或 `autonomousAdoption: false`）时保留既有 Policy 审批卡片门控 |
+| `autonomousAdoption` | `true` | 当 `Ray Home` 活跃且未显式设 `false` 时，Evolution 可在 Body Kernel 之外自主通过 `propose()` 以及无头/未绑定场景下的 `reviewSupervisedGrowthAdoption` / `proposeSupervisedGrowthAdoption` 采用/退役顾问性 guidance（同步写入 `evolution-adopted` 自传，并通过可选 `systemPrompt.context` 即时注入后续轮次），保留 1 轮 `/veto` 即时撤销与 `emergencyStop` 阻断；`Ray Home` 未启用（或 `autonomousAdoption: false`）时保留既有 Policy 审批卡片门控与严格 Delivery 路由校验 |
 
 ## 与 assistant-automations 的可选联动
 

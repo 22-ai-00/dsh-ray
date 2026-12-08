@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'vitest'
 import { compilePolicy, evaluatePolicy } from '../src/evaluator.ts'
+import { RAY_BASELINE_RULES } from '../src/service.ts'
 import type { PolicyRequest, PolicyRule } from '../src/types.ts'
 
 const baseRequest: PolicyRequest = {
@@ -184,5 +185,236 @@ describe('assistant policy evaluator', () => {
 
     expect(evaluatePolicy(compiled, { ...baseRequest, action: 'read' }).effect).toBe('allow')
     expect(evaluatePolicy(compiled, { ...baseRequest, action: 'write' }).effect).toBe('deny')
+  })
+
+  test('scores actions and context.initiators as disjunctions so narrower subject-scoped budgeted rules beat multi-action wildcard allow rules', () => {
+    const decision = decide([
+      {
+        id: 'explicit-budgeted-worker',
+        effect: 'allow',
+        subject: { kind: 'background', id: 'worker-b1', workspace: '*' },
+        actions: ['execute'],
+        resource: { kind: 'automation', id: '*' },
+        context: { initiators: ['background'] },
+        budget: { id: 'test-b1', amount: 1 },
+      },
+      {
+        id: 'wildcard-multi-action-baseline',
+        effect: 'allow',
+        subject: { kind: 'background', id: '*', workspace: '*' },
+        actions: ['propose', 'inspect', 'execute', 'list', 'history', 'run-dry', 'wait-for-event', 'update'],
+        resource: { kind: 'automation', id: '*' },
+        context: { initiators: ['background'] },
+      },
+    ], {
+      subject: { kind: 'background', id: 'worker-b1', workspace: '/work/projects/alpha' },
+      action: 'execute',
+      resource: { kind: 'automation', id: 'job-1' },
+      context: { initiator: 'background' },
+    })
+
+    expect(decision).toEqual({
+      effect: 'allow',
+      reasonCode: 'rule-allow',
+      ruleId: 'explicit-budgeted-worker',
+      budget: { id: 'test-b1', amount: 1 },
+    })
+
+    // Adding more initiators to a disjunction does not outscore a narrower resource.id rule
+    const initiatorDecision = decide([
+      {
+        id: 'narrow-resource',
+        effect: 'allow',
+        actions: ['read'],
+        resource: { kind: 'filesystem', id: '/work/projects/alpha/README.md' },
+        context: { initiators: ['foreground'] },
+        budget: { id: 'read-cap', amount: 1 },
+      },
+      {
+        id: 'multi-initiator-wildcard',
+        effect: 'allow',
+        actions: ['read'],
+        resource: { kind: 'filesystem', id: '/work/projects/*' },
+        context: { initiators: ['foreground', 'background', 'external'] },
+      },
+    ], {
+      ...baseRequest,
+      action: 'read',
+      resource: { kind: 'filesystem', id: '/work/projects/alpha/README.md' },
+    })
+
+    expect(initiatorDecision.ruleId).toBe('narrow-resource')
+    expect(initiatorDecision.budget).toEqual({ id: 'read-cap', amount: 1 })
+  })
+
+  test('gives concrete subject.id rules priority over generic RAY_BASELINE_RULES regardless of rule order or wildcard actions while preserving explicit deny', () => {
+    const req: PolicyRequest = {
+      subject: { kind: 'background', id: 'worker-b1', workspace: '/work/projects/alpha' },
+      action: 'execute',
+      resource: { kind: 'automation', id: 'job-1' },
+      context: { initiator: 'background' },
+    }
+    const rB1: PolicyRule = {
+      id: 'r-b1',
+      effect: 'allow',
+      subject: { kind: 'background', id: 'worker-b1', workspace: '*' },
+      actions: ['execute'],
+      resource: { kind: 'automation', id: '*' },
+      budget: { id: 'test-b1', amount: 1 },
+    }
+    const rB1WildcardAction: PolicyRule = {
+      id: 'r-b1-wild',
+      effect: 'allow',
+      subject: { kind: 'background', id: 'worker-b1' },
+      actions: ['*'],
+      resource: { kind: 'automation', id: '*' },
+      budget: { id: 'test-b1', amount: 1 },
+    }
+
+    // Baseline rules listed BEFORE concrete subject.id rule
+    expect(decide([...RAY_BASELINE_RULES, rB1], req)).toEqual({
+      effect: 'allow',
+      reasonCode: 'rule-allow',
+      ruleId: 'r-b1',
+      budget: { id: 'test-b1', amount: 1 },
+    })
+
+    // Concrete subject.id with wildcard action beats baseline regardless of order
+    expect(decide([rB1WildcardAction, ...RAY_BASELINE_RULES], req)).toEqual({
+      effect: 'allow',
+      reasonCode: 'rule-allow',
+      ruleId: 'r-b1-wild',
+      budget: { id: 'test-b1', amount: 1 },
+    })
+    expect(decide([...RAY_BASELINE_RULES, rB1WildcardAction], req)).toEqual({
+      effect: 'allow',
+      reasonCode: 'rule-allow',
+      ruleId: 'r-b1-wild',
+      budget: { id: 'test-b1', amount: 1 },
+    })
+
+    // Explicit deny always takes precedence over matching allows
+    const explicitDeny: PolicyRule = {
+      id: 'explicit-deny-b1',
+      effect: 'deny',
+      actions: ['execute'],
+      resource: { kind: 'automation', id: '*' },
+    }
+    expect(decide([...RAY_BASELINE_RULES, rB1, explicitDeny], req)).toEqual({
+      effect: 'deny',
+      reasonCode: 'rule-deny',
+      ruleId: 'explicit-deny-b1',
+    })
+  })
+
+  test('normalizes repeated wildcards in subject.id so "**" has zero specificity and loses to "event-triggers:*"', () => {
+    const req: PolicyRequest = {
+      subject: { kind: 'background', id: 'event-triggers:ci-watch', workspace: '/workspace' },
+      action: 'execute',
+      resource: { kind: 'automation', id: 'job-1' },
+      context: { initiator: 'background' },
+    }
+    const doubleStar: PolicyRule = {
+      id: 'double-star-wildcard',
+      effect: 'allow',
+      subject: { kind: 'background', id: '**' },
+      actions: ['execute'],
+      resource: { kind: 'automation', id: '*' },
+    }
+    const prefixWildcard: PolicyRule = {
+      id: 'prefix-wildcard',
+      effect: 'allow',
+      subject: { kind: 'background', id: 'event-triggers:*' },
+      actions: ['execute'],
+      resource: { kind: 'automation', id: '*' },
+      budget: { id: 'trigger-cap', amount: 1 },
+    }
+
+    expect(decide([doubleStar, prefixWildcard], req)).toEqual({
+      effect: 'allow',
+      reasonCode: 'rule-allow',
+      ruleId: 'prefix-wildcard',
+      budget: { id: 'trigger-cap', amount: 1 },
+    })
+    expect(decide([prefixWildcard, doubleStar], req)).toEqual({
+      effect: 'allow',
+      reasonCode: 'rule-allow',
+      ruleId: 'prefix-wildcard',
+      budget: { id: 'trigger-cap', amount: 1 },
+    })
+  })
+
+  test('Tier 5: normalizes "**" wildcards in resource.id, actions, subject matchers, and destinations so narrower patterns strictly outrank "**"', () => {
+    const resDoubleStar: PolicyRule = {
+      id: 'allow-res-doublestar',
+      effect: 'allow',
+      subject: { id: 'ray-front' },
+      actions: ['read'],
+      resource: { kind: 'filesystem', id: '**' },
+    }
+    const resPrefix: PolicyRule = {
+      id: 'allow-res-prefix',
+      effect: 'allow',
+      subject: { id: 'ray-front' },
+      actions: ['read'],
+      resource: { kind: 'filesystem', id: 'safe*' },
+    }
+    const resReq: PolicyRequest = {
+      subject: { kind: 'agent', id: 'ray-front' },
+      action: 'read',
+      resource: { kind: 'filesystem', id: 'safe.txt' },
+      context: { initiator: 'foreground' },
+    }
+    expect(decide([resDoubleStar, resPrefix], resReq).ruleId).toBe('allow-res-prefix')
+    expect(decide([resPrefix, resDoubleStar], resReq).ruleId).toBe('allow-res-prefix')
+
+    const actDoubleStar: PolicyRule = {
+      id: 'allow-act-doublestar',
+      effect: 'allow',
+      subject: { id: 'ray-front' },
+      actions: ['**'],
+      resource: { kind: 'memory' },
+    }
+    const actPrefix: PolicyRule = {
+      id: 'allow-act-prefix',
+      effect: 'allow',
+      subject: { id: 'ray-front' },
+      actions: ['memory.*'],
+      resource: { kind: 'memory' },
+    }
+    const actReq: PolicyRequest = {
+      subject: { kind: 'agent', id: 'ray-front' },
+      action: 'memory.write',
+      resource: { kind: 'memory', id: 'm1' },
+      context: { initiator: 'foreground' },
+    }
+    expect(decide([actDoubleStar, actPrefix], actReq).ruleId).toBe('allow-act-prefix')
+    expect(decide([actPrefix, actDoubleStar], actReq).ruleId).toBe('allow-act-prefix')
+
+    const destDoubleStar: PolicyRule = {
+      id: 'allow-dest-doublestar',
+      effect: 'allow',
+      subject: { kind: '**' as never, workspace: '**', principal: '**', id: 'ray-front' },
+      actions: ['fetch'],
+      resource: { kind: '**' as never, id: '**' },
+      destinations: ['**'],
+    }
+    const destPrefix: PolicyRule = {
+      id: 'allow-dest-prefix',
+      effect: 'allow',
+      subject: { kind: 'ag*' as never, workspace: '/work/*', principal: 'owner/*', id: 'ray-front' },
+      actions: ['fetch'],
+      resource: { kind: 'net*' as never, id: 'api*' },
+      destinations: ['https://example.com/*'],
+    }
+    const destReq: PolicyRequest = {
+      subject: { kind: 'agent', id: 'ray-front', workspace: '/work/repo', principal: 'owner/1' },
+      action: 'fetch',
+      resource: { kind: 'network', id: 'api-v1' },
+      destination: 'https://example.com/data',
+      context: { initiator: 'foreground' },
+    }
+    expect(decide([destDoubleStar, destPrefix], destReq).ruleId).toBe('allow-dest-prefix')
+    expect(decide([destPrefix, destDoubleStar], destReq).ruleId).toBe('allow-dest-prefix')
   })
 })

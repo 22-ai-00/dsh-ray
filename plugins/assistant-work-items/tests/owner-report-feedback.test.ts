@@ -250,7 +250,7 @@ test('both features keep historical metadata after expiry while ordinary continu
   try {
     const dispatch=new WorkItemDispatch({config:f.config,store:f.base.store,ledger:f.base.ledger,delivery:f.delivery,automations:undefined,
       replyReportEligible:(item,report,notification)=>consumer!.canEnqueue(item,report,notification)})
-    const runtime={canAcceptReportReply:()=>f.base.now()<f.config.ownerContinuation!.expiresAt,wakePending:()=>{}} as unknown as WorkItemContinuation
+    const runtime={canAcceptReportReply:()=>f.base.now()<f.config.ownerContinuation!.expiresAt!,wakePending:()=>{}} as unknown as WorkItemContinuation
     consumer=new WorkItemOwnerReplies({config:f.config,store:f.base.store,delivery:()=>f.delivery,runtime:()=>runtime,
       admit:()=>{throw new Error('metadata test must not execute')},notification:(item,report)=>dispatch.notification(item,report),retire:()=>{},
       inspectFeedbackReport:input=>f.targets.inspectReport(input,(item,report)=>dispatch.notification(item,report))})

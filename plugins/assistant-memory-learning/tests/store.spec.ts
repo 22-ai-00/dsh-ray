@@ -5,7 +5,8 @@ import { DatabaseSync } from 'node:sqlite'
 import { afterEach, expect, test } from 'vitest'
 import { canonicalGrowthJson, growthObjectDigest } from '@dsh-ray/assistant-growth-contract'
 import { LearningStore } from '../src/store.ts'
-import type { LearningCursor, LearningIntent, LearningSnapshot } from '../src/types.ts'
+import { AutonomousLocalStore } from '../src/autonomous-local-store.ts'
+import type { AutonomousMemorySource, LearningCursor, LearningIntent, LearningSnapshot } from '../src/types.ts'
 
 const roots: string[] = []
 afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }) })
@@ -174,4 +175,132 @@ test('work-item locator persists before reader availability, with independent cu
   expect(restarted.get(job.id)!.snapshot).toEqual(frozen)
   expect(restarted.get(job.id)!.snapshot!.model).not.toHaveProperty('reasoningEffort')
   restarted.close()
+})
+
+test('AutonomousLocalStore enforces 0700/0600 private paths, cursors, backpressure, and reload lifecycle', () => {
+  const database = path()
+  const store = new AutonomousLocalStore(database)
+  const payload = (id: string): AutonomousMemorySource => ({
+    sourceKind: 'foreground',
+    sourceId: id,
+    workspace: '/work/owner',
+    agentPreset: 'primary',
+    ownerStatement: `Statement ${id}`,
+    assistantReply: 'Noted.',
+    model: { provider: 'fixture', model: 'fixed' },
+    tainted: false,
+    createdAt: 1000,
+  })
+  store.setCursor('autonomous-local', 'delivery:r1', { sequence: 3 }, 3)
+  expect(store.cursor('autonomous-local', 'delivery:r1')).toEqual({ sequence: 3 })
+  expect(store.stageJob({ id: 'job-1', lane: 'autonomous-local', sourceKey: 'src-1', payload: payload('src-1'), maxPending: 1 })).toBe(true)
+  expect(store.stageJob({ id: 'job-1-dup', lane: 'autonomous-local', sourceKey: 'src-1', payload: payload('src-1'), maxPending: 1 })).toBe(true)
+  expect(store.stageJob({ id: 'job-2', lane: 'autonomous-local', sourceKey: 'src-2', payload: payload('src-2'), maxPending: 1 })).toBe(false)
+  expect(store.pendingJobs('autonomous-local')).toHaveLength(1)
+  expect(store.claimJob('job-1')).toBe(true)
+  expect(store.claimJob('job-1')).toBe(false)
+
+  store.closeForReload()
+  store.reopen()
+  store.interruptRunning('autonomous-local')
+  expect(store.getJob('job-1')).toMatchObject({ state: 'failed', reason: 'interrupted-before-settlement' })
+  expect(store.cursor('autonomous-local', 'delivery:r1')).toEqual({ sequence: 3 })
+
+  expect(store.stageJob({ id: 'job-3', lane: 'autonomous-local', sourceKey: 'src-3', payload: payload('src-3'), maxPending: 2 })).toBe(true)
+  expect(store.claimJob('job-3')).toBe(true)
+  store.settleJob('job-3', 'adopted', 'consolidated', { consolidationId: 'ml-job-3', resultDigest: 'a'.repeat(64) })
+  expect(store.counts('autonomous-local')).toMatchObject({ adopted: 1, failed: 1, pending: 0 })
+  expect(store.totalConsumed('autonomous-local')).toBe(2)
+  store.checkpoint()
+  store.close()
+
+  const unsafe = path()
+  rmSync(unsafe, { force: true })
+  symlinkSync(database, unsafe)
+  expect(() => new AutonomousLocalStore(unsafe)).toThrow(/private/)
+  chmodSync(database, 0o644)
+  expect(() => new AutonomousLocalStore(database)).toThrow(/private/)
+})
+
+test('AutonomousLocalStore coexists safely with user_version=2 and user_version=1 LearningStore DBs while fresh user_version=3 fails closed in LearningStore', () => {
+  const payload = (id: string): AutonomousMemorySource => ({
+    sourceKind: 'foreground',
+    sourceId: id,
+    workspace: '/work/owner',
+    agentPreset: 'primary',
+    ownerStatement: `Statement ${id}`,
+    assistantReply: 'Noted.',
+    model: { provider: 'fixture', model: 'fixed' },
+    tainted: false,
+    createdAt: 1000,
+  })
+
+  // 1. Seed user_version=2 LearningStore DB, operate AutonomousLocalStore on it, verify user_version & rows survive, reopen in LearningStore.
+  const v2Db = path()
+  const learningV2 = new LearningStore(v2Db, grant)
+  const fact = intent()
+  expect(stage(learningV2, fact, 1, 'delivery')).toBe(true)
+  const expectedPending = learningV2.pending('owner-one')
+  learningV2.close()
+
+  const autoOnV2 = new AutonomousLocalStore(v2Db)
+  autoOnV2.setCursor('autonomous-local', 'delivery:r1', { sequence: 7 }, 7)
+  expect(autoOnV2.stageJob({ id: 'auto-job-v2', lane: 'autonomous-local', sourceKey: 'auto-src-1', payload: payload('auto-src-1'), maxPending: 2 })).toBe(true)
+  expect(autoOnV2.claimJob('auto-job-v2')).toBe(true)
+  autoOnV2.settleJob('auto-job-v2', 'adopted', 'ok', { consolidationId: 'ml-auto-job-v2' })
+  autoOnV2.close()
+
+  const inspectV2 = new DatabaseSync(v2Db)
+  expect(inspectV2.prepare('PRAGMA user_version').get()).toEqual({ user_version: 2 })
+  expect(inspectV2.prepare('SELECT COUNT(*) AS count FROM grant_record').get()).toEqual({ count: 1 })
+  expect(inspectV2.prepare('SELECT COUNT(*) AS count FROM cursors').get()).toEqual({ count: 1 })
+  expect(inspectV2.prepare('SELECT COUNT(*) AS count FROM jobs').get()).toEqual({ count: 1 })
+  inspectV2.close()
+
+  const reopenedV2 = new LearningStore(v2Db, grant)
+  expect(reopenedV2.pending('owner-one')).toEqual(expectedPending)
+  expect(reopenedV2.cursor('owner-one', 'delivery')).toEqual(delivery(1))
+  reopenedV2.close()
+
+  // 2. Seed user_version=1 LearningStore DB, operate AutonomousLocalStore, verify user_version stays 1 and LearningStore still migrates 1 -> 2 cleanly.
+  const v1Db = path()
+  const rawV1 = new DatabaseSync(v1Db)
+  rawV1.exec(`CREATE TABLE grant_record (authority_id TEXT PRIMARY KEY, config_digest TEXT NOT NULL, max_extractions INTEGER NOT NULL, consumed INTEGER NOT NULL DEFAULT 0) STRICT;
+    CREATE TABLE cursors (lane TEXT NOT NULL, feed TEXT NOT NULL, cursor_json TEXT NOT NULL, sequence INTEGER NOT NULL, PRIMARY KEY(lane,feed)) STRICT, WITHOUT ROWID;
+    CREATE TABLE jobs (id TEXT PRIMARY KEY, lane TEXT NOT NULL, subject TEXT NOT NULL, intent_json TEXT NOT NULL, digest TEXT NOT NULL,
+      state TEXT NOT NULL, snapshot_json TEXT, definition_hash TEXT, occurrence_id TEXT, request_json TEXT, result_digest TEXT, reason TEXT) STRICT;
+    CREATE INDEX jobs_lane_state ON jobs(lane,state); PRAGMA user_version=1;`)
+  rawV1.prepare('INSERT INTO grant_record VALUES(?,?,?,?)').run(grant.authorityId, grant.configDigest, grant.maxExtractions, 0)
+  rawV1.prepare('INSERT INTO cursors VALUES(?,?,?,?)').run('owner-one', 'evaluation', JSON.stringify(evaluation(12)), 12)
+  const v1Intent = intent()
+  const v1JobId = `memory-learning:${growthObjectDigest({ authorityId: grant.authorityId, kind: v1Intent.kind,
+    subject: v1Intent.subject, revision: v1Intent.expectedSourceDigest })}`
+  rawV1.prepare('INSERT INTO jobs VALUES(?,?,?,?,?,?,?,?,?,?,?,?)').run(
+    v1JobId, 'owner-one', v1Intent.subject, canonicalGrowthJson(v1Intent), growthObjectDigest(v1Intent), 'pending', null, null, null, null, null, null,
+  )
+  rawV1.close()
+  chmodSync(v1Db, 0o600)
+
+  const autoOnV1 = new AutonomousLocalStore(v1Db)
+  autoOnV1.setCursor('autonomous-local', 'delivery:r2', { sequence: 2 }, 2)
+  expect(autoOnV1.stageJob({ id: 'auto-job-v1', lane: 'autonomous-local', sourceKey: 'auto-src-2', payload: payload('auto-src-2'), maxPending: 2 })).toBe(true)
+  autoOnV1.close()
+
+  const inspectV1 = new DatabaseSync(v1Db)
+  expect(inspectV1.prepare('PRAGMA user_version').get()).toEqual({ user_version: 1 })
+  inspectV1.close()
+
+  const migratedV1 = new LearningStore(v1Db, grant)
+  expect(migratedV1.pending('owner-one')).toHaveLength(1)
+  expect(migratedV1.cursor('owner-one', 'evaluation')).toEqual(evaluation(12))
+  migratedV1.close()
+
+  // 3. Reverse direction: fresh AutonomousLocalStore DB (user_version=3) fails closed in LearningStore.
+  const freshAutoDb = path()
+  const freshAuto = new AutonomousLocalStore(freshAutoDb)
+  freshAuto.close()
+  const inspectFresh = new DatabaseSync(freshAutoDb)
+  expect(inspectFresh.prepare('PRAGMA user_version').get()).toEqual({ user_version: 3 })
+  inspectFresh.close()
+  expect(() => new LearningStore(freshAutoDb, grant)).toThrow(/unsupported schema version/)
 })

@@ -526,7 +526,7 @@ export class WorkItemAdmission {
   #validateOwnerRoute(now: number): PeerOwnerRouteReceipt {
     const scope = this.#config.scope
     if (scope === null) fail('owner-route-unavailable', 'no owner scope is configured')
-    if (scope.expiresAt <= now) fail('owner-route-expired', 'the configured owner scope expired')
+    if (scope.expiresAt !== undefined && scope.expiresAt <= now) fail('owner-route-expired', 'the configured owner scope expired')
     const delivery = typeof this.#deps.delivery === 'function' ? this.#deps.delivery() : this.#deps.delivery
     if (delivery === undefined) fail('owner-route-unavailable', 'assistantDelivery is required to validate the owner route')
     let receipt: Readonly<PeerOwnerRouteReceipt>

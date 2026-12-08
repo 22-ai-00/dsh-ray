@@ -18,6 +18,15 @@ export interface GrowthOwnerScopeConfig {
   ownerRouteId: string
 }
 
+export interface GrowthDriverHostDefaults {
+  scope?: GrowthOwnerScopeConfig
+  budgetId?: string
+  budgetAmount?: number
+  usageLearningDatabasePath?: string
+  scanBudgetId?: string
+  scanBudgetAmount?: number
+}
+
 /**
  * The owner-anchored workflow bridge is a second, independently switched
  * learning track inside the wake. It is opt-in and fail-closed even when the
@@ -360,7 +369,10 @@ export const Config = new Proxy(schema, {
   },
 }) as Schema<AssistantGrowthDriverConfig>
 
-export function normalizeConfig(input?: AssistantGrowthDriverConfig): Readonly<NormalizedGrowthDriverConfig> {
+export function normalizeConfig(
+  input?: AssistantGrowthDriverConfig,
+  hostDefaults?: GrowthDriverHostDefaults,
+): Readonly<NormalizedGrowthDriverConfig> {
   const rawInput = (input !== undefined && input !== null && typeof input === 'object' && !Array.isArray(input))
     ? (explicitConfigInputs.get(input) ?? input)
     : undefined
@@ -432,9 +444,38 @@ export function normalizeConfig(input?: AssistantGrowthDriverConfig): Readonly<N
     ?? explicitTarget
     ?? (normalizedRepository === null ? 'ray-home' : 'repository')
 
+  const applyHostDefaults = driverEnabled && hostDefaults !== undefined
+  const effectiveScope = config.scope
+    ?? (applyHostDefaults ? hostDefaults.scope : undefined)
+    ?? null
+  const callerExplicitBudget = rawInput?.budgetId !== undefined || rawInput?.budgetAmount !== undefined
+  const effectiveBudgetId = callerExplicitBudget
+    ? (config.budgetId ?? null)
+    : (config.budgetId ?? (applyHostDefaults ? (hostDefaults.budgetId ?? null) : null))
+  const effectiveBudgetAmount = callerExplicitBudget
+    ? (config.budgetAmount ?? null)
+    : (config.budgetAmount ?? (applyHostDefaults ? (hostDefaults.budgetAmount ?? null) : null))
+  const effectiveIntervalMs = config.intervalMs ?? 0
+  const canApplyUsageHostDefaults = applyHostDefaults
+    && usageEnabled
+    && effectiveIntervalMs === 0
+    && effectiveScope !== null
+    && effectiveBudgetId !== null
+    && effectiveBudgetAmount !== null
+  const callerExplicitScanBudget = rawInput?.usageLearning?.scanBudgetId !== undefined
+    || rawInput?.usageLearning?.scanBudgetAmount !== undefined
+  const effectiveUsageDatabasePath = config.usageLearning?.databasePath
+    ?? (canApplyUsageHostDefaults ? (hostDefaults.usageLearningDatabasePath ?? null) : null)
+  const effectiveScanBudgetId = callerExplicitScanBudget
+    ? (config.usageLearning?.scanBudgetId ?? null)
+    : (config.usageLearning?.scanBudgetId ?? (canApplyUsageHostDefaults ? (hostDefaults.scanBudgetId ?? null) : null))
+  const effectiveScanBudgetAmount = callerExplicitScanBudget
+    ? (config.usageLearning?.scanBudgetAmount ?? null)
+    : (config.usageLearning?.scanBudgetAmount ?? (canApplyUsageHostDefaults ? (hostDefaults.scanBudgetAmount ?? null) : null))
+
   const normalized: NormalizedGrowthDriverConfig = Object.freeze({
     enabled: driverEnabled,
-    intervalMs: config.intervalMs ?? 0,
+    intervalMs: effectiveIntervalMs,
     maxReviewsPerWake: config.maxReviewsPerWake ?? 10,
     minRepeatedSuccesses: config.minRepeatedSuccesses ?? 3,
     candidateTtlMs: config.candidateTtlMs ?? 86_400_000,
@@ -446,10 +487,10 @@ export function normalizeConfig(input?: AssistantGrowthDriverConfig): Readonly<N
     provider: config.provider ?? null,
     model: config.model ?? null,
     reasoningEffort: config.reasoningEffort ?? null,
-    budgetId: config.budgetId ?? null,
-    budgetAmount: config.budgetAmount ?? null,
+    budgetId: effectiveBudgetId,
+    budgetAmount: effectiveBudgetAmount,
     apiKeyEnv: config.apiKeyEnv ?? null,
-    scope: config.scope ? Object.freeze({ ...config.scope }) : null,
+    scope: effectiveScope ? Object.freeze({ ...effectiveScope }) : null,
     workflowOwnerAnchored: Object.freeze({
       enabled: workflowEnabled,
       maxCommitsPerWake: config.workflowOwnerAnchored?.maxCommitsPerWake ?? 5,
@@ -480,9 +521,9 @@ export function normalizeConfig(input?: AssistantGrowthDriverConfig): Readonly<N
         ...(frozenPins === undefined ? {} : { workItemAuthorities: frozenPins }) } : {}),
       ...(frozenRevisionPins === undefined ? {} : { workItemRevisionAuthorities: frozenRevisionPins }),
       enabled: usageEnabled,
-      scanBudgetId: config.usageLearning?.scanBudgetId ?? null,
-      scanBudgetAmount: config.usageLearning?.scanBudgetAmount ?? null,
-      databasePath: config.usageLearning?.databasePath ?? null, maxPending: config.usageLearning?.maxPending ?? 16,
+      scanBudgetId: effectiveScanBudgetId,
+      scanBudgetAmount: effectiveScanBudgetAmount,
+      databasePath: effectiveUsageDatabasePath, maxPending: config.usageLearning?.maxPending ?? 16,
       lookbackMs: config.usageLearning?.lookbackMs ?? 86_400_000 }),
   })
   if (explicitEnabled === true && !normalized.scope) throw new Error('assistant-growth-driver: enabled requires an explicit owner scope')

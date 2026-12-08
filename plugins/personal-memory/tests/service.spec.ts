@@ -64,7 +64,8 @@ async function harness(options: {
   runtimePrompt?: boolean
   snapshotLimit?: number
   allow?: boolean
-  approvalMode?: 'delivery-or-headless' | 'delivery-required'
+  approvalMode?: 'autonomous' | 'delivery-or-headless' | 'delivery-required'
+  rayHome?: string | false
   maxImportRecords?: number
   delivery?: {
     prepareAgentApproval: (agent: Agent | undefined, input: { sourceId: string }) => {
@@ -80,6 +81,7 @@ async function harness(options: {
     }
     preferencePrincipalForAgent?: (agent: Agent) => unknown
     prepareOwnerApprovalForPreference?: (...args: never[]) => unknown
+    listActiveOwnerBindingScopes?: () => readonly unknown[]
   }
 } = {}) {
   const ctx = new Context()
@@ -87,7 +89,7 @@ async function harness(options: {
   const databasePaths = await paths()
   const policy = new AssistantPolicyService(ctx, {
     databasePath: databasePaths.policy,
-    rayHome: false,
+    rayHome: options.rayHome ?? false,
     rules: options.allow === false ? [] : [{
       id: 'allow-memory-service',
       effect: 'allow',
@@ -471,6 +473,9 @@ describe('personal memory Cordis service', () => {
       { databasePath: '/tmp/memory.sqlite', reconcileIntervalMs: -1 },
       { databasePath: '/tmp/memory.sqlite', reconcileIntervalMs: 2_147_483_648 },
       { databasePath: '/tmp/memory.sqlite', reconcileLimit: 1_001 },
+      { databasePath: '/tmp/memory.sqlite', sweepIntervalMs: -1 },
+      { databasePath: '/tmp/memory.sqlite', tombstoneRetentionMs: -1 },
+      { databasePath: '/tmp/memory.sqlite', proposalRetentionMs: -1 },
       { databasePath: '/tmp/memory.sqlite', approvalMode: 'unsafe-auto' },
     ]) {
       const ctx = new Context()
@@ -604,6 +609,131 @@ describe('personal memory Cordis service', () => {
     })).toThrowError(expect.objectContaining<Partial<PersonalMemoryError>>({ code: 'invalid-import' }))
     expect(() => service.search(agent, { query: '' }))
       .toThrowError(expect.objectContaining<Partial<PersonalMemoryError>>({ code: 'missing-identity' }))
+    await ctx.fiber.restart()
+  })
+
+  test('supports autonomous consolidation, /veto rollback, ray-self visibility bridging, and sweepMaintenance', async () => {
+    const rayRoot = await mkdtemp(join(tmpdir(), 'personal-memory-rayhome-'))
+    temporaryRoots.push(rayRoot)
+    let ownerBound = false
+    const route = {
+      routeVersion: 2 as const,
+      sourceId: 'dsh-ray-personal-memory',
+      bindingId: 'binding-owner',
+      bindingVersion: 1,
+      bindingGeneration: 1,
+      workspace: '/work/alpha',
+      principal: 'owner:lark:123',
+      principalRecordId: 'principal-owner',
+      principalVersion: 1,
+    }
+    const { ctx, policy, service } = await harness({
+      approvalMode: 'autonomous',
+      rayHome: rayRoot,
+      delivery: {
+        prepareAgentApproval: () => {
+          if (!ownerBound) throw new Error('missing-binding')
+          return route
+        },
+        preferencePrincipalForAgent: agent => ownerBound ? {
+          scope: { workspace: '/work/alpha', preset: 'primary' },
+          principalId: route.principal,
+          principalLineage: { principalRecordId: route.principalRecordId, principalVersion: route.principalVersion },
+          bindingId: route.bindingId,
+          bindingVersion: 1,
+          bindingGeneration: 1,
+          sessionId: String(agent.id),
+        } : undefined,
+        listActiveOwnerBindingScopes: () => ownerBound ? [{
+          principalId: route.principal,
+          principalRecordId: route.principalRecordId,
+          principalVersion: route.principalVersion,
+          workspace: route.workspace,
+          agentPreset: 'primary',
+        }] : [],
+      },
+    })
+    const { agent } = stubAgent({ cwd: '/work/alpha', preset: 'primary' })
+    const prePaired = await service.proposeFromTool({
+      name: 'memory_manage',
+      agent,
+      callId: 'pre-pair-1',
+      rootCallId: 'pre-pair-1',
+      signal: new AbortController().signal,
+      arguments: {
+        operation: 'add',
+        owner: 'user',
+        scope: 'workspace',
+        idempotency_key: 'pre-pair-1',
+      },
+    } as never, {
+      idempotencyKey: 'pre-pair-1',
+      mutation: {
+        op: 'add',
+        identity: { owner: 'user', scope: 'workspace', workspace: '/work/alpha' },
+        entry: {
+          kind: 'fact',
+          content: 'Preferred package manager is npm',
+          sensitivity: 'private',
+          trust: 'agent-observed',
+          confidence: 0.7,
+          provenance: { source: 'session', observedAt: 10_000 },
+        },
+      },
+    })
+    expect(prePaired.status).toBe('approved')
+    expect(prePaired.record?.namespace.mode).toBe('headless')
+
+    // Now pair Delivery Owner: pre-paired ray-self record remains visible to the single local owner.
+    ownerBound = true
+    expect(service.search(agent, { query: 'package manager' }).map(h => h.record.id)).toEqual([prePaired.record!.id])
+
+    const summary = service.inspectMemorySummary({ workspace: '/work/alpha' })
+    expect(summary.records.map(r => r.id)).toContain(prePaired.record!.id)
+
+    const consolidated = service.consolidateMemories({
+      consolidationId: 'svc-cons-1',
+      idempotencyKey: 'svc-cons-key-1',
+      actor: 'dreaming',
+      reason: 'Upgrade package manager preference to pnpm',
+      workspace: '/work/alpha',
+      upserts: [{
+        op: 'add',
+        identity: { owner: 'user', scope: 'workspace', workspace: '/work/alpha' },
+        supersedesIds: [prePaired.record!.id],
+        entry: {
+          kind: 'preference',
+          content: 'Preferred package manager is pnpm',
+          sensitivity: 'private',
+          trust: 'user-confirmed',
+          confidence: 0.95,
+          provenance: { source: 'dreaming', observedAt: 20_000 },
+        },
+      }],
+    })
+    expect(consolidated.supersededIds).toEqual([prePaired.record!.id])
+    expect(service.search(agent, { query: 'pnpm' })).toHaveLength(1)
+    expect(service.search(agent, { query: 'npm' })).toEqual([])
+    expect(policy.raySelf!.readAutobiography(10).some(e =>
+      (e.kind as string) === 'memory-consolidation'
+      && e.targetRef === 'memory-consolidation:svc-cons-1')).toBe(true)
+
+    const vetoResult = await policy.raySelf!.vetoByOwner({
+      targetCapabilityId: 'memory-consolidation:svc-cons-1',
+      ownerProof: 'owner-verified',
+      reason: 'Keep npm preference',
+    })
+    expect(vetoResult.ok).toBe(true)
+    expect(service.search(agent, { query: 'npm' })).toHaveLength(1)
+    expect(service.search(agent, { query: 'pnpm' })).toEqual([])
+
+    const sweep = service.sweepMaintenance()
+    expect(sweep).toEqual({
+      expiredCount: 0,
+      prunedTombstones: 0,
+      prunedProposals: 0,
+      prunedIntents: 0,
+    })
     await ctx.fiber.restart()
   })
 })

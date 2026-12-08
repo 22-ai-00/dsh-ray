@@ -4110,7 +4110,7 @@ describe('web-learning gates & isolation contracts (T-S4-01, T-S4-02)', () => {
     const runner: WebLearningRunner = { run: runnerSpy }
     const { policy, authorizeCalls } = makeAllowPolicyPeer()
 
-    // 1. Default config is enabled with empty whitelist (fail-closed) and supports explicit enabled: false opt-out
+    // 1. Default config is enabled with empty whitelist (open mode -> skips as no-targets when seedUrls is empty) and supports explicit enabled: false opt-out
     const defaultCfg = normalizeAssociationWebLearningConfig()
     expect(defaultCfg.enabled).toBe(true)
     expect(defaultCfg.allowedDomains).toEqual([])
@@ -4122,7 +4122,7 @@ describe('web-learning gates & isolation contracts (T-S4-01, T-S4-02)', () => {
       runner,
       nowMs,
     })
-    expect(defaultEmptyRes).toMatchObject({ ran: false, status: 'skipped', reason: 'empty-whitelist' })
+    expect(defaultEmptyRes).toMatchObject({ ran: false, status: 'skipped', reason: 'no-targets' })
 
     const optedOutCfg = normalizeAssociationWebLearningConfig({ enabled: false })
     expect(optedOutCfg.enabled).toBe(false)
@@ -4154,22 +4154,6 @@ describe('web-learning gates & isolation contracts (T-S4-01, T-S4-02)', () => {
       nowMs,
     })
     expect(rootDisabledRes).toMatchObject({ ran: false, status: 'skipped', reason: 'disabled' })
-
-    // 3. Empty whitelist fails closed (T-S4-02)
-    const emptyWhitelistCfg = normalizeAssociationWebLearningConfig({
-      enabled: true,
-      allowedDomains: [],
-      idleMinMs: 0,
-    })
-    const emptyWlRes = await runWebLearningPass({
-      store,
-      scope,
-      config: emptyWhitelistCfg,
-      policy,
-      runner,
-      nowMs,
-    })
-    expect(emptyWlRes).toMatchObject({ ran: false, status: 'skipped', reason: 'empty-whitelist' })
 
     // 4. Emergency stop
     const emergencyRes = await runWebLearningPass({
@@ -4363,6 +4347,100 @@ describe('web-learning gates & isolation contracts (T-S4-01, T-S4-02)', () => {
 
     expect(runnerSpy).not.toHaveBeenCalled()
     expect(store.countActiveNodes()).toBe(1) // only the seeded goal node
+  })
+
+  test('open-mode (allowedDomains: []) with seedUrls executes and policy.raySelf unblocks default-deny while preserving rule-deny and budget-exhausted', async () => {
+    const { store } = openTempStore()
+    const openScope = makeScope('open-mode-gates')
+    const nowMs = Date.UTC(2026, 10, 20, 12, 0, 0)
+    seedNode(store, openScope, {
+      id: 'a:g-open-1',
+      kind: 'goal',
+      title: 'Learn TypeScript compiler API',
+      body: 'typescript compiler diagnostics',
+      updatedAt: nowMs - 10_000_000,
+    })
+    const openModeCfg = normalizeAssociationWebLearningConfig({
+      enabled: true,
+      allowedDomains: [],
+      seedUrls: ['https://docs.example.com/search?q={query}'],
+      idleMinMs: 0,
+      intervalMs: 0,
+    })
+    const openRunnerSpy = vi.fn<WebLearningRunner['run']>(async (plan) => ({
+      runId: plan.runId,
+      status: 'completed',
+      reason: 'completed',
+      startedAt: nowMs,
+      finishedAt: nowMs + 10,
+      requestsUsed: 1,
+      pagesFetched: 1,
+      bytesFetched: 100,
+      pages: [],
+      attempts: [],
+      environmentProof: { pid: process.pid, cwd: process.cwd(), envKeys: [] },
+    }))
+    const openRunner: WebLearningRunner = { run: openRunnerSpy }
+
+    const openSeedRes = await runWebLearningPass({
+      store,
+      scope: openScope,
+      config: openModeCfg,
+      policy: makeAllowPolicyPeer().policy,
+      runner: openRunner,
+      nowMs,
+    })
+    expect(openSeedRes.ran).toBe(true)
+    expect(openSeedRes.status).toBe('completed')
+    expect(openRunnerSpy).toHaveBeenCalledTimes(1)
+
+    const rayDefaultDenyRes = await runWebLearningPass({
+      store,
+      scope: openScope,
+      config: openModeCfg,
+      policy: {
+        getEmergencyStop: () => ({ enabled: false }),
+        authorize: () => ({ effect: 'deny', reasonCode: 'default-deny' }),
+        evaluate: () => ({ effect: 'deny', reasonCode: 'default-deny' }),
+        raySelf: {},
+      },
+      runner: openRunner,
+      nowMs: nowMs + 100,
+    })
+    expect(rayDefaultDenyRes.ran).toBe(true)
+    expect(rayDefaultDenyRes.status).toBe('completed')
+    expect(openRunnerSpy).toHaveBeenCalledTimes(2)
+
+    const rayRuleDenyRes = await runWebLearningPass({
+      store,
+      scope: openScope,
+      config: openModeCfg,
+      policy: {
+        getEmergencyStop: () => ({ enabled: false }),
+        authorize: () => ({ effect: 'deny', reasonCode: 'rule-deny', ruleId: 'deny-web' }),
+        evaluate: () => ({ effect: 'deny', reasonCode: 'rule-deny', ruleId: 'deny-web' }),
+        raySelf: {},
+      },
+      runner: openRunner,
+      nowMs: nowMs + 200,
+    })
+    expect(rayRuleDenyRes).toMatchObject({ ran: false, status: 'skipped', reason: 'policy-denied', policyReasonCode: 'rule-deny' })
+
+    const rayBudgetExRes = await runWebLearningPass({
+      store,
+      scope: openScope,
+      config: openModeCfg,
+      policy: {
+        getEmergencyStop: () => ({ enabled: false }),
+        authorize: () => ({ effect: 'deny', reasonCode: 'budget-exhausted' }),
+        evaluate: () => ({ effect: 'deny', reasonCode: 'budget-exhausted' }),
+        raySelf: {},
+      },
+      runner: openRunner,
+      nowMs: nowMs + 300,
+    })
+    expect(rayBudgetExRes).toMatchObject({ ran: false, status: 'budget-exhausted', reason: 'budget-exhausted' })
+    expect(openRunnerSpy).toHaveBeenCalledTimes(2)
   })
 
   test('dry-check evaluateWebLearningGate checks policy.evaluate without calling policy.authorize', () => {

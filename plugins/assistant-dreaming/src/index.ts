@@ -31,8 +31,22 @@ export {
   type TriggerDecision,
 } from './trigger.js'
 export { DreamStore, type DreamIdea, type DreamRunRecord, type IdeaEvent, type IdeaState } from './store.js'
-export { buildDreamMaterial, type DreamMaterial, type DreamEvidenceItem, type DreamPersonalMemoryPort } from './projection.js'
-export { runDreamAgent, type DreamAgentResult, type DreamAgentModel, type SubmittedIdea } from './dream-agent.js'
+export {
+  buildDreamMaterial,
+  resolveDreamMemoryTargets,
+  type DreamMaterial,
+  type DreamEvidenceItem,
+  type DreamEvidenceMemoryMeta,
+  type DreamMemoryRecordRef,
+  type DreamPersonalMemoryPort,
+} from './projection.js'
+export {
+  runDreamAgent,
+  type DreamAgentResult,
+  type DreamAgentModel,
+  type DreamConsolidationAction,
+  type SubmittedIdea,
+} from './dream-agent.js'
 export { version }
 
 export function apply(ctx: Context, config: DreamingConfig): void {

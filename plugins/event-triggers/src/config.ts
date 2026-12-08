@@ -1,3 +1,4 @@
+import { existsSync } from 'node:fs'
 import { isIP } from 'node:net'
 import { homedir } from 'node:os'
 import { isAbsolute, join, relative, resolve } from 'node:path'
@@ -381,7 +382,7 @@ const triggerSchema = Schema.union([
 
 export const ConfigSchema = Schema.object({
   databasePath: Schema.string(),
-  allowedFileRoots: Schema.array(Schema.string()).default([]),
+  allowedFileRoots: Schema.union([Schema.const(undefined), Schema.array(Schema.string())]),
   allowedHttpOrigins: Schema.array(Schema.string()).default([]),
   allowedHttpHosts: Schema.array(Schema.string()).default([]),
   triggers: Schema.array(triggerSchema).default([]),
@@ -651,10 +652,39 @@ function normalizeCalendarWindowParams(raw: unknown, hasWindow: boolean): Readon
   return Object.freeze({ startParam, endParam, format })
 }
 
-export function normalizeEventTriggersConfig(input: Config, defaultRayHome?: string | null): NormalizedConfig {
+export const DEFAULT_NON_KERNEL_RAY_HOME_FILE_ROOT_RELPATHS = Object.freeze([
+  'ideas',
+  'reflections',
+  'episodes',
+  'life-stream',
+  'self',
+  'plugins/sources',
+  'plugins/artifacts',
+] as const)
+
+const OPTIONAL_NON_KERNEL_RAY_HOME_FILE_ROOT_RELPATHS = Object.freeze([
+  'state/assistant-work-items/work',
+  'tmp',
+] as const)
+
+export function defaultNonKernelRayHomeFileRoots(rayHome: string): string[] {
+  const roots = DEFAULT_NON_KERNEL_RAY_HOME_FILE_ROOT_RELPATHS.map(rel => resolve(rayHome, rel))
+  for (const rel of OPTIONAL_NON_KERNEL_RAY_HOME_FILE_ROOT_RELPATHS) {
+    const candidate = resolve(rayHome, rel)
+    if (existsSync(candidate)) roots.push(candidate)
+  }
+  return roots
+}
+
+export function normalizeEventTriggersConfig(
+  input: Config,
+  defaultRayHome?: string | null,
+  defaultWorkspaces?: readonly string[],
+): NormalizedConfig {
   if (input === undefined || input === null || typeof input !== 'object' || Array.isArray(input)) {
     throw new Error('event-triggers: invalid configuration: configuration object is required')
   }
+  const hasExplicitFileRoots = input.allowedFileRoots !== undefined
   const webhookListen = input.webhookListen !== undefined
     ? normalizeWebhookListenConfig(input.webhookListen)
     : undefined
@@ -702,10 +732,36 @@ export function normalizeEventTriggersConfig(input: Config, defaultRayHome?: str
     }
   }
   if (!isAbsolute(parsed.databasePath)) throw new Error('event-triggers: databasePath must be absolute')
-  const roots = parsed.allowedFileRoots.map(root => {
-    if (!isAbsolute(root)) throw new Error('event-triggers: allowed file roots must be absolute')
-    return resolve(root)
-  })
+  let roots: string[]
+  if (hasExplicitFileRoots) {
+    roots = (parsed.allowedFileRoots ?? []).map(root => {
+      if (!isAbsolute(root)) throw new Error('event-triggers: allowed file roots must be absolute')
+      return resolve(root)
+    })
+  } else {
+    const envRay = process.env['RAY_HOME']
+    const explicitEnvRayHome = typeof envRay === 'string' && envRay.trim() !== ''
+      && !['false', 'disabled', 'off'].includes(envRay.trim().toLowerCase())
+      && isAbsolute(envRay.trim())
+      ? resolve(envRay.trim())
+      : undefined
+    const activeRayHomeForFileRoots = defaultRayHome !== undefined
+      ? (typeof defaultRayHome === 'string' && defaultRayHome.trim() !== '' && isAbsolute(defaultRayHome.trim())
+          ? resolve(defaultRayHome.trim())
+          : undefined)
+      : explicitEnvRayHome
+    const candidateRoots: string[] = []
+    for (const workspace of defaultWorkspaces ?? []) {
+      if (typeof workspace === 'string' && workspace.trim() !== '') {
+        if (!isAbsolute(workspace)) throw new Error('event-triggers: allowed file roots must be absolute')
+        candidateRoots.push(resolve(workspace))
+      }
+    }
+    if (activeRayHomeForFileRoots !== undefined) {
+      candidateRoots.push(...defaultNonKernelRayHomeFileRoots(activeRayHomeForFileRoots))
+    }
+    roots = [...new Set(candidateRoots)]
+  }
   const hosts = parsed.allowedHttpHosts.map(host => host.normalize('NFC').trim().toLowerCase())
   if (hosts.some(host => !/^[a-z0-9.-]+$/u.test(host))) {
     throw new Error('event-triggers: HTTP allowlist contains an invalid hostname')

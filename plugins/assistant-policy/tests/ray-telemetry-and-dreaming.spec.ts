@@ -145,7 +145,7 @@ describe('assistant-policy Ray energy accounting & assistant-dreaming auto-provi
     })
     expect(allowDecision.effect).toBe('allow')
 
-    // 2. toolDefaultEffect: 'deny' -> preserves strict default-deny without auto-allowing dreaming background
+    // 2. toolDefaultEffect: 'deny' with active rayHome -> baseline background rules and all 4 baseline budgets are active
     const denyCtx = new Context()
     contexts.push(denyCtx)
     await denyCtx.plugin(AssistantPolicyService, {
@@ -156,17 +156,41 @@ describe('assistant-policy Ray energy accounting & assistant-dreaming auto-provi
     })
     await denyCtx.assistantPolicy.raySelf!.whenReady()
 
-    expect(denyCtx.assistantPolicy.getBudgetConfig('assistant-dreaming-runs')).toMatchObject({
-      metric: 'automation-runs',
-      limit: 24,
-    })
-    const denyDecision = denyCtx.assistantPolicy.evaluate({
+    for (const budgetId of [
+      'assistant-dreaming-runs',
+      'assistant-work-items-continuation',
+      'assistant-growth-driver-runs',
+      'assistant-growth-driver-scan',
+    ]) {
+      expect(denyCtx.assistantPolicy.getBudgetConfig(budgetId)).toMatchObject({
+        id: budgetId,
+        metric: 'automation-runs',
+      })
+    }
+    const baselineAllowDecision = denyCtx.assistantPolicy.evaluate({
       subject: { kind: 'background', id: 'dsh-ray-assistant-dreaming:lane1', workspace: root, principal: 'owner:default' },
       action: 'execute',
       resource: { kind: 'automation', id: 'dsh-ray-assistant-dreaming:lane1' },
       context: { initiator: 'background' },
     })
-    expect(denyDecision.effect).toBe('deny')
+    expect(baselineAllowDecision).toMatchObject({ effect: 'allow', ruleId: 'ray-baseline:bg-automation' })
+
+    // 3. Explicit rayHome: false + toolDefaultEffect: 'deny' -> preserves strict default-deny without baseline rules/budgets
+    const noRayCtx = new Context()
+    contexts.push(noRayCtx)
+    await noRayCtx.plugin(AssistantPolicyService, {
+      databasePath: join(root, 'policy-noray.sqlite'),
+      rayHome: false,
+      toolDefaultEffect: 'deny',
+      proposalMaintenanceIntervalMs: 0,
+    })
+    expect(noRayCtx.assistantPolicy.getBudgetConfig('assistant-dreaming-runs')).toBeUndefined()
+    expect(noRayCtx.assistantPolicy.evaluate({
+      subject: { kind: 'background', id: 'dsh-ray-assistant-dreaming:lane1', workspace: root, principal: 'owner:default' },
+      action: 'execute',
+      resource: { kind: 'automation', id: 'dsh-ray-assistant-dreaming:lane1' },
+      context: { initiator: 'background' },
+    })).toMatchObject({ effect: 'deny', reasonCode: 'default-deny' })
   })
 
   test('BUG-1 & BUG-2: handles delegationDepth: 0 on resumed reflection sessions, guards null/non-object usage, and rejects NaN/non-finite/non-positive budget requests', async () => {

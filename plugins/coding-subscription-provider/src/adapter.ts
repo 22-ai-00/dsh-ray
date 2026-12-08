@@ -37,7 +37,7 @@ import {
 import { buildPrompt, CLI_PROMPT_LIMIT_CAUSE, parseDelegatedToolCalls } from './prompt.js'
 import { runCliText, type ProviderFailureContext, type PromptSubmissionState, type RunCliTextOptions } from './process.js'
 import { buildInvocation, type CliInvocation, type ProviderId } from './providers.js'
-import type { TurnIsolationScope, TurnIsolationScopeProvider } from '@dsh-ray/assistant-isolation'
+import type { IsolationSandboxMode, TurnIsolationScope, TurnIsolationScopeProvider } from '@dsh-ray/assistant-isolation'
 import { resolveTrustedSessionCwd, TrustedSessionCwdError, type LiveSessionLookup } from './session-cwd.js'
 import {
   discoverClaudeModels,
@@ -133,6 +133,8 @@ export interface AdapterDependencies {
   now?: () => number
   /** Optional Host policy scope resolver consulted before spawning local CLI processes. */
   resolveTurnIsolationScope?: (sessionId: string | undefined) => TurnIsolationScope | undefined
+  /** Optional Host sandbox mode resolver used to gate network isolation on tainted turns. */
+  resolveSandboxMode?: (sessionId: string | undefined) => IsolationSandboxMode | undefined
 }
 
 const CATALOG_TTL_MS = 5 * 60_000
@@ -317,6 +319,7 @@ export class CodingSubscriptionAdapter extends LlmAdapter {
   private readonly requestAttestor: AgentLoopRequestAttestor | undefined
   private readonly now: () => number
   private readonly resolveTurnIsolationScope: TurnIsolationScopeProvider | undefined
+  private readonly resolveSandboxMode: ((sessionId: string | undefined) => IsolationSandboxMode | undefined) | undefined
   private readonly lifecycle = new AbortController()
   private codexCatalogCache: { readonly catalog: CodexCatalog; readonly expiresAt: number } | undefined
   private readonly subscriptionCatalogCache = new Map<NonCodexProvider, {
@@ -346,6 +349,7 @@ export class CodingSubscriptionAdapter extends LlmAdapter {
     this.requestAttestor = dependencies.requestAttestor
     this.now = dependencies.now ?? Date.now
     this.resolveTurnIsolationScope = dependencies.resolveTurnIsolationScope
+    this.resolveSandboxMode = dependencies.resolveSandboxMode
   }
 
   private trustedCwd(request: GenerateOptions): string {
@@ -739,6 +743,7 @@ export class CodingSubscriptionAdapter extends LlmAdapter {
       }
       const requestSessionId = typeof options.sessionId === 'string' ? options.sessionId : undefined
       const turnIsolationScope = this.resolveTurnIsolationScope?.(requestSessionId)
+      const sandboxMode = this.resolveSandboxMode?.(requestSessionId)
       const runnerOptions: RunCliTextOptions = {
         timeoutMs: this.config.timeoutMs,
         killGraceMs: this.config.killGraceMs,
@@ -750,6 +755,7 @@ export class CodingSubscriptionAdapter extends LlmAdapter {
         onSettled: context => { transportContext = context },
         ...(requestSessionId !== undefined ? { sessionId: requestSessionId } : {}),
         ...(turnIsolationScope !== undefined ? { turnIsolationScope } : {}),
+        ...(sandboxMode !== undefined ? { sandboxMode } : {}),
         signal,
       }
 

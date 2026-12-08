@@ -57,6 +57,8 @@ describe('M3.1: /veto target parsing and Web/Desktop NativeWebOwner 1-turn routi
       'skill:my-skill',
       'tool:t1',
       'plugin:stateful-notes',
+      'memory-consolidation:mc-1',
+      'wiki:page-1:rev-2',
     ]
     for (const token of capTokens) {
       expect(parseOwnerVetoArgs(`${token} undo this change`), token).toEqual({
@@ -186,5 +188,137 @@ describe('M3.1: /veto target parsing and Web/Desktop NativeWebOwner 1-turn routi
     expect(result).toEqual({ accepted: true })
     expect(policy.raySelf!.snapshot().selfModel.name).toBe('文鳐')
     expect(policy.raySelf!.readAutobiography(10).some(e => e.kind === 'owner-veto')).toBe(true)
+
+    // memory-consolidation: and wiki: capability targets route through /veto in 1 turn without LLM
+    const revertedTargets: string[] = []
+    policy.raySelf!.registerVetoHandler(async vetoInput => {
+      const ref = vetoInput.targetCapabilityId ?? vetoInput.targetRef
+      if (ref === 'memory-consolidation:mc-42' || ref === 'wiki:arch-note:3') {
+        revertedTargets.push(ref)
+        return true
+      }
+      return false
+    })
+    const mcEntry = policy.raySelf!.recordAutobiography({
+      kind: 'memory-consolidation',
+      summary: 'consolidated conflicting facts',
+      reason: 'autonomous memory consolidation test',
+      targetRef: 'memory-consolidation:mc-42',
+    })
+    const wikiEntry = policy.raySelf!.recordAutobiography({
+      kind: 'wiki-update',
+      summary: 'updated arch-note rev 3',
+      reason: 'autonomous wiki update test',
+      targetRef: 'wiki:arch-note:3',
+    })
+    expect(mcEntry.targetRef).toBe('memory-consolidation:mc-42')
+    expect(wikiEntry.targetRef).toBe('wiki:arch-note:3')
+
+    const mcVeto = await access.prompt({
+      sessionId: SessionId('web-owner-veto-session'),
+      requestId: 'req-web-veto-mc',
+      text: '/veto memory-consolidation:mc-42 revert merge',
+      content: [{ type: 'text', text: '/veto memory-consolidation:mc-42 revert merge' }],
+    }, llmInvokeSpy, new AbortController().signal)
+    expect(mcVeto).toEqual({ accepted: true })
+    expect(revertedTargets).toContain('memory-consolidation:mc-42')
+
+    const wikiVeto = await access.prompt({
+      sessionId: SessionId('web-owner-veto-session'),
+      requestId: 'req-web-veto-wiki',
+      text: '/veto wiki:arch-note:3 restore previous revision',
+      content: [{ type: 'text', text: '/veto wiki:arch-note:3 restore previous revision' }],
+    }, llmInvokeSpy, new AbortController().signal)
+    expect(wikiVeto).toEqual({ accepted: true })
+    expect(revertedTargets).toContain('wiki:arch-note:3')
+    expect(llmInvokeSpy).not.toHaveBeenCalled()
+  })
+
+  test('I10: remote channel rejects unauthorized stranger inbound and non-owner /veto even when rayHome baseline rules are active', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'delivery-i10-rayhome-'))
+    roots.push(root)
+    const rayHome = join(root, 'ray-home')
+
+    const ctx = new Context()
+    contexts.add(ctx)
+    ctx.provide('agents' as never, {
+      list: () => [],
+      get: () => undefined,
+      create: async () => {
+        throw new Error('should not create agent for unauthorized inbound')
+      },
+    } as never)
+    ctx.provide('sessions' as never, {
+      list: () => [],
+      get: () => undefined,
+      flush: async () => true,
+    } as never)
+    ctx.provide('llm' as never, {} as never)
+
+    const policy = new AssistantPolicyService(ctx, {
+      databasePath: join(root, 'policy.sqlite'),
+      rayHome,
+      toolDefaultEffect: 'deny',
+      proposalMaintenanceIntervalMs: 0,
+      rules: [],
+    })
+    await policy.raySelf!.whenReady()
+
+    await ctx.plugin(AssistantDeliveryService, {
+      databasePath: join(root, 'delivery.sqlite'),
+      spoolPath: join(root, 'spool'),
+      schedulerEnabled: false,
+    })
+    const service = ctx.assistantDelivery
+    const store = (service as unknown as { deliveryStore: DeliveryStore }).deliveryStore
+    const larkOwner = { channel: 'lark', account: 'bot-1', tenant: 't1', user: 'ou_owner' }
+    const stranger = { channel: 'lark', account: 'bot-1', tenant: 't1', user: 'ou_stranger' }
+    const larkGroup = { channel: 'lark', account: 'bot-1', tenant: 't1', kind: 'group' as const, chat: 'oc_group', thread: 'om_thread_1' }
+    store.handoffOwner(larkOwner)
+
+    const strangerInbound = await service.acceptInbound({
+      channel: 'lark',
+      account: 'bot-1',
+      eventId: 'ev-stranger-group-1',
+      occurredAt: Date.now(),
+      principal: stranger,
+      conversation: larkGroup,
+      kind: 'command',
+      text: '/veto latest hijack',
+    })
+    expect(strangerInbound.status).toBe('dead_letter')
+    expect(store.getInboxByProviderEvent('lark', 'bot-1', 'ev-stranger-group-1')?.failureCode).toBe('unauthorized-principal')
+
+    // Linked non-owner principal is still blocked from /veto and /permission even with rayHome baseline rules
+    const linkedNonOwner = { channel: 'lark', account: 'bot-1', tenant: 't1', user: 'ou_linked_guest' }
+    const issued = store.issuePairing(linkedNonOwner, { ttlMs: 10_000, maxAttempts: 3 })
+    store.confirmPairing({ challengeId: issued.challenge.id, principal: linkedNonOwner, code: issued.code })
+    const guestBinding = store.createBinding({
+      conversation: { channel: 'lark', account: 'bot-1', tenant: 't1', kind: 'dm', chat: 'oc_guest_dm' },
+      principal: linkedNonOwner,
+      workspace: root,
+      agentPreset: 'primary',
+      sessionId: SessionId('guest-dm-session'),
+      policyRef: 'linked',
+    })
+    expect(store.getPrincipal(linkedNonOwner)?.role).toBe('linked')
+    const guestEnv = {
+      channel: 'lark' as const,
+      account: 'bot-1',
+      eventId: 'ev-guest-veto-1',
+      occurredAt: Date.now(),
+      principal: linkedNonOwner,
+      conversation: guestBinding.conversation,
+      kind: 'command' as const,
+      text: '/veto latest unauthorized',
+    }
+    const guestInbound = await service.acceptInbound(guestEnv)
+    expect(guestInbound.status).toBe('queued')
+    const svcAuth = service as unknown as {
+      isPermissionController: (b: unknown, e: unknown) => boolean
+      isOwnerFeedbackController: (b: unknown, e: unknown) => boolean
+    }
+    expect(svcAuth.isPermissionController(guestBinding, guestEnv)).toBe(false)
+    expect(svcAuth.isOwnerFeedbackController(guestBinding, guestEnv)).toBe(false)
   })
 })

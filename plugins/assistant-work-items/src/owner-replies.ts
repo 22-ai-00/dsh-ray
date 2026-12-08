@@ -1,7 +1,6 @@
 import { symbols } from '@deepseek-ai/cordis'
 import { acceptanceCanonicalJson } from '@dsh-ray/task-acceptance-contract'
-import type { NormalizedConfig } from './config.js'
-import { truncateUtf8 } from './config.js'
+import { minDefinedExpiry, truncateUtf8, type NormalizedConfig } from './config.js'
 import type { WorkItemContinuation } from './continuation.js'
 import { continuationSourceKey, type WorkItemContinuationAdmission } from './continuation-record.js'
 import { immutableReply, isReplyContinuationPlan, parseStoredContinuationPlan } from './reply-contract.js'
@@ -77,8 +76,9 @@ export class WorkItemOwnerReplies {
         if(!this.owns(this.#registration)||store.closed)return undefined
         return this.dependencies.inspectFeedbackReport?.(input)
       }
+      const expiresAt=minDefinedExpiry(config.scope?.expiresAt,config.ownerContinuation?.expiresAt)
       if(!this.owns(this.#registration) || store.closed || !runtime || !config.scope
-        || Date.now()>=Math.min(config.scope.expiresAt,config.ownerContinuation!.expiresAt)) return undefined
+        || (expiresAt!==undefined && Date.now()>=expiresAt)) return undefined
       const item=store.findItemById(input.itemId),report=store.reportByRevision(input.itemId,input.reportRevision)?.report
       if(!item || !report || !['ready','blocked','failed'].includes(report.status) || item.originBindingId!==input.bindingId
         || report.deliveryKey!==input.idempotencyKey || input.format!=='markdown') return undefined
@@ -123,7 +123,8 @@ export class WorkItemOwnerReplies {
     this.#draining=true
     try {
       const {config,store}=this.dependencies,scope=config.scope,runtime=this.dependencies.runtime(),peer=this.peer()
-      if(!scope || !runtime || Date.now()>=Math.min(scope.expiresAt,config.ownerContinuation!.expiresAt)) return
+      const expiresAt=minDefinedExpiry(scope?.expiresAt,config.ownerContinuation?.expiresAt)
+      if(!scope || !runtime || (expiresAt!==undefined && Date.now()>=expiresAt)) return
       const owner=peer.validateOwnerRoute({authorityId:scope.ownerRouteId,principalId:scope.principalId,workspace:scope.workspace,agentPreset:scope.preset})
       let afterSequence:number|undefined
       const raw=store.meta(CURSOR_KEY)

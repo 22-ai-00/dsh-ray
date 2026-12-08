@@ -89,7 +89,7 @@ export interface WorkItemScope {
   readonly preset: string
   readonly principalId: string
   readonly ownerRouteId: string
-  readonly expiresAt: number
+  readonly expiresAt?: number
 }
 
 /** Receipt-shaped owner evidence captured for one item at admission time. */

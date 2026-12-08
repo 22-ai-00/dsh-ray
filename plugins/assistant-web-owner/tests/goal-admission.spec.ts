@@ -345,7 +345,8 @@ llm-pi-ai:
     const policy = config(plan.patch, 'dsh-ray-personal-assistant').assistantPolicy
     expect(policy.budgets).toEqual(expect.arrayContaining([expect.objectContaining({ id: `${trigger.id}-polls`, limit: 12 }), expect.objectContaining({ id: `${plan.admissionId}-runs`, limit: 3 })]))
     expect(policy.rules).toEqual(expect.arrayContaining([expect.objectContaining({ actions: ['wait-for-event'], resource: { kind: 'automation', id: trigger.automationId } }), expect.objectContaining({ resource: { kind: 'network', id: 'https://api.github.com/repos/octo/example' }, budget: { id: `${trigger.id}-polls`, amount: 1 } })]))
-    const beforeNativeWait = compilePolicy(policy.rules.filter((rule: PolicyRule) => rule.id !== `${trigger.id}-native-wait`))
+    const nonBaselineRules = policy.rules.filter((rule: PolicyRule) => !rule.id.startsWith('ray-baseline:'))
+    const beforeNativeWait = compilePolicy(nonBaselineRules.filter((rule: PolicyRule) => rule.id !== `${trigger.id}-native-wait`))
     for (const action of ['wait', 'pause']) {
       expect(evaluatePolicy(beforeNativeWait, { subject: { kind: 'agent', id: f.input.preset, workspace: f.input.workspace, principal: 'web/web/local/operator' }, action,
         resource: { kind: 'goal', id: 'business-context' }, context: { initiator: 'background' } }).effect).toBe('deny')
@@ -609,22 +610,32 @@ llm-pi-ai:
 
   test('generated background policy permits task execution but refuses unrelated tools and goal control', async () => {
     const f = await fixture(); const plan = prepareGoalAdmission(f.input, f.prepared.patch, f.effective, task(), f.snapshot)
-    const policy = compilePolicy(config(plan.patch, 'dsh-ray-personal-assistant').assistantPolicy.rules as PolicyRule[])
+    const allRules = config(plan.patch, 'dsh-ray-personal-assistant').assistantPolicy.rules as PolicyRule[]
+    const fullPolicy = compilePolicy(allRules)
+    const admissionPolicy = compilePolicy(allRules.filter(rule => !rule.id.startsWith('ray-baseline:')))
     const request = { subject: { kind: 'agent', id: 'standard', workspace: f.input.workspace, principal: 'web/web/local/operator' }, action: 'execute', context: { initiator: 'background' } } as const
-    for (const id of ['isolation_run', 'goal_context', `isolation:${f.profile.grant.id}`]) expect(evaluatePolicy(policy, { ...request, resource: { kind: 'tool', id } }).effect).toBe('allow')
-    for (const id of ['action_github_commit', 'goal_control', 'goal_schedule', 'bash', 'unrelated', 'isolation:another-grant']) expect(evaluatePolicy(policy, { ...request, resource: { kind: 'tool', id } }).effect).toBe('deny')
-    expect(evaluatePolicy(policy, { ...request, action: 'focus', resource: { kind: 'goal', id: 'business-context' } }).effect).toBe('allow')
-    for (const action of ['edit', 'resume', 'clear']) expect(evaluatePolicy(policy, { ...request, action, resource: { kind: 'goal', id: 'business-context' } }).effect).toBe('deny')
+    for (const id of ['isolation_run', 'goal_context', `isolation:${f.profile.grant.id}`]) {
+      expect(evaluatePolicy(fullPolicy, { ...request, resource: { kind: 'tool', id } }).effect).toBe('allow')
+      expect(evaluatePolicy(admissionPolicy, { ...request, resource: { kind: 'tool', id } }).effect).toBe('allow')
+    }
+    // M3.1 ray-baseline:bg-agent-tools admits background agent tool execution, while non-tool/credential boundaries remain denied.
+    expect(evaluatePolicy(fullPolicy, { ...request, resource: { kind: 'credential', id: 'secret-token' } }).effect).toBe('deny')
+    for (const id of ['action_github_commit', 'goal_control', 'goal_schedule', 'bash', 'unrelated', 'isolation:another-grant']) expect(evaluatePolicy(admissionPolicy, { ...request, resource: { kind: 'tool', id } }).effect).toBe('deny')
+    expect(evaluatePolicy(admissionPolicy, { ...request, action: 'focus', resource: { kind: 'goal', id: 'business-context' } }).effect).toBe('allow')
+    for (const action of ['edit', 'resume', 'clear']) expect(evaluatePolicy(admissionPolicy, { ...request, action, resource: { kind: 'goal', id: 'business-context' } }).effect).toBe('deny')
   })
 
   test('authorizes a textless wake completion notice only for the admitted owner binding', async () => {
     const f = await fixture(); const plan = prepareGoalAdmission(f.input, f.prepared.patch, f.effective, task(), f.snapshot)
-    const policy = compilePolicy(config(plan.patch, 'dsh-ray-personal-assistant').assistantPolicy.rules as PolicyRule[])
+    const allRules = config(plan.patch, 'dsh-ray-personal-assistant').assistantPolicy.rules as PolicyRule[]
+    const fullPolicy = compilePolicy(allRules)
+    const admissionPolicy = compilePolicy(allRules.filter(rule => !rule.id.startsWith('ray-baseline:')))
     const request = { subject: { kind: 'background', id: 'assistant-goals-wake/v1', workspace: f.input.workspace, principal: 'web/web/local/operator' }, action: 'send', resource: { kind: 'message', id: f.snapshot.binding.id }, context: { initiator: 'background' } } as const
-    expect(evaluatePolicy(policy, request).effect).toBe('allow')
-    expect(evaluatePolicy(policy, { ...request, resource: { ...request.resource, id: 'other-binding' } }).effect).toBe('deny')
+    expect(evaluatePolicy(fullPolicy, request).effect).toBe('allow')
+    expect(evaluatePolicy(admissionPolicy, request).effect).toBe('allow')
+    expect(evaluatePolicy(admissionPolicy, { ...request, resource: { ...request.resource, id: 'other-binding' } }).effect).toBe('deny')
     for (const changed of [{ id: 'unrelated-source' }, { workspace: `${f.input.workspace}/other` }, { principal: 'web/web/local/other' }]) {
-      expect(evaluatePolicy(policy, { ...request, subject: { ...request.subject, ...changed } }).effect).toBe('deny')
+      expect(evaluatePolicy(admissionPolicy, { ...request, subject: { ...request.subject, ...changed } }).effect).toBe('deny')
     }
   })
 

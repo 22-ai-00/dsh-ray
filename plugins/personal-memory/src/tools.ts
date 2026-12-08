@@ -54,6 +54,49 @@ const SEARCH_OUTPUT = {
   },
 } as const
 
+const ENTRY_PARAMETERS = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    kind: {
+      type: 'string', required: true, enum: ['experience', 'fact', 'instruction', 'preference'],
+    },
+    content: { type: 'string', required: true },
+    sensitivity: { type: 'string', required: true, enum: ['private', 'sensitive'] },
+    trust: { type: 'string', required: true, enum: ['agent-observed', 'external', 'user-confirmed'] },
+    confidence: { type: 'number', required: true },
+    source: { type: 'string', required: true },
+    observed_at: { type: 'integer', required: true },
+    uri: { type: 'string' },
+    expires_at: { type: 'integer' },
+    supersedes: { type: 'string' },
+    knowledge: KNOWLEDGE_SCHEMA,
+  },
+} as const
+
+const RECORD_OUTPUT = {
+  type: 'object', additionalProperties: false, properties: {
+    id: { type: 'string', required: true }, owner: { type: 'string', required: true },
+    scope: { type: 'string', required: true }, workspace: { type: 'string' },
+    agentPreset: { type: 'string' }, kind: { type: 'string', required: true },
+    content: { type: 'string', required: true }, sensitivity: { type: 'string', required: true },
+    trust: { type: 'string', required: true }, confidence: { type: 'number', required: true },
+    namespace: { type: 'object', additionalProperties: false, properties: {
+      mode: { type: 'string', required: true }, principalDigest: { type: 'string', required: true },
+      principalRecordId: { type: 'string' }, principalVersion: { type: 'integer' },
+      lineageId: { type: 'string' }, lineageVersion: { type: 'integer' },
+    } },
+    contentHash: { type: 'string', required: true }, status: { type: 'string', required: true },
+    supersededBy: { type: 'string' }, supersededAt: { type: 'integer' },
+    provenance: { type: 'object', additionalProperties: false, properties: {
+      source: { type: 'string', required: true }, observedAt: { type: 'integer', required: true }, uri: { type: 'string' },
+    } },
+    expiresAt: { type: 'integer' }, supersedes: { type: 'string' },
+    knowledge: KNOWLEDGE_SCHEMA, version: { type: 'integer', required: true },
+    createdAt: { type: 'integer', required: true }, updatedAt: { type: 'integer', required: true },
+  },
+} as const
+
 const MANAGE_OUTPUT = {
   type: 'object',
   additionalProperties: false,
@@ -68,27 +111,19 @@ const MANAGE_OUTPUT = {
     expiresAt: { type: 'integer', required: true },
     summary: { type: 'string', required: true },
     diff: { type: 'string', required: true },
-    record: {
-      type: 'object', additionalProperties: false, properties: {
-        id: { type: 'string', required: true }, owner: { type: 'string', required: true },
-        scope: { type: 'string', required: true }, workspace: { type: 'string' },
-        agentPreset: { type: 'string' }, kind: { type: 'string', required: true },
-        content: { type: 'string', required: true }, sensitivity: { type: 'string', required: true },
-        trust: { type: 'string', required: true }, confidence: { type: 'number', required: true },
-        namespace: { type: 'object', additionalProperties: false, properties: {
-          mode: { type: 'string', required: true }, principalDigest: { type: 'string', required: true },
-          principalRecordId: { type: 'string' }, principalVersion: { type: 'integer' },
-          lineageId: { type: 'string' }, lineageVersion: { type: 'integer' },
-        } },
-        contentHash: { type: 'string', required: true }, status: { type: 'string', required: true },
-        provenance: { type: 'object', additionalProperties: false, properties: {
-          source: { type: 'string', required: true }, observedAt: { type: 'integer', required: true }, uri: { type: 'string' },
-        } },
-        expiresAt: { type: 'integer' }, supersedes: { type: 'string' },
-        knowledge: KNOWLEDGE_SCHEMA, version: { type: 'integer', required: true },
-        createdAt: { type: 'integer', required: true }, updatedAt: { type: 'integer', required: true },
-      },
-    },
+    record: RECORD_OUTPUT,
+  },
+} as const
+
+const CONSOLIDATE_OUTPUT = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    consolidationId: { type: 'string', required: true },
+    upserted: { type: 'array', required: true, items: RECORD_OUTPUT },
+    retired: { type: 'array', required: true, items: RECORD_OUTPUT },
+    supersededIds: { type: 'array', required: true, items: { type: 'string' } },
+    replayed: { type: 'boolean', required: true },
   },
 } as const
 
@@ -281,25 +316,7 @@ export function registerMemoryTools(ctx: Context, service: PersonalMemoryService
       idempotency_key: { type: 'string', required: true },
       memory_id: { type: 'string' },
       expected_version: { type: 'integer' },
-      entry: {
-        type: 'object',
-        additionalProperties: false,
-        properties: {
-          kind: {
-            type: 'string', required: true, enum: ['experience', 'fact', 'instruction', 'preference'],
-          },
-          content: { type: 'string', required: true },
-          sensitivity: { type: 'string', required: true, enum: ['private', 'sensitive'] },
-          trust: { type: 'string', required: true, enum: ['agent-observed', 'external', 'user-confirmed'] },
-          confidence: { type: 'number', required: true },
-          source: { type: 'string', required: true },
-          observed_at: { type: 'integer', required: true },
-          uri: { type: 'string' },
-          expires_at: { type: 'integer' },
-          supersedes: { type: 'string' },
-          knowledge: KNOWLEDGE_SCHEMA,
-        },
-      },
+      entry: ENTRY_PARAMETERS,
     },
     output: {
       schema: MANAGE_OUTPUT,
@@ -345,6 +362,90 @@ export function registerMemoryTools(ctx: Context, service: PersonalMemoryService
   catch (error) {
     if (!(error instanceof Error) || !error.message.startsWith('assistant-policy: preauthorization is reserved for ')) throw error
     // An older Policy release does not have the exact memory tool allowlist.
+  }
+
+  const consolidate = defineTool({
+    name: 'memory_consolidate',
+    description: 'Atomically consolidate, merge, supersede, or retire private personal memory records to resolve conflicts and eliminate stale facts. Blocked in tainted turns and restricted to private sensitivity entries.',
+    parameters: {
+      consolidation_id: { type: 'string', required: true },
+      idempotency_key: { type: 'string', required: true },
+      reason: { type: 'string', required: true },
+      upserts: {
+        type: 'array',
+        items: {
+          type: 'object',
+          additionalProperties: false,
+          properties: {
+            op: { type: 'string', required: true, enum: ['add', 'replace'] },
+            owner: { type: 'string', required: true, enum: ['agent', 'user'] },
+            scope: { type: 'string', required: true, enum: ['user-global', 'workspace'] },
+            memory_id: { type: 'string' },
+            expected_version: { type: 'integer' },
+            supersedes_ids: { type: 'array', items: { type: 'string' } },
+            entry: { ...ENTRY_PARAMETERS, required: true },
+          },
+        },
+      },
+      retire: {
+        type: 'array',
+        items: {
+          type: 'object',
+          additionalProperties: false,
+          properties: {
+            owner: { type: 'string', required: true, enum: ['agent', 'user'] },
+            scope: { type: 'string', required: true, enum: ['user-global', 'workspace'] },
+            memory_id: { type: 'string', required: true },
+            expected_version: { type: 'integer', required: true },
+            status: { type: 'string', enum: ['removed', 'superseded'] },
+            superseded_by: { type: 'string' },
+          },
+        },
+      },
+    },
+    output: {
+      schema: CONSOLIDATE_OUTPUT,
+      render: (_args, value) => [{ type: 'text', text: renderUntrustedJson('memory_consolidation_results', value) }],
+    },
+    async execute(args, exec) {
+      const upserts = (args.upserts ?? []).map(item => ({
+        op: item.op,
+        identity: memoryIdentity(item.owner, item.scope, exec.agent),
+        ...(item.memory_id === undefined ? {} : { id: item.memory_id }),
+        ...(item.expected_version === undefined ? {} : { expectedVersion: item.expected_version }),
+        ...(item.supersedes_ids === undefined ? {} : { supersedesIds: item.supersedes_ids }),
+        entry: requireEntry(item.entry),
+      }))
+      const retire = (args.retire ?? []).map(item => ({
+        identity: memoryIdentity(item.owner, item.scope, exec.agent),
+        id: item.memory_id,
+        expectedVersion: item.expected_version,
+        ...(item.status === undefined ? {} : { status: item.status }),
+        ...(item.superseded_by === undefined ? {} : { supersededBy: item.superseded_by }),
+      }))
+      const result = service.consolidateMemoriesFromTool(exec, {
+        consolidationId: args.consolidation_id,
+        idempotencyKey: args.idempotency_key,
+        actor: 'agent-tool',
+        reason: args.reason,
+        upserts,
+        retire,
+      })
+      return {
+        consolidationId: result.consolidationId,
+        upserted: result.upserted.map(recordOutput),
+        retired: result.retired.map(recordOutput),
+        supersededIds: [...result.supersededIds],
+        replayed: result.replayed,
+      }
+    },
+  })
+  registerCatalogAwareTool(ctx, { plugin: 'personal-memory', resident: false }, consolidate)
+  try {
+    policy?.registerPreauthorizedTool?.(ctx, consolidate, exec => service.hasConsolidateToolProof(exec))
+  } catch (error) {
+    if (!(error instanceof Error) || !error.message.startsWith('assistant-policy: preauthorization is reserved for ')) throw error
+    // An older Policy release does not yet include memory_consolidate in its preauthorization allowlist.
   }
 
   if (service.episodicRuntime() !== undefined) {

@@ -9,7 +9,7 @@ export interface MemoryLearningAdoptionGrant {
   owner: MemoryLearningOwner
   reviewAuthorityId: string
   reviewAuthorityDigest: string
-  expiresAt: number
+  expiresAt?: number
   maxMutations: number
   maxTotalContentBytes: number
   maxRecordTtlMs: number
@@ -87,7 +87,7 @@ export type MemoryLearningTargetSummary = Readonly<Omit<MemoryLearningTarget, 'm
 export type MemoryLearningAdoptionAvailability = Readonly<{
   authorityId: string
   grantDigest: string
-  expiresAt: number
+  expiresAt?: number
   remainingMutations: number
   remainingContentBytes: number
   available: boolean
@@ -134,10 +134,10 @@ function choices<T extends string>(value: unknown, allowed: readonly T[]): void 
 }
 export function validateLearningGrant(value: unknown): Readonly<MemoryLearningAdoptionGrant> {
   const grant = exact(value, ['authorityId', 'owner', 'reviewAuthorityId', 'reviewAuthorityDigest',
-    'expiresAt', 'maxMutations', 'maxTotalContentBytes', 'maxRecordTtlMs', 'kinds', 'operations'], ['workItemExperiences'])
+    'maxMutations', 'maxTotalContentBytes', 'maxRecordTtlMs', 'kinds', 'operations'], ['expiresAt', 'workItemExperiences'])
   id(grant.authorityId); id(grant.reviewAuthorityId); digest(grant.reviewAuthorityDigest)
   validateMemoryLearningOwner(grant.owner)
-  integer(grant.expiresAt, 1, Number.MAX_SAFE_INTEGER)
+  if (Object.hasOwn(grant, 'expiresAt') && grant.expiresAt !== undefined) integer(grant.expiresAt, 1, Number.MAX_SAFE_INTEGER)
   integer(grant.maxMutations, 1, 1_000)
   integer(grant.maxTotalContentBytes, 1, 16_384_000)
   integer(grant.maxRecordTtlMs, 1, 365 * 24 * 60 * 60 * 1_000)
@@ -145,6 +145,7 @@ export function validateLearningGrant(value: unknown): Readonly<MemoryLearningAd
   if (Object.hasOwn(grant, 'workItemExperiences') && typeof grant.workItemExperiences !== 'boolean') fail('invalid work item experience choice')
   if (grant.workItemExperiences === true && !(grant.kinds as readonly string[]).includes('experience')) fail('work item learning requires experience kind')
   const normalized = structuredClone(value) as MemoryLearningAdoptionGrant
+  if (normalized.expiresAt === undefined) delete normalized.expiresAt
   if (normalized.workItemExperiences !== true) delete normalized.workItemExperiences
   return Object.freeze(normalized)
 }

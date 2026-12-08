@@ -1,7 +1,7 @@
 import { symbols } from '@deepseek-ai/cordis'
 import type { ToolExecution } from '@deepseek-ai/dsh-tools'
 import { acceptanceCanonicalJson, acceptanceDigest } from '@dsh-ray/task-acceptance-contract'
-import type { NormalizedConfig } from './config.js'
+import { minDefinedExpiry, type NormalizedConfig } from './config.js'
 import type { PeerDeliveryService, PeerOwnerAliasReceipt, PeerOwnerRouteReceipt, PeerPolicyService } from './peers.js'
 import type { WorkItemStore } from './store.js'
 import { WorkItemError } from './types.js'
@@ -64,14 +64,14 @@ export class WorkItemOwnerAccess {
       const delivery = this.dependencies.delivery(), policy = this.dependencies.policy(), store = this.dependencies.store()
       if (!delivery?.validateOwnerAgentForRoute || !delivery.inspectOwnerForegroundToolCall || !policy?.authorizeAgent || !policy.evaluateAgent || !store || store.closed) fail('peers unavailable')
       if (typeof execution.callId !== 'string' || execution.callId.length === 0 || execution.callId.length > 512) fail('requires actual call identity')
-      const expiresAt = continuing ? Math.min(scope.expiresAt, config.ownerContinuation!.expiresAt) : scope.expiresAt
+      const expiresAt = continuing ? minDefinedExpiry(scope.expiresAt, config.ownerContinuation!.expiresAt) : scope.expiresAt
       const argumentsJson = JSON.stringify(ownerArgumentsOf(execution.arguments, allowed, label)), name = execution.name, callId = execution.callId, signal = execution.signal
       const deliveryIdentity = peerIdentity(delivery), policyIdentity = peerIdentity(policy)
       const observe = () => {
         if (execution.agent !== agent || execution.signal !== signal || execution.name !== name || execution.callId !== callId
           || JSON.stringify(ownerArgumentsOf(execution.arguments, allowed, label)) !== argumentsJson
           || peerIdentity(this.dependencies.delivery()) !== deliveryIdentity || peerIdentity(this.dependencies.policy()) !== policyIdentity || this.dependencies.store() !== store
-          || store.closed || signal.aborted || Date.now() >= expiresAt) fail('authority changed')
+          || store.closed || signal.aborted || (expiresAt !== undefined && Date.now() >= expiresAt)) fail('authority changed')
         const route = delivery.validateOwnerAgentForRoute!(agent, scope.ownerRouteId)
         // Read-only linked alias: only for inspect-work-items, only when the
         // caller is not the exact owner, only for an owner-allowlisted alias

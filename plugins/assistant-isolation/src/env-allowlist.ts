@@ -108,6 +108,8 @@ const NETWORK_ALLOWLIST_KEYS = new Set([
   'SSL_CERT_FILE',
   'SSL_CERT_DIR',
   'NODE_EXTRA_CA_CERTS',
+  'REQUESTS_CA_BUNDLE',
+  'CURL_CA_BUNDLE',
   'HTTP_PROXY',
   'HTTPS_PROXY',
   'NO_PROXY',
@@ -190,7 +192,7 @@ export function buildSandboxEnvAllowlist(
   const sourceEnv = input.env ?? {}
   const extraAllowedUpper = new Set(
     (input.extraAllowedEnvKeys ?? [])
-      .filter(k => !isForbiddenSandboxEnvKey(k))
+      .filter(k => !isForbiddenSandboxEnvKey(k) && (allowNetwork || !NETWORK_ALLOWLIST_KEYS.has(k.toUpperCase())))
       .map(k => k.toUpperCase()),
   )
 
@@ -235,8 +237,10 @@ export function buildSandboxEnvAllowlist(
         out[upper] = v
         continue
       }
-      if (allowNetwork && NETWORK_ALLOWLIST_KEYS.has(upper)) {
-        out[upper] = v
+      if (NETWORK_ALLOWLIST_KEYS.has(upper)) {
+        if (allowNetwork) {
+          out[upper] = v
+        }
         continue
       }
       if (extraAllowedUpper.has(upper)) {
@@ -300,8 +304,10 @@ export function buildSandboxEnvAllowlist(
         out[upper] = v
         continue
       }
-      if (allowNetwork && NETWORK_ALLOWLIST_KEYS.has(upper)) {
-        out[k] = v
+      if (NETWORK_ALLOWLIST_KEYS.has(upper)) {
+        if (allowNetwork) {
+          out[k] = v
+        }
         continue
       }
       if (isTerminal && TERMINAL_ALLOWLIST_KEYS.has(upper) && !hasAsciiControlChar(v)) {

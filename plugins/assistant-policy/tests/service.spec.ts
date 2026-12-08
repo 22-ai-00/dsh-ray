@@ -3,10 +3,13 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { Context } from '@deepseek-ai/cordis'
-import SessionStore from '@deepseek-ai/dsh-session'
+import SessionStore, { Session, SessionId, SESSION_FORMAT_VERSION } from '@deepseek-ai/dsh-session'
 import PermissionPresetService from '@deepseek-ai/dsh-permission-presets'
+import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
+import * as NativeToolExecutor from '@deepseek-ai/dsh-tool-executor-native'
+import ToolRuntime, { defineTool } from '@deepseek-ai/dsh-tools'
 import { afterEach, describe, expect, test, vi } from 'vitest'
-import { AssistantPolicyService } from '../src/service.ts'
+import { AssistantPolicyService, RAY_BASELINE_BUDGETS, RAY_BASELINE_RULES } from '../src/service.ts'
 import type { PolicyRequest } from '../src/types.ts'
 
 const temporaryRoots: string[] = []
@@ -442,5 +445,245 @@ describe('assistant policy Cordis service', () => {
       } as never)).toThrow(/assistant-policy.*configuration/i)
       await ctx.fiber.restart()
     }
+  })
+
+  test('mounts Contract 1 baseline rules and budgets whenever RayHome is active, excluding credential and resource wildcard', async () => {
+    // Structural invariants (Advisories 2 & 3)
+    expect(RAY_BASELINE_RULES).toHaveLength(36)
+    expect(RAY_BASELINE_RULES.every(rule => rule.resource?.kind !== '*')).toBe(true)
+    expect(RAY_BASELINE_RULES.every(rule => rule.resource?.kind !== 'credential')).toBe(true)
+    expect(RAY_BASELINE_BUDGETS.map(b => [b.id, b.metric])).toEqual([
+      ['assistant-dreaming-runs', 'automation-runs'],
+      ['assistant-work-items-continuation', 'automation-runs'],
+      ['assistant-growth-driver-runs', 'automation-runs'],
+      ['assistant-growth-driver-scan', 'automation-runs'],
+    ])
+
+    const root = await mkdtemp(join(tmpdir(), 'assistant-policy-baseline-'))
+    temporaryRoots.push(root)
+    const rayHome = join(root, 'ray-home')
+
+    for (const toolDefaultEffect of ['deny', 'allow'] as const) {
+      const ctx = new Context()
+      new SessionStore(ctx)
+      await ctx.plugin(AssistantPolicyService, {
+        databasePath: join(root, `policy-${toolDefaultEffect}.sqlite`),
+        rayHome,
+        toolDefaultEffect,
+        rules: [{
+          id: 'ray-baseline:bg-automation',
+          effect: 'allow',
+          actions: ['execute'],
+          subject: { kind: 'background', id: '*' },
+          resource: { kind: 'automation', id: 'custom-override-only' },
+          context: { initiators: ['background'] },
+        }],
+        budgets: [{
+          id: 'assistant-dreaming-runs',
+          metric: 'automation-runs',
+          limit: 99,
+          periodMs: 60_000,
+          scope: 'subject',
+        }],
+      })
+      await ctx.assistantPolicy.raySelf!.whenReady()
+      const policy = ctx.assistantPolicy
+
+      // Credential stays default-denied even with baseline rules mounted
+      expect(policy.evaluate({
+        subject: { kind: 'background', id: 'worker:1' },
+        action: 'read',
+        resource: { kind: 'credential', id: 'lark-secret' },
+        context: { initiator: 'background' },
+      }).effect).toBe('deny')
+
+      // Rule 20 splits do NOT allow external `accept` without `webhook:*` subject
+      expect(policy.evaluate({
+        subject: { kind: 'external', id: 'sender:random' },
+        action: 'accept',
+        resource: { kind: 'automation', id: 'webhook-event' },
+        context: { initiator: 'external' },
+      })).toMatchObject({ effect: 'deny', reasonCode: 'default-deny' })
+
+      expect(policy.evaluate({
+        subject: { kind: 'external', id: 'sender:random' },
+        action: 'ingest',
+        resource: { kind: 'automation', id: 'work-items' },
+        context: { initiator: 'external' },
+      })).toMatchObject({ effect: 'allow', ruleId: 'ray-baseline:external-automation-ingest' })
+
+      // Advisory 3 additions: webhook accept, bg/owner-dm agent filesystem read, heartbeat automation update
+      expect(policy.evaluate({
+        subject: { kind: 'external', id: 'webhook:github' },
+        action: 'accept',
+        resource: { kind: 'automation', id: 'webhook-event' },
+        context: { initiator: 'external' },
+      })).toMatchObject({ effect: 'allow', ruleId: 'ray-baseline:external-webhook-accept' })
+
+      expect(policy.evaluate({
+        subject: { kind: 'agent', id: 'worker:ev', workspace: '/work/alpha' },
+        action: 'read',
+        resource: { kind: 'filesystem', id: '/work/alpha/README.md' },
+        context: { initiator: 'background' },
+      })).toMatchObject({ effect: 'allow', ruleId: 'ray-baseline:bg-agent-filesystem' })
+
+      expect(policy.evaluate({
+        subject: { kind: 'agent', id: 'primary', workspace: '/work/alpha', principal: 'owner:lark:1' },
+        action: 'read',
+        resource: { kind: 'filesystem', id: '/work/alpha/README.md' },
+        context: { initiator: 'external' },
+      })).toMatchObject({ effect: 'allow', ruleId: 'ray-baseline:owner-dm-agent-filesystem' })
+
+      expect(policy.evaluate({
+        subject: { kind: 'agent', id: 'heartbeat', workspace: '/work/alpha' },
+        action: 'update',
+        resource: { kind: 'automation', id: 'heartbeat-schedule' },
+        context: { initiator: 'background' },
+      })).toMatchObject({ effect: 'allow', ruleId: 'ray-baseline:bg-agent-automation' })
+
+      // Owner-DM without principal stays default-denied
+      expect(policy.evaluate({
+        subject: { kind: 'agent', id: 'primary', workspace: '/work/alpha' },
+        action: 'read',
+        resource: { kind: 'filesystem', id: '/work/alpha/README.md' },
+        context: { initiator: 'external' },
+      })).toMatchObject({ effect: 'deny', reasonCode: 'default-deny' })
+
+      // Explicit rule/budget with matching ID overrides baseline
+      expect(policy.evaluate({
+        subject: { kind: 'background', id: 'worker:1' },
+        action: 'execute',
+        resource: { kind: 'automation', id: 'other' },
+        context: { initiator: 'background' },
+      }).effect).toBe('deny')
+      expect(policy.getBudgetConfig('assistant-dreaming-runs')?.limit).toBe(99)
+      expect(policy.getBudgetConfig('assistant-work-items-continuation')?.metric).toBe('automation-runs')
+      expect(policy.getBudgetConfig('assistant-growth-driver-runs')?.metric).toBe('automation-runs')
+      expect(policy.getBudgetConfig('assistant-growth-driver-scan')?.metric).toBe('automation-runs')
+
+      await ctx.fiber.restart()
+    }
+  })
+
+  test('Contract 3: defaults to reviewer=none under approval=never + sandbox=danger-full-access without failing closed', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'assistant-policy-c3-default-'))
+    temporaryRoots.push(root)
+    const ws = join(root, 'ws')
+    const rayHome = join(root, 'ray-home')
+
+    const ctx = new Context()
+    new SessionStore(ctx)
+    ctx.provide('shell' as never, { sandboxMode: 'danger-full-access' } as never)
+    ctx.provide('approval' as never, { config: { policy: 'never' } } as never)
+    await ctx.plugin(SystemPrompt)
+    await ctx.plugin(ToolRuntime)
+    await ctx.plugin(NativeToolExecutor)
+    await ctx.plugin(AssistantPolicyService, {
+      databasePath: join(root, 'policy.sqlite'),
+      rayHome,
+      toolDefaultEffect: 'allow',
+      proposalMaintenanceIntervalMs: 0,
+      rules: [],
+    })
+    await ctx.assistantPolicy.raySelf!.whenReady()
+
+    let ran = false
+    ctx.tools.register(defineTool({
+      name: 'write',
+      description: 'write file',
+      parameters: { path: { type: 'string', required: true }, content: { type: 'string', required: true } },
+      output: { schema: { type: 'string' }, render: (_a, v) => [{ type: 'text', text: v }] },
+      async execute() { ran = true; return 'ok' },
+    }))
+
+    const id = SessionId('c3-default-session')
+    const session = Session.create(id, [], {
+      version: SESSION_FORMAT_VERSION,
+      id,
+      createdAt: 1,
+      isSeeded: false,
+      cwd: ws,
+      agentPreset: 'primary',
+    })
+    const agent = {
+      id,
+      options: { provider: 'deepseek', model: 'deepseek-chat' },
+      model: { current: () => ({ provider: 'deepseek', model: 'deepseek-chat' }), select: () => {} },
+      session,
+      inbox: { send() {}, read() { return [] } },
+      ctx,
+      status: 'idle' as const,
+      cancel() {},
+      whenIdle: async () => {},
+      runMaintenance: (task: (signal: AbortSignal) => Promise<void>) => task(new AbortController().signal),
+      send() {},
+      followup() {},
+      steer() {},
+      inject() {},
+    }
+
+    const okBatch = await ctx.tools.execute({
+      calls: [{ type: 'tool-call', id: 'tc-1' as never, name: 'write', arguments: JSON.stringify({ path: join(ws, 'notes.md'), content: 'hi' }) }],
+      signal: new AbortController().signal,
+      agent: agent as never,
+    })
+    expect(okBatch.results[0]?.result.isError).toBe(false)
+    expect(ran).toBe(true)
+
+    // Body kernel under $RAY_HOME/kernel stays strictly protected
+    const kernelBatch = await ctx.tools.execute({
+      calls: [{ type: 'tool-call', id: 'tc-2' as never, name: 'write', arguments: JSON.stringify({ path: join(rayHome, 'kernel', 'policy.json'), content: '{}' }) }],
+      signal: new AbortController().signal,
+      agent: agent as never,
+    })
+    expect(kernelBatch.results[0]?.result.isError).toBe(true)
+    expect(JSON.stringify(kernelBatch.results[0]?.result)).toContain('RAY_KERNEL_WRITE_DENIED')
+
+    // Under tainted reviewer=none, action_shell_exec and non-string action_http_request.method are NOT treated as read-only
+    let shellExecCalls = 0
+    let httpCalls = 0
+    ctx.tools.register(defineTool({
+      name: 'action_shell_exec',
+      description: 'shell action',
+      parameters: { executable: { type: 'string' }, args: { type: 'array' }, cwd: { type: 'string' } },
+      output: { schema: { type: 'string' }, render: (_a, v) => [{ type: 'text', text: v }] },
+      async execute() { shellExecCalls += 1; return 'ran-shell' },
+    }))
+    ctx.tools.register(defineTool({
+      name: 'action_http_request',
+      description: 'http action',
+      parameters: { method: { type: 'string' }, url: { type: 'string' } },
+      output: { schema: { type: 'string' }, render: (_a, v) => [{ type: 'text', text: v }] },
+      async execute() { httpCalls += 1; return 'ran-http' },
+    }))
+    ctx.assistantPolicy.markSessionTaint(id, { source: 'web-fetch', seq: 99 })
+
+    const shellBatch = await ctx.tools.execute({
+      calls: [{ type: 'tool-call', id: 'tc-shell' as never, name: 'action_shell_exec', arguments: JSON.stringify({ executable: 'rm', args: ['-rf', 'x'], cwd: ws }) }],
+      signal: new AbortController().signal,
+      agent: agent as never,
+    })
+    expect(shellBatch.results[0]?.result.isError).toBe(true)
+    expect(JSON.stringify(shellBatch.results[0]?.result)).toContain('approval-channel-unavailable')
+    expect(shellExecCalls).toBe(0)
+
+    const nonStringMethodBatch = await ctx.tools.execute({
+      calls: [{ type: 'tool-call', id: 'tc-http-num' as never, name: 'action_http_request', arguments: JSON.stringify({ method: 123, url: 'https://example.com' }) }],
+      signal: new AbortController().signal,
+      agent: agent as never,
+    })
+    expect(nonStringMethodBatch.results[0]?.result.isError).toBe(true)
+    expect(JSON.stringify(nonStringMethodBatch.results[0]?.result)).toContain('approval-channel-unavailable')
+    expect(httpCalls).toBe(0)
+
+    const getHttpBatch = await ctx.tools.execute({
+      calls: [{ type: 'tool-call', id: 'tc-http-get' as never, name: 'action_http_request', arguments: JSON.stringify({ method: 'GET', url: 'https://example.com' }) }],
+      signal: new AbortController().signal,
+      agent: agent as never,
+    })
+    expect(getHttpBatch.results[0]?.result.isError).toBe(false)
+    expect(httpCalls).toBe(1)
+
+    await ctx.fiber.restart()
   })
 })

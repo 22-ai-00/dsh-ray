@@ -127,6 +127,7 @@ describe('assistant automations Cordis service', () => {
       databasePath: '/tmp/automations.sqlite',
       runsPath: '/tmp/runs',
     })
+    expect(config.schedulerEnabled).toBe(true)
     expect(config.allowUnbudgetedExecution).toBe(false)
     expect(config.proposalDefaults).toEqual({
       provider: 'deepseek-official', model: 'deepseek-chat', allowedTools: [],

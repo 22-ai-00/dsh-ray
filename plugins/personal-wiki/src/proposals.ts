@@ -22,6 +22,7 @@ import type {
   WikiProposalInput,
   WikiProposalResult,
   WikiProposalStatus,
+  WikiRollbackSnapshot,
 } from './types.js'
 import { WikiVault, WikiVaultError } from './vault.js'
 
@@ -64,14 +65,50 @@ interface ProposalRow {
   created_at: number
 }
 
+interface RollbackSnapshotRow {
+  target_ref: string
+  proposal_id: string
+  op: 'create' | 'update'
+  page_id: string
+  relative_path: string
+  target_revision: string
+  previous_revision: string | null
+  previous_markdown: string | null
+  created_at: number
+  reverted_at: number | null
+}
+
 const RECONCILE_CURSOR_START = -9_007_199_254_740_991
 
-function hashJson(value: unknown): string {
+export function hashWikiJson(value: unknown): string {
   return createHash('sha256').update(JSON.stringify(value)).digest('hex')
 }
 
-function proposalId(idempotencyKey: string): string {
+function hashJson(value: unknown): string {
+  return hashWikiJson(value)
+}
+
+export function wikiProposalId(idempotencyKey: string): string {
   return `wiki-${createHash('sha256').update(idempotencyKey).digest('hex').slice(0, 32)}`
+}
+
+function proposalId(idempotencyKey: string): string {
+  return wikiProposalId(idempotencyKey)
+}
+
+function rollbackSnapshotFromRow(row: RollbackSnapshotRow): WikiRollbackSnapshot {
+  return Object.freeze({
+    targetRef: row.target_ref,
+    proposalId: row.proposal_id,
+    op: row.op,
+    pageId: row.page_id,
+    relativePath: row.relative_path,
+    targetRevision: row.target_revision,
+    ...(row.previous_revision === null ? {} : { previousRevision: row.previous_revision }),
+    ...(row.previous_markdown === null ? {} : { previousMarkdown: row.previous_markdown }),
+    createdAt: row.created_at,
+    ...(row.reverted_at === null ? {} : { revertedAt: row.reverted_at }),
+  })
 }
 
 function permanentPolicyRecoveryFailure(error: unknown): boolean {
@@ -127,7 +164,7 @@ function storedDispatch(value: string): Readonly<ApprovalDispatchRoute> {
   return approvalDispatch(value, 'invalid-state', true)
 }
 
-function newApprovalDispatch(
+export function normalizeWikiApprovalDispatch(
   value: Readonly<ApprovalDispatchRouteV2>,
 ): Readonly<ApprovalDispatchRouteV2> {
   return approvalDispatch(
@@ -135,6 +172,12 @@ function newApprovalDispatch(
     'invalid-input',
     false,
   ) as Readonly<ApprovalDispatchRouteV2>
+}
+
+function newApprovalDispatch(
+  value: Readonly<ApprovalDispatchRouteV2>,
+): Readonly<ApprovalDispatchRouteV2> {
+  return normalizeWikiApprovalDispatch(value)
 }
 
 function stored(row: ProposalRow): StoredWikiProposal {
@@ -405,6 +448,107 @@ export class WikiProposalStore {
     }
     return { proposal: this.get(input.proposalId)!, replayed: false }
   }
+
+  recordAutonomousCommit(input: {
+    proposalId: string
+    idempotencyKey: string
+    requester: string
+    principal: string
+    requestHash: string
+    write: PreparedWikiWrite
+    expiresAt: number
+    ttlMs: number
+    dispatch?: Readonly<ApprovalDispatchRouteV2>
+    resultPageId: string
+    previousRevision?: string
+    previousMarkdown?: string
+  }): { proposal: StoredWikiProposal; snapshotTargetRef: string } {
+    const dispatch = input.dispatch === undefined ? undefined : newApprovalDispatch(input.dispatch)
+    const writeHash = hashJson(input.write)
+    const snapshotTargetRef = `wiki:${input.resultPageId}:${input.write.targetRevision}`
+    this.database.exec('BEGIN IMMEDIATE')
+    try {
+      const now = this.now()
+      const latest = this.database.prepare(`
+        SELECT created_at FROM wiki_proposals ORDER BY created_at DESC LIMIT 1
+      `).get() as { created_at: number } | undefined
+      const createdAt = latest === undefined ? now : Math.max(now, latest.created_at + 1)
+      if (!Number.isSafeInteger(createdAt)) {
+        throw new WikiProposalStoreError('invalid-state', 'wiki proposal ordering key cannot advance safely')
+      }
+      this.database.prepare(`
+        INSERT INTO wiki_proposals(
+          id, policy_proposal_id, idempotency_key, requester, principal, request_hash,
+          write_hash, write_json, status, expires_at, result_page_id, created_at, updated_at, version,
+          ttl_ms, dispatch_json
+        ) VALUES (?, NULL, ?, ?, ?, ?, ?, ?, 'approved', ?, ?, ?, ?, 1, ?, ?)
+      `).run(
+        input.proposalId,
+        input.idempotencyKey,
+        input.requester,
+        input.principal,
+        input.requestHash,
+        writeHash,
+        JSON.stringify(input.write),
+        input.expiresAt,
+        input.resultPageId,
+        createdAt,
+        now,
+        input.ttlMs,
+        dispatch === undefined ? null : JSON.stringify(dispatch),
+      )
+      this.database.prepare(`
+        INSERT INTO wiki_audit(proposal_id, write_hash, status, result_page_id, occurred_at)
+        VALUES (?, ?, 'approved', ?, ?)
+      `).run(input.proposalId, writeHash, input.resultPageId, now)
+      this.database.prepare(`
+        INSERT INTO wiki_rollback_snapshots(
+          target_ref, proposal_id, op, page_id, relative_path, target_revision,
+          previous_revision, previous_markdown, created_at, reverted_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
+      `).run(
+        snapshotTargetRef,
+        input.proposalId,
+        input.write.op,
+        input.resultPageId,
+        input.write.relativePath,
+        input.write.targetRevision,
+        input.previousRevision ?? null,
+        input.previousMarkdown ?? null,
+        now,
+      )
+      this.database.exec('COMMIT')
+    } catch (error) {
+      this.database.exec('ROLLBACK')
+      throw error
+    }
+    return { proposal: this.get(input.proposalId)!, snapshotTargetRef }
+  }
+
+  getRollbackSnapshotByRef(ref: string): WikiRollbackSnapshot | undefined {
+    const trimmed = ref.trim()
+    if (!trimmed.startsWith('wiki:')) return undefined
+    const exact = this.database.prepare(`
+      SELECT * FROM wiki_rollback_snapshots WHERE target_ref = ? LIMIT 1
+    `).get(trimmed) as RollbackSnapshotRow | undefined
+    if (exact !== undefined) return rollbackSnapshotFromRow(exact)
+    const rest = trimmed.slice('wiki:'.length)
+    if (rest === '' || rest.includes(':')) return undefined
+    const latest = this.database.prepare(`
+      SELECT * FROM wiki_rollback_snapshots
+      WHERE page_id = ? AND reverted_at IS NULL
+      ORDER BY created_at DESC, rowid DESC
+      LIMIT 1
+    `).get(rest) as RollbackSnapshotRow | undefined
+    return latest === undefined ? undefined : rollbackSnapshotFromRow(latest)
+  }
+
+  markRollbackSnapshotReverted(targetRef: string): boolean {
+    const result = this.database.prepare(`
+      UPDATE wiki_rollback_snapshots SET reverted_at = ? WHERE target_ref = ? AND reverted_at IS NULL
+    `).run(this.now(), targetRef)
+    return Number(result.changes) > 0
+  }
 }
 
 function diff(write: PreparedWikiWrite): string {
@@ -507,6 +651,13 @@ export class WikiProposalManager {
         ttlMs: input.ttlMs,
         ...(dispatch === undefined ? {} : { dispatch }),
       })
+    }
+    if (saved.proposal.status !== 'pending') {
+      const settled = this.getProposal(id)!
+      if (settled.status === 'approved' && settled.policyProposalId === undefined) {
+        return Object.freeze({ ...settled, policyProposalId: `autonomous:${id}` })
+      }
+      return settled
     }
     let recovery: ApprovalProposalRecoveryResult
     try {

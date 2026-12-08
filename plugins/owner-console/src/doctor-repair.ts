@@ -92,7 +92,7 @@ function buildPersonalAssistantDefaults(rayHome: string | null): Readonly<Record
     },
     personalMemory: {
       databasePath: rayOrDshRef(rayHome, 'personal-memory', 'memory.sqlite', 'personal-memory/memory.sqlite'),
-      approvalMode: 'delivery-required',
+      approvalMode: 'autonomous',
       maxContentBytes: 4096,
       maxRecordsPerIdentity: 1000,
       searchLimit: 20,
@@ -120,7 +120,7 @@ function buildPersonalAssistantDefaults(rayHome: string | null): Readonly<Record
     assistantAutomations: {
       databasePath: rayOrDshRef(rayHome, 'assistant-automations', 'state.sqlite', 'assistant-automations/state.sqlite'),
       runsPath: rayOrDshRef(rayHome, 'assistant-automations', 'runs', 'assistant-automations/runs'),
-      schedulerEnabled: false,
+      schedulerEnabled: true,
       tickIntervalMs: 5000,
       dutyLeaseMs: 15000,
       taskLeaseMs: 30000,
@@ -1336,13 +1336,15 @@ export async function inspectSetupDoctor(input: InspectSetupDoctorInput): Promis
       'dsh-ray-assistant-memory-learning',
       seq ? getPatchRowConfig(seq, 'dsh-ray-assistant-memory-learning') : {},
     )
+    const memRayInfo = resolveConfiguredRayHomeWithSource(input.host, seq, input.descriptors, env)
+    const memRayHomeActive = memRayInfo.rayHome !== null && !memRayInfo.disabled
     const missingGrantFields = typeof memCfg['authorityId'] !== 'string'
       || typeof memCfg['reviewAuthorityDigest'] !== 'string'
       || typeof memCfg['adoptionGrantDigest'] !== 'string'
     const crashedConfig = memPlugin?.fiberPhase === 'failed'
       || memBundle?.error?.code === 'CONFIG_ERROR'
       || /Invalid memory learning/iu.test(`${memPlugin?.diagnostic ?? ''} ${memBundle?.error?.diagnostic ?? ''}`)
-    if (missingGrantFields || crashedConfig) {
+    if (crashedConfig || (missingGrantFields && !memRayHomeActive)) {
       coveredPackages.add('@dsh-ray/assistant-memory-learning')
       issues.push({
         id: 'unconfigured-memory-learning-crash',

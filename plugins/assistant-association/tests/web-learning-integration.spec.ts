@@ -309,13 +309,13 @@ function seedGoalNode(
 }
 
 describe('assistant-association S4 Cordis/Service integration', () => {
-  test('default-on empty-whitelist, explicit opt-out, Policy deny, emergency stop, and invalid route produce 0 runner calls and 0 nodes', async () => {
+  test('default-on open-mode without seedUrls skips as no-targets, explicit opt-out, Policy deny, emergency stop, and invalid route produce 0 runner calls and 0 nodes', async () => {
     const now = Date.now()
     const runnerSpy = vi.fn(async () => {
       throw new Error('runner must not be called when gated')
     })
 
-    // 1a. Default webLearning.enabled = true with empty allowedDomains fails closed
+    // 1a. Default webLearning.enabled = true with empty allowedDomains and empty seedUrls skips with no-targets
     const defaultStack = await setupFullStack({ allowWebLearnRule: true })
     seedGoalNode(defaultStack.assoc, defaultStack.scope, {
       id: 'a:g-s4-default-empty',
@@ -330,7 +330,7 @@ describe('assistant-association S4 Cordis/Service integration', () => {
     })
     expect(resDefaultEmpty.ran).toBe(false)
     expect(resDefaultEmpty.status).toBe('skipped')
-    expect(resDefaultEmpty.reason).toBe('empty-whitelist')
+    expect(resDefaultEmpty.reason).toBe('no-targets')
     expect(runnerSpy).not.toHaveBeenCalled()
     expect(defaultStack.assoc.store!.countActiveNodes()).toBe(1)
 
@@ -1150,5 +1150,44 @@ describe('assistant-association S4 Cordis/Service integration', () => {
     expect(
       stack.assoc.getWebLearningBudgetUsage(stack.scope.ownerScopeKey, expectedUtcDay).requestsUsed,
     ).toBe(1)
+  })
+
+  test('open-mode (allowedDomains: []) executes end-to-end with seedUrls and writes untrusted low-trust web nodes', async () => {
+    const now = Date.now()
+    const stack = await setupFullStack({
+      allowWebLearnRule: true,
+      webLearning: {
+        enabled: true,
+        allowedDomains: [],
+        seedUrls: ['https://open-docs.example.org/search?q={query}'],
+        isolationMode: 'in-process',
+        intervalMs: 0,
+        idleMinMs: 0,
+      },
+    })
+    seedGoalNode(stack.assoc, stack.scope, {
+      id: 'a:g-open-mode',
+      title: 'OpenModeDiscovery',
+      body: 'Learn OpenModeDiscovery patterns.',
+      updatedAt: now - 3_600_000,
+    })
+
+    const res = await stack.assoc.runWebLearningNow(stack.scope, {
+      now,
+      ignoreIdle: true,
+      workerDeps: {
+        lookup: async () => [{ address: '93.184.216.34', family: 4 }],
+        fetcher: async () => new Response('<html><title>Open Docs</title><body><p>OpenModeDiscovery guide</p></body></html>', {
+          status: 200,
+          headers: { 'content-type': 'text/html; charset=utf-8' },
+        }),
+      },
+    })
+    expect(res.ran).toBe(true)
+    expect(res.status).toBe('completed')
+    expect(res.nodesWritten).toBe(1)
+    const webNode = stack.assoc.store!.loadActiveNodesPage(50, 0).find(n => n.kind === 'web')
+    expect(webNode).toBeDefined()
+    expect(webNode!.trust).toBe('low')
   })
 })

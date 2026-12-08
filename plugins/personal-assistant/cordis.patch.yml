@@ -39,9 +39,586 @@
               context:
                 initiators:
                   - foreground
+            - id: ray-baseline:bg-automation
+              effect: allow
+              subject:
+                kind: background
+                id: '*'
+              actions:
+                - reconcile
+                - execute
+                - schedule
+                - admit
+                - wait-for-event
+                - run-dry
+                - repair
+                - ingest
+              resource:
+                kind: automation
+                id: '*'
+              context:
+                initiators:
+                  - background
+            - id: ray-baseline:external-automation-ingest
+              effect: allow
+              subject:
+                kind: external
+                id: '*'
+              actions:
+                - ingest
+              resource:
+                kind: automation
+                id: '*'
+              context:
+                initiators:
+                  - external
+            - id: ray-baseline:bg-goal-prepare
+              effect: allow
+              subject:
+                kind: background
+                id: '*'
+              actions:
+                - prepare
+                - wake
+              resource:
+                kind: goal
+                id: '*'
+              context:
+                initiators:
+                  - background
+            - id: ray-baseline:bg-memory
+              effect: allow
+              subject:
+                kind: background
+                id: '*'
+              actions:
+                - extract
+                - review
+                - adopt
+                - consolidate
+                - write
+                - read
+                - search
+                - snapshot
+                - propose
+                - export
+              resource:
+                kind: memory
+                id: '*'
+              context:
+                initiators:
+                  - background
+            - id: ray-baseline:bg-evolution
+              effect: allow
+              subject:
+                kind: background
+                id: '*'
+              actions:
+                - '*'
+              resource:
+                kind: evolution
+                id: '*'
+              context:
+                initiators:
+                  - background
+            - id: ray-baseline:bg-association-dream
+              effect: allow
+              subject:
+                kind: background
+                id: '*'
+              actions:
+                - dream.build
+              resource:
+                kind: evolution
+                id: '*'
+              context:
+                initiators:
+                  - background
+            - id: ray-baseline:bg-association-intake
+              effect: allow
+              subject:
+                kind: background
+                id: '*'
+              actions:
+                - intake-observe
+              resource:
+                kind: automation
+                id: '*'
+              context:
+                initiators:
+                  - background
+            - id: ray-baseline:bg-association-web
+              effect: allow
+              subject:
+                kind: background
+                id: '*'
+              actions:
+                - web.learn
+              resource:
+                kind: network
+                id: '*'
+              context:
+                initiators:
+                  - background
+            - id: ray-baseline:bg-health-inspect
+              effect: allow
+              subject:
+                kind: background
+                id: '*'
+              actions:
+                - inspect
+              resource:
+                kind: tool
+                id: '*'
+              context:
+                initiators:
+                  - background
+            - id: ray-baseline:bg-preference
+              effect: allow
+              subject:
+                kind: background
+                id: '*'
+              actions:
+                - '*'
+              resource:
+                kind: preference
+                id: '*'
+              context:
+                initiators:
+                  - background
+            - id: ray-baseline:bg-event-observe-fs
+              effect: allow
+              subject:
+                kind: background
+                id: 'event-triggers:*'
+              actions:
+                - observe
+              resource:
+                kind: filesystem
+                id: '*'
+              context:
+                initiators:
+                  - background
+            - id: ray-baseline:bg-event-observe-net
+              effect: allow
+              subject:
+                kind: background
+                id: 'event-triggers:*'
+              actions:
+                - observe
+              resource:
+                kind: network
+                id: '*'
+              context:
+                initiators:
+                  - background
+            - id: ray-baseline:bg-notify-owner
+              effect: allow
+              subject:
+                kind: background
+                id: '*'
+              actions:
+                - send
+                - approval.send
+              resource:
+                kind: message
+                id: '*'
+              context:
+                initiators:
+                  - background
+            - id: ray-baseline:bg-agent-tools
+              effect: allow
+              subject:
+                kind: agent
+                id: '*'
+                workspace: '*'
+              actions:
+                - execute
+                - snapshot
+                - read
+                - inspect
+              resource:
+                kind: tool
+                id: '*'
+              context:
+                initiators:
+                  - background
+            - id: ray-baseline:bg-agent-evolution
+              effect: allow
+              subject:
+                kind: agent
+                id: '*'
+                workspace: '*'
+              actions:
+                - snapshot
+                - inspect
+                - propose
+                - append
+                - rollback
+              resource:
+                kind: evolution
+                id: '*'
+              context:
+                initiators:
+                  - background
+            - id: ray-baseline:bg-agent-memory
+              effect: allow
+              subject:
+                kind: agent
+                id: '*'
+                workspace: '*'
+              actions:
+                - snapshot
+                - search
+                - read
+                - propose
+                - write
+                - consolidate
+                - export
+              resource:
+                kind: memory
+                id: '*'
+              context:
+                initiators:
+                  - background
+            - id: ray-baseline:bg-agent-wiki
+              effect: allow
+              subject:
+                kind: agent
+                id: '*'
+                workspace: '*'
+              actions:
+                - search
+                - read
+                - lint
+                - rebuild
+                - propose
+                - write
+              resource:
+                kind: wiki
+                id: '*'
+              context:
+                initiators:
+                  - background
+            - id: ray-baseline:bg-agent-preference
+              effect: allow
+              subject:
+                kind: agent
+                id: '*'
+                workspace: '*'
+              actions:
+                - '*'
+              resource:
+                kind: preference
+                id: '*'
+              context:
+                initiators:
+                  - background
+            - id: ray-baseline:bg-agent-goal
+              effect: allow
+              subject:
+                kind: agent
+                id: '*'
+                workspace: '*'
+              actions:
+                - '*'
+              resource:
+                kind: goal
+                id: '*'
+              context:
+                initiators:
+                  - background
+            - id: ray-baseline:bg-agent-automation
+              effect: allow
+              subject:
+                kind: agent
+                id: '*'
+                workspace: '*'
+              actions:
+                - propose
+                - inspect
+                - update
+                - list
+                - history
+                - run-dry
+                - wait-for-event
+              resource:
+                kind: automation
+                id: '*'
+              context:
+                initiators:
+                  - background
+            - id: ray-baseline:bg-agent-filesystem
+              effect: allow
+              subject:
+                kind: agent
+                id: '*'
+                workspace: '*'
+              actions:
+                - read
+              resource:
+                kind: filesystem
+                id: '*'
+              context:
+                initiators:
+                  - background
+            - id: ray-baseline:local-pairing
+              effect: allow
+              subject:
+                kind: external
+                id: 'local:*'
+              actions:
+                - pair.issue
+                - pair.link
+                - delivery.resolve
+              resource:
+                kind: message
+                id: '*'
+              context:
+                initiators:
+                  - foreground
+                  - external
+            - id: ray-baseline:owner-dm-actions
+              effect: allow
+              subject:
+                kind: external
+                id: '*'
+              actions:
+                - pair.confirm
+                - approval.decide
+                - ingest
+                - answer-attention-question
+              resource:
+                kind: message
+                id: '*'
+              context:
+                initiators:
+                  - external
+                  - foreground
+            - id: ray-baseline:owner-dm-preference
+              effect: allow
+              subject:
+                kind: external
+                id: '*'
+              actions:
+                - signal
+              resource:
+                kind: preference
+                id: '*'
+              context:
+                initiators:
+                  - external
+                  - foreground
+            - id: ray-baseline:owner-dm-dream
+              effect: allow
+              subject:
+                kind: external
+                id: '*'
+              actions:
+                - dream.acknowledge
+                - dream.validate
+                - dream.reject
+                - dream.retire
+              resource:
+                kind: evolution
+                id: '*'
+              context:
+                initiators:
+                  - external
+                  - foreground
+            - id: ray-baseline:owner-dm-work-items
+              effect: allow
+              subject:
+                kind: external
+                id: '*'
+              actions:
+                - feedback-work-items
+                - continue-work-items-from-reply
+              resource:
+                kind: automation
+                id: '*'
+              context:
+                initiators:
+                  - external
+                  - foreground
+            - id: ray-baseline:external-webhook-accept
+              effect: allow
+              subject:
+                kind: external
+                id: 'webhook:*'
+              actions:
+                - accept
+              resource:
+                kind: automation
+                id: '*'
+              context:
+                initiators:
+                  - external
+            - id: ray-baseline:owner-dm-reply
+              effect: allow
+              subject:
+                kind: agent
+                id: '*'
+                workspace: '*'
+                principal: '*'
+              actions:
+                - reply
+                - history
+                - maintenance.restart
+              resource:
+                kind: message
+                id: '*'
+              context:
+                initiators:
+                  - external
+                  - foreground
+            - id: ray-baseline:owner-dm-agent-tools
+              effect: allow
+              subject:
+                kind: agent
+                id: '*'
+                workspace: '*'
+                principal: '*'
+              actions:
+                - execute
+                - snapshot
+                - read
+                - inspect
+              resource:
+                kind: tool
+                id: '*'
+              context:
+                initiators:
+                  - external
+            - id: ray-baseline:owner-dm-agent-memory
+              effect: allow
+              subject:
+                kind: agent
+                id: '*'
+                workspace: '*'
+                principal: '*'
+              actions:
+                - snapshot
+                - search
+                - read
+                - propose
+                - write
+                - consolidate
+                - export
+              resource:
+                kind: memory
+                id: '*'
+              context:
+                initiators:
+                  - external
+            - id: ray-baseline:owner-dm-agent-wiki
+              effect: allow
+              subject:
+                kind: agent
+                id: '*'
+                workspace: '*'
+                principal: '*'
+              actions:
+                - search
+                - read
+                - lint
+                - rebuild
+                - propose
+                - write
+              resource:
+                kind: wiki
+                id: '*'
+              context:
+                initiators:
+                  - external
+            - id: ray-baseline:owner-dm-agent-preference
+              effect: allow
+              subject:
+                kind: agent
+                id: '*'
+                workspace: '*'
+                principal: '*'
+              actions:
+                - '*'
+              resource:
+                kind: preference
+                id: '*'
+              context:
+                initiators:
+                  - external
+            - id: ray-baseline:owner-dm-agent-goal
+              effect: allow
+              subject:
+                kind: agent
+                id: '*'
+                workspace: '*'
+                principal: '*'
+              actions:
+                - '*'
+              resource:
+                kind: goal
+                id: '*'
+              context:
+                initiators:
+                  - external
+            - id: ray-baseline:owner-dm-agent-evolution
+              effect: allow
+              subject:
+                kind: agent
+                id: '*'
+                workspace: '*'
+                principal: '*'
+              actions:
+                - snapshot
+                - inspect
+                - propose
+                - append
+                - rollback
+              resource:
+                kind: evolution
+                id: '*'
+              context:
+                initiators:
+                  - external
+            - id: ray-baseline:owner-dm-agent-automation
+              effect: allow
+              subject:
+                kind: agent
+                id: '*'
+                workspace: '*'
+                principal: '*'
+              actions:
+                - propose
+                - inspect
+                - update
+                - list
+                - history
+                - run-dry
+                - wait-for-event
+              resource:
+                kind: automation
+                id: '*'
+              context:
+                initiators:
+                  - external
+            - id: ray-baseline:owner-dm-agent-filesystem
+              effect: allow
+              subject:
+                kind: agent
+                id: '*'
+                workspace: '*'
+                principal: '*'
+              actions:
+                - read
+              resource:
+                kind: filesystem
+                id: '*'
+              context:
+                initiators:
+                  - external
           budgets: []
         personalMemory:
-          approvalMode: delivery-required
+          approvalMode: autonomous
           maxContentBytes: 4096
           maxRecordsPerIdentity: 1000
           searchLimit: 20
@@ -63,7 +640,7 @@
           reconcileIntervalMs: 15000
           reconcileLimit: 50
         assistantAutomations:
-          schedulerEnabled: false
+          schedulerEnabled: true
           tickIntervalMs: 5000
           dutyLeaseMs: 15000
           taskLeaseMs: 30000

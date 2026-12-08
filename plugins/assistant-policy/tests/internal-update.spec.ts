@@ -49,13 +49,13 @@ describe('AssistantPolicyService internal/update cascade minimization', () => {
       resource: { kind: 'tool', id: 'write' },
       context: { initiator: 'foreground' },
     })).toMatchObject({ effect: 'deny', reasonCode: 'default-deny' })
-    // Default rayHome auto-dreaming rules and budget are present initially
+    // Default rayHome baseline automation rules and budget are present initially
     expect(ctx.assistantPolicy.evaluate({
       subject: { kind: 'background', id: 'assistant-dreaming', workspace: '*', principal: '*' },
       action: 'reconcile',
       resource: { kind: 'automation', id: 'dsh-ray-assistant-dreaming:nightly' },
       context: { initiator: 'background' },
-    })).toMatchObject({ effect: 'allow', ruleId: 'ray-auto:assistant-dreaming:reconcile' })
+    })).toMatchObject({ effect: 'allow', ruleId: 'ray-baseline:bg-automation' })
 
     const nextConfig: Config = {
       rayHome,
@@ -99,13 +99,13 @@ describe('AssistantPolicyService internal/update cascade minimization', () => {
       context: { initiator: 'foreground' },
     })).toMatchObject({ effect: 'deny', ruleId: 'deny-bash' })
 
-    // Auto-dreaming rules and default budget survive benign rule/budget updates
+    // Baseline automation rules and default budget survive benign rule/budget updates
     expect(ctx.assistantPolicy.evaluate({
       subject: { kind: 'background', id: 'assistant-dreaming', workspace: '*', principal: '*' },
       action: 'reconcile',
       resource: { kind: 'automation', id: 'dsh-ray-assistant-dreaming:nightly' },
       context: { initiator: 'background' },
-    })).toMatchObject({ effect: 'allow', ruleId: 'ray-auto:assistant-dreaming:reconcile' })
+    })).toMatchObject({ effect: 'allow', ruleId: 'ray-baseline:bg-automation' })
     const dreamingReservation = ctx.assistantPolicy.reserve({
       budgetId: 'assistant-dreaming-runs',
       subject: { kind: 'background', id: 'assistant-dreaming' },

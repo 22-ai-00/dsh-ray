@@ -788,6 +788,7 @@ export const AutonomySetupStatusSchema = z.object({
   }).readonly(),
   activeTier: z.enum(AUTONOMY_BUDGET_TIERS),
   activeBudgets: AutonomyBudgetLimitsSchema,
+  rayHomeActive: z.boolean().optional(),
   overallReady: z.boolean(),
   blockingReasons: z.array(z.string().max(500)).max(32).readonly(),
 }).readonly()

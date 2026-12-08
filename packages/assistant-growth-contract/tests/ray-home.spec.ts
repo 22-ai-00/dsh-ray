@@ -11,6 +11,9 @@ import {
   RAY_FREE_ENERGY_DEFAULT_RATIO_BP,
   RAY_HOME_MANIFEST_PROTOCOL,
   RAY_HOME_SUBDIRS,
+  RAY_NON_REVOCABLE_AUTOBIOGRAPHY_KINDS,
+  RAY_REVOCABLE_AUTOBIOGRAPHY_KINDS,
+  capabilityRefFromEntry,
   commandReferencesRayKernel,
   commandReferencesRayProtectedPath,
   createDefaultBodyKernel,
@@ -23,7 +26,9 @@ import {
   isRayEnergyPath,
   isRayKernelPath,
   isRayProtectedPath,
+  isRevocableTargetRef,
   isWithinAllowedHomes,
+  matchesRequestedCapabilityTarget,
   normalizeKernelExtraWritableRoots,
   probeLinuxBwrapUsernsSync,
   resolveConfiguredRayHome,
@@ -199,6 +204,43 @@ describe('ray-home contracts', () => {
     }
     expect(entry.kind).toBe('evolution-adopted')
     expect(entry.targetRef).toBe('evolution:rule-123')
+  })
+
+  test('supports memory-consolidation and wiki-update AutobiographyKinds and revocable targetRef helpers', () => {
+    const mcKind: AutobiographyKind = 'memory-consolidation'
+    const wikiKind: AutobiographyKind = 'wiki-update'
+    const mcEntry: RayAutobiographyEntry = {
+      protocol: 'ray-autobiography/v1',
+      entryId: 'mc-entry-1',
+      timestamp: 1_700_000_000_001,
+      kind: mcKind,
+      summary: 'Consolidated duplicate memory facts',
+      reason: 'Reflection consolidation',
+      targetRef: 'memory-consolidation:mc-1',
+    }
+    const wikiEntry: RayAutobiographyEntry = {
+      protocol: 'ray-autobiography/v1',
+      entryId: 'wiki-entry-1',
+      timestamp: 1_700_000_000_002,
+      kind: wikiKind,
+      summary: 'Updated architecture wiki page',
+      reason: 'Autonomous wiki synthesis',
+      targetRef: 'wiki:arch-overview:3',
+    }
+
+    expect(RAY_REVOCABLE_AUTOBIOGRAPHY_KINDS.has('memory-consolidation')).toBe(true)
+    expect(RAY_REVOCABLE_AUTOBIOGRAPHY_KINDS.has('wiki-update')).toBe(true)
+    expect(RAY_NON_REVOCABLE_AUTOBIOGRAPHY_KINDS.has('reflection')).toBe(true)
+    expect(isRevocableTargetRef('memory-consolidation:mc-1')).toBe(true)
+    expect(isRevocableTargetRef('wiki:arch-overview:3')).toBe(true)
+    expect(isRevocableTargetRef('kernel:1')).toBe(false)
+    expect(capabilityRefFromEntry(mcEntry)).toBe('memory-consolidation:mc-1')
+    expect(capabilityRefFromEntry(wikiEntry)).toBe('wiki:arch-overview:3')
+    expect(matchesRequestedCapabilityTarget(mcEntry, 'memory-consolidation:mc-1')).toBe(true)
+    expect(matchesRequestedCapabilityTarget(mcEntry, 'memory-consolidation:other')).toBe(false)
+    expect(matchesRequestedCapabilityTarget(wikiEntry, 'wiki:arch-overview:3')).toBe(true)
+    expect(matchesRequestedCapabilityTarget(wikiEntry, 'wiki:arch-overview')).toBe(true)
+    expect(matchesRequestedCapabilityTarget(wikiEntry, 'wiki:arch-overview:2')).toBe(false)
   })
 
   test('getRayWritableSubtrees returns bounded Ray Home subtrees excluding kernel/self/state DBs', () => {

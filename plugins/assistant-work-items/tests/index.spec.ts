@@ -1,4 +1,5 @@
 import { Context } from '@deepseek-ai/cordis'
+import { AssistantPolicyService } from '@dsh-ray/assistant-policy'
 import { readFileSync } from 'node:fs'
 import { mkdtemp, readdir, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -10,6 +11,7 @@ import {
   type Config,
   isActive,
   normalizeConfig,
+  WorkItemError,
   version,
 } from '../src/index.ts'
 import * as entrypoint from '../src/index.ts'
@@ -217,5 +219,191 @@ describe('dsh-ray-assistant-work-items entrypoint', () => {
       observedItemIds: [],
     })
     service.close()
+  })
+
+  test('defaults to active mode with non-expiring local scope and ownerContinuation when RaySelf and Delivery scope hint are available', async () => {
+    const paths = await location()
+    const ctx = new Context()
+    const policy = new AssistantPolicyService(ctx, {
+      databasePath: join(paths.root, 'policy.sqlite'),
+      rayHome: join(paths.root, 'ray-home'),
+      rules: [],
+    })
+    await policy.raySelf!.whenReady()
+    const workspace = join(paths.root, 'workspace')
+    ctx.provide('assistantDelivery' as never, {
+      defaultDreamingScopeHint: () => ({
+        workspace,
+        preset: 'primary',
+        principalId: 'owner:default',
+        ownerRouteId: 'default-owner-route',
+        activeRoute: false,
+      }),
+    } as never)
+
+    const parsed = ConfigSchema({
+      databasePath: paths.databasePath,
+      workRoot: paths.workRoot,
+    })
+    const service = new AssistantWorkItemsService(ctx, parsed)
+    const internalConfig = (service as unknown as {
+      workItemsConfig: ReturnType<typeof normalizeConfig>
+    }).workItemsConfig
+    expect(service.health()).toMatchObject({ enabled: true, mode: 'active' })
+    expect(internalConfig.workerAutomationId).toBe('work-items-worker')
+    expect(internalConfig.scope).toEqual({
+      workspace,
+      preset: 'primary',
+      principalId: 'owner:default',
+      ownerRouteId: 'default-owner-route',
+    })
+    expect('expiresAt' in internalConfig.scope!).toBe(false)
+    expect(internalConfig.admission.allowedKinds).toEqual([
+      'foreground-repair',
+      'learning',
+      'owner-continuation',
+    ])
+    expect(internalConfig.ownerContinuation).toEqual({
+      enabled: true,
+      automationId: 'work-items-owner-continuation',
+      allowedTools: ['work_item_claim', 'work_item_read_context', 'work_item_report'],
+      budgetId: 'assistant-work-items-continuation',
+      budgetAmount: 1,
+      maxModelCalls: 12,
+      maxToolCalls: 24,
+      maxOutputTokens: 4096,
+      timeoutMs: 120_000,
+    })
+    expect('expiresAt' in internalConfig.ownerContinuation!).toBe(false)
+    expect(policy.getBudgetConfig('assistant-work-items-continuation')).toMatchObject({
+      id: 'assistant-work-items-continuation',
+      metric: 'automation-runs',
+    })
+
+    // Explicit opt-out (`mode: 'observe'` and `ownerContinuation: { enabled: false }`) is respected
+    const observeCtx = new Context()
+    new AssistantPolicyService(observeCtx, {
+      databasePath: join(paths.root, 'policy-observe.sqlite'),
+      rayHome: join(paths.root, 'ray-home'),
+      rules: [],
+    })
+    observeCtx.provide('assistantDelivery' as never, {
+      defaultDreamingScopeHint: () => ({
+        workspace,
+        preset: 'primary',
+        principalId: 'owner:default',
+        ownerRouteId: 'default-owner-route',
+        activeRoute: false,
+      }),
+    } as never)
+    const observeService = new AssistantWorkItemsService(observeCtx, ConfigSchema({
+      databasePath: join(paths.root, 'state', 'observe.sqlite'),
+      workRoot: join(paths.root, 'work-observe'),
+      mode: 'observe',
+    }))
+    const observeConfig = (observeService as unknown as {
+      workItemsConfig: ReturnType<typeof normalizeConfig>
+    }).workItemsConfig
+    expect(observeService.health().mode).toBe('observe')
+    expect(observeConfig.ownerContinuation).toBeUndefined()
+
+    const noContCtx = new Context()
+    new AssistantPolicyService(noContCtx, {
+      databasePath: join(paths.root, 'policy-nocont.sqlite'),
+      rayHome: join(paths.root, 'ray-home'),
+      rules: [],
+    })
+    noContCtx.provide('assistantDelivery' as never, {
+      defaultDreamingScopeHint: () => ({
+        workspace,
+        preset: 'primary',
+        principalId: 'owner:default',
+        ownerRouteId: 'default-owner-route',
+        activeRoute: false,
+      }),
+    } as never)
+    const noContService = new AssistantWorkItemsService(noContCtx, ConfigSchema({
+      databasePath: join(paths.root, 'state', 'nocont.sqlite'),
+      workRoot: join(paths.root, 'work-nocont'),
+      ownerContinuation: { enabled: false },
+    }))
+    const noContConfig = (noContService as unknown as {
+      workItemsConfig: ReturnType<typeof normalizeConfig>
+    }).workItemsConfig
+    expect(noContService.health().mode).toBe('active')
+    expect(noContConfig.ownerContinuation).toBeUndefined()
+
+    await noContCtx.fiber.restart()
+    await observeCtx.fiber.restart()
+    await ctx.fiber.restart()
+  })
+
+  test('stays in observe mode when admission.allowedKinds is explicitly [] and mode is omitted under RaySelf, while explicit active mode still fails closed', async () => {
+    const paths = await location()
+    const workspace = join(paths.root, 'workspace')
+    const setupCtx = async (suffix: string) => {
+      const ctx = new Context()
+      const policy = new AssistantPolicyService(ctx, {
+        databasePath: join(paths.root, `policy-${suffix}.sqlite`),
+        rayHome: join(paths.root, `ray-home-${suffix}`),
+        rules: [],
+      })
+      await policy.raySelf!.whenReady()
+      ctx.provide('assistantDelivery' as never, {
+        defaultDreamingScopeHint: () => ({
+          workspace,
+          preset: 'primary',
+          principalId: 'owner:default',
+          ownerRouteId: 'default-owner-route',
+          activeRoute: false,
+        }),
+      } as never)
+      return ctx
+    }
+
+    const pluginCtx = await setupCtx('plugin')
+    const directCtx = await setupCtx('direct')
+    const activeFailCtx = await setupCtx('active-fail')
+    try {
+      await pluginCtx.plugin(entrypoint.default, {
+        databasePath: join(paths.root, 'state', 'plugin.sqlite'),
+        workRoot: join(paths.root, 'work-plugin'),
+        admission: { allowedKinds: [] },
+      })
+      const pluginService = pluginCtx.get('assistantWorkItems')!
+      expect(pluginService.mode).toBe('observe')
+      expect(pluginService.health().mode).toBe('observe')
+
+      const directService = new AssistantWorkItemsService(
+        directCtx,
+        ConfigSchema({
+          databasePath: join(paths.root, 'state', 'direct.sqlite'),
+          workRoot: join(paths.root, 'work-direct'),
+          admission: { allowedKinds: [] },
+        }),
+      )
+      expect(directService.mode).toBe('observe')
+      expect(directService.health().mode).toBe('observe')
+
+      try {
+        new AssistantWorkItemsService(
+          activeFailCtx,
+          ConfigSchema({
+            databasePath: join(paths.root, 'state', 'active-fail.sqlite'),
+            workRoot: join(paths.root, 'work-active-fail'),
+            mode: 'active',
+            admission: { allowedKinds: [] },
+          }),
+        )
+        expect.unreachable('expected kind-rejected error')
+      } catch (error) {
+        expect(error).toBeInstanceOf(WorkItemError)
+        expect((error as WorkItemError).code).toBe('kind-rejected')
+      }
+    } finally {
+      await activeFailCtx.fiber.restart()
+      await directCtx.fiber.restart()
+      await pluginCtx.fiber.restart()
+    }
   })
 })

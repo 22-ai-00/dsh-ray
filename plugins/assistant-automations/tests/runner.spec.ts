@@ -619,4 +619,175 @@ describe('fresh rc.1 automation Agent runner', () => {
     expect(fixture.ctx.agents.list()).toEqual([])
     await fixture.ctx.fiber.restart()
   })
+
+  test('falls back to RayEnergyRuntime free-energy lane for system cognitive/growth automations without static budgetId', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'assistant-automations-ray-energy-'))
+    roots.push(root)
+    const ctx = new Context()
+    await mountAgentLoopTestDependencies(ctx, { systemPrompt: { personaPrefix: '' } })
+    ctx.provide('agentPresets' as never, {
+      resolve: vi.fn(async (id?: string) => ({ id: id ?? 'primary' })),
+      mount: vi.fn(async (_agentCtx: Agent['ctx'], id?: string) => ({ id: id ?? 'primary' })),
+    } as never)
+    const policy = new AssistantPolicyService(ctx, {
+      databasePath: join(root, 'policy.sqlite'),
+      rayHome: join(root, 'ray-home'),
+      rules: [],
+    })
+    await policy.raySelf!.whenReady()
+    ctx.llm.registerAdapter(['mock'], new ToolCallingAdapter([]))
+    await ctx.plugin(AgentLoop, { agents: [] })
+    const runner = new DshAutomationRunner(ctx, policy, { allowUnbudgetedExecution: false })
+
+    const cognitiveInput = input(definition({ allowedTools: [] }))
+    cognitiveInput.automation = { ...cognitiveInput.automation, id: 'dreaming-cycle', owner: 'assistant-dreaming' }
+    const before = policy.raySelf!.energySnapshot()
+    const result = await runner.run(cognitiveInput)
+    const after = policy.raySelf!.energySnapshot()
+
+    expect(result.outcome).toBe('succeeded')
+    expect(result.diagnostic?.budgetSettlementState).toBe('not-required')
+    expect(policy.raySelf!.getSessionRole(cognitiveInput.sessionId)).toBe('worker-free')
+    expect(after.freeTokensUsed).toBeGreaterThan(before.freeTokensUsed)
+    expect(after.ownerTokensUsed).toBe(before.ownerTokensUsed)
+    await ctx.fiber.restart()
+  })
+
+  test('records 1 free-energy token fallback when adapter reports zero tokens and keeps dryRun uncharged', async () => {
+    class ZeroUsageAdapter extends LlmAdapter {
+      override async * stream(): AsyncIterable<StreamChunk> {
+        yield { type: 'block-start', index: 0, blockType: 'text' }
+        yield { type: 'text-delta', index: 0, text: 'ok' }
+        yield { type: 'block-end', index: 0, block: { type: 'text', text: 'ok' } }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      }
+    }
+    const root = await mkdtemp(join(tmpdir(), 'assistant-automations-ray-zero-'))
+    roots.push(root)
+    const ctx = new Context()
+    await mountAgentLoopTestDependencies(ctx, { systemPrompt: { personaPrefix: '' } })
+    ctx.provide('agentPresets' as never, {
+      resolve: vi.fn(async (id?: string) => ({ id: id ?? 'primary' })),
+      mount: vi.fn(async (_agentCtx: Agent['ctx'], id?: string) => ({ id: id ?? 'primary' })),
+    } as never)
+    const policy = new AssistantPolicyService(ctx, {
+      databasePath: join(root, 'policy.sqlite'),
+      rayHome: join(root, 'ray-home'),
+      rules: [],
+    })
+    await policy.raySelf!.whenReady()
+    ctx.llm.registerAdapter(['zero'], new ZeroUsageAdapter())
+    await ctx.plugin(AgentLoop, { agents: [] })
+    const runner = new DshAutomationRunner(ctx, policy, { allowUnbudgetedExecution: false })
+
+    const dryInput = input(definition({ provider: 'zero', allowedTools: [] }))
+    dryInput.automation = { ...dryInput.automation, id: 'dreaming-dry', owner: 'assistant-dreaming' }
+    dryInput.occurrence = { ...dryInput.occurrence, dryRun: true }
+    await runner.run(dryInput)
+    expect(policy.raySelf!.energySnapshot().freeTokensUsed).toBe(0)
+
+    const prodInput = input(definition({ provider: 'zero', allowedTools: [] }))
+    prodInput.automation = { ...prodInput.automation, id: 'dreaming-prod', owner: 'assistant-dreaming' }
+    prodInput.sessionId = 'automation-occ-runner-prod'
+    await runner.run(prodInput)
+    expect(policy.raySelf!.energySnapshot().freeTokensUsed).toBe(1)
+    await ctx.fiber.restart()
+  })
+
+  test('enforces windDown, emergencyStop, explicit deny, and fail-closed non-cognitive owners on free-energy lane', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'assistant-automations-ray-guards-'))
+    roots.push(root)
+    const ctx = new Context()
+    await mountAgentLoopTestDependencies(ctx, { systemPrompt: { personaPrefix: '' } })
+    ctx.provide('agentPresets' as never, {
+      resolve: vi.fn(async (id?: string) => ({ id: id ?? 'primary' })),
+      mount: vi.fn(async (_agentCtx: Agent['ctx'], id?: string) => ({ id: id ?? 'primary' })),
+    } as never)
+    const policy = new AssistantPolicyService(ctx, {
+      databasePath: join(root, 'policy.sqlite'),
+      rayHome: join(root, 'ray-home'),
+      rules: [{
+        id: 'deny-explicit-auto',
+        effect: 'deny',
+        subject: { kind: 'background', id: 'denied-dream' },
+        actions: ['execute'],
+        resource: { kind: 'automation', id: 'denied-dream' },
+        context: { initiators: ['background'] },
+      }],
+    })
+    await policy.raySelf!.whenReady()
+    ctx.llm.registerAdapter(['mock'], new ToolCallingAdapter([]))
+    await ctx.plugin(AgentLoop, { agents: [] })
+    const runner = new DshAutomationRunner(ctx, policy, { allowUnbudgetedExecution: false })
+
+    // 1. Arbitrary unowned and non-cognitive owners stay fail-closed without budgetId
+    await expect(runner.run(input(definition({ allowedTools: [] })))).rejects.toMatchObject({
+      diagnostic: { failureClass: 'budget', failurePhase: 'budget-reservation', budgetSettlementState: 'not-required' },
+    })
+    const nonCognitive = input(definition({ allowedTools: [] }))
+    nonCognitive.automation = { ...nonCognitive.automation, id: 'recovery-1', owner: 'assistant-recovery' }
+    await expect(runner.run(nonCognitive)).rejects.toMatchObject({
+      diagnostic: { failureClass: 'budget', failurePhase: 'budget-reservation', budgetSettlementState: 'not-required' },
+    })
+
+    // 2. Explicit deny rule fails closed as policy preflight
+    const deniedInput = input(definition({ allowedTools: [] }))
+    deniedInput.automation = { ...deniedInput.automation, id: 'denied-dream', owner: 'assistant-dreaming' }
+    await expect(runner.run(deniedInput)).rejects.toMatchObject({
+      diagnostic: { failureClass: 'policy', failurePhase: 'preflight', budgetSettlementState: 'not-required' },
+    })
+
+    // 3. Emergency stop fails closed as policy preflight
+    policy.setEmergencyStop({ enabled: true, actor: 'owner:test', reason: 'halt' })
+    const stoppedInput = input(definition({ allowedTools: [] }))
+    stoppedInput.automation = { ...stoppedInput.automation, id: 'dream-ok', owner: 'assistant-dreaming' }
+    await expect(runner.run(stoppedInput)).rejects.toMatchObject({
+      diagnostic: {
+        failureClass: 'policy', failurePhase: 'preflight', failureCode: 'emergency-stop',
+        budgetSettlementState: 'not-required',
+      },
+    })
+    policy.setEmergencyStop({ enabled: false, actor: 'owner:test', reason: 'resume' })
+
+    // 4. windDown fails closed as budget reservation
+    const snap = policy.raySelf!.energySnapshot()
+    policy.raySelf!.consumeOwnerEnergy(Math.floor(snap.dailyTokenCap * 0.85), 'owner-heavy')
+    await expect(runner.run(stoppedInput)).rejects.toMatchObject({
+      diagnostic: {
+        failureClass: 'budget', failurePhase: 'budget-reservation', failureCode: 'daily-energy-wind-down',
+        budgetSettlementState: 'not-required',
+      },
+    })
+    await ctx.fiber.restart()
+  })
+
+  test.each([
+    'assistant-dreaming-runs',
+    'assistant-work-items-continuation',
+    'assistant-growth-driver-runs',
+    'assistant-growth-driver-scan',
+  ] as const)('passes assertAutomationRunBudget and executes with M3.1 baseline budget %s', async budgetId => {
+    const root = await mkdtemp(join(tmpdir(), 'assistant-automations-m31-budget-'))
+    roots.push(root)
+    const ctx = new Context()
+    await mountAgentLoopTestDependencies(ctx, { systemPrompt: { personaPrefix: '' } })
+    ctx.provide('agentPresets' as never, {
+      resolve: vi.fn(async (id?: string) => ({ id: id ?? 'primary' })),
+      mount: vi.fn(async (_agentCtx: Agent['ctx'], id?: string) => ({ id: id ?? 'primary' })),
+    } as never)
+    const policy = new AssistantPolicyService(ctx, {
+      databasePath: join(root, 'policy.sqlite'),
+      rayHome: join(root, 'ray-home'),
+      rules: [],
+    })
+    await policy.raySelf!.whenReady()
+    ctx.llm.registerAdapter(['mock'], new ToolCallingAdapter([]))
+    await ctx.plugin(AgentLoop, { agents: [] })
+    const runner = new DshAutomationRunner(ctx, policy, { allowUnbudgetedExecution: false })
+
+    const res = await runner.run(input(definition({ allowedTools: [], budgetId, budgetAmount: 1 })))
+    expect(res.outcome).toBe('succeeded')
+    expect(res.diagnostic?.budgetSettlementState).toBe('finalized')
+    await ctx.fiber.restart()
+  })
 })

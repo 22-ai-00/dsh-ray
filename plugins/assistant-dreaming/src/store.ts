@@ -10,7 +10,7 @@ import { DatabaseSync } from 'node:sqlite'
  * module adopts, notifies or promotes anything.
  */
 
-const SCHEMA_VERSION = 3
+const SCHEMA_VERSION = 4
 
 export type IdeaState = 'recorded' | 'withdrawn' | 'owner-acknowledged' | 'validated' | 'rejected'
 
@@ -210,6 +210,31 @@ export class DreamStore {
             SELECT subject_kind, subject_key, ticket_value, ticket_digest, created_at FROM dream_tickets;
           DROP TABLE dream_tickets;
           ALTER TABLE dream_tickets_v3 RENAME TO dream_tickets;
+          PRAGMA user_version = 3;
+        `)
+        this.db.exec('COMMIT')
+      } catch (error) {
+        this.db.exec('ROLLBACK')
+        throw error
+      }
+    }
+    // Schema 4: memory-conflict lottery subject kind.
+    if (version < 4) {
+      this.db.exec('BEGIN IMMEDIATE')
+      try {
+        this.db.exec(`
+          CREATE TABLE IF NOT EXISTS dream_tickets_v4 (
+            subject_kind TEXT NOT NULL CHECK(subject_kind IN ('task-projection','goal','skill','recorded-idea','memory-summary','memory-conflict')),
+            subject_key TEXT NOT NULL CHECK(length(subject_key) > 0 AND length(subject_key) <= 500),
+            ticket_value INTEGER NOT NULL CHECK(ticket_value >= 0 AND ticket_value < 1000000),
+            ticket_digest TEXT NOT NULL CHECK(length(ticket_digest) = 64 AND ticket_digest NOT GLOB '*[^a-f0-9]*'),
+            created_at INTEGER NOT NULL CHECK(created_at > 0),
+            PRIMARY KEY (subject_kind, subject_key)
+          ) STRICT, WITHOUT ROWID;
+          INSERT INTO dream_tickets_v4 (subject_kind, subject_key, ticket_value, ticket_digest, created_at)
+            SELECT subject_kind, subject_key, ticket_value, ticket_digest, created_at FROM dream_tickets;
+          DROP TABLE dream_tickets;
+          ALTER TABLE dream_tickets_v4 RENAME TO dream_tickets;
           PRAGMA user_version = ${SCHEMA_VERSION};
         `)
         this.db.exec('COMMIT')
@@ -332,7 +357,7 @@ export class DreamStore {
    */
   upsertTicket(ticket: { subjectKind: string; subjectKey: string; value: number; digest: string; now: number }): void {
     assertMutable(this.closed)
-    if (!['task-projection', 'goal', 'skill', 'recorded-idea', 'memory-summary'].includes(ticket.subjectKind)
+    if (!['task-projection', 'goal', 'skill', 'recorded-idea', 'memory-summary', 'memory-conflict'].includes(ticket.subjectKind)
       || typeof ticket.subjectKey !== 'string' || !ticket.subjectKey || ticket.subjectKey.length > 500
       || !Number.isSafeInteger(ticket.value) || ticket.value < 0 || ticket.value >= 1_000_000
       || !/^[a-f0-9]{64}$/u.test(ticket.digest) || !Number.isSafeInteger(ticket.now) || ticket.now < 1) {
@@ -346,7 +371,7 @@ export class DreamStore {
   /** All unsolved lottery tickets for this lane, oldest first. */
   listTickets(): readonly { subjectKind: string; subjectKey: string; value: number; digest: string }[] {
     return (this.db.prepare(`SELECT subject_kind, subject_key, ticket_value, ticket_digest FROM dream_tickets
-      WHERE subject_kind IN ('task-projection','goal','skill','recorded-idea','memory-summary') ORDER BY created_at, subject_key`)
+      WHERE subject_kind IN ('task-projection','goal','skill','recorded-idea','memory-summary','memory-conflict') ORDER BY created_at, subject_key`)
       .all() as Array<{ subject_kind: string; subject_key: string; ticket_value: number; ticket_digest: string }>)
       .map(row => ({ subjectKind: row.subject_kind, subjectKey: row.subject_key, value: row.ticket_value, digest: row.ticket_digest }))
   }

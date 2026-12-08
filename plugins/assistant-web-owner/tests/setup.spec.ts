@@ -7,7 +7,7 @@ import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { DatabaseSync } from 'node:sqlite'
 import { afterEach, describe, expect, test } from 'vitest'
-import { isSeq, parseDocument } from 'yaml'
+import { isMap, isSeq, parseDocument, type YAMLSeq } from 'yaml'
 import { pairPrincipalLocally } from '@dsh-ray/assistant-delivery'
 import { configureWebOwner, prepareWebOwnerProfile, type WebOwnerSetupInput } from '../src/setup.js'
 import { withinDshOrRayHome } from '../src/host-dsh.js'
@@ -86,7 +86,10 @@ describe('local Web owner profile setup', () => {
     const custom = doc.toString()
     expect(prepareWebOwnerProfile(input, custom, custom).patch).toContain('custom-deny')
     expect(() => prepareWebOwnerProfile({ ...input, workspace: join(input.dshHome, 'other') }, configured, configured)).toThrow('scope')
-    doc.setIn([i, 'config', 'assistantPolicy', 'rules', 1, 'effect'], 'deny')
+    const rules = doc.getIn([i, 'config', 'assistantPolicy', 'rules']) as YAMLSeq
+    const webCapIndex = rules.items.findIndex(item => isMap(item) && item.get('id') === 'dsh-ray-web-web-capability')
+    expect(webCapIndex).toBeGreaterThanOrEqual(0)
+    doc.setIn([i, 'config', 'assistantPolicy', 'rules', webCapIndex, 'effect'], 'deny')
     expect(() => prepareWebOwnerProfile(input, doc.toString(), configured)).toThrow('customized')
   })
   test('rejects duplicate, missing or disabled bundles before writing or pairing', async () => {

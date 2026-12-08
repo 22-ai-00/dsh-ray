@@ -1,5 +1,5 @@
 import type { Context } from '@deepseek-ai/cordis'
-import type { TurnIsolationScopeProvider } from '@dsh-ray/assistant-isolation'
+import { resolveInvocationSandboxMode, type TurnIsolationScopeProvider } from '@dsh-ray/assistant-isolation'
 import { createAgentLoopRequestAttestor, registerLlmRouteCapability } from '@dsh-ray/llm-route-capabilities'
 import {
   CodingSubscriptionAdapter,
@@ -39,6 +39,12 @@ export function apply(ctx: Context, input?: CodingSubscriptionProviderConfig): v
         | { resolveTurnIsolationScope?: TurnIsolationScopeProvider }
         | undefined
       return policy?.resolveTurnIsolationScope?.(sessionId)
+    },
+    resolveSandboxMode: sessionId => {
+      const session = sessionId !== undefined
+        ? (ctx.get('sessions') as { get?: (id: string) => unknown } | undefined)?.get?.(sessionId)
+        : undefined
+      return resolveInvocationSandboxMode(ctx, session)
     },
     onDiagnostic(route, diagnostic) {
       if (config.logDiagnostics) {

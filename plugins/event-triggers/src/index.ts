@@ -1,6 +1,6 @@
 import type { Context } from '@deepseek-ai/cordis'
 import { EventTriggersService, Config } from './service.js'
-import { normalizeEventTriggersConfig } from './config.js'
+import type { EventTriggerConfig } from './config.js'
 import { version } from './version.js'
 
 export const name = 'dsh-ray-event-triggers'
@@ -16,17 +16,20 @@ export * from './calendar-sensor.js'
 export * from './email-sensor.js'
 
 export function apply(ctx: Context, config: import('./config.js').Config): void {
-  const normalized = normalizeEventTriggersConfig(config)
+  const rawTriggers = Array.isArray(config?.triggers) ? config.triggers : []
+  const triggers = rawTriggers.filter((trigger): trigger is EventTriggerConfig =>
+    trigger !== null && typeof trigger === 'object',
+  )
   const dependencies: string[] = []
-  const needsCredentials = normalized.triggers.some(trigger =>
+  const needsCredentials = triggers.some(trigger =>
     trigger.kind === 'webhook'
     || ((trigger.kind === 'github-repository' || trigger.kind === 'task-system' || trigger.kind === 'calendar' || trigger.kind === 'email')
-      && trigger.credentialHandle !== undefined && trigger.credentialHandle !== ''),
+      && typeof trigger.credentialHandle === 'string' && trigger.credentialHandle !== ''),
   )
   if (needsCredentials) dependencies.push('credentialsKeychain')
-  if (normalized.triggers.some(trigger => trigger.kind === 'github-repository' && trigger.externalGrant !== undefined)) dependencies.push('assistantActions')
-  if (normalized.triggers.some(trigger => trigger.kind === 'lark-calendar')) dependencies.push('larkChannel')
-  if (normalized.triggers.some(trigger => trigger.observer !== undefined)) dependencies.push('assistantDelivery')
+  if (triggers.some(trigger => trigger.kind === 'github-repository' && trigger.externalGrant !== undefined)) dependencies.push('assistantActions')
+  if (triggers.some(trigger => trigger.kind === 'lark-calendar')) dependencies.push('larkChannel')
+  if (triggers.some(trigger => trigger.observer !== undefined)) dependencies.push('assistantDelivery')
   if (dependencies.length) {
     ctx.inject(dependencies as never, (credentialsCtx) => {
       new EventTriggersService(credentialsCtx, config)

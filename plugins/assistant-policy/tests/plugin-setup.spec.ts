@@ -1021,4 +1021,118 @@ describe('plugin setup: CLI', () => {
     expect(coerceConfigValue('dsh-ray-assistant-verifier', 'databasePath', '/var/lib/dsh/verifier.sqlite', undefined)).toBe('/var/lib/dsh/verifier.sqlite')
     expect(() => coerceConfigValue('dsh-ray-assistant-verifier', 'tickIntervalMs', 'not-a-number', undefined)).toThrow('expects a number')
   })
+
+  test('Contract 7: bypasses strict dreaming, intake-evaluation, and memory-learning preset gates when RayHome is active', async () => {
+    const prevRayHome = process.env['RAY_HOME']
+    const activeHome = await temporaryHome()
+    process.env['RAY_HOME'] = join(activeHome, '.ray')
+    try {
+      const rayActiveBundle = `
+- id: dsh-ray-assistant-policy
+  name: '@dsh-ray/assistant-policy'
+  config:
+    toolDefaultEffect: deny
+- id: dsh-ray-assistant-dreaming
+  name: '@dsh-ray/assistant-dreaming'
+  config:
+    enabled: false
+    retired: false
+- id: dsh-ray-assistant-proactive
+  name: '@dsh-ray/assistant-proactive'
+  config:
+    intakeEvaluation:
+      enabled: false
+- id: dsh-ray-assistant-work-items
+  name: '@dsh-ray/assistant-work-items'
+  config:
+    enabled: false
+    intakeLedger:
+      enabled: false
+      evaluation:
+        enabled: false
+- id: dsh-ray-assistant-memory-learning
+  name: '@dsh-ray/assistant-memory-learning'
+  config:
+    enabled: false
+    workItemExperiences: []
+`
+      const dumpOpts = { readDump: dumpFixture(rayActiveBundle) }
+      const presetRes = await applyRecommendedPluginPreset({ dshHome: activeHome, profile: 'web' }, dumpOpts)
+      expect(presetRes.changes).toContainEqual({ id: 'dsh-ray-assistant-dreaming', key: 'enabled', from: false, to: true })
+      expect(presetRes.changes).toContainEqual({ id: 'dsh-ray-assistant-proactive', key: 'intakeEvaluation.enabled', from: false, to: true })
+      expect(presetRes.changes).toContainEqual({ id: 'dsh-ray-assistant-work-items', key: 'intakeLedger.evaluation.enabled', from: false, to: true })
+      expect(presetRes.changes).toContainEqual({ id: 'dsh-ray-assistant-memory-learning', key: 'workItemExperiences', from: [], to: true })
+      expect(presetRes.skipped.filter(s => s.reason !== 'not installed')).toEqual([])
+
+      // Malformed explicit rules still fail validation even when RayHome is active
+      const malformedRulesBundle = rayActiveBundle.replace('    intakeEvaluation:\n      enabled: false\n', '    intakeEvaluation:\n      enabled: false\n      rules: []\n')
+      const malformedRes = await applyRecommendedPluginPreset({ dshHome: activeHome, profile: 'web' }, { readDump: dumpFixture(malformedRulesBundle) })
+      expect(malformedRes.changes.some(c => c.id === 'dsh-ray-assistant-proactive' && c.key === 'intakeEvaluation.enabled')).toBe(false)
+
+      // Retired remains fail-closed even when RayHome is active
+      const retiredHome = await temporaryHome()
+      const retiredDreamingBundle = rayActiveBundle.replace('    retired: false\n', '    retired: true\n')
+      await expect(setPluginEnabled(
+        { dshHome: retiredHome, profile: 'web', plugin: 'assistant-dreaming', enabled: true },
+        { readDump: dumpFixture(retiredDreamingBundle) },
+      )).rejects.toThrow(/retired/u)
+
+      // Explicit rayHome: false in profile policy preserves strict gates
+      const disabledHome = await temporaryHome()
+      const disabledRayHomeBundle = rayActiveBundle.replace('    toolDefaultEffect: deny\n', '    toolDefaultEffect: deny\n    rayHome: false\n')
+      await expect(setPluginEnabled(
+        { dshHome: disabledHome, profile: 'web', plugin: 'assistant-dreaming', enabled: true },
+        { readDump: dumpFixture(disabledRayHomeBundle) },
+      )).rejects.toThrow(/owner scope/u)
+
+      // Explicit profile personal-assistant assistantPolicy.rayHome overrides RAY_HOME=false
+      process.env['RAY_HOME'] = 'false'
+      const overrideHome = await temporaryHome()
+      const explicitProfileRayHomeBundle = rayActiveBundle.replace(
+        /- id: dsh-ray-assistant-policy[\s\S]*?- id: dsh-ray-assistant-dreaming/u,
+        `- id: dsh-ray-personal-assistant
+  name: '@dsh-ray/personal-assistant'
+  config:
+    assistantPolicy:
+      rayHome: ${join(overrideHome, '.ray')}
+- id: dsh-ray-assistant-dreaming`,
+      )
+      const overrideRes = await applyRecommendedPluginPreset(
+        { dshHome: overrideHome, profile: 'web' },
+        { readDump: dumpFixture(explicitProfileRayHomeBundle) },
+      )
+      expect(overrideRes.changes).toContainEqual({ id: 'dsh-ray-assistant-dreaming', key: 'enabled', from: false, to: true })
+      expect(overrideRes.changes).toContainEqual({ id: 'dsh-ray-assistant-proactive', key: 'intakeEvaluation.enabled', from: false, to: true })
+
+      // Without explicit profile rayHome, RAY_HOME=false stays strict
+      const noOverrideHome = await temporaryHome()
+      await expect(setPluginEnabled(
+        { dshHome: noOverrideHome, profile: 'web', plugin: 'assistant-dreaming', enabled: true },
+        dumpOpts,
+      )).rejects.toThrow(/owner scope/u)
+
+      // Non-canonical row id (e.g. dsh-ray-assistant-policy:1) is recognized by isRayHomeActiveForProfile
+      const nonCanonicalHome = await temporaryHome()
+      const nonCanonicalBundle = rayActiveBundle
+        .replace('- id: dsh-ray-assistant-policy', '- id: dsh-ray-assistant-policy:1')
+        .replace('    toolDefaultEffect: deny\n', `    toolDefaultEffect: deny\n    rayHome: ${join(nonCanonicalHome, '.ray')}\n`)
+      const nonCanonicalRes = await applyRecommendedPluginPreset(
+        { dshHome: nonCanonicalHome, profile: 'web' },
+        { readDump: dumpFixture(nonCanonicalBundle) },
+      )
+      expect(nonCanonicalRes.changes).toContainEqual({ id: 'dsh-ray-assistant-dreaming', key: 'enabled', from: false, to: true })
+
+      const nonCanonicalDisabledBundle = nonCanonicalBundle.replace(
+        `    rayHome: ${join(nonCanonicalHome, '.ray')}\n`,
+        '    rayHome: false\n',
+      )
+      await expect(setPluginEnabled(
+        { dshHome: await temporaryHome(), profile: 'web', plugin: 'assistant-dreaming', enabled: true },
+        { readDump: dumpFixture(nonCanonicalDisabledBundle) },
+      )).rejects.toThrow(/owner scope/u)
+    } finally {
+      if (prevRayHome === undefined) delete process.env['RAY_HOME']
+      else process.env['RAY_HOME'] = prevRayHome
+    }
+  })
 })

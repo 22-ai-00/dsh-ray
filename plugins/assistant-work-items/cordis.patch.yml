@@ -5,7 +5,6 @@
         - assistantPolicy
       config:
         enabled: true
-        mode: observe
         intakeSourceId: work-items/v1
         intakeLedger:
           enabled: true

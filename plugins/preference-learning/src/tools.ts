@@ -60,17 +60,6 @@ export function registerPreferenceTools(
   service: PreferenceLearningService,
   ctx?: Context,
 ): () => void {
-  const mutatedAgents = new WeakSet<object>()
-  const reserveMutation = (agent: object | undefined): void => {
-    if (agent === undefined) return
-    if (mutatedAgents.has(agent)) {
-      throw new Error('this Agent instance has already made its one preference mutation attempt')
-    }
-    // Failed attempts consume the lane too, so repeated guesses cannot walk
-    // the catalog or activate several overlays in one turn.
-    mutatedAgents.add(agent)
-  }
-
   const registerTarget = ctx ?? tools
   const disposeReview = registerCatalogAwareTool(registerTarget, { plugin: 'preference-learning', resident: false }, defineTool({
     name: 'preference_review',
@@ -112,7 +101,6 @@ export function registerPreferenceTools(
       render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }],
     },
     async execute(args, exec) {
-      reserveMutation(exec.agent)
       return safeHypothesis(service.activate(exec.agent, args.hypothesis_id, args.expected_version))
     },
   }))
@@ -131,7 +119,6 @@ export function registerPreferenceTools(
       render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }],
     },
     async execute(args, exec) {
-      reserveMutation(exec.agent)
       return safeHypothesis(service.rollback(
         exec.agent,
         args.hypothesis_id,

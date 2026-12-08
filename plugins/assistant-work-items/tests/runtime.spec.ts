@@ -3247,7 +3247,7 @@ describe('work-item store projection', () => {
     closers.push(() => reopened.close())
     expect(reopened.findClaimByRun('run-1')).toMatchObject({ claimId: 1, itemId: admitted.item.id, state: 'active' })
     expect(reopened.findItemById(admitted.item.id)).toMatchObject({ state: 'claimed', owner: { generation: 2 } })
-    expect(reopened.stats()).toMatchObject({ items: 1, schemaVersion: 14, outcomes: 0, pendingOutcomes: 0 })
+    expect(reopened.stats()).toMatchObject({ items: 1, schemaVersion: 15, outcomes: 0, pendingOutcomes: 0 })
   })
 })
 
@@ -3546,7 +3546,7 @@ describe('bounded report recall', () => {
     route.mockRestore()
     vi.useFakeTimers({ toFake: ['Date'] })
     try {
-      vi.setSystemTime(fixture.config.scope!.expiresAt + 1)
+      vi.setSystemTime(fixture.config.scope!.expiresAt! + 1)
       const before = snapshot(fixture)
       expect(errorCode(() => fixture.service.readReport(fixture.agent, { revision: 1 }))).toBe('owner-route-expired')
       expect(snapshot(fixture)).toEqual(before)
@@ -3970,7 +3970,7 @@ describe('durable work-item tool preauthorization', () => {
     lookup.mockRestore()
     vi.useFakeTimers({ toFake: ['Date'] })
     try {
-      vi.setSystemTime(fixture.config.scope!.expiresAt + 1)
+      vi.setSystemTime(fixture.config.scope!.expiresAt! + 1)
       expect(fixture.service.preauthorizeTool(current)).toBe(false)
       expect(errorCode(() => fixture.service.assertToolExecution(current))).toBe('owner-route-expired')
     } finally { vi.useRealTimers() }

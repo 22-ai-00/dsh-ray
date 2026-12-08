@@ -8,9 +8,10 @@ import type { NormalizedDreamingConfig, DreamingScopeConfig } from './config.js'
 import type { DreamMaterial } from './projection.js'
 
 /**
- * Bounded dreaming child agent. The complete tool surface is exactly one
- * model-callable tool (`dream_submit_ideas`); everything else is denied before
- * the first request, and the run is pinned by a deadline, model and call caps.
+ * Bounded dreaming child agent. The tool surface is strictly the frozen
+ * allowlist (`dream_submit_ideas`, plus optional `dream_consolidate_memories`
+ * when memory consolidation is wired); everything else is denied before the
+ * first request, and the run is pinned by a deadline, model and call caps.
  */
 
 export interface DreamAgentModel {
@@ -22,6 +23,14 @@ export interface DreamAgentModel {
 export interface SubmittedIdea {
   summary: string
   detail: string
+  evidenceRefs: string[]
+}
+
+export interface DreamConsolidationAction {
+  action: 'add' | 'replace' | 'retire' | 'merge'
+  content?: string
+  kind?: 'fact' | 'experience' | 'preference' | 'instruction'
+  reason: string
   evidenceRefs: string[]
 }
 
@@ -50,14 +59,20 @@ export interface DreamAgentInput {
   signal: AbortSignal
   /** Records the accepted ideas and returns the persisted count. */
   onSubmit(ideas: readonly SubmittedIdea[]): number
+  /** Optional memory consolidation handler for resolving conflicts and retiring stale records. */
+  onConsolidate?: (actions: readonly DreamConsolidationAction[]) => { consolidated: number; summary?: string }
 }
 
 export interface DreamAgentResult {
   outcome: 'succeeded' | 'failed' | 'cancelled' | 'unknown'
   ideaCount: number
+  consolidatedCount?: number
 }
 
 const SUBMIT_TOOL = 'dream_submit_ideas'
+const CONSOLIDATE_TOOL = 'dream_consolidate_memories'
+const ALLOWED_CONSOLIDATION_ACTIONS = new Set(['add', 'replace', 'retire', 'merge'])
+const ALLOWED_MEMORY_KINDS = new Set(['fact', 'experience', 'preference', 'instruction'])
 
 const toolOutput = {
   schema: { type: 'object' as const, additionalProperties: false, properties: { context: { type: 'string' as const, required: true } } },
@@ -101,8 +116,67 @@ function validateArgs(value: unknown, config: NormalizedDreamingConfig, material
   })
 }
 
+function validateConsolidateArgs(
+  value: unknown,
+  config: NormalizedDreamingConfig,
+  material: DreamMaterial,
+): DreamConsolidationAction[] {
+  if (value === null || typeof value !== 'object') throw new Error('dream consolidation must be an object')
+  const actions = (value as { actions?: unknown }).actions
+  const maxActions = Math.max(config.maxIdeasPerWake, 5)
+  if (!Array.isArray(actions) || actions.length === 0 || actions.length > maxActions) {
+    throw new Error('dream consolidation actions must be a nonempty bounded array')
+  }
+  const seenRefs = new Set(material.items.map(item => item.evidenceRef))
+  return actions.map((item, index) => {
+    if (item === null || typeof item !== 'object') throw new Error(`dream consolidation action ${index} must be an object`)
+    const raw = item as {
+      action?: unknown
+      content?: unknown
+      kind?: unknown
+      reason?: unknown
+      evidence_refs?: unknown
+    }
+    if (typeof raw.action !== 'string' || !ALLOWED_CONSOLIDATION_ACTIONS.has(raw.action)) {
+      throw new Error(`dream consolidation action ${index} has invalid action`)
+    }
+    const action = raw.action as DreamConsolidationAction['action']
+    if (!validText(raw.reason, 512)) {
+      throw new Error(`dream consolidation action ${index} reason is invalid`)
+    }
+    if (action !== 'retire' && !validText(raw.content, 2_048)) {
+      throw new Error(`dream consolidation action ${index} content is required`)
+    }
+    if (raw.content !== undefined && !validText(raw.content, 2_048)) {
+      throw new Error(`dream consolidation action ${index} content is invalid`)
+    }
+    if (raw.kind !== undefined && (typeof raw.kind !== 'string' || !ALLOWED_MEMORY_KINDS.has(raw.kind))) {
+      throw new Error(`dream consolidation action ${index} kind is invalid`)
+    }
+    if (!Array.isArray(raw.evidence_refs) || raw.evidence_refs.length === 0
+      || raw.evidence_refs.length > config.maxEvidenceRefs
+      || raw.evidence_refs.some(ref => typeof ref !== 'string' || !seenRefs.has(ref))) {
+      throw new Error(`dream consolidation action ${index} must cite evidence refs from this material`)
+    }
+    const result: DreamConsolidationAction = {
+      action,
+      reason: raw.reason,
+      evidenceRefs: [...raw.evidence_refs],
+    }
+    if (typeof raw.content === 'string') {
+      result.content = raw.content
+    }
+    if (typeof raw.kind === 'string') {
+      result.kind = raw.kind as NonNullable<DreamConsolidationAction['kind']>
+    }
+    return result
+  })
+}
+
 export async function runDreamAgent(input: DreamAgentInput): Promise<DreamAgentResult> {
   const { config, material } = input
+  const hasConsolidate = typeof input.onConsolidate === 'function'
+  const allowedTools = new Set<string>(hasConsolidate ? [SUBMIT_TOOL, CONSOLIDATE_TOOL] : [SUBMIT_TOOL])
   const agents = input.ctx.get('agents'), sessions = input.ctx.get('sessions'), tools = input.ctx.get('tools')
   if (!agents || !sessions || !tools) throw new Error('assistant-dreaming: agents, sessions and tools services are required')
   const sessionId = SessionId(`dream-${createHash('sha256').update(input.wakeId).digest('hex').slice(0, 40)}`)
@@ -118,7 +192,9 @@ export async function runDreamAgent(input: DreamAgentInput): Promise<DreamAgentR
   let modelCalls = 0
   let toolCalls = 0
   let ideaCount = 0
+  let consolidatedCount = 0
   let submitted = false
+  let consolidated = false
   try {
     handle = await agents.create({
       sessionId,
@@ -137,13 +213,21 @@ export async function runDreamAgent(input: DreamAgentInput): Promise<DreamAgentR
         // call. Without this the tool would be evaluated as `foreground` and
         // an owner foreground rule or approval requirement could leak in.
         const policyRaw = input.ctx.get('assistantPolicy' as never, false) as
-          | (({ bindInitiator?: (agent: Agent, initiator: 'background', principal?: string) => () => void })
+          | (({
+            bindInitiator?: (agent: Agent, initiator: 'background', principal?: string) => () => void
+            raySelf?: { setSessionRole?: (sessionId: string, role: string) => void }
+          })
             & { [key: symbol]: unknown })
           | undefined
         const policy = (policyRaw as Record<symbol, typeof policyRaw> | undefined)?.[Symbol.for('cordis.original')] ?? policyRaw
         if (policy?.bindInitiator !== undefined) {
           const unbind = policy.bindInitiator(agent, 'background', input.scope.principalId)
           agentCtx.effect(() => unbind, 'assistant-dreaming.background-initiator')
+        }
+        try {
+          policy?.raySelf?.setSessionRole?.(agent.session.id, 'reflection')
+        } catch {
+          // Best-effort free-energy session role tagging.
         }
         agentCtx.effect(() => installModelSelection(agentCtx), 'assistant-dreaming.model-selection')
         agent.model.select(selection)
@@ -175,10 +259,43 @@ export async function runDreamAgent(input: DreamAgentInput): Promise<DreamAgentR
           },
         })
         agentCtx.tools.register(submit)
-        const denied = globalNames.filter(name => name !== SUBMIT_TOOL)
+        if (hasConsolidate) {
+          const consolidateTool: ToolDefinition = defineTool({
+            name: CONSOLIDATE_TOOL,
+            description: 'Consolidate private memories or resolve memory-conflict items by citing evidence_refs from this material (add, replace, retire, or merge).',
+            parameters: {
+              actions: {
+                type: 'array', required: true,
+                items: {
+                  type: 'object', additionalProperties: false,
+                  properties: {
+                    action: { type: 'string', enum: ['add', 'replace', 'retire', 'merge'], required: true },
+                    content: { type: 'string' },
+                    kind: { type: 'string', enum: ['fact', 'experience', 'preference', 'instruction'] },
+                    reason: { type: 'string', required: true },
+                    evidence_refs: { type: 'array', required: true, items: { type: 'string' } },
+                  },
+                },
+              },
+            },
+            output: toolOutput,
+            execute: async (args: unknown, exec: ToolRunContext) => {
+              combined.throwIfAborted()
+              exec.signal.throwIfAborted()
+              if (consolidated) throw new Error('assistant-dreaming: memory consolidation was already executed in this wake')
+              const actions = validateConsolidateArgs(args, config, material)
+              const res = input.onConsolidate!(actions)
+              consolidated = true
+              consolidatedCount = res.consolidated
+              return { context: JSON.stringify(res) }
+            },
+          })
+          agentCtx.tools.register(consolidateTool)
+        }
+        const denied = globalNames.filter(name => !allowedTools.has(name))
         if (denied.length > 0) agentCtx.tools.restrict({ deny: denied })
         const surface = agentCtx.tools.schemas(agent)
-        if (surface.length !== 1 || surface[0]?.name !== SUBMIT_TOOL) {
+        if (surface.length !== allowedTools.size || surface.some(item => !allowedTools.has(item.name))) {
           throw new Error('assistant-dreaming: dream Agent tool surface is not exactly the frozen allowlist')
         }
         agentCtx.on('llm/stream', async function* (options: GenerateOptions, next: () => AsyncIterable<StreamChunk>) {
@@ -197,7 +314,7 @@ export async function runDreamAgent(input: DreamAgentInput): Promise<DreamAgentR
           yield* next()
         })
         agentCtx.tools.guard((execution: { name: string }) => {
-          if (execution.name !== SUBMIT_TOOL) return 'assistant-dreaming: tool request rejected by the frozen allowlist'
+          if (!allowedTools.has(execution.name)) return 'assistant-dreaming: tool request rejected by the frozen allowlist'
           toolCalls += 1
           if (toolCalls > config.maxToolCalls) {
             agent.cancel({ kind: 'hook', reason: 'assistant-dreaming-tool-limit' })
@@ -208,16 +325,29 @@ export async function runDreamAgent(input: DreamAgentInput): Promise<DreamAgentR
       },
     })
     const agent = handle.agent
+    const promptMaterial = {
+      ownerScopeDigest: material.ownerScopeDigest,
+      generatedAt: material.generatedAt,
+      items: material.items.map(({ kind, summary, evidenceRef }) => ({ kind, summary, evidenceRef })),
+      inputBytes: material.inputBytes,
+    }
+    const consolidationGuidance = hasConsolidate
+      ? '\nWhen memory-conflict or stale/redundant memory-summary items appear in the material, you may consolidate them using dream_consolidate_memories citing their exact evidence_refs.'
+      : ''
     const recall = input.recallHits === undefined || input.recallHits.length === 0 ? ''
       : `\n\nA code-driven recall lottery selected these subjects for this wake. Focus the thought on them first; anything else in the material is context only:\n${JSON.stringify(input.recallHits)}`
     agent.followup(createUserMessage({
-      content: [{ type: 'text', text: `${DREAM_PROMPT}${recall}\n\n${JSON.stringify(material)}` }],
+      content: [{ type: 'text', text: `${DREAM_PROMPT}${consolidationGuidance}${recall}\n\n${JSON.stringify(promptMaterial)}` }],
       source: { kind: 'assistant-dreaming', form: 'notice', summary: 'Bounded dreaming wake' },
     }))
     await agent.whenIdle()
     await sessions.flush(agent.session)
     const outcome = turnOutcome(agent.session.snapshotEvents() as unknown as readonly { type?: string; data?: Record<string, unknown> }[], combined)
-    return { outcome, ideaCount }
+    return {
+      outcome,
+      ideaCount,
+      ...(hasConsolidate ? { consolidatedCount } : {}),
+    }
   } finally {
     clearTimeout(timer)
     await handle?.dispose?.()

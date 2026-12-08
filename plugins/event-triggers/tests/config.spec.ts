@@ -1,5 +1,11 @@
+import { join } from 'node:path'
 import { describe, expect, test } from 'vitest'
-import { normalizeEventTriggersConfig, type FileTriggerConfig } from '../src/config.ts'
+import {
+  ConfigSchema,
+  DEFAULT_NON_KERNEL_RAY_HOME_FILE_ROOT_RELPATHS,
+  normalizeEventTriggersConfig,
+  type FileTriggerConfig,
+} from '../src/config.ts'
 
 function file(overrides: Record<string, unknown> = {}): FileTriggerConfig {
   return {
@@ -251,5 +257,36 @@ describe('event trigger configuration', () => {
         format: 'ics', itemsPointer: '/items',
       }],
     })).toThrow(/itemsPointer/i)
+  })
+
+  test('defaults non-kernel RAY_HOME and workspace file roots while preserving SSRF guards and explicit opt-out', () => {
+    const rayHome = '/tmp/ray-home-ootb'
+    const workspace = '/tmp/ray-workspace'
+    const cfg = normalizeEventTriggersConfig({}, rayHome, [workspace])
+    expect(cfg.allowedHttpOrigins).toEqual([])
+    expect(cfg.allowedHttpHosts).toEqual([])
+    expect(cfg.ipv6Mode).toBe('deny')
+    expect(cfg.allowedFileRoots).toEqual([
+      workspace,
+      ...DEFAULT_NON_KERNEL_RAY_HOME_FILE_ROOT_RELPATHS.map(rel => join(rayHome, rel)),
+    ])
+    for (const forbidden of ['kernel', 'energy', 'credentials', 'credentials-keychain', 'state']) {
+      expect(cfg.allowedFileRoots).not.toContain(join(rayHome, forbidden))
+    }
+    expect(cfg.allowedFileRoots).not.toContain(process.cwd())
+
+    const optedOut = normalizeEventTriggersConfig({ allowedFileRoots: [] }, rayHome, [workspace])
+    expect(optedOut.allowedFileRoots).toEqual([])
+
+    const standalone = normalizeEventTriggersConfig({ databasePath: '/state/events.sqlite', triggers: [] }, null)
+    expect(standalone.allowedFileRoots).toEqual([])
+  })
+
+  test('ConfigSchema preserves undefined allowedFileRoots when omitted while retaining explicit []', () => {
+    const omitted = ConfigSchema({ databasePath: '/state/events.sqlite' })
+    expect(omitted.allowedFileRoots).toBeUndefined()
+
+    const explicitEmpty = ConfigSchema({ databasePath: '/state/events.sqlite', allowedFileRoots: [] })
+    expect(explicitEmpty.allowedFileRoots).toEqual([])
   })
 })

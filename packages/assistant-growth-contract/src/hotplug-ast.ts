@@ -863,6 +863,154 @@ function isCallableIdentifier(
   }
 }
 
+const OBJECT_PROTOTYPE_METHOD_NAMES = new Set([
+  'toString',
+  'valueOf',
+  'hasOwnProperty',
+  'isPrototypeOf',
+  'propertyIsEnumerable',
+  'toLocaleString',
+])
+const BUILTIN_NEW_NON_CALLABLE_PROPS = new Set([
+  'length',
+  'size',
+  'message',
+  'name',
+  'stack',
+  'cause',
+  'source',
+  'flags',
+  'global',
+  'ignoreCase',
+  'multiline',
+  'dotAll',
+  'unicode',
+  'unicodeSets',
+  'sticky',
+  'lastIndex',
+  'byteLength',
+  'byteOffset',
+  'buffer',
+  'signal',
+  'aborted',
+  'href',
+  'origin',
+  'protocol',
+  'username',
+  'password',
+  'host',
+  'hostname',
+  'port',
+  'pathname',
+  'search',
+  'searchParams',
+  'hash',
+])
+const REGEXP_NON_CALLABLE_PROPS = new Set([
+  'source',
+  'flags',
+  'global',
+  'ignoreCase',
+  'multiline',
+  'dotAll',
+  'unicode',
+  'unicodeSets',
+  'sticky',
+  'lastIndex',
+])
+const PROMISE_STATIC_METHODS = new Set(['resolve', 'reject', 'all', 'race', 'allSettled', 'any', 'withResolvers'])
+const PROMISE_INSTANCE_METHODS = new Set(['then', 'catch', 'finally'])
+const STRING_RETURNING_METHODS = new Set([
+  'trim',
+  'trimStart',
+  'trimEnd',
+  'trimLeft',
+  'trimRight',
+  'slice',
+  'substring',
+  'substr',
+  'toLowerCase',
+  'toUpperCase',
+  'toLocaleLowerCase',
+  'toLocaleUpperCase',
+  'concat',
+  'replace',
+  'replaceAll',
+  'padStart',
+  'padEnd',
+  'repeat',
+  'normalize',
+  'join',
+  'toFixed',
+  'toExponential',
+  'toPrecision',
+])
+const ARRAY_RETURNING_METHODS = new Set([
+  'map',
+  'filter',
+  'slice',
+  'concat',
+  'flat',
+  'flatMap',
+  'reverse',
+  'sort',
+  'toReversed',
+  'toSorted',
+  'toSpliced',
+  'with',
+  'split',
+])
+const CTX_METHOD_NAMES = new Set(['get', 'inject', 'provide', 'on', 'once', 'effect', 'plugin', 'set', 'dispose'])
+
+function classifyCallReturnType(
+  ts: typeof TsNamespace,
+  callExpr: TsNamespace.CallExpression,
+): 'promise' | 'string' | 'array' | 'number' | 'regexp' | undefined {
+  const callee = unwrapParensAndCasts(ts, callExpr.expression)
+  if (ts.isIdentifier(callee)) {
+    if (callee.text === 'String' || callee.text === 'decodeURIComponent' || callee.text === 'encodeURIComponent' || callee.text === 'decodeURI' || callee.text === 'encodeURI') {
+      return 'string'
+    }
+    if (callee.text === 'Number' || callee.text === 'parseInt' || callee.text === 'parseFloat') return 'number'
+    if (callee.text === 'Array') return 'array'
+    if (callee.text === 'RegExp') return 'regexp'
+    return undefined
+  }
+  if (ts.isPropertyAccessExpression(callee) || ts.isElementAccessExpression(callee)) {
+    const base = unwrapParensAndCasts(ts, callee.expression)
+    const prop = ts.isPropertyAccessExpression(callee)
+      ? callee.name.text
+      : staticStringLiteral(ts, callee.argumentExpression, 0, true)
+    if (prop === undefined) return undefined
+    if (ts.isIdentifier(base)) {
+      if (base.text === 'Promise' && PROMISE_STATIC_METHODS.has(prop)) return 'promise'
+      if (base.text === 'Array' && (prop === 'from' || prop === 'of')) return 'array'
+      if (base.text === 'Object' && (prop === 'keys' || prop === 'values' || prop === 'entries')) return 'array'
+      if (base.text === 'JSON' && prop === 'stringify') return 'string'
+      if (base.text === 'Math') return 'number'
+    }
+    if (PROMISE_INSTANCE_METHODS.has(prop)) return 'promise'
+    if (STRING_RETURNING_METHODS.has(prop)) return 'string'
+    if (ARRAY_RETURNING_METHODS.has(prop)) return 'array'
+  }
+  return undefined
+}
+
+function isNumericOrBooleanLiteral(ts: typeof TsNamespace, expr: TsNamespace.Expression): boolean {
+  if (
+    ts.isNumericLiteral(expr)
+    || ts.isBigIntLiteral(expr)
+    || expr.kind === ts.SyntaxKind.TrueKeyword
+    || expr.kind === ts.SyntaxKind.FalseKeyword
+  ) {
+    return true
+  }
+  if (ts.isPrefixUnaryExpression(expr)) {
+    return ts.isNumericLiteral(expr.operand) || ts.isBigIntLiteral(expr.operand)
+  }
+  return false
+}
+
 function isCallableOrPrototypeExpression(
   ts: typeof TsNamespace,
   expr: TsNamespace.Expression,
@@ -918,19 +1066,23 @@ function isCallableOrPrototypeExpression(
       ? unwrapped.name.text
       : staticStringLiteral(ts, unwrapped.argumentExpression, 0, true)
     if (prop === 'prototype') return true
+    if (prop !== undefined && OBJECT_PROTOTYPE_METHOD_NAMES.has(prop)) {
+      return true
+    }
     const inner = unwrapParensAndCasts(ts, unwrapped.expression)
-    let resolvedContainer: TsNamespace.Expression | undefined
-    let pushedInnerIdent: TsNamespace.Identifier | undefined
-    if (ts.isIdentifier(inner) && !visitedIdents.has(inner)) {
-      const init = resolveConstBindingInitializer(ts, inner)
-      if (init !== undefined) {
-        visitedIdents.add(inner)
-        pushedInnerIdent = inner
-        resolvedContainer = unwrapParensAndCasts(ts, init)
-      }
+    if (isCtxExpression(ts, inner) && prop !== undefined && CTX_METHOD_NAMES.has(prop)) {
+      return true
+    }
+    const pushedInnerIdents: TsNamespace.Identifier[] = []
+    let targetContainer: TsNamespace.Expression = inner
+    while (ts.isIdentifier(targetContainer) && !visitedIdents.has(targetContainer)) {
+      const init = resolveConstBindingInitializer(ts, targetContainer)
+      if (init === undefined) break
+      visitedIdents.add(targetContainer)
+      pushedInnerIdents.push(targetContainer)
+      targetContainer = unwrapParensAndCasts(ts, init)
     }
     try {
-      const targetContainer = resolvedContainer ?? inner
       if (ts.isArrayLiteralExpression(targetContainer)) {
         if (prop === 'length') return false
         if (prop !== undefined && /^\d+$/u.test(prop)) {
@@ -948,16 +1100,6 @@ function isCallableOrPrototypeExpression(
         return true
       }
       if (ts.isObjectLiteralExpression(targetContainer)) {
-        if (
-          prop === 'toString'
-          || prop === 'valueOf'
-          || prop === 'hasOwnProperty'
-          || prop === 'isPrototypeOf'
-          || prop === 'propertyIsEnumerable'
-          || prop === 'toLocaleString'
-        ) {
-          return true
-        }
         if (prop !== undefined) {
           for (const p of targetContainer.properties) {
             if ((ts.isPropertyAssignment(p) || ts.isMethodDeclaration(p)) && p.name && staticPropertyNameText(ts, p.name) === prop) {
@@ -972,18 +1114,48 @@ function isCallableOrPrototypeExpression(
           }
         }
       }
-    } finally {
-      if (pushedInnerIdent !== undefined) {
-        visitedIdents.delete(pushedInnerIdent)
+      if (ts.isStringLiteral(targetContainer) || ts.isNoSubstitutionTemplateLiteral(targetContainer) || ts.isTemplateExpression(targetContainer)) {
+        if (prop === undefined || (!/^\d+$/u.test(prop) && prop !== 'length')) {
+          return true
+        }
       }
-    }
-    if (ts.isStringLiteral(inner) || ts.isNoSubstitutionTemplateLiteral(inner) || ts.isTemplateExpression(inner)) {
-      if (prop === undefined || (!/^\d+$/u.test(prop) && prop !== 'length')) {
+      if (isNumericOrBooleanLiteral(ts, targetContainer)) {
         return true
       }
-    }
-    if (ts.isIdentifier(inner) && BUILTIN_CALLABLE_IDENTIFIERS.has(inner.text)) {
-      return true
+      if (ts.isRegularExpressionLiteral(targetContainer)) {
+        if (prop === undefined || !REGEXP_NON_CALLABLE_PROPS.has(prop)) {
+          return true
+        }
+      }
+      if (ts.isNewExpression(targetContainer)) {
+        const ctor = unwrapParensAndCasts(ts, targetContainer.expression)
+        if (ts.isIdentifier(ctor) && BUILTIN_CALLABLE_IDENTIFIERS.has(ctor.text)) {
+          if (prop === undefined || !BUILTIN_NEW_NON_CALLABLE_PROPS.has(prop)) {
+            return true
+          }
+        }
+      }
+      if (ts.isCallExpression(targetContainer)) {
+        const callRet = classifyCallReturnType(ts, targetContainer)
+        if (callRet === 'promise') {
+          if (prop === undefined || PROMISE_INSTANCE_METHODS.has(prop)) return true
+        } else if (callRet === 'string') {
+          if (prop === undefined || (!/^\d+$/u.test(prop) && prop !== 'length')) return true
+        } else if (callRet === 'array') {
+          if (prop !== 'length' && (prop === undefined || !/^\d+$/u.test(prop))) return true
+        } else if (callRet === 'number') {
+          return true
+        } else if (callRet === 'regexp') {
+          if (prop === undefined || !REGEXP_NON_CALLABLE_PROPS.has(prop)) return true
+        }
+      }
+      if (ts.isIdentifier(targetContainer) && BUILTIN_CALLABLE_IDENTIFIERS.has(targetContainer.text)) {
+        return true
+      }
+    } finally {
+      for (const id of pushedInnerIdents) {
+        visitedIdents.delete(id)
+      }
     }
     if (isCallableOrPrototypeExpression(ts, inner, visitedIdents) && (prop === 'bind' || prop === 'call' || prop === 'apply')) {
       return true
@@ -1017,60 +1189,225 @@ function bindingPatternDeclaresName(ts: typeof TsNamespace, pattern: TsNamespace
   return false
 }
 
-function hasLocalSelfBinding(ts: typeof TsNamespace, ident: TsNamespace.Identifier): boolean {
-  const identStart = ident.pos
-  let cur: TsNamespace.Node | undefined = ident.parent
-  while (cur) {
-    if (ts.isParameter(cur) && bindingPatternDeclaresName(ts, cur.name, 'self')) {
-      return true
+const WELL_KNOWN_SYMBOL_PROPS = new Set([
+  'asyncIterator',
+  'dispose',
+  'asyncDispose',
+  'hasInstance',
+  'isConcatSpreadable',
+  'iterator',
+  'match',
+  'matchAll',
+  'replace',
+  'search',
+  'species',
+  'split',
+  'toPrimitive',
+  'toStringTag',
+  'unscopables',
+])
+
+function isFunctionLikeNode(ts: typeof TsNamespace, node: TsNamespace.Node): node is TsNamespace.FunctionLikeDeclaration {
+  return ts.isFunctionDeclaration(node)
+    || ts.isFunctionExpression(node)
+    || ts.isArrowFunction(node)
+    || ts.isMethodDeclaration(node)
+    || ts.isConstructorDeclaration(node)
+    || ts.isGetAccessorDeclaration(node)
+    || ts.isSetAccessorDeclaration(node)
+}
+
+function statementListDeclaresBinding(
+  ts: typeof TsNamespace,
+  statements: readonly TsNamespace.Statement[],
+  targetName: string,
+  options?: { ignoreImports?: boolean },
+): boolean {
+  for (const stmt of statements) {
+    if (ts.isFunctionDeclaration(stmt) && stmt.name?.text === targetName) return true
+    if (ts.isClassDeclaration(stmt) && stmt.name?.text === targetName) return true
+    if (ts.isEnumDeclaration(stmt) && stmt.name.text === targetName) return true
+    if (ts.isModuleDeclaration(stmt) && ts.isIdentifier(stmt.name) && stmt.name.text === targetName) return true
+    if (ts.isImportEqualsDeclaration(stmt) && stmt.name.text === targetName) return true
+    if (options?.ignoreImports !== true && ts.isImportDeclaration(stmt) && stmt.importClause) {
+      if (stmt.importClause.name?.text === targetName) return true
+      const nb = stmt.importClause.namedBindings
+      if (nb && ts.isNamespaceImport(nb) && nb.name.text === targetName) return true
+      if (nb && ts.isNamedImports(nb) && nb.elements.some(e => e.name.text === targetName)) return true
     }
-    if (ts.isCatchClause(cur) && cur.variableDeclaration && bindingPatternDeclaresName(ts, cur.variableDeclaration.name, 'self')) {
-      return true
+    if (ts.isVariableStatement(stmt)) {
+      for (const decl of stmt.declarationList.declarations) {
+        if (bindingPatternDeclaresName(ts, decl.name, targetName)) return true
+      }
+    }
+  }
+  return false
+}
+
+function scopeHasHoistedBinding(
+  ts: typeof TsNamespace,
+  scopeNode: TsNamespace.Node,
+  targetName: string,
+): boolean {
+  let found = false
+  const visitChild = (node: TsNamespace.Node): void => {
+    if (found) return
+    if (ts.isFunctionDeclaration(node)) {
+      if (node.name?.text === targetName) {
+        found = true
+      }
+      return
     }
     if (
-      ts.isFunctionDeclaration(cur)
-      || ts.isFunctionExpression(cur)
-      || ts.isArrowFunction(cur)
-      || ts.isMethodDeclaration(cur)
-      || ts.isConstructorDeclaration(cur)
-      || ts.isGetAccessorDeclaration(cur)
-      || ts.isSetAccessorDeclaration(cur)
+      isFunctionLikeNode(ts, node)
+      || ts.isClassDeclaration(node)
+      || ts.isClassExpression(node)
+      || ts.isClassStaticBlockDeclaration(node)
+      || ts.isModuleDeclaration(node)
     ) {
-      for (const param of cur.parameters) {
-        if (bindingPatternDeclaresName(ts, param.name, 'self')) return true
+      return
+    }
+    if (ts.isVariableStatement(node)) {
+      if ((node.declarationList.flags & ts.NodeFlags.BlockScoped) === 0) {
+        for (const decl of node.declarationList.declarations) {
+          if (bindingPatternDeclaresName(ts, decl.name, targetName)) {
+            found = true
+            return
+          }
+        }
       }
-      if ((ts.isFunctionDeclaration(cur) || ts.isFunctionExpression(cur)) && cur.name?.text === 'self') {
+    } else if (ts.isForStatement(node) || ts.isForInStatement(node) || ts.isForOfStatement(node)) {
+      if (
+        node.initializer
+        && ts.isVariableDeclarationList(node.initializer)
+        && (node.initializer.flags & ts.NodeFlags.BlockScoped) === 0
+      ) {
+        for (const decl of node.initializer.declarations) {
+          if (bindingPatternDeclaresName(ts, decl.name, targetName)) {
+            found = true
+            return
+          }
+        }
+      }
+    }
+    ts.forEachChild(node, visitChild)
+  }
+  ts.forEachChild(scopeNode, visitChild)
+  return found
+}
+
+function hasLocalBinding(
+  ts: typeof TsNamespace,
+  ident: TsNamespace.Identifier,
+  targetName: string,
+  options?: { ignoreImports?: boolean },
+): boolean {
+  let prev: TsNamespace.Node = ident
+  let cur: TsNamespace.Node | undefined = ident.parent
+  while (cur) {
+    if (ts.isParameter(cur) && bindingPatternDeclaresName(ts, cur.name, targetName)) {
+      return true
+    }
+    if (ts.isCatchClause(cur) && cur.variableDeclaration && bindingPatternDeclaresName(ts, cur.variableDeclaration.name, targetName)) {
+      return true
+    }
+    if (isFunctionLikeNode(ts, cur)) {
+      const inParamsOrBody = prev === cur.body || cur.parameters.some(p => p === prev)
+      if (inParamsOrBody) {
+        for (const param of cur.parameters) {
+          if (bindingPatternDeclaresName(ts, param.name, targetName)) return true
+        }
+        if ((ts.isFunctionDeclaration(cur) || ts.isFunctionExpression(cur)) && cur.name?.text === targetName) {
+          return true
+        }
+      }
+    }
+    if ((ts.isClassExpression(cur) || ts.isClassDeclaration(cur)) && !cur.heritageClauses?.includes(prev as TsNamespace.HeritageClause)) {
+      if (cur.name?.text === targetName) {
         return true
       }
     }
-    if (ts.isBlock(cur) || ts.isSourceFile(cur) || ts.isModuleBlock(cur)) {
-      for (const stmt of cur.statements) {
-        if (ts.isFunctionDeclaration(stmt) && stmt.name?.text === 'self') return true
-        if (ts.isClassDeclaration(stmt) && stmt.name?.text === 'self' && stmt.pos < identStart) return true
-        if (ts.isImportDeclaration(stmt) && stmt.importClause) {
-          if (stmt.importClause.name?.text === 'self') return true
-          const nb = stmt.importClause.namedBindings
-          if (nb && ts.isNamespaceImport(nb) && nb.name.text === 'self') return true
-          if (nb && ts.isNamedImports(nb) && nb.elements.some(e => e.name.text === 'self')) return true
+    if (
+      ts.isBlock(cur)
+      || ts.isSourceFile(cur)
+      || ts.isModuleBlock(cur)
+      || ts.isCaseClause(cur)
+      || ts.isDefaultClause(cur)
+    ) {
+      if (statementListDeclaresBinding(ts, cur.statements, targetName, options)) {
+        return true
+      }
+      const isHoistingBlock = ts.isBlock(cur)
+        && cur.parent !== undefined
+        && (isFunctionLikeNode(ts, cur.parent) || ts.isClassStaticBlockDeclaration(cur.parent))
+        && cur.parent.body === cur
+      if (ts.isSourceFile(cur) || ts.isModuleBlock(cur) || isHoistingBlock) {
+        if (scopeHasHoistedBinding(ts, cur, targetName)) {
+          return true
         }
-        if (ts.isVariableStatement(stmt)) {
-          const isVar = (stmt.declarationList.flags & ts.NodeFlags.BlockScoped) === 0
-          for (const decl of stmt.declarationList.declarations) {
-            if (bindingPatternDeclaresName(ts, decl.name, 'self')) {
-              if (isVar || decl.name.end <= identStart) return true
-            }
-          }
+      }
+    } else if (ts.isCaseBlock(cur)) {
+      for (const clause of cur.clauses) {
+        if (statementListDeclaresBinding(ts, clause.statements, targetName, options)) {
+          return true
         }
       }
     }
     if ((ts.isForStatement(cur) || ts.isForInStatement(cur) || ts.isForOfStatement(cur)) && cur.initializer && ts.isVariableDeclarationList(cur.initializer)) {
       for (const decl of cur.initializer.declarations) {
-        if (bindingPatternDeclaresName(ts, decl.name, 'self') && decl.name.end <= identStart) {
+        if (bindingPatternDeclaresName(ts, decl.name, targetName)) {
           return true
         }
       }
     }
+    prev = cur
     cur = cur.parent
+  }
+  return false
+}
+
+function hasLocalSelfBinding(ts: typeof TsNamespace, ident: TsNamespace.Identifier): boolean {
+  return hasLocalBinding(ts, ident, 'self')
+}
+
+function isStaticSymbolAccessKey(
+  ts: typeof TsNamespace,
+  expr: TsNamespace.Expression,
+  cordisSymbolsAliases: ReadonlySet<string>,
+  cordisNamespaceAliases: ReadonlySet<string>,
+): boolean {
+  const unwrapped = unwrapParensAndCasts(ts, expr)
+  if (ts.isCallExpression(unwrapped) && unwrapped.arguments.length === 1) {
+    const callee = unwrapParensAndCasts(ts, unwrapped.expression)
+    const prop = ts.isPropertyAccessExpression(callee)
+      ? callee.name.text
+      : ts.isElementAccessExpression(callee)
+        ? staticStringLiteral(ts, callee.argumentExpression, 0, true)
+        : undefined
+    if (prop === 'for' && (ts.isPropertyAccessExpression(callee) || ts.isElementAccessExpression(callee))) {
+      const calleeBase = unwrapParensAndCasts(ts, callee.expression)
+      if (ts.isIdentifier(calleeBase) && calleeBase.text === 'Symbol' && !hasLocalBinding(ts, calleeBase, 'Symbol')) {
+        return staticStringLiteral(ts, unwrapped.arguments[0]!, 0, true) !== undefined
+      }
+    }
+    return false
+  }
+  if (ts.isPropertyAccessExpression(unwrapped)) {
+    const base = unwrapParensAndCasts(ts, unwrapped.expression)
+    if (ts.isIdentifier(base)) {
+      if (base.text === 'Symbol' && WELL_KNOWN_SYMBOL_PROPS.has(unwrapped.name.text) && !hasLocalBinding(ts, base, 'Symbol')) {
+        return true
+      }
+      if (cordisSymbolsAliases.has(base.text) && !hasLocalBinding(ts, base, base.text, { ignoreImports: true })) {
+        return true
+      }
+    }
+    if (ts.isPropertyAccessExpression(base) && base.name.text === 'symbols') {
+      const root = unwrapParensAndCasts(ts, base.expression)
+      if (ts.isIdentifier(root) && cordisNamespaceAliases.has(root.text) && !hasLocalBinding(ts, root, root.text, { ignoreImports: true })) {
+        return true
+      }
+    }
   }
   return false
 }
@@ -1121,10 +1458,17 @@ function isInsideTypePosition(ts: typeof TsNamespace, node: TsNamespace.Node): b
 }
 
 function isCtxExpression(ts: typeof TsNamespace, expr: TsNamespace.Expression): boolean {
-  if (ts.isIdentifier(expr) && expr.text === 'ctx') return true
-  return ts.isPropertyAccessExpression(expr)
-    && expr.expression.kind === ts.SyntaxKind.ThisKeyword
-    && expr.name.text === 'ctx'
+  const unwrapped = unwrapParensAndCasts(ts, expr)
+  if (ts.isIdentifier(unwrapped) && unwrapped.text === 'ctx') return true
+  if (ts.isPropertyAccessExpression(unwrapped)) {
+    return unwrapParensAndCasts(ts, unwrapped.expression).kind === ts.SyntaxKind.ThisKeyword
+      && unwrapped.name.text === 'ctx'
+  }
+  if (ts.isElementAccessExpression(unwrapped)) {
+    return unwrapParensAndCasts(ts, unwrapped.expression).kind === ts.SyntaxKind.ThisKeyword
+      && staticStringLiteral(ts, unwrapped.argumentExpression, 0, true) === 'ctx'
+  }
+  return false
 }
 
 function isDeclarationName(ts: typeof TsNamespace, node: TsNamespace.Identifier): boolean {
@@ -1211,6 +1555,28 @@ export function inspectHotplugAstSafetyWithTs(
     const ctxInjectAliases = new Set<string>()
     const ctxReflectAliases = new Set<string>()
     const objectAliases = new Set<string>()
+    const cordisSymbolsAliases = new Set<string>()
+    const cordisNamespaceAliases = new Set<string>()
+    for (const stmt of sf.statements) {
+      if (
+        ts.isImportDeclaration(stmt)
+        && ts.isStringLiteral(stmt.moduleSpecifier)
+        && stmt.moduleSpecifier.text === '@deepseek-ai/cordis'
+        && stmt.importClause
+        && !stmt.importClause.isTypeOnly
+      ) {
+        const nb = stmt.importClause.namedBindings
+        if (nb && ts.isNamespaceImport(nb)) {
+          cordisNamespaceAliases.add(nb.name.text)
+        } else if (nb && ts.isNamedImports(nb)) {
+          for (const el of nb.elements) {
+            if (!el.isTypeOnly && (el.propertyName ?? el.name).text === 'symbols') {
+              cordisSymbolsAliases.add(el.name.text)
+            }
+          }
+        }
+      }
+    }
 
     const isObjectGlobalLike = (expr: TsNamespace.Expression): boolean => {
       const unwrapped = unwrapParensAndCasts(ts, expr)
@@ -1569,8 +1935,18 @@ export function inspectHotplugAstSafetyWithTs(
           } else if (BANNED_OBJECT_REFLECT_METHODS.has(literalKey) || literalKey === 'getPrototypeOf') {
             addViolation('RAY_AST_GLOBAL_ESCAPE', node, `Banned ${baseName}[${JSON.stringify(literalKey)}] access`)
           }
-        } else if (isCtxLike(base) && literalKey !== undefined) {
-          inspectCtxServiceAccess(literalKey, node, `"ctx[${JSON.stringify(literalKey)}]"`)
+        } else if (isCtxLike(base)) {
+          if (literalKey !== undefined) {
+            inspectCtxServiceAccess(literalKey, node, `"ctx[${JSON.stringify(literalKey)}]"`)
+          } else if (!isStaticSymbolAccessKey(ts, node.argumentExpression, cordisSymbolsAliases, cordisNamespaceAliases)) {
+            addViolation('RAY_AST_GLOBAL_ESCAPE', node, 'Non-static computed property access on ctx is forbidden')
+          }
+        } else if (isCtxReflectLike(base)) {
+          if (literalKey !== undefined) {
+            inspectCtxServiceAccess(literalKey, node, `"ctx.reflect[${JSON.stringify(literalKey)}]"`)
+          } else {
+            addViolation('RAY_AST_GLOBAL_ESCAPE', node, 'Non-static computed property access on ctx.reflect is forbidden')
+          }
         }
       }
 

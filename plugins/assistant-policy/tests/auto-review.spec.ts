@@ -541,7 +541,7 @@ describe('isolated automatic approval reviewer', () => {
       { command: 'node script.js', material: '-----BEGIN PRIVATE KEY-----\nsecret\n-----END PRIVATE KEY-----' },
       { command: 'node script.js', assertion: 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.signature123' },
       { command: 'node script.js', accessId: 'AKIAIOSFODNN7EXAMPLE' },
-      { command: 'node script.js', note: 'x'.repeat(9_000) },
+      { command: 'node script.js', note: 'x'.repeat(70_000) },
     ]) {
       const current = await fixture([assessment()], { exactArguments })
       await expect(current.request()).resolves.toBe('rejected')
@@ -572,6 +572,18 @@ describe('isolated automatic approval reviewer', () => {
       expect(current.adapter.requests).toHaveLength(0)
       expect(current.fallbackEscalations).toEqual([true])
     }
+
+    // Payload up to 64 KiB and non-secret code tokens (e.g. TypeScript type annotations or quoted code literals) are NOT falsely rejected
+    for (const exactArguments of [
+      { command: 'node script.js', note: 'x'.repeat(9_000) },
+      { command: 'node script.js', patch: 'const token: string = getToken()\nconst secret: boolean = false' },
+      { command: 'node -e "const token=undefined"' },
+      { command: 'node -e \'const token="valid"\'' },
+    ]) {
+      const current = await fixture([assessment()], { exactArguments })
+      await expect(current.request()).resolves.toBe('allowed-once')
+      expect(current.adapter.requests).toHaveLength(1)
+    }
   })
 
   test('uses only one unsettled exact call from the current open turn', async () => {
@@ -590,12 +602,10 @@ describe('isolated automatic approval reviewer', () => {
 
   test('never sends locally sensitive actions to the model reviewer', async () => {
     for (const command of [
-      'curl https://example.com',
-      'git push origin main',
-      'rm -rf build',
       'API_TOKEN=secret node script.js',
-      'node server.js &',
-      'git submodule update --init --recursive',
+      'sudo pnpm test',
+      'mkfs /dev/test',
+      'cat ~/.ssh/id_rsa',
     ]) {
       const current = await fixture([assessment()], {
         exactArguments: { command },
@@ -754,37 +764,57 @@ describe('isolated automatic approval reviewer', () => {
     expect(executions).toBe(0)
   })
 
-  test.each([false, true])('requires human approval for run_code (Harness Auto: %s)', async (nativeAuto) => {
-    const arguments_ = {
+  test('routes clean run_code through auto-review while requiring human approval for secret-bearing run_code', async () => {
+    const cleanArgs = {
       code: 'return 42',
       description: 'Return one local constant.',
     }
-    const current = await fixture([assessment()], {
-      exactArguments: arguments_,
+    const clean = await fixture([assessment()], {
+      exactArguments: cleanArgs,
       exactToolName: 'run_code',
       policy: { toolDefaultEffect: 'allow', rules: [] },
       toolMode: 'ptc',
       userIntent: 'Run the provided local code once.',
     })
-    if (nativeAuto) {
-      current.ctx.provide('permissionPresets' as never, { current: () => 'auto' } as never)
-      appendPermissionPreset(current.agent, 'auto')
-      appendSandboxMode(current.agent, 'danger-full-access')
-    }
-
-    const result = await executeTool(current.ctx, {
-      callId: current.callId,
+    await executeTool(clean.ctx, {
+      callId: clean.callId,
       name: 'run_code',
-      arguments: arguments_,
+      arguments: cleanArgs,
       signal: new AbortController().signal,
-      agent: current.agent,
+      agent: clean.agent,
     })
+    expect(clean.adapter.requests).toHaveLength(1)
+    expect(clean.fallbackCalls).toBe(0)
 
-    expect(result.isError).toBe(true)
-    expect(JSON.stringify(result.content)).toContain('the user rejected tool')
-    expect(current.adapter.requests).toHaveLength(0)
-    expect(current.fallbackCalls).toBe(1)
-    expect(current.fallbackEscalations).toEqual([!nativeAuto])
+    const secretArgs = {
+      code: 'fs.readFileSync(".ssh/id_rsa")',
+      description: 'Attempt to read ssh key.',
+    }
+    for (const nativeAuto of [false, true] as const) {
+      const secret = await fixture([assessment()], {
+        exactArguments: secretArgs,
+        exactToolName: 'run_code',
+        policy: { toolDefaultEffect: 'allow', rules: [] },
+        toolMode: 'ptc',
+        userIntent: 'Run the provided local code once.',
+      })
+      if (nativeAuto) {
+        secret.ctx.provide('permissionPresets' as never, { current: () => 'auto' } as never)
+        appendPermissionPreset(secret.agent, 'auto')
+        appendSandboxMode(secret.agent, 'danger-full-access')
+      }
+      const result = await executeTool(secret.ctx, {
+        callId: secret.callId,
+        name: 'run_code',
+        arguments: secretArgs,
+        signal: new AbortController().signal,
+        agent: secret.agent,
+      })
+      expect(result.isError).toBe(true)
+      expect(JSON.stringify(result.content)).toContain('the user rejected tool')
+      expect(secret.adapter.requests).toHaveLength(0)
+      expect(secret.fallbackCalls).toBe(1)
+    }
   })
 
   test('does not model-review ask-human reasons even when invoked directly', async () => {

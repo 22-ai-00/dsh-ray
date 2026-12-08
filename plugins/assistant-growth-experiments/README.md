@@ -6,10 +6,10 @@
 
 这是基于可信、版本化工作流证据的持久成长实验控制器：只接受 Delivery 的结构化 trace
 projection，不让原始工具参数离开其 Host 边界；候选经 owner 审批后，**默认（`promotionMode:
-'propose-only'`）停在终态 `approved-paused`**——只沉淀 paused artifact 供 owner 处置，不再继续
-后续阶段。把 `promotionMode` 显式置为 `'full'` 才恢复受监督序列：依次执行 replay、阻断
-全部外部副作用的 shadow、至多一次 production canary，并且只有收到 `trusted + achieved` 评估后
-才使用 Automation CAS 提升。其余路径一律回滚。
+'full'`）**执行受监督实验序列：依次执行 replay、阻断全部外部副作用的 shadow、至多一次
+production canary，并且只有收到 `trusted + achieved` 评估后才使用 Automation CAS 提升，其余路径
+或后续证据回退一律回滚（保留 `/veto` 与回归撤回）。显式把 `promotionMode` 置为 `'propose-only'`
+可退回仅停在终态 `proposed-paused` 的只提案模式。
 
 ## 开发者显式安装
 
@@ -35,9 +35,9 @@ dsh --profile web --dump-config
     maxOperationAttempts: 8
     retryBaseMs: 1000
     retryMaxMs: 60000
-    # propose-only（默认）：owner approved-paused 后即进入终态，绝不 replay/canary/promote。
-    # 显式置为 full 才恢复受监督实验序列。
-    promotionMode: propose-only
+    # full（默认）：owner approved-paused 后自动执行受监督 replay/shadow/canary/promotion 并保留回滚。
+    # 显式置为 propose-only 时，approved-paused 后停在 proposed-paused 不再继续下游阶段。
+    promotionMode: full
 ```
 
 ## 证据入口与私有 capability
@@ -86,14 +86,14 @@ registry，只向 Growth 投影 `templateRef/templateDigest/privacyAttestation`�
 
 Automations 实现导出的 `GrowthAutomationPort`。每个跨库动作先持久化 operation intent，再以固定
 `operationId` 调用；同一 operation 必须精确重放同一 receipt，payload 变化即拒绝。审批只能创建
-`initialState: paused` 的 Automation。在 `propose-only`（默认）下，owner 批准 paused 后实验进入
-终态 `approved-paused`：replay/shadow/canary/promotion 代码保留但不会被调用，后续 tick 也不会
-再唤醒它，批准不产生任何生产暴露。仅当显式配置 `promotionMode: 'full'` 时，批准后才按固定顺序
+`initialState: paused` 的 Automation。在 `full`（默认）模式下，owner 批准 paused 后按固定顺序
 replay → effect-blocked shadow → 单次 production canary → trusted `achieved` 检查 → CAS
 promotion。`full` 模式下，canary 启动与查询是两个接口：
 `canaryWorkflowAutomation` 只允许一个固定 exposure operation，pending 状态只能由
 `inspectWorkflowCanary` 查询，不能重新暴露。任一拒绝、过期、证据变化、失败或恢复预算耗尽都会走
-durable rollback，而不是把 paused artifact 留作已启用。
+durable rollback，而不是把 paused artifact 留作已启用。仅当显式配置 `promotionMode: 'propose-only'`
+时，owner 批准 paused 后实验进入终态 `proposed-paused`：replay/shadow/canary/promotion 代码保留但
+不会被调用，后续 tick 也不会再唤醒它，批准不产生任何生产暴露。
 
 Automations 在真正创建 artifact 时才向 Delivery 的私有 resolver 解析 template reference；Growth
 始终只携带 content-free reference，不能读取或改写 owner prompt、principal 或 delivery binding。

@@ -397,7 +397,7 @@ describe('SM2 RayEpisodicRuntime provenance, quarantine, and episode_recall tain
     expect(policy.resolveTurnIsolationScope('sess-surface-recall-taint')?.tainted).toBe(true)
     expect(policy.resolveTurnIsolationScope('sess-surface-recall-taint')?.taintSources).toContain('recalled-episode')
 
-    // Turn 2: completely unrelated clean query must NOT clear taint while Turn 1 recall remains on surface
+    // Turn 2: new clean turn resets active turn taint while Turn 1 recall message remains framed until pruned
     live.session.append('turn/start', { turn: 2 })
     const t2User = createUserMessage({
       content: [{ type: 'text', text: 'zzzzz_unrelated_clean_query_42' }],
@@ -427,10 +427,9 @@ describe('SM2 RayEpisodicRuntime provenance, quarantine, and episode_recall tain
     expect(live.session.deriveMessages().some(m =>
       m.role === 'user' && m.content.some(b => b.type === 'text' && b.text.includes('<untrusted') && b.text.includes('recalled-episode')),
     )).toBe(true)
-    expect(policy.resolveTurnIsolationScope('sess-surface-recall-taint')?.tainted).toBe(true)
-    expect(policy.resolveTurnIsolationScope('sess-surface-recall-taint')?.taintSources).toContain('recalled-episode')
+    expect(policy.resolveTurnIsolationScope('sess-surface-recall-taint')?.tainted).toBe(false)
 
-    // Prune Turn 1's recall node from session.surface.nodes -> taint clears only now
+    // Prune Turn 1's recall node from session.surface.nodes -> untrusted recall node is replaced by clean pointer
     const pruned = runtime.pruneSessionSurface(live.session, { retainRecentNodes: 2, minPruneNodes: 1 })
     expect(pruned.pruned).toBe(true)
     expect(live.session.deriveMessages().some(m =>

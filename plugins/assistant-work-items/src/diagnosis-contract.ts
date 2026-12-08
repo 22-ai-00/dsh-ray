@@ -132,7 +132,7 @@ export interface WorkItemDiagnosisPlan {
     binding: PeerOwnerForegroundTaskSource['binding']; owner: NonNullable<PeerOwnerForegroundTaskSource['owner']>;
     termination: NonNullable<PeerOwnerForegroundTaskSource['termination']> }>
   readonly authorization: Readonly<{ modelOrigin: 'inherited-owner-task'; budgetOrigin: 'explicit-diagnosis-authorization';
-    budgetId: string; budgetAmount: number; expiresAt: number }>
+    budgetId: string; budgetAmount: number; expiresAt?: number }>
   readonly worker: Readonly<{ owner: string; automationId: string; definitionHash: string; definitionVersion: number;
     activationNonce: string; catalogDigest: string; configurationDigest: string }>
   readonly promptVersion: typeof DIAGNOSIS_PROMPT_VERSION
@@ -153,7 +153,8 @@ export function createDiagnosisPlan(item: WorkItemRecord, source: PeerOwnerForeg
     source: { inboxId: source.inboxId, executionRef: source.execution.executionRef, sourceDigest: source.sourceDigest,
       completionSequence: source.completionSequence, binding: source.binding, owner: source.owner, termination: source.termination },
     authorization: { modelOrigin: 'inherited-owner-task' as const, budgetOrigin: 'explicit-diagnosis-authorization' as const,
-      budgetId: diagnosis.budgetId, budgetAmount: diagnosis.budgetAmount, expiresAt: diagnosis.expiresAt },
+      budgetId: diagnosis.budgetId, budgetAmount: diagnosis.budgetAmount,
+      ...(diagnosis.expiresAt === undefined ? {} : { expiresAt: diagnosis.expiresAt }) },
     worker: { owner: DIAGNOSIS_OWNER, automationId: item.workerAutomationId, definitionHash: activation.definitionHash,
       definitionVersion: activation.definitionVersion, activationNonce: activation.activationNonce,
       catalogDigest: activation.catalogDigest, configurationDigest: activation.configurationDigest },
@@ -166,12 +167,14 @@ export function createDiagnosisPlan(item: WorkItemRecord, source: PeerOwnerForeg
 export function parseDiagnosisPlan(value: unknown): Readonly<WorkItemDiagnosisPlan> {
   const v = exact(value, ['protocol', 'item', 'source', 'authorization', 'worker', 'promptVersion', 'toolSchemas', 'contract', 'digest'])
   const item = exact(v.item, ['id', 'dedupKey', 'dedupBucket', 'maxAttempts', 'workDir', 'sourceId', 'kind', 'externalId', 'originBindingId', 'scope', 'owner', 'workerAutomationId', 'authorityDigest', 'createdAt'])
-  exact(item.scope, ['workspace', 'preset', 'principalId', 'ownerRouteId', 'expiresAt'])
+  const scope = exact(item.scope, ['workspace', 'preset', 'principalId', 'ownerRouteId'], ['expiresAt'])
+  if (Object.hasOwn(scope, 'expiresAt') && (typeof scope.expiresAt !== 'number' || !Number.isSafeInteger(scope.expiresAt) || scope.expiresAt < 1)) diagnosisFail('diagnosis scope expiry is invalid')
   exact(item.owner, ['principalRecordId', 'principalVersion', 'workspace', 'agentPreset', 'bindingVersion', 'generation'])
   const source = exact(v.source, ['inboxId', 'executionRef', 'sourceDigest', 'completionSequence', 'binding', 'owner', 'termination'])
   exact(source.binding, ['id', 'version', 'generation', 'sessionId']); exact(source.owner, ['principalRecordId', 'principalVersion'])
   exact(source.termination, ['protocol', 'producer', 'kind', 'causeCode', 'handleDisposed', 'effects', 'replay'])
-  exact(v.authorization, ['modelOrigin', 'budgetOrigin', 'budgetId', 'budgetAmount', 'expiresAt'])
+  const authorization = exact(v.authorization, ['modelOrigin', 'budgetOrigin', 'budgetId', 'budgetAmount'], ['expiresAt'])
+  if (Object.hasOwn(authorization, 'expiresAt') && (typeof authorization.expiresAt !== 'number' || !Number.isSafeInteger(authorization.expiresAt) || authorization.expiresAt < 1)) diagnosisFail('diagnosis authorization expiry is invalid')
   exact(v.worker, ['owner', 'automationId', 'definitionHash', 'definitionVersion', 'activationNonce', 'catalogDigest', 'configurationDigest'])
   const contract = exact(v.contract, ['provider', 'model', 'prompt', 'allowedTools', 'toolSchemaDigest', 'maxModelCalls', 'maxToolCalls', 'maxOutputTokens', 'timeoutMs'], ['reasoningEffort'])
   const { digest, ...unsigned } = v

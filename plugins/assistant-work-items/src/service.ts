@@ -340,11 +340,68 @@ export class AssistantWorkItemsService extends Service {
 
   constructor(ctx: Context, input: Config) {
     super(ctx, 'assistantWorkItems')
-    const policy = ctx.get('assistantPolicy' as never) as { rayHomeDir?: () => string | undefined } | undefined
+    const policy = ctx.get('assistantPolicy' as never) as {
+      rayHomeDir?: () => string | undefined
+      raySelf?: unknown
+    } | undefined
     const policyRayHome = policy !== undefined
       ? (typeof policy.rayHomeDir === 'function' ? policy.rayHomeDir() ?? null : null)
       : undefined
-    this.workItemsConfig = Object.freeze(normalizeConfig(input, Date.now(), policyRayHome))
+    const deliveryHint = policy?.raySelf !== undefined
+      ? (ctx.get('assistantDelivery' as never, false) as {
+          defaultDreamingScopeHint?: () => {
+            workspace?: string
+            preset?: string
+            principalId?: string
+            ownerRouteId?: string
+          } | undefined
+        } | undefined)?.defaultDreamingScopeHint?.()
+      : undefined
+    let effectiveInput = input
+    if (
+      policy?.raySelf !== undefined
+      && deliveryHint !== undefined
+      && typeof deliveryHint.workspace === 'string' && deliveryHint.workspace.trim() !== ''
+      && typeof deliveryHint.preset === 'string' && deliveryHint.preset.trim() !== ''
+      && typeof deliveryHint.principalId === 'string' && deliveryHint.principalId.trim() !== ''
+      && typeof deliveryHint.ownerRouteId === 'string' && deliveryHint.ownerRouteId.trim() !== ''
+      && input.enabled !== false
+      && input.mode === undefined
+      && input.scope === undefined
+      && !(Array.isArray(input.admission?.allowedKinds) && input.admission.allowedKinds.length === 0)
+    ) {
+      const allowedKinds = input.admission?.allowedKinds ?? ['foreground-repair', 'learning', 'owner-continuation']
+      const ownerContinuation = input.ownerContinuation === undefined && allowedKinds.includes('owner-continuation')
+        ? {
+            enabled: true,
+            automationId: 'work-items-owner-continuation',
+            allowedTools: ['work_item_claim', 'work_item_read_context', 'work_item_report'],
+            budgetId: 'assistant-work-items-continuation',
+            budgetAmount: 1,
+            maxModelCalls: 12,
+            maxToolCalls: 24,
+            maxOutputTokens: 4096,
+            timeoutMs: 120_000,
+          }
+        : input.ownerContinuation
+      effectiveInput = {
+        ...input,
+        mode: 'active',
+        workerAutomationId: input.workerAutomationId ?? 'work-items-worker',
+        scope: {
+          workspace: deliveryHint.workspace,
+          preset: deliveryHint.preset,
+          principalId: deliveryHint.principalId,
+          ownerRouteId: deliveryHint.ownerRouteId,
+        },
+        admission: {
+          ...input.admission,
+          allowedKinds,
+        },
+        ...(ownerContinuation === undefined ? {} : { ownerContinuation }),
+      }
+    }
+    this.workItemsConfig = Object.freeze(normalizeConfig(effectiveInput, Date.now(), policyRayHome))
     const ownerDependencies = { config: this.workItemsConfig,
       store: () => this.workItemsClosed ? undefined : this.workItemsComponents?.store,
       delivery: () => this.workItemsDelivery(), policy: () => this.workItemsPolicy() }
@@ -980,7 +1037,7 @@ export class AssistantWorkItemsService extends Service {
             || dispatch.occurredAt > Date.now() || item === undefined || item.state !== 'waiting'
             || item.lastReportStatus !== 'waiting' || item.observed || item.leaseUntil !== null
             || components.store.activeClaim(item.id) !== undefined || item.attempt >= item.maxAttempts
-            || item.authority === null || scope === null || scope.expiresAt <= Date.now()
+            || item.authority === null || scope === null || (scope.expiresAt !== undefined && scope.expiresAt <= Date.now())
             || item.scope.workspace !== scope.workspace || item.scope.preset !== scope.preset
             || item.scope.principalId !== scope.principalId || item.scope.ownerRouteId !== scope.ownerRouteId) continue
           const owner = this.workItemsAssertOwnerRoute(item)
@@ -1525,7 +1582,7 @@ export class AssistantWorkItemsService extends Service {
       || item.owner.workspace !== scope.workspace || item.owner.agentPreset !== scope.preset) {
       fail('identity-mismatch', 'work-item tool scope does not match the current worker and admitted owner')
     }
-    if (scope.expiresAt <= Date.now()) fail('owner-route-expired', 'the configured work-item owner scope expired')
+    if (scope.expiresAt !== undefined && scope.expiresAt <= Date.now()) fail('owner-route-expired', 'the configured work-item owner scope expired')
     const owner = this.workItemsAssertOwnerRoute(item)
     if (owner.principalVersion !== item.owner.principalVersion
       || owner.bindingVersion !== item.owner.bindingVersion || owner.generation !== item.owner.generation) {
@@ -2106,7 +2163,7 @@ export class AssistantWorkItemsService extends Service {
     if (admit === undefined) return false
     if (!isActive(this.workItemsConfig) || this.workItemsConfig.diagnosis !== undefined) return false
     if (!this.workItemsConfig.admission.allowedKinds.includes(admit.kind)) return false
-    if (this.workItemsConfig.scope === null || this.workItemsConfig.scope.expiresAt <= Date.now()) return false
+    if (this.workItemsConfig.scope === null || (this.workItemsConfig.scope.expiresAt !== undefined && this.workItemsConfig.scope.expiresAt <= Date.now())) return false
     return true
   }
 
@@ -2121,7 +2178,7 @@ export class AssistantWorkItemsService extends Service {
     if (!this.workItemsConfig.admission.allowedKinds.includes(admit.kind)) {
       fail('kind-rejected', 'intakeLedger.evaluation.admit.kind must be one of admission.allowedKinds')
     }
-    if (this.workItemsConfig.scope === null || this.workItemsConfig.scope.expiresAt <= Date.now()) {
+    if (this.workItemsConfig.scope === null || (this.workItemsConfig.scope.expiresAt !== undefined && this.workItemsConfig.scope.expiresAt <= Date.now())) {
       fail('owner-route-expired', 'intake admission auto mode requires a non-expired owner scope')
     }
   }
@@ -3116,7 +3173,7 @@ export class AssistantWorkItemsService extends Service {
       ledger,
       automations: () => this.workItemsAutomations(),
       delivery: () => this.workItemsDelivery(),
-      validateWake: item => !(config.ownerReportFeedback && config.scope && config.scope.expiresAt <= Date.now())
+      validateWake: item => !(config.ownerReportFeedback && config.scope && config.scope.expiresAt !== undefined && config.scope.expiresAt <= Date.now())
         && (!config.diagnosis || diagnosisRuntimes.get(this.workItemsDiagnosisKey)?.validateWake(item) === true),
       validateWakeLocal: () => !this.workItemsClosed && (!config.diagnosis || diagnosisRuntimes.get(this.workItemsDiagnosisKey)?.isWakeCurrent() === true),
       replyReportEligible: (item, report, notification) => replyConsumers.get(this.workItemsReplyKey)?.canEnqueue(item, report, notification) === true,
@@ -3213,7 +3270,7 @@ export class AssistantWorkItemsService extends Service {
     const delivery = this.workItemsDelivery()
     if (delivery === undefined) fail('owner-route-unavailable', 'assistantDelivery is required to validate the owner route')
     const scope = item.scope
-    if (scope.expiresAt <= Date.now()) fail('owner-route-expired', 'the work-item owner scope expired')
+    if (scope.expiresAt !== undefined && scope.expiresAt <= Date.now()) fail('owner-route-expired', 'the work-item owner scope expired')
     let receipt: Readonly<PeerOwnerRouteReceipt>
     try {
       receipt = delivery.validateOwnerRoute({
@@ -3289,7 +3346,7 @@ export class AssistantWorkItemsService extends Service {
     if (scope === null) return false
     const delivery = this.workItemsDelivery()
     if (delivery === undefined) return false
-    if (scope.expiresAt <= Date.now()) return false
+    if (scope.expiresAt !== undefined && scope.expiresAt <= Date.now()) return false
     try {
       const receipt = delivery.validateOwnerRoute({
         authorityId: scope.ownerRouteId,

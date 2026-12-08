@@ -37,7 +37,7 @@ import { CatalogObservationCache, type CatalogCacheKeyParts, type CachedCatalog 
 import { resolveAcpCommand, type AcpCommandResolver } from './command-resolve.js'
 import type { TraexAcpProviderConfig } from './config.js'
 import { buildPromptPayload, parseDelegatedToolCalls, type ImageAttachmentRef } from './prompt.js'
-import type { TurnIsolationScope, TurnIsolationScopeProvider } from '@dsh-ray/assistant-isolation'
+import type { IsolationSandboxMode, TurnIsolationScope, TurnIsolationScopeProvider } from '@dsh-ray/assistant-isolation'
 import { resolveTrustedSessionCwd, TrustedSessionCwdError, type LiveSessionLookup } from './session-cwd.js'
 
 export const TRAEX_PROVIDER_ROUTE = 'traex-agent'
@@ -169,6 +169,8 @@ export interface AdapterDependencies {
   getAttachments?: () => AcpImageAttachmentReader | undefined
   /** Optional Host policy scope resolver consulted before spawning local ACP processes. */
   resolveTurnIsolationScope?: (sessionId: string | undefined) => TurnIsolationScope | undefined
+  /** Optional Host sandbox mode resolver used to gate network isolation on tainted turns. */
+  resolveSandboxMode?: (sessionId: string | undefined) => IsolationSandboxMode | undefined
 }
 
 const noAutomaticRetry: ResolvedRetryPolicy = Object.freeze({
@@ -402,6 +404,7 @@ export class TraexAcpAdapter extends LlmAdapter {
   private readonly requestAttestor: AgentLoopRequestAttestor | undefined
   private readonly getAttachments: () => AcpImageAttachmentReader | undefined
   private readonly resolveTurnIsolationScope: TurnIsolationScopeProvider | undefined
+  private readonly resolveSandboxMode: ((sessionId: string | undefined) => IsolationSandboxMode | undefined) | undefined
   private readonly lifecycle = new AbortController()
   private readonly catalogRefreshInFlight = new Map<AcpProviderRoute, Promise<CatalogObservation | undefined>>()
 
@@ -426,6 +429,7 @@ export class TraexAcpAdapter extends LlmAdapter {
     this.requestAttestor = dependencies.requestAttestor
     this.getAttachments = dependencies.getAttachments ?? (() => dependencies.attachments)
     this.resolveTurnIsolationScope = dependencies.resolveTurnIsolationScope
+    this.resolveSandboxMode = dependencies.resolveSandboxMode
   }
 
   /** Apply a live volatile configuration update in-place without tearing down the adapter. */
@@ -825,6 +829,7 @@ export class TraexAcpAdapter extends LlmAdapter {
       let terminal: TraexSuccessfulStopReason | undefined
       const requestSessionId = typeof options.sessionId === 'string' ? options.sessionId : undefined
       const turnIsolationScope = this.resolveTurnIsolationScope?.(requestSessionId)
+      const sandboxMode = this.resolveSandboxMode?.(requestSessionId)
       const runnerOptions: RunTraexAcpOptions = {
         timeoutMs: this.config.timeoutMs,
         killGraceMs: this.config.killGraceMs,
@@ -841,6 +846,7 @@ export class TraexAcpAdapter extends LlmAdapter {
         onCatalogObserved: observation => this.handleCatalogObserved(spec, observation),
         ...(requestSessionId !== undefined ? { sessionId: requestSessionId } : {}),
         ...(turnIsolationScope !== undefined ? { turnIsolationScope } : {}),
+        ...(sandboxMode !== undefined ? { sandboxMode } : {}),
         signal,
       }
 

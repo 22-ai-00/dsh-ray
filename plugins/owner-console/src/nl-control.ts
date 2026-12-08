@@ -31,8 +31,8 @@ export interface ParsedOwnerVetoCommand {
 }
 
 const OWNER_VETO_COMMAND_PATTERN = /^\/veto(?=$|[\t\n\r ])([\s\S]*)$/u
-const OWNER_VETO_TARGET_PATTERN = /^(?:latest$|self-|entry-|plugin-|skill-|teach-in-|kprop-|import-|evo-|boot-|autobiography-|rule:|evolution:|cap:|skill:|tool:|plugin:)/u
-const OWNER_VETO_CAPABILITY_PATTERN = /^(?:cap:|skill:|tool:|plugin:|rule:|evolution:)/u
+const OWNER_VETO_TARGET_PATTERN = /^(?:latest$|self-|entry-|plugin-|skill-|teach-in-|kprop-|import-|evo-|boot-|autobiography-|rule:|evolution:|cap:|skill:|tool:|plugin:|memory-consolidation:|wiki:)/u
+const OWNER_VETO_CAPABILITY_PATTERN = /^(?:cap:|skill:|tool:|plugin:|rule:|evolution:|memory-consolidation:|wiki:)/u
 
 const ENABLE_PATTERN = /^(?:开启自迭代|打开自迭代|启用自迭代|恢复自迭代|enable\s+autonomy|enable\s+self[-\s]+iteration|\/autonomy\s+enable)$/iu
 const DISABLE_PATTERN = /^(?:关闭自迭代|停用自迭代|暂停自迭代|disable\s+autonomy|disable\s+self[-\s]+iteration|\/autonomy\s+disable)$/iu

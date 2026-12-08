@@ -20,8 +20,8 @@ export { buildWindowsCommandLine, buildScrubbedWindowsEnv, buildWindowsHostRunne
 export { buildIsolatedSubprocessPlan, runIsolatedSubprocess, runIsolatedSubprocessSync, createIsolatedSubprocessRunner, DEFAULT_BWRAP_PATH,
   type IsolatedSubprocessNetworkMode, type IsolatedSubprocessLimits, type IsolatedSubprocessLimitsEnforced, type IsolatedSubprocessRequest,
   type IsolatedSubprocessResult, type IsolatedSubprocessPlan, type IsolatedSubprocessPlanOptions, type IsolatedSubprocessAdapter } from './subprocess.js'
-export { installRayHostKernelIsolation, resolveHostIsolationScope, resolveRayHostDenyPaths, wrapHostArgvWithOsIsolation,
-  type HostKernelIsolationOptions, type RayHomeResolver } from './host-kernel-isolation.js'
+export { installRayHostKernelIsolation, resolveHostIsolationScope, resolveInvocationSandboxMode, resolveRayHostDenyPaths, wrapHostArgvWithOsIsolation,
+  type HostKernelIsolationOptions, type IsolationSandboxMode, type RayHomeResolver } from './host-kernel-isolation.js'
 export { resolveDshHomeDir, resolvePathAllowMissingLeaf, resolveReadOnlyInstallPaths, resolveUnifiedDenyPaths,
   type ResolveUnifiedDenyPathsInput, type UnifiedDenyPathsResult } from './deny-paths.js'
 export { buildSandboxEnvAllowlist, ensureSandboxCacheDirs, isForbiddenSandboxEnvKey, resolveSandboxCacheDirs,

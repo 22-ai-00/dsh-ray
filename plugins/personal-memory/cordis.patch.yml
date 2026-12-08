@@ -4,7 +4,7 @@
       inject:
         - assistantPolicy
       config:
-        approvalMode: delivery-required
+        approvalMode: autonomous
         maxContentBytes: 4096
         maxRecordsPerIdentity: 1000
         searchLimit: 20
@@ -15,3 +15,7 @@
         maxImportRecords: 100
         reconcileIntervalMs: 15000
         reconcileLimit: 50
+        sweepIntervalMs: 300000
+        tombstoneRetentionMs: 604800000
+        proposalRetentionMs: 604800000
+        autoSupersedeOnRef: true

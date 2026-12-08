@@ -72,7 +72,28 @@ import type { IntakeEvaluationLevel, WorkItemIntakeEvaluationRecord } from './in
 import { intakeEvaluationFeedIdFor } from './intake-evaluation.ts'
 import type { WorkItemIntakeAdmissionRecord } from './intake-admission.ts'
 
-const SCHEMA_VERSION = 14
+const SCHEMA_VERSION = 15
+const WORK_ITEM_TABLE_DDL = `CREATE TABLE work_item (
+  id TEXT PRIMARY KEY, dedup_key TEXT NOT NULL, dedup_bucket INTEGER NOT NULL,
+  source_id TEXT NOT NULL, kind TEXT NOT NULL, external_id TEXT NOT NULL,
+  title TEXT NOT NULL, brief TEXT NOT NULL, brief_truncated INTEGER NOT NULL CHECK(brief_truncated IN (0, 1)),
+  origin_binding_id TEXT NOT NULL, acceptance_ref TEXT,
+  workspace TEXT NOT NULL, agent_preset TEXT NOT NULL,
+  principal_id TEXT NOT NULL, principal_record_id TEXT NOT NULL, principal_version INTEGER NOT NULL,
+  binding_version INTEGER NOT NULL, owner_generation INTEGER NOT NULL, owner_route_id TEXT NOT NULL,
+  scope_expires_at INTEGER,
+  worker_automation_id TEXT NOT NULL,
+  state TEXT NOT NULL CHECK(state IN ('queued', 'claimed', 'working', 'waiting', 'ready', 'blocked', 'failed', 'dropped')),
+  state_reason TEXT,
+  attempt INTEGER NOT NULL, max_attempts INTEGER NOT NULL,
+  lease_until INTEGER, lease_run_id TEXT, occurrence_id TEXT,
+  work_dir TEXT NOT NULL,
+  last_report_status TEXT CHECK(last_report_status IN ('progress', 'waiting', 'ready', 'blocked', 'failed')),
+  observed INTEGER NOT NULL CHECK(observed IN (0, 1)),
+  created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
+  authority_basis TEXT, authority_checked_at INTEGER,
+  UNIQUE(dedup_key, dedup_bucket)
+) STRICT`
 const WORK_ITEM_TABLE_NAMES = ['work_item', 'work_item_claim', 'work_item_continuation', 'work_item_dispatch', 'work_item_event', 'work_item_follow', 'work_item_intake', 'work_item_intake_admission', 'work_item_intake_eval_queue', 'work_item_intake_evaluation', 'work_item_intake_staging', 'work_item_outcome', 'work_item_report', 'work_item_schema_meta']
 const CONTINUATION_TABLE = `CREATE TABLE work_item_continuation (
   item_id TEXT PRIMARY KEY REFERENCES work_item(id) ON DELETE RESTRICT,
@@ -509,27 +530,7 @@ function validateSchema(database: DatabaseSync): void {
   if (version === 0) {
     if (objects.length !== 0) fail('storage', 'new work-item database is not empty')
     if (!migrateStep(database, 0, `
-      CREATE TABLE work_item (
-        id TEXT PRIMARY KEY, dedup_key TEXT NOT NULL, dedup_bucket INTEGER NOT NULL,
-        source_id TEXT NOT NULL, kind TEXT NOT NULL, external_id TEXT NOT NULL,
-        title TEXT NOT NULL, brief TEXT NOT NULL, brief_truncated INTEGER NOT NULL CHECK(brief_truncated IN (0, 1)),
-        origin_binding_id TEXT NOT NULL, acceptance_ref TEXT,
-        workspace TEXT NOT NULL, agent_preset TEXT NOT NULL,
-        principal_id TEXT NOT NULL, principal_record_id TEXT NOT NULL, principal_version INTEGER NOT NULL,
-        binding_version INTEGER NOT NULL, owner_generation INTEGER NOT NULL, owner_route_id TEXT NOT NULL,
-        scope_expires_at INTEGER NOT NULL,
-        worker_automation_id TEXT NOT NULL,
-        state TEXT NOT NULL CHECK(state IN ('queued', 'claimed', 'working', 'waiting', 'ready', 'blocked', 'failed', 'dropped')),
-        state_reason TEXT,
-        attempt INTEGER NOT NULL, max_attempts INTEGER NOT NULL,
-        lease_until INTEGER, lease_run_id TEXT, occurrence_id TEXT,
-        work_dir TEXT NOT NULL,
-        last_report_status TEXT CHECK(last_report_status IN ('progress', 'waiting', 'ready', 'blocked', 'failed')),
-        observed INTEGER NOT NULL CHECK(observed IN (0, 1)),
-        created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
-        authority_basis TEXT, authority_checked_at INTEGER,
-        UNIQUE(dedup_key, dedup_bucket)
-      ) STRICT;
+      ${WORK_ITEM_TABLE_DDL};
       CREATE TABLE work_item_event (
         item_id TEXT NOT NULL REFERENCES work_item(id) ON DELETE RESTRICT,
         sequence INTEGER NOT NULL, kind TEXT NOT NULL, actor TEXT NOT NULL,
@@ -579,8 +580,8 @@ function validateSchema(database: DatabaseSync): void {
       ${INTAKE_ADMISSION_SCHEMA};
       ${INTAKE_ADMISSION_ITEM_INDEX};
       ${INTAKE_STAGING_SCHEMA};
-      INSERT INTO work_item_schema_meta(key, value) VALUES ('schema_version', '14');
-      PRAGMA user_version = 14;
+      INSERT INTO work_item_schema_meta(key, value) VALUES ('schema_version', '15');
+      PRAGMA user_version = 15;
     `)) return validateSchema(database)
     return
   }
@@ -713,6 +714,31 @@ function validateSchema(database: DatabaseSync): void {
     if (!migrateStep(database, 13, `${INTAKE_STAGING_SCHEMA};
       UPDATE work_item_schema_meta SET value = '14' WHERE key = 'schema_version';
       PRAGMA user_version = 14;`)) return validateSchema(database)
+  }
+  if (version >= 1 && version <= 14) {
+    // v15 makes work_item.scope_expires_at nullable for non-expiring local RaySelf scopes.
+    // Toggle foreign_keys OFF and legacy_alter_table ON outside BEGIN IMMEDIATE so child
+    // REFERENCES work_item(id) DDL clauses stay verbatim for validateSchema.
+    database.exec('PRAGMA foreign_keys = OFF;')
+    database.exec('PRAGMA legacy_alter_table = ON;')
+    let migrated = false
+    try {
+      migrated = migrateStep(database, 14, `
+        ALTER TABLE work_item RENAME TO work_item_v14;
+        ${WORK_ITEM_TABLE_DDL};
+        INSERT INTO work_item(${ITEM_COLUMNS.join(', ')})
+          SELECT ${ITEM_COLUMNS.join(', ')} FROM work_item_v14;
+        DROP TABLE work_item_v14;
+        UPDATE work_item_schema_meta SET value = '15' WHERE key = 'schema_version';
+        PRAGMA user_version = 15;
+      `)
+    } finally {
+      database.exec('PRAGMA legacy_alter_table = OFF;')
+      database.exec('PRAGMA foreign_keys = ON;')
+    }
+    if (!migrated) return validateSchema(database)
+    const fkViolations = database.prepare('PRAGMA foreign_key_check').all() as Row[]
+    if (fkViolations.length > 0) fail('storage', 'work-item foreign key check failed after v15 migration')
   }
   if (!Number.isSafeInteger(version) || version < 1 || version > SCHEMA_VERSION) fail('storage', `unsupported work-item schema version ${String(version)}`)
   const expected = JSON.stringify(WORK_ITEM_TABLE_NAMES)
@@ -1114,12 +1140,13 @@ function authorityBasisFromRow(value: unknown): WorkItemAuthorityBasis | null {
 }
 
 function itemFromRow(row: Row): WorkItemRecord {
+  const scopeExpiresAt = optNumber(row['scopeExpiresAt'])
   const scope: WorkItemScope = Object.freeze({
     workspace: String(row['workspace']),
     preset: String(row['agentPreset']),
     principalId: String(row['principalId']),
     ownerRouteId: String(row['ownerRouteId']),
-    expiresAt: Number(row['scopeExpiresAt']),
+    ...(scopeExpiresAt === null ? {} : { expiresAt: scopeExpiresAt }),
   })
   const owner: WorkItemOwnerEvidence = Object.freeze({
     principalRecordId: String(row['principalRecordId']),
@@ -3252,7 +3279,7 @@ export class WorkItemStore {
         record.title, record.brief, record.briefTruncated ? 1 : 0, record.originBindingId, record.acceptanceRef,
         record.scope.workspace, record.scope.preset, record.scope.principalId,
         record.owner.principalRecordId, record.owner.principalVersion, record.owner.bindingVersion, record.owner.generation,
-        record.scope.ownerRouteId, record.scope.expiresAt, record.workerAutomationId, record.state, record.stateReason,
+        record.scope.ownerRouteId, record.scope.expiresAt ?? null, record.workerAutomationId, record.state, record.stateReason,
         record.attempt, record.maxAttempts, record.leaseUntil, record.leaseRunId, record.occurrenceId,
         record.workDir, record.lastReportStatus, record.observed ? 1 : 0, record.createdAt, record.updatedAt,
         record.authority === null ? null : JSON.stringify(record.authority), null,

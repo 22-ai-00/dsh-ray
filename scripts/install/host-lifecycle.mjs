@@ -17,10 +17,22 @@ const earlierVersion = (left, right) => {
   }
   return false
 }
+const LEGACY_02_HOST_VERSIONS = new Set(['0.2.0-rc.2', '0.2.1-rc.2', '0.2.2-rc.1', '0.2.2-rc.3'])
+const isSupported02HostVersion = value => {
+  if (typeof value !== 'string') return false
+  if (LEGACY_02_HOST_VERSIONS.has(value)) return true
+  const match = /^(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})(?:-rc\.(0|[1-9][0-9]{0,5}))?$/u.exec(value)
+  if (match === null) return false
+  const major = Number(match[1]), minor = Number(match[2]), patch = Number(match[3])
+  const rc = match[4] === undefined ? undefined : Number(match[4])
+  if (major !== 0 || minor !== 2 || patch < 2) return false
+  if (patch === 2) return rc === undefined || rc >= 5
+  return true
+}
 const keys = (value, expected) => value !== null && typeof value === 'object' && !Array.isArray(value)
   && JSON.stringify(Object.keys(value).sort()) === JSON.stringify([...expected].sort())
 const validRuntime = value => keys(value, ['version', 'root', 'dshPath', 'binDirectory', 'integrity', 'receiptDigest'])
-  && (supportedLegacy(value.version) || ['0.2.0-rc.2', '0.2.1-rc.2', '0.2.2-rc.1', '0.2.2-rc.3', '0.2.2-rc.5'].includes(value.version))
+  && (supportedLegacy(value.version) || isSupported02HostVersion(value.version))
   && absolute(value.root) && absolute(value.dshPath) && absolute(value.binDirectory)
   && typeof value.integrity === 'string' && value.integrity.startsWith('sha512-')
   && hex(value.receiptDigest) && value.dshPath.startsWith(`${value.root}/`)
@@ -37,7 +49,7 @@ export function parseHostUpdatePlan(value, homePath) {
       || !hex(value.originalBindingDigest) || digest(value.originalBindingSource) !== value.originalBindingDigest)
     || value.schemaVersion === 2 && (value.status !== 'update' || value.originalBindingSource !== null
       || value.originalBindingDigest !== null || !supportedLegacy(value.originalRuntime?.version)
-      || !['0.2.0-rc.2', '0.2.1-rc.2', '0.2.2-rc.1', '0.2.2-rc.3', '0.2.2-rc.5'].includes(value.candidateRuntime?.version))
+      || !isSupported02HostVersion(value.candidateRuntime?.version))
     || !validRuntime(value.originalRuntime) || !validRuntime(value.candidateRuntime)
     || value.originalRuntime.root === value.candidateRuntime.root && value.status === 'update'
       && value.originalRuntime.version === value.candidateRuntime.version) {
@@ -76,7 +88,7 @@ export function hostLocalSourcePlanMode(plan) {
   parseHostUpdatePlan(plan, plan?.canonicalHome)
   if (plan.schemaVersion === 2) return 'legacy'
   if (plan.schemaVersion === 1 && plan.status === 'current'
-    && ['0.2.0-rc.2', '0.2.1-rc.2', '0.2.2-rc.1', '0.2.2-rc.3', '0.2.2-rc.5'].includes(plan.originalRuntime.version)) return 'same-host'
+    && isSupported02HostVersion(plan.originalRuntime.version)) return 'same-host'
   throw new Error('joint local source migration requires a legacy plan or an unchanged supported Host')
 }
 

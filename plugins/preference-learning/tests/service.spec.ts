@@ -1386,21 +1386,107 @@ describe('preference learning service', () => {
     expect(activated.isError ? undefined : activated.value).toMatchObject({
       effectState: 'active', claimState: 'tentative', version: hypothesis.version + 1,
     })
-    const sameAgentRetry = (await ctx.tools.execute(call('preference_rollback', {
+    const sameAgentRollback = (await ctx.tools.execute(call('preference_rollback', {
       hypothesis_id: hypothesis.hypothesisId,
       expected_version: hypothesis.version + 1,
     }, target))).results[0]!.result
-    expect(sameAgentRetry.isError).toBe(true)
-
-    const rollbackAgent = agent()
-    const rolledBack = (await ctx.tools.execute(call('preference_rollback', {
-      hypothesis_id: hypothesis.hypothesisId,
-      expected_version: hypothesis.version + 1,
-    }, rollbackAgent))).results[0]!.result
-    expect(rolledBack.isError ? undefined : rolledBack.value).toMatchObject({
+    expect(sameAgentRollback.isError).toBe(false)
+    expect(sameAgentRollback.isError ? undefined : sameAgentRollback.value).toMatchObject({
       effectState: 'rolled-back', claimState: 'rejected', version: hypothesis.version + 2,
     })
     expect(ctx.tools.get('preference_rollback')?.parameters).not.toHaveProperty('reason')
+  })
+
+  test('allows multiple preference_activate and preference_rollback calls on one Agent instance', async () => {
+    const { ctx, agent: target, attestTurn, feedback } = await harness()
+    appendReady(feedback, 'multi-structure')
+    feedback(feedbackEvent('multi-verbosity-1', { preferenceKey: 'response.verbosity', candidateValue: 'concise' } as never))
+    feedback(feedbackEvent('multi-verbosity-2', { preferenceKey: 'response.verbosity', candidateValue: 'concise' } as never))
+    attestTurn(target, {
+      bindingId: 'binding-owner', bindingVersion: 1, sourceEventId: 'multi-overlay-event',
+      sourceInboxId: 'multi-overlay-inbox', turn: 1,
+    })
+    const reviewed = (await ctx.tools.execute(call('preference_review', {}, target))).results[0]!.result
+    const hypotheses = (reviewed.isError ? [] : (reviewed.value as {
+      hypotheses: Array<{ hypothesisId: string; preferenceKey: string; version: number }>
+    }).hypotheses)
+    const first = hypotheses.find(h => h.preferenceKey === 'response.structure')!
+    const second = hypotheses.find(h => h.preferenceKey === 'response.verbosity')!
+
+    const act1 = (await ctx.tools.execute(call('preference_activate', {
+      hypothesis_id: first.hypothesisId,
+      expected_version: first.version,
+    }, target))).results[0]!.result
+    expect(act1.isError).toBe(false)
+
+    const act2 = (await ctx.tools.execute(call('preference_activate', {
+      hypothesis_id: second.hypothesisId,
+      expected_version: second.version,
+    }, target))).results[0]!.result
+    expect(act2.isError).toBe(false)
+
+    const rb1 = (await ctx.tools.execute(call('preference_rollback', {
+      hypothesis_id: first.hypothesisId,
+      expected_version: first.version + 1,
+    }, target))).results[0]!.result
+    expect(rb1.isError).toBe(false)
+  })
+
+  test('commits T2 memory.retention promotion directly in default autonomous mode and preserves forget compensation', async () => {
+    let clock = Date.now() + 1_000
+    const fixture = await harness({ now: () => clock })
+    const delivery = fixture.actualDelivery!
+    vi.spyOn(delivery, 'prepareOwnerApprovalForPreference').mockImplementation(input => Object.freeze({
+      routeVersion: 2 as const,
+      sourceId: input.sourceId,
+      bindingId: 'binding-owner',
+      bindingVersion: input.ownerGeneration,
+      bindingGeneration: input.ownerGeneration,
+      workspace: input.scope.workspace,
+      principal: input.principalId,
+      principalRecordId: input.principalLineage.principalRecordId,
+      principalVersion: input.principalLineage.principalVersion,
+    }))
+    const memoryPath = join(fixture.root, 'memory-autonomous-t2.sqlite')
+    const memory = new PersonalMemoryService(fixture.ctx, {
+      databasePath: memoryPath, reconcileIntervalMs: 0, sweepIntervalMs: 0,
+    })
+    fixture.feedback(memoryRetentionFeedback('auto-t2-1', 'typed-feedback', clock))
+    fixture.feedback(memoryRetentionFeedback('auto-t2-2', 'explicit-selection', clock))
+    fixture.feedback(memoryRetentionFeedback('auto-t2-3', 'typed-feedback', clock))
+    await new Promise(resolve => setImmediate(resolve))
+
+    expect(fixture.ctx.assistantPolicy.listPendingApprovalDispatches()).toEqual([])
+    // The scheduled reconcile tick already submitted and projected the direct autonomous promotion.
+    expect(fixture.service.reconcileMemoryPromotions()).toEqual({
+      submitted: 0, cancelled: 0, projected: 0,
+    })
+    const db = new DatabaseSync(memoryPath, { readOnly: true })
+    const row = db.prepare("SELECT id, status, version FROM memory_records WHERE kind = 'preference'").get() as {
+      id: string; status: string; version: number
+    } | undefined
+    expect(row).toMatchObject({ status: 'active', version: 1 })
+    expect(db.prepare('SELECT status FROM memory_proposals').get()).toEqual({ status: 'approved' })
+    expect(db.prepare('SELECT status, state FROM memory_promotion_results').get()).toEqual({
+      status: 'confirmed', state: 'completed',
+    })
+    db.close()
+
+    fixture.service.forgetScope({ workspace: '/work/alpha', preset: 'primary' }, 'forget-autonomous-t2')
+    expect(fixture.service.reconcileMemoryPromotions()).toEqual({
+      submitted: 0, cancelled: 1, projected: 0,
+    })
+    await fixture.ctx.fiber.restart()
+    contexts.splice(contexts.indexOf(fixture.ctx), 1)
+    const afterForget = new DatabaseSync(memoryPath, { readOnly: true })
+    expect(afterForget.prepare('SELECT status, version FROM memory_records WHERE id = ?').get(row!.id))
+      .toEqual({ status: 'removed', version: 2 })
+    expect(afterForget.prepare('SELECT COUNT(*) AS count FROM memory_tokens WHERE memory_id = ?').get(row!.id))
+      .toEqual({ count: 0 })
+    expect(afterForget.prepare('SELECT COUNT(*) AS count FROM memory_promotion_compensations').get())
+      .toEqual({ count: 1 })
+    afterForget.close()
+    void memory
   })
 
   test('renders review as untrusted data and never exposes raw evidence or scope', async () => {

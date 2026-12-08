@@ -1,5 +1,16 @@
 import { createHash } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
+import { BlockAssembler, createUserMessage, type GenerateOptions, type StreamChunk } from '@deepseek-ai/dsh-llm'
+import type {
+  MemoryConflictCluster,
+  MemoryConsolidationInput,
+  MemoryConsolidationResult,
+  MemoryConsolidationRetire,
+  MemoryConsolidationUpsert,
+  MemoryIdentity,
+  MemoryKind,
+  MemoryRecord,
+} from '@dsh-ray/personal-memory'
 import { extractEntities } from './entities.js'
 import { normalizeEntityKey, tokenizeAssociationText } from './tokenize.js'
 import {
@@ -53,7 +64,7 @@ export const DEFAULT_ASSOCIATION_DREAMING_CONFIG: AssociationDreamingNormalizedC
   maxAbstractionsPerRun: 4,
   maxSynonymsPerRun: 16,
   nodeTtlMs: 30 * 86_400_000,
-  allowModelSynthesis: false,
+  allowModelSynthesis: true,
 })
 
 export function normalizeAssociationDreamingConfig(
@@ -98,7 +109,8 @@ export function normalizeAssociationDreamingConfig(
     maxAbstractionsPerRun,
     maxSynonymsPerRun,
     nodeTtlMs,
-    allowModelSynthesis: raw?.allowModelSynthesis === true,
+    allowModelSynthesis:
+      raw?.allowModelSynthesis ?? DEFAULT_ASSOCIATION_DREAMING_CONFIG.allowModelSynthesis,
     ...(typeof raw?.budgetId === 'string' && raw.budgetId.length > 0
       ? { budgetId: raw.budgetId }
       : {}),
@@ -152,6 +164,22 @@ export interface DreamingPolicyPeer {
     request: DreamingPolicyRequest,
     options?: { readonly idempotencyKey?: string; readonly auditDetails?: unknown },
   ) => DreamingPolicyDecision
+  readonly raySelf?: {
+    readonly energySnapshot?: () => {
+      readonly windDown: boolean
+      readonly freeRemainingTokens: number
+      readonly remainingDailyTokens: number
+    }
+    readonly checkFreeEnergyBudget?: (requestedTokens: number) => {
+      readonly allowed: boolean
+      readonly reason: string
+    }
+    readonly tryConsumeFreeEnergy?: (
+      tokens: number,
+      source: string,
+      sessionId?: string,
+    ) => { readonly ok: boolean }
+  }
 }
 
 export interface DreamingDeliveryPeer {
@@ -618,10 +646,14 @@ function evaluateDreamingGate(
         return { allowed: false, reason: 'policy-unavailable' }
       }
     } else if (decision.effect !== 'allow') {
-      return {
-        allowed: false,
-        reason: 'policy-denied',
-        ...(decision.reasonCode !== undefined ? { policyReasonCode: decision.reasonCode } : {}),
+      const allowRayDefaultDeny =
+        input.policy.raySelf !== undefined && decision.reasonCode === 'default-deny'
+      if (!allowRayDefaultDeny) {
+        return {
+          allowed: false,
+          reason: 'policy-denied',
+          ...(decision.reasonCode !== undefined ? { policyReasonCode: decision.reasonCode } : {}),
+        }
       }
     }
   }
@@ -2082,6 +2114,408 @@ export function listDreamRuns(
     synonymsCreated: row.synonyms_created,
     ranAt: row.ran_at,
   }))
+}
+
+export interface AssociationConflictSynthesisInput {
+  readonly runId: string
+  readonly scope: AssociationOwnerScope
+  readonly personalMemory: {
+    readonly inspectMemorySummary?: (options?: { workspace?: string; limit?: number }) => {
+      readonly records: readonly MemoryRecord[]
+      readonly conflicts: readonly MemoryConflictCluster[]
+    }
+    readonly consolidateMemories?: (input: MemoryConsolidationInput) => MemoryConsolidationResult
+  }
+  readonly llm: {
+    readonly listProviders?: () => readonly { readonly id: string }[]
+    readonly listModels?: (provider: string) => Promise<readonly { readonly id: string }[]>
+    readonly stream?: (options: GenerateOptions) => AsyncIterable<StreamChunk>
+  }
+  readonly policy?: DreamingPolicyPeer
+  readonly provider?: string
+  readonly model?: string
+  readonly signal?: AbortSignal
+}
+
+export interface AssociationConflictSynthesisResult {
+  readonly ran: boolean
+  readonly reason: string
+  readonly consolidated: number
+  readonly consolidationId?: string
+}
+
+const ALLOWED_SYNTHESIS_KINDS = new Set<MemoryKind>(['fact', 'experience', 'preference', 'instruction'])
+
+function extractAssociationMemoryIdentity(
+  rec: Partial<Pick<MemoryRecord, 'owner' | 'scope' | 'workspace' | 'agentPreset'>>,
+  fallbackScope: AssociationOwnerScope,
+): MemoryIdentity {
+  const owner = rec.owner === 'agent' ? 'agent' : 'user'
+  const scope = rec.scope === 'workspace' || rec.scope === 'user-global' ? rec.scope : 'workspace'
+  const rawWorkspace =
+    typeof rec.workspace === 'string' && rec.workspace.startsWith('/')
+      ? rec.workspace
+      : fallbackScope.workspace
+  const rawPreset =
+    typeof rec.agentPreset === 'string' && rec.agentPreset.trim() !== ''
+      ? rec.agentPreset.trim()
+      : fallbackScope.agentPreset
+  return Object.freeze({
+    owner,
+    scope,
+    ...(scope === 'workspace' ? { workspace: rawWorkspace } : {}),
+    ...(owner === 'agent' ? { agentPreset: rawPreset } : {}),
+  })
+}
+
+function sameAssociationMemoryIdentity(a: MemoryIdentity, b: MemoryIdentity): boolean {
+  return (
+    a.owner === b.owner
+    && a.scope === b.scope
+    && (a.workspace ?? '') === (b.workspace ?? '')
+    && (a.agentPreset ?? '') === (b.agentPreset ?? '')
+  )
+}
+
+export async function synthesizeAssociationMemoryConflicts(
+  input: AssociationConflictSynthesisInput,
+): Promise<AssociationConflictSynthesisResult> {
+  if (
+    typeof input.personalMemory?.inspectMemorySummary !== 'function'
+    || typeof input.personalMemory?.consolidateMemories !== 'function'
+  ) {
+    return { ran: false, reason: 'personal-memory-unavailable', consolidated: 0 }
+  }
+  if (typeof input.llm?.stream !== 'function') {
+    return { ran: false, reason: 'llm-unavailable', consolidated: 0 }
+  }
+  const raySelf = input.policy?.raySelf
+  if (raySelf === undefined) {
+    return { ran: false, reason: 'ray-self-unavailable', consolidated: 0 }
+  }
+
+  const inspected = input.personalMemory.inspectMemorySummary({
+    workspace: input.scope.workspace,
+    limit: 24,
+  })
+  const recordById = new Map<string, MemoryRecord>()
+  for (const rec of inspected.records ?? []) {
+    if (
+      rec !== null
+      && typeof rec === 'object'
+      && rec.sensitivity === 'private'
+      && (rec.status === undefined || rec.status === 'active')
+      && typeof rec.id === 'string'
+    ) {
+      recordById.set(rec.id, rec)
+    }
+  }
+  const privateConflicts: Array<{ cluster: MemoryConflictCluster; records: MemoryRecord[] }> = []
+  for (const cluster of inspected.conflicts ?? []) {
+    if (cluster === null || typeof cluster !== 'object') continue
+    const privateClusterRecords = (cluster.records ?? []).filter(
+      (rec): rec is MemoryRecord =>
+        rec !== null
+        && typeof rec === 'object'
+        && rec.sensitivity === 'private'
+        && (rec.status === undefined || rec.status === 'active')
+        && typeof rec.id === 'string',
+    )
+    for (const rec of privateClusterRecords) {
+      recordById.set(rec.id, rec)
+    }
+    if (privateClusterRecords.length >= 2) {
+      privateConflicts.push({ cluster, records: privateClusterRecords })
+    }
+  }
+  if (privateConflicts.length === 0) {
+    return { ran: false, reason: 'no-conflicts', consolidated: 0 }
+  }
+
+  if (typeof raySelf.checkFreeEnergyBudget === 'function') {
+    const check = raySelf.checkFreeEnergyBudget(400)
+    if (!check.allowed) {
+      return { ran: false, reason: check.reason || 'free-energy-exhausted', consolidated: 0 }
+    }
+  } else if (typeof raySelf.energySnapshot === 'function') {
+    const snap = raySelf.energySnapshot()
+    if (snap.windDown || snap.freeRemainingTokens < 400 || snap.remainingDailyTokens < 400) {
+      return {
+        ran: false,
+        reason: snap.windDown ? 'daily-energy-wind-down' : 'free-energy-exhausted',
+        consolidated: 0,
+      }
+    }
+  }
+
+  const providers = typeof input.llm.listProviders === 'function' ? input.llm.listProviders() : []
+  const provider =
+    input.provider && (providers.length === 0 || providers.some((p) => p.id === input.provider))
+      ? input.provider
+      : providers.find((p) => typeof p?.id === 'string' && p.id !== '')?.id
+  if (provider === undefined) {
+    return { ran: false, reason: 'model-unavailable', consolidated: 0 }
+  }
+  let model = input.model
+  if (model === undefined) {
+    try {
+      const models = typeof input.llm.listModels === 'function' ? await input.llm.listModels(provider) : []
+      model = models[0]?.id ?? 'ray-fast'
+    } catch {
+      model = 'ray-fast'
+    }
+  }
+
+  const conflictLines = privateConflicts.slice(0, 6).map(({ cluster, records }, idx) => {
+    const items = records
+      .slice(0, 6)
+      .map((r) => `[id=${r.id} v=${r.version} kind=${r.kind}] ${r.content.replace(/\s+/gu, ' ').slice(0, 200)}`)
+      .join(' | ')
+    return `${idx + 1}. [${cluster.kind}:${cluster.key}] ${cluster.reason} -> ${items}`
+  })
+
+  const prompt = [
+    'Analyze the following private memory conflict clusters and propose conservative consolidation actions.',
+    'Return ONLY JSON matching: { "reason": "...", "actions": [{ "op": "replace|merge|retire|add", "targetId": "record-id", "supersedesIds": ["other-record-id"], "kind": "fact|experience|preference|instruction", "content": "merged or updated content" }] }.',
+    'Only cite record IDs listed below. Omit actions if uncertain.',
+    ...conflictLines,
+  ].join('\n')
+
+  const assembler = new BlockAssembler()
+  let totalTokens = 0
+  const stream = input.llm.stream({
+    provider,
+    model,
+    system: 'You are Ray associative memory conflict synthesizer. Resolve private memory contradictions conservatively in JSON.',
+    messages: [
+      createUserMessage({
+        content: [{ type: 'text', text: prompt }],
+        source: { kind: 'user' },
+      }),
+    ],
+    tools: [],
+    maxTokens: 768,
+    ...(input.signal === undefined ? {} : { signal: input.signal }),
+  })
+  for await (const chunk of stream) {
+    if (input.signal?.aborted) {
+      return { ran: false, reason: 'aborted', consolidated: 0 }
+    }
+    if (chunk.type === 'usage') {
+      const u = chunk.usage as { totalTokens?: number; inputTokens?: number; outputTokens?: number }
+      totalTokens =
+        typeof u.totalTokens === 'number'
+          ? u.totalTokens
+          : (u.inputTokens ?? 0) + (u.outputTokens ?? 0)
+    }
+    assembler.push(chunk)
+  }
+
+  try {
+    raySelf.tryConsumeFreeEnergy?.(
+      Math.max(1, totalTokens),
+      `assistant-association:dreaming-synthesis:${input.runId}`,
+    )
+  } catch {
+    // Best-effort free-energy accounting.
+  }
+
+  const text = assembler
+    .blocks()
+    .filter(
+      (b): b is { type: 'text'; text: string } =>
+        b.type === 'text' && typeof (b as { text?: unknown }).text === 'string',
+    )
+    .map((b) => b.text)
+    .join('')
+    .trim()
+  if (text === '') {
+    return { ran: true, reason: 'empty-output', consolidated: 0 }
+  }
+
+  const jsonCandidate = (() => {
+    const fenced = /```(?:json)?\s*([\s\S]*?)\s*```/iu.exec(text)
+    if (fenced?.[1]) return fenced[1]
+    if (text.startsWith('{') && text.endsWith('}')) return text
+    return undefined
+  })()
+  if (jsonCandidate === undefined) {
+    return { ran: true, reason: 'non-json-output', consolidated: 0 }
+  }
+
+  let parsed: { reason?: unknown; actions?: unknown }
+  try {
+    const raw = JSON.parse(jsonCandidate) as unknown
+    if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) {
+      return { ran: true, reason: 'invalid-json-output', consolidated: 0 }
+    }
+    parsed = raw as { reason?: unknown; actions?: unknown }
+  } catch {
+    return { ran: true, reason: 'invalid-json-output', consolidated: 0 }
+  }
+
+  const rawActions = Array.isArray(parsed.actions) ? parsed.actions : []
+  if (rawActions.length === 0) {
+    return { ran: true, reason: 'no-actions', consolidated: 0 }
+  }
+
+  const upserts: MemoryConsolidationUpsert[] = []
+  const retire: MemoryConsolidationRetire[] = []
+  const mutatedIds = new Set<string>()
+  const observedAt = Date.now()
+
+  const resolveAvailable = (id: unknown): MemoryRecord | undefined => {
+    if (typeof id !== 'string') return undefined
+    const clean = id.trim()
+    if (clean === '' || mutatedIds.has(clean)) return undefined
+    return recordById.get(clean)
+  }
+
+  for (const item of rawActions) {
+    if (item === null || typeof item !== 'object' || Array.isArray(item)) continue
+    const act = item as {
+      op?: unknown
+      targetId?: unknown
+      supersedesIds?: unknown
+      kind?: unknown
+      content?: unknown
+    }
+    if (typeof act.op !== 'string' || !['add', 'replace', 'merge', 'retire'].includes(act.op)) continue
+    const extraIds = Array.isArray(act.supersedesIds) ? act.supersedesIds : []
+    if (act.op === 'retire') {
+      for (const cid of [act.targetId, ...extraIds]) {
+        const rec = resolveAvailable(cid)
+        if (rec === undefined) continue
+        mutatedIds.add(rec.id)
+        retire.push({
+          identity: extractAssociationMemoryIdentity(rec, input.scope),
+          id: rec.id,
+          expectedVersion: rec.version,
+          status: 'removed',
+        })
+      }
+      continue
+    }
+
+    const content = typeof act.content === 'string' ? act.content.trim() : ''
+    if (content === '') continue
+    const kind =
+      typeof act.kind === 'string' && ALLOWED_SYNTHESIS_KINDS.has(act.kind as MemoryKind)
+        ? (act.kind as MemoryKind)
+        : undefined
+
+    if (act.op === 'replace' || act.op === 'merge') {
+      const candidates: MemoryRecord[] = []
+      for (const cid of [act.targetId, ...extraIds]) {
+        const rec = resolveAvailable(cid)
+        if (rec !== undefined) {
+          mutatedIds.add(rec.id)
+          candidates.push(rec)
+        }
+      }
+      const primary = candidates[0]
+      if (primary === undefined) continue
+      const primaryIdentity = extractAssociationMemoryIdentity(primary, input.scope)
+      const sameIdentitySupersedes: string[] = []
+      for (const other of candidates.slice(1)) {
+        const otherIdentity = extractAssociationMemoryIdentity(other, input.scope)
+        if (sameAssociationMemoryIdentity(otherIdentity, primaryIdentity)) {
+          sameIdentitySupersedes.push(other.id)
+        } else {
+          retire.push({
+            identity: otherIdentity,
+            id: other.id,
+            expectedVersion: other.version,
+            status: 'superseded',
+            supersededBy: primary.id,
+          })
+        }
+      }
+      upserts.push({
+        op: 'replace',
+        identity: primaryIdentity,
+        id: primary.id,
+        expectedVersion: primary.version,
+        ...(sameIdentitySupersedes.length > 0 ? { supersedesIds: sameIdentitySupersedes } : {}),
+        entry: {
+          kind: kind ?? primary.kind,
+          content,
+          sensitivity: 'private',
+          trust: 'agent-observed',
+          confidence: 0.75,
+          provenance: { source: `association:${input.runId}`, observedAt },
+        },
+      })
+      continue
+    }
+
+    // 'add'
+    const targets: MemoryRecord[] = []
+    for (const cid of [act.targetId, ...extraIds]) {
+      const rec = resolveAvailable(cid)
+      if (rec !== undefined) {
+        mutatedIds.add(rec.id)
+        targets.push(rec)
+      }
+    }
+    const primary = targets[0]
+    const identity: MemoryIdentity =
+      primary !== undefined
+        ? extractAssociationMemoryIdentity(primary, input.scope)
+        : { owner: 'user', scope: 'workspace', workspace: input.scope.workspace }
+    const sameIdentitySupersedes: string[] = []
+    for (const other of targets) {
+      const otherIdentity = extractAssociationMemoryIdentity(other, input.scope)
+      if (sameAssociationMemoryIdentity(otherIdentity, identity)) {
+        sameIdentitySupersedes.push(other.id)
+      } else {
+        retire.push({
+          identity: otherIdentity,
+          id: other.id,
+          expectedVersion: other.version,
+          status: 'superseded',
+        })
+      }
+    }
+    upserts.push({
+      op: 'add',
+      identity,
+      ...(sameIdentitySupersedes.length > 0 ? { supersedesIds: sameIdentitySupersedes } : {}),
+      entry: {
+        kind: kind ?? primary?.kind ?? 'fact',
+        content,
+        sensitivity: 'private',
+        trust: 'agent-observed',
+        confidence: 0.75,
+        provenance: { source: `association:${input.runId}`, observedAt },
+      },
+    })
+  }
+
+  if (upserts.length === 0 && retire.length === 0) {
+    return { ran: true, reason: 'no-valid-actions', consolidated: 0 }
+  }
+
+  const consolidationId = `assoc-dream:${input.runId}`
+  const reason =
+    typeof parsed.reason === 'string' && parsed.reason.trim() !== ''
+      ? parsed.reason.trim().slice(0, 500)
+      : 'Association dreaming memory conflict synthesis'
+  const committed = input.personalMemory.consolidateMemories({
+    consolidationId,
+    idempotencyKey: consolidationId,
+    actor: 'association',
+    reason,
+    workspace: input.scope.workspace,
+    upserts,
+    retire,
+  })
+  return {
+    ran: true,
+    reason: 'consolidated',
+    consolidated: committed.upserted.length + committed.retired.length + committed.supersededIds.length,
+    consolidationId: committed.consolidationId,
+  }
 }
 
 export type { EdgeType }

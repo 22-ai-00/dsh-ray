@@ -378,7 +378,7 @@ describe('installer Host preparation wiring', () => {
     await runInstall({...options,passthrough:['--dsh-version','0.1.5-rc.3'],executor:ports})
     expect(ports.prepareHost).toHaveBeenCalledWith(expect.objectContaining({dshHome:'/new/home',selector:'0.1.5-rc.3'}))
     expect(ports.runInherited).toHaveBeenCalledWith('bash',[
-      '/repo/scripts/install/install-local.sh','--dsh-version','0.1.5-rc.3','--scenario','supervised',
+      '/repo/scripts/install/install-local.sh','--dsh-version','0.1.5-rc.3',
     ],{env:{PATH:'/private/bin',DSH_HOME:'/canonical/home'}})
   })
   test('explicit legacy mode preserves Host preparation and suppresses the default scenario', async () => {

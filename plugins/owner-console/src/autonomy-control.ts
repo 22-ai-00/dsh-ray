@@ -2,7 +2,7 @@ import { execFile as nodeExecFile } from 'node:child_process'
 import { existsSync, lstatSync, realpathSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { isAbsolute, join, resolve } from 'node:path'
-import { isMap, isScalar, isSeq, type YAMLMap, type YAMLSeq } from 'yaml'
+import { isMap, isSeq, type YAMLMap, type YAMLSeq } from 'yaml'
 import {
   loadCliAutoUpdateModule,
   type CliAutoUpdateNotifyTarget,
@@ -61,54 +61,6 @@ export const PROTECTED_PACKAGE_NAMES = new Set([
   '@dsh-ray/assistant-policy',
   '@dsh-ray/assistant-goals',
 ])
-
-const DREAMING_REQUIRED_STRING_FIELDS = ['provider', 'model', 'budgetId'] as const
-const DREAMING_REQUIRED_SCOPE_FIELDS = ['preset', 'principalId', 'ownerRouteId'] as const
-const DREAMING_MAX_BUDGET_AMOUNT = 10_000_000
-
-function isYamlJsTag(tag: string | undefined): boolean {
-  return tag === '!js' || tag === 'tag:yaml.org,2002:js'
-}
-
-function isNonEmptyPlainStringNode(node: unknown): boolean {
-  if (isScalar(node)) {
-    if (isYamlJsTag(node.tag)) return false
-    return typeof node.value === 'string' && node.value.trim().length > 0
-  }
-  return typeof node === 'string' && node.trim().length > 0
-}
-
-function isCanonicalAbsolutePathOrJsNode(node: unknown): boolean {
-  if (isScalar(node)) {
-    if (isYamlJsTag(node.tag)) {
-      return typeof node.value === 'string' && node.value.trim().length > 0
-    }
-    const val = node.value
-    return typeof val === 'string' && val.length >= 1 && isAbsolute(val) && resolve(val) === val
-  }
-  return typeof node === 'string' && node.length >= 1 && isAbsolute(node) && resolve(node) === node
-}
-
-function hasDreamingRequiredFields(config: YAMLMap): boolean {
-  const scopeNode = config.get('scope', true)
-  if (!isMap(scopeNode)) return false
-  if (!isCanonicalAbsolutePathOrJsNode(scopeNode.get('workspace', true))) return false
-  for (const subKey of DREAMING_REQUIRED_SCOPE_FIELDS) {
-    if (!isNonEmptyPlainStringNode(scopeNode.get(subKey, true))) return false
-  }
-  if (!isCanonicalAbsolutePathOrJsNode(config.get('databasePath', true))) return false
-  for (const field of DREAMING_REQUIRED_STRING_FIELDS) {
-    if (!isNonEmptyPlainStringNode(config.get(field, true))) return false
-  }
-  const budgetNode = config.get('budgetAmount', true)
-  const budgetAmount = isScalar(budgetNode)
-    ? (isYamlJsTag(budgetNode.tag) ? undefined : budgetNode.value)
-    : budgetNode
-  return typeof budgetAmount === 'number'
-    && Number.isSafeInteger(budgetAmount)
-    && budgetAmount >= 1
-    && budgetAmount <= DREAMING_MAX_BUDGET_AMOUNT
-}
 
 export interface OwnerConsoleControlDeps {
   readonly runUpgrade?: (input: Readonly<{
@@ -536,16 +488,14 @@ export async function handleOwnerConsoleControlAction(
           const cfg = readConfigMap(row, 'config')
           if (cfg !== undefined) {
             if (spec.rowId === 'dsh-ray-assistant-dreaming') {
-              if (hasDreamingRequiredFields(cfg)) {
-                cfg.set('enabled', true)
-              }
+              cfg.set('enabled', true)
               if (cfg.has('retired')) {
                 cfg.delete('retired')
               }
             } else if (cfg.get('enabled') === false || spec.rowId === 'dsh-ray-assistant-work-items') {
               cfg.set('enabled', true)
             }
-          } else if (spec.rowId === 'dsh-ray-assistant-work-items') {
+          } else if (spec.rowId === 'dsh-ray-assistant-work-items' || spec.rowId === 'dsh-ray-assistant-dreaming') {
             const createdCfg = ensureConfigMap(doc, row, 'config')
             createdCfg.set('enabled', true)
           }

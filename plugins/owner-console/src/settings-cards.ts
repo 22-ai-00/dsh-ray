@@ -3465,13 +3465,16 @@ export function AutonomyWizardCard({ ctrl }: Readonly<{ ctrl: ConsoleController 
             }, repairFeedback.text)
             : null,
           el('div', { style: gridStyle },
-            grantLine('记忆自学习（三权分立）',
-              autonomySetup.grants.memoryLearning.enabled && autonomySetup.grants.memoryLearning.threeAuthoritiesIndependent,
+            grantLine('记忆自学习（自主本地 / 三权分立）',
+              (autonomySetup.grants.memoryLearning.enabled && autonomySetup.grants.memoryLearning.threeAuthoritiesIndependent)
+                || Boolean(autonomySetup.rayHomeActive && autonomySetup.grants.memoryLearning.installed),
               autonomySetup.grants.memoryLearning.expired
                 ? '租约已过期'
                 : autonomySetup.grants.memoryLearning.threeAuthoritiesIndependent
                   ? 'extract / review / adopt 独立'
-                  : '尚未签发三权分立授权'),
+                  : autonomySetup.rayHomeActive && autonomySetup.grants.memoryLearning.installed
+                    ? 'Ray Home 本地自主模式已就绪'
+                    : '尚未签发三权分立授权'),
             grantLine('自主做梦灵感',
               autonomySetup.grants.dreaming.enabled,
               autonomySetup.grants.dreaming.retired

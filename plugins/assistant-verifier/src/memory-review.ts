@@ -9,12 +9,18 @@ import {
 import { acceptanceDigest } from '@dsh-ray/task-acceptance-contract'
 import { SourceReviewStore } from './source-review-store.js'
 import type { SourceReviewModelSelection } from './source-review.js'
-import type { MemoryReviewSourceText, ForegroundMemoryReviewSourceText, MemoryReviewTarget } from './memory-review-native.js'
+import type {
+  MemoryReviewConflictContext,
+  MemoryReviewSourceText,
+  ForegroundMemoryReviewSourceText,
+  MemoryReviewTarget,
+} from './memory-review-native.js'
+export type { MemoryReviewConflictContext } from './memory-review-native.js'
 
 export interface MemoryReviewConfig {
   authorityId: string
   owner: MemoryLearningOwner
-  expiresAt: number
+  expiresAt?: number
   maxReviews: number
   policy: string
   maxInputBytes: number
@@ -41,7 +47,7 @@ export interface MemoryReviewReceipt {
 export interface MemoryReviewAvailability {
   readonly authorityId: string
   readonly authorityDigest: string
-  readonly expiresAt: number
+  readonly expiresAt?: number
   readonly remainingReviews: number
   readonly available: boolean
   readonly workItemExperiences?: true
@@ -50,6 +56,10 @@ export interface MemoryReviewAvailability {
 /** Structural Host-only reader prevents a reverse package dependency on Memory. */
 interface TargetReader {
   inspectLearningTarget(input: { owner: MemoryLearningOwner; id: string; expectedVersion: number }): MemoryReviewTarget | undefined
+  inspectMemorySummary?(options?: { workspace?: string; limit?: number }): {
+    records: readonly { id: string; version: number; kind: string; content: string; owner?: string }[]
+    conflicts: readonly { kind: string; key: string; reason: string; recordIds: readonly string[] }[]
+  }
 }
 
 function exact(value: unknown, required: readonly string[], optional: readonly string[] = []): Record<string, unknown> {
@@ -70,10 +80,11 @@ function bound(value: unknown, min: number, max: number): void {
 }
 
 export function validateMemoryReviewConfig(input: MemoryReviewConfig): MemoryReviewConfig {
-  exact(input, ['authorityId', 'owner', 'expiresAt', 'maxReviews', 'policy', 'maxInputBytes', 'maxOutputTokens', 'timeoutMs'], ['model', 'workItemExperiences'])
+  exact(input, ['authorityId', 'owner', 'maxReviews', 'policy', 'maxInputBytes', 'maxOutputTokens', 'timeoutMs'], ['expiresAt', 'model', 'workItemExperiences'])
   if (Object.hasOwn(input, 'workItemExperiences') && typeof input.workItemExperiences !== 'boolean') throw new Error('memory review invalid workItemExperiences')
   id(input.authorityId); validateMemoryLearningOwner(input.owner)
-  bound(input.expiresAt, 1, Number.MAX_SAFE_INTEGER); bound(input.maxReviews, 1, 10_000)
+  if (Object.hasOwn(input, 'expiresAt') && input.expiresAt !== undefined) bound(input.expiresAt, 1, Number.MAX_SAFE_INTEGER)
+  bound(input.maxReviews, 1, 10_000)
   bound(input.maxInputBytes, 4096, 131_072); bound(input.maxOutputTokens, 1, 8192); bound(input.timeoutMs, 1000, 300_000)
   if (typeof input.policy !== 'string' || !input.policy.trim() || input.policy.includes('\0')
     || !input.policy.isWellFormed() || Buffer.byteLength(input.policy) > 8192) throw new Error('memory review invalid policy')
@@ -85,6 +96,7 @@ export function validateMemoryReviewConfig(input: MemoryReviewConfig): MemoryRev
     if (Object.hasOwn(model, 'reasoningEffort')) id(model.reasoningEffort)
   }
   const normalized = structuredClone(input)
+  if (normalized.expiresAt === undefined) delete normalized.expiresAt
   if (normalized.workItemExperiences !== true) delete normalized.workItemExperiences
   return normalized
 }
@@ -104,13 +116,15 @@ export class MemoryReviewRuntime {
 
   inspectAvailability(input: { owner: MemoryLearningOwner }): MemoryReviewAvailability {
     const authorityDigest = acceptanceDigest(this.#config)
+    const expiresField = this.#config.expiresAt === undefined ? {} : { expiresAt: this.#config.expiresAt }
     let workItemExperiences = false
     const unavailable = (): MemoryReviewAvailability => Object.freeze({ authorityId: this.#config.authorityId,
-      authorityDigest, expiresAt: this.#config.expiresAt, remainingReviews: 0, available: false,
+      authorityDigest, ...expiresField, remainingReviews: 0, available: false,
       ...(workItemExperiences ? { workItemExperiences: true as const } : {}) })
     this.#controller.signal.throwIfAborted()
     const owner = validateMemoryLearningOwner(input.owner)
-    if (acceptanceDigest(owner) !== acceptanceDigest(this.#config.owner) || Date.now() >= this.#config.expiresAt) return unavailable()
+    if (acceptanceDigest(owner) !== acceptanceDigest(this.#config.owner)
+      || (this.#config.expiresAt !== undefined && Date.now() >= this.#config.expiresAt)) return unavailable()
     try {
       const delivery = this.ctx.get('assistantDelivery') as AssistantDeliveryService | undefined
       const evaluation = this.ctx.get('assistantEvaluation') as AssistantEvaluationService | undefined
@@ -132,7 +146,7 @@ export class MemoryReviewRuntime {
       const remainingReviews = this.#store.remaining({ authorityId: this.#config.authorityId,
         authorityDigest, maxReviews: this.#config.maxReviews })
       return Object.freeze({ authorityId: this.#config.authorityId, authorityDigest,
-        expiresAt: this.#config.expiresAt, remainingReviews, available: remainingReviews > 0,
+        ...expiresField, remainingReviews, available: remainingReviews > 0,
         ...(workItemExperiences ? { workItemExperiences: true as const } : {}) })
     } catch { return unavailable() }
   }
@@ -167,11 +181,50 @@ export class MemoryReviewRuntime {
     return { delivery, evaluation }
   }
 
+  #resolveConflictContext(memory: TargetReader | undefined, workspace: string, targetId: string): MemoryReviewConflictContext | undefined {
+    if (typeof memory?.inspectMemorySummary !== 'function') return undefined
+    try {
+      const summary = memory.inspectMemorySummary({ workspace, limit: 50 })
+      const matchingConflicts = (summary?.conflicts ?? [])
+        .filter(conflict => Array.isArray(conflict.recordIds) && conflict.recordIds.includes(targetId))
+        .slice(0, 8)
+      if (matchingConflicts.length === 0) return undefined
+      const relatedIds = new Set<string>()
+      for (const conflict of matchingConflicts) {
+        for (const id of conflict.recordIds) {
+          if (id !== targetId) relatedIds.add(id)
+        }
+      }
+      const relatedRecords = (summary.records ?? [])
+        .filter(record => relatedIds.has(record.id))
+        .slice(0, 8)
+        .map(record => ({
+          id: record.id,
+          version: record.version,
+          kind: record.kind,
+          content: record.content,
+          ...(record.owner === undefined ? {} : { owner: record.owner }),
+        }))
+      return {
+        conflicts: matchingConflicts.map(conflict => ({
+          kind: conflict.kind,
+          key: conflict.key,
+          reason: conflict.reason,
+          recordIds: [...conflict.recordIds],
+        })),
+        ...(relatedRecords.length > 0 ? { relatedRecords } : {}),
+      }
+    } catch {
+      return undefined
+    }
+  }
+
   #currentForeground(request: ForegroundMemoryLearningReviewRequest, includeTarget: boolean, fencedContent?: Readonly<OwnerForegroundTaskSourceContent>): {
-    source: MemoryReviewSourceText; model: SourceReviewModelSelection; target?: MemoryReviewTarget
+    source: MemoryReviewSourceText; model: SourceReviewModelSelection; target?: MemoryReviewTarget; conflictContext?: MemoryReviewConflictContext
   } {
     this.#controller.signal.throwIfAborted()
-    if (Date.now() >= this.#config.expiresAt || acceptanceDigest(request.owner) !== acceptanceDigest(this.#config.owner)) {
+    if ((this.#config.expiresAt !== undefined && Date.now() >= this.#config.expiresAt)
+      || acceptanceDigest(request.owner) !== acceptanceDigest(this.#config.owner)) {
       throw new Error('memory review grant expired or owner changed')
     }
     this.#policy(request, false)
@@ -208,20 +261,24 @@ export class MemoryReviewRuntime {
       ? [source.ownerStatement, source.assistantReply, source.ownerFeedback ?? ''] : [source.ownerStatement]
     if (!quoteSources.some(text => text.includes(request.evidenceQuote))) throw new Error('memory review quotation absent from source')
     let target: MemoryReviewTarget | undefined
+    let conflictContext: MemoryReviewConflictContext | undefined
     if (includeTarget && request.mutation.op !== 'add') {
       const memory = this.ctx.get('personalMemory' as never, false) as unknown as TargetReader | undefined
       target = memory?.inspectLearningTarget({ owner, id: request.mutation.id, expectedVersion: request.mutation.expectedVersion })
       if (!target || target.managed !== true || target.id !== request.mutation.id || target.version !== request.mutation.expectedVersion) {
         throw new Error('memory review target is not the exact managed version')
       }
+      conflictContext = this.#resolveConflictContext(memory, owner.workspace, target.id)
     }
     return { source, model: structuredClone(this.#config.model ?? content.source.execution.modelSelection),
-      ...(target === undefined ? {} : { target }) }
+      ...(target === undefined ? {} : { target }),
+      ...(conflictContext === undefined ? {} : { conflictContext }) }
   }
 
   #assertGrant(request: MemoryLearningReviewRequest): void {
     this.#controller.signal.throwIfAborted()
-    if (Date.now() >= this.#config.expiresAt || acceptanceDigest(request.owner) !== acceptanceDigest(this.#config.owner)) {
+    if ((this.#config.expiresAt !== undefined && Date.now() >= this.#config.expiresAt)
+      || acceptanceDigest(request.owner) !== acceptanceDigest(this.#config.owner)) {
       throw new Error('memory review grant expired or owner changed')
     }
     if (request.protocol === 'memory-learning-review/v2' && this.#config.workItemExperiences !== true) {
@@ -268,7 +325,7 @@ export class MemoryReviewRuntime {
   }
 
   #current(request: MemoryLearningReviewRequest, includeTarget: boolean, fencedTask?: Readonly<OwnerWorkItemLearningTask>): {
-    source: MemoryReviewSourceText; model: SourceReviewModelSelection; target?: MemoryReviewTarget
+    source: MemoryReviewSourceText; model: SourceReviewModelSelection; target?: MemoryReviewTarget; conflictContext?: MemoryReviewConflictContext
   } {
     if (request.protocol === 'memory-learning-review/v1') return this.#currentForeground(request, includeTarget)
     this.#assertGrant(request)
@@ -279,6 +336,7 @@ export class MemoryReviewRuntime {
     const current = this.#workItemSource(request, fencedTask ?? delivery.inspectOwnerWorkItemLearningTask({ authorityId: owner.authorityId,
       principalId: owner.principalId, workspace: owner.workspace, agentPreset: owner.agentPreset, outcomeId: request.source.canonical.outcomeId }))
     let target: MemoryReviewTarget | undefined
+    let conflictContext: MemoryReviewConflictContext | undefined
     if (request.mutation.op !== 'add') {
       const memory = this.ctx.get('personalMemory' as never, false) as unknown as TargetReader | undefined
       target = memory?.inspectLearningTarget({ owner, id: request.mutation.id, expectedVersion: request.mutation.expectedVersion })
@@ -286,9 +344,13 @@ export class MemoryReviewRuntime {
         || target.id !== request.mutation.id || target.version !== request.mutation.expectedVersion) {
         throw new Error('memory review target is not the exact managed experience version')
       }
+      if (includeTarget) {
+        conflictContext = this.#resolveConflictContext(memory, owner.workspace, target.id)
+      }
     }
     this.#assertGrant(request)
-    return { ...current, ...(target === undefined ? {} : { target: structuredClone(target) }) }
+    return { ...current, ...(target === undefined ? {} : { target: structuredClone(target) }),
+      ...(conflictContext === undefined ? {} : { conflictContext }) }
   }
 
   /** No await or nested Delivery reader: locks are held in producer-to-consumer order. */

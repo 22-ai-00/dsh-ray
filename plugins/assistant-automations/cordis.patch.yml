@@ -4,7 +4,7 @@
       inject:
         - assistantPolicy
       config:
-        schedulerEnabled: false
+        schedulerEnabled: true
         tickIntervalMs: 5000
         dutyLeaseMs: 15000
         taskLeaseMs: 30000

@@ -10,7 +10,7 @@ import {
   type ApprovalProposalSnapshot,
 } from '@dsh-ray/assistant-policy'
 import { afterEach, describe, expect, test, vi } from 'vitest'
-import { WikiProposalManager, WikiProposalStore, WikiProposalStoreError } from '../src/proposals.ts'
+import { WikiProposalManager, WikiProposalStore, WikiProposalStoreError, hashWikiJson, wikiProposalId } from '../src/proposals.ts'
 import type { WikiPageInput } from '../src/types.ts'
 import { WikiVault } from '../src/vault.ts'
 
@@ -873,10 +873,37 @@ describe('approval-gated wiki proposals', () => {
     const fields = inspected.prepare('PRAGMA table_info(wiki_proposals)').all() as unknown as Array<{ name: string }>
     inspected.close()
 
-    expect(version.user_version).toBe(4)
+    expect(version.user_version).toBe(5)
     expect(fields.map(field => field.name)).toEqual(expect.arrayContaining(['ttl_ms', 'dispatch_json']))
     expect(legacyProposal).not.toHaveProperty('ttlMs')
     expect(legacyProposal).not.toHaveProperty('dispatch')
+  })
+
+  test('migrates v4 state to v5 by creating wiki_rollback_snapshots while preserving existing proposals', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'personal-wiki-v4-migration-'))
+    temporaryRoots.push(root)
+    const path = join(root, 'wiki-v4.sqlite')
+    const initial = new WikiProposalStore({ path })
+    initial.close()
+    const v4 = new DatabaseSync(path)
+    v4.exec(`
+      DROP TABLE wiki_rollback_snapshots;
+      PRAGMA user_version = 4;
+    `)
+    v4.close()
+
+    const migrated = new WikiProposalStore({ path })
+    expect(migrated.getRollbackSnapshotByRef('wiki:nonexistent')).toBeUndefined()
+    migrated.close()
+    const inspected = new DatabaseSync(path, { readOnly: true })
+    const version = inspected.prepare('PRAGMA user_version').get() as { user_version: number }
+    const tables = inspected.prepare(`
+      SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'wiki_rollback_snapshots'
+    `).all() as unknown as Array<{ name: string }>
+    inspected.close()
+
+    expect(version.user_version).toBe(5)
+    expect(tables).toEqual([{ name: 'wiki_rollback_snapshots' }])
   })
 
   test('refuses a future schema instead of downgrading it', async () => {
@@ -890,5 +917,58 @@ describe('approval-gated wiki proposals', () => {
 
     expect(() => new WikiProposalStore({ path }))
       .toThrowError(expect.objectContaining<Partial<WikiProposalStoreError>>({ code: 'schema-too-new' }))
+  })
+
+  test('propose replays settled autonomous commits without creating orphan Policy proposals', async () => {
+    for (const dispatch of [undefined, v2Dispatch]) {
+      const fixture = await harness()
+      const recover = vi.spyOn(fixture.policy, 'recoverOrCreateProposal')
+      const input = {
+        ...proposalInput(dispatch === undefined ? 'Autonomous headless' : 'Autonomous bound'),
+        idempotencyKey: `wiki:autonomous-replay:${dispatch === undefined ? 'headless' : 'bound'}`,
+        ...(dispatch === undefined ? {} : { dispatch }),
+      }
+      const id = wikiProposalId(input.idempotencyKey)
+      const write = fixture.vault.prepareWrite(input.mutation)
+      const page = fixture.vault.applyPreparedWrite(write)
+      const requestHash = hashWikiJson({
+        idempotencyKey: input.idempotencyKey,
+        requester: input.requester,
+        principal: input.principal,
+        ttlMs: input.ttlMs,
+        mutation: input.mutation,
+        dispatch,
+      })
+      fixture.store.recordAutonomousCommit({
+        proposalId: id,
+        idempotencyKey: input.idempotencyKey,
+        requester: input.requester,
+        principal: input.principal,
+        requestHash,
+        write,
+        expiresAt: 1_000_000,
+        ttlMs: input.ttlMs,
+        ...(dispatch === undefined ? {} : { dispatch }),
+        resultPageId: page.metadata.id,
+      })
+
+      const replayed = fixture.manager.propose(input)
+      expect(replayed).toMatchObject({
+        proposalId: id,
+        policyProposalId: `autonomous:${id}`,
+        status: 'approved',
+        replayed: true,
+        page: { metadata: { id: page.metadata.id } },
+      })
+      expect(recover).not.toHaveBeenCalled()
+      expect(fixture.store.get(id)?.policyProposalId).toBeUndefined()
+      const policyDb = new DatabaseSync(fixture.policyPath, { readOnly: true })
+      const counts = policyDb.prepare('SELECT COUNT(*) AS count FROM approval_proposals').get() as { count: number }
+      policyDb.close()
+      expect(counts.count).toBe(0)
+
+      fixture.store.close()
+      await fixture.ctx.fiber.restart()
+    }
   })
 })

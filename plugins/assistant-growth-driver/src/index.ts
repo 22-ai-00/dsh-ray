@@ -9,9 +9,9 @@ import type { AssistantDeliveryService, OwnerForegroundLearningTask } from '@dsh
 import type { AssistantGoalsService, OwnerGoalExecutionSnapshotInput } from '@dsh-ray/assistant-goals'
 import type { AssistantPolicyService } from '@dsh-ray/assistant-policy'
 import type { AssistantSkillsService } from '@dsh-ray/assistant-skills'
-import { MODEL_PROPOSAL_PROTECTED_PLUGINS, SourceGrowthRunUnavailableError, type AnySourceGrowthRunProducer,
+import { defaultRayPluginStatePath, MODEL_PROPOSAL_PROTECTED_PLUGINS, resolveConfiguredRayHome, SourceGrowthRunUnavailableError, type AnySourceGrowthRunProducer,
   type SourceGrowthRunRequest, type WorkItemSourceGrowthRunBinding, type WorkItemRevisionSourceGrowthRunBinding } from '@dsh-ray/assistant-growth-contract'
-import { Config, normalizeConfig, type AssistantGrowthDriverConfig } from './config.js'
+import { Config, normalizeConfig, type AssistantGrowthDriverConfig, type GrowthDriverHostDefaults, type GrowthOwnerScopeConfig } from './config.js'
 import { mintGrowthAuthority, type GrowthAuthority, type GrowthDeliveryPort } from './deposit.js'
 import {
   readAssociationCandidates,
@@ -80,7 +80,32 @@ interface CredentialService {
   resolve(ref: ReturnType<typeof credentialRef>): Promise<{ value: string } | undefined>
 }
 
-type Policy = Pick<AssistantPolicyService, 'bindInitiator' | 'reserve' | 'finalize' | 'release'>
+interface PolicyRayFreeEnergyPort {
+  energySnapshot?: () => {
+    windDown?: boolean
+    freeRemainingTokens?: number
+    remainingDailyTokens?: number
+  }
+  checkFreeEnergyBudget?: (requestedTokens: number) => {
+    allowed: boolean
+    reason: string
+  }
+  tryConsumeFreeEnergy?: (tokens: number, source: string, sessionId?: string) => unknown
+  setSessionRole?: (sessionId: string, role: string) => void
+}
+
+type Policy = Pick<AssistantPolicyService, 'bindInitiator' | 'reserve' | 'finalize' | 'release'> & {
+  getEmergencyStop?: () => { enabled?: boolean }
+  evaluate?: (request: {
+    subject: { kind: 'background'; id: string; workspace?: string; principal?: string }
+    action: string
+    resource: { kind: string; id: string }
+    context: { initiator: 'background' }
+  }) => { effect: 'allow' | 'deny'; reasonCode?: string }
+  getBudgetConfig?: (budgetId: string) => unknown
+  raySelf?: PolicyRayFreeEnergyPort
+  rayHomeDir?: () => string | undefined
+}
 
 /**
  * cordis 4.0.2 hands cross-plugin service consumers a traceable Proxy whose
@@ -111,6 +136,8 @@ export class AssistantGrowthDriverService extends Service {
   static inject = ['assistantGoals', 'assistantSkills', 'assistantPolicy', 'assistantDelivery', 'agents', 'sessions', 'tools', 'llm']
 
   readonly #config: ReturnType<typeof normalizeConfig>
+  readonly #autoProvisionedScope: boolean
+  #resolvedAutoScope: GrowthOwnerScopeConfig | null = null
   #flight: Promise<void> | undefined
   #active = true
   readonly #abort = new AbortController()
@@ -124,7 +151,57 @@ export class AssistantGrowthDriverService extends Service {
 
   constructor(ctx: Context, input: AssistantGrowthDriverConfig = {}) {
     super(ctx, 'assistantGrowthDriver')
-    this.#config = normalizeConfig(input)
+    const rawInput = (input !== undefined && input !== null && typeof input === 'object' && !Array.isArray(input))
+      ? input
+      : undefined
+    const policyBoot = unwrapService(ctx.get('assistantPolicy' as never, false)) as Policy | undefined
+    let hostDefaults: GrowthDriverHostDefaults | undefined
+    let autoProvisionedScope = false
+    if (policyBoot?.raySelf !== undefined) {
+      const deliveryBoot = unwrapService(ctx.get('assistantDelivery' as never, false)) as {
+        defaultDreamingScopeHint?: () => {
+          workspace?: string
+          preset?: string
+          principalId?: string
+          ownerRouteId?: string
+          activeRoute?: boolean
+        } | undefined
+      } | undefined
+      const hint = deliveryBoot?.defaultDreamingScopeHint?.()
+      const hintScope: GrowthOwnerScopeConfig | undefined = hint !== undefined
+        && typeof hint.workspace === 'string' && hint.workspace.trim() !== ''
+        && typeof hint.preset === 'string' && hint.preset.trim() !== ''
+        && typeof hint.principalId === 'string' && hint.principalId.trim() !== ''
+        && typeof hint.ownerRouteId === 'string' && hint.ownerRouteId.trim() !== ''
+        ? Object.freeze({
+            workspace: hint.workspace.trim(),
+            preset: hint.preset.trim(),
+            principalId: hint.principalId.trim(),
+            ownerRouteId: hint.ownerRouteId.trim(),
+          })
+        : undefined
+      if (hintScope !== undefined && rawInput?.scope === undefined) {
+        autoProvisionedScope = true
+      }
+      const rayHome = typeof policyBoot.rayHomeDir === 'function'
+        ? policyBoot.rayHomeDir()
+        : resolveConfiguredRayHome(undefined)
+      hostDefaults = {
+        ...(hintScope === undefined ? {} : { scope: hintScope }),
+        budgetId: 'assistant-growth-driver-runs',
+        budgetAmount: 1,
+        ...(typeof rayHome === 'string' && rayHome.trim() !== ''
+          ? {
+              usageLearningDatabasePath: defaultRayPluginStatePath(rayHome, 'assistant-growth-driver', 'usage-learning.sqlite'),
+              scanBudgetId: 'assistant-growth-driver-scan',
+              scanBudgetAmount: 1,
+            }
+          : {}),
+      }
+    }
+    this.#config = normalizeConfig(input, hostDefaults)
+    this.#autoProvisionedScope = autoProvisionedScope && this.#config.scope !== null
+    this.#resolvedAutoScope = this.#config.scope
     ctx.effect(() => {
       const timer = this.#config.enabled && this.#config.scope !== null && this.#config.intervalMs > 0
         ? setInterval(() => { void this.wake().catch(() => undefined) }, this.#config.intervalMs) : undefined
@@ -149,6 +226,19 @@ export class AssistantGrowthDriverService extends Service {
         const usage = new UsageLearningRuntime(this.#config, {
           evaluation: usageCtx.assistantEvaluation, automations: usageCtx.assistantAutomations,
           delivery: usageCtx.assistantDelivery, review: input => this.#reviewUsage(input), reviewWorkItem: input => this.#reviewUsage(input),
+          shouldUseFreeEnergyFallback: (budgetId: string) => {
+            if (budgetId !== 'assistant-growth-driver-runs' && budgetId !== 'assistant-growth-driver-scan') {
+              return false
+            }
+            try {
+              const currentPolicy = unwrapService(usageCtx.get('assistantPolicy' as never, false)) as Policy | undefined
+              if (currentPolicy?.raySelf === undefined) return false
+              return typeof currentPolicy.getBudgetConfig !== 'function'
+                || currentPolicy.getBudgetConfig(budgetId) === undefined
+            } catch {
+              return false
+            }
+          },
           inspectWorkItemToolPreauthorization: () => {
             try {
               const policy = unwrapService(usageCtx.get('assistantPolicy'))
@@ -722,15 +812,62 @@ export class AssistantGrowthDriverService extends Service {
     // The revision corridor is enabled per wake only for jobs frozen as
     // revise-created; creation wakes keep the historical revision-forced-off
     // configuration exactly.
-    const config = workItemUsage
+    let config = workItemUsage
       ? { ...this.#config, pluginSourceProposals: { ...this.#config.pluginSourceProposals,
         allowModification: false, allowRevision: workItemUsage.corridor === 'revise-created' } }
-      : this.#config
+      : (this.#autoProvisionedScope && this.#resolvedAutoScope !== null && this.#resolvedAutoScope !== this.#config.scope
+          ? { ...this.#config, scope: this.#resolvedAutoScope }
+          : this.#config)
+    const delivery = unwrapService(this.ctx.get('assistantDelivery')) as Pick<AssistantDeliveryService, 'validateOwnerRoute' | 'commitOwnerAnchoredWorkflowTrace' | 'inspectOwnerModelSelection'> & {
+      listActiveOwnerRouteScopes?: () => readonly {
+        workspace?: string
+        agentPreset?: string
+        principalId?: string
+        authorityId?: string
+      }[]
+      defaultDreamingScopeHint?: () => {
+        workspace?: string
+        preset?: string
+        principalId?: string
+        ownerRouteId?: string
+        activeRoute?: boolean
+      } | undefined
+    }
+    if (this.#autoProvisionedScope && input.usage === undefined) {
+      const activeRoute = delivery.listActiveOwnerRouteScopes?.()[0]
+      if (activeRoute !== undefined
+        && typeof activeRoute.workspace === 'string' && activeRoute.workspace.trim() !== ''
+        && typeof activeRoute.agentPreset === 'string' && activeRoute.agentPreset.trim() !== ''
+        && typeof activeRoute.principalId === 'string' && activeRoute.principalId.trim() !== ''
+        && typeof activeRoute.authorityId === 'string' && activeRoute.authorityId.trim() !== '') {
+        this.#resolvedAutoScope = Object.freeze({
+          workspace: activeRoute.workspace.trim(),
+          preset: activeRoute.agentPreset.trim(),
+          principalId: activeRoute.principalId.trim(),
+          ownerRouteId: activeRoute.authorityId.trim(),
+        })
+        config = { ...config, scope: this.#resolvedAutoScope }
+      } else {
+        const hint = delivery.defaultDreamingScopeHint?.()
+        if (hint?.activeRoute === true
+          && typeof hint.workspace === 'string' && hint.workspace.trim() !== ''
+          && typeof hint.preset === 'string' && hint.preset.trim() !== ''
+          && typeof hint.principalId === 'string' && hint.principalId.trim() !== ''
+          && typeof hint.ownerRouteId === 'string' && hint.ownerRouteId.trim() !== '') {
+          this.#resolvedAutoScope = Object.freeze({
+            workspace: hint.workspace.trim(),
+            preset: hint.preset.trim(),
+            principalId: hint.principalId.trim(),
+            ownerRouteId: hint.ownerRouteId.trim(),
+          })
+          config = { ...config, scope: this.#resolvedAutoScope }
+        }
+      }
+    }
     if (!config.scope) {
       this.#health = { lastWakeAt: startedAt, outcome: 'skipped', reason: 'missing-scope', run: null }
       return
     }
-    const delivery = unwrapService(this.ctx.get('assistantDelivery')) as Pick<AssistantDeliveryService, 'validateOwnerRoute' | 'commitOwnerAnchoredWorkflowTrace' | 'inspectOwnerModelSelection'>
     const policy = unwrapService(this.ctx.get('assistantPolicy' as never, false)) as Policy | undefined
     const goals = unwrapService(this.ctx.get('assistantGoals' as never)) as unknown as Pick<AssistantGoalsService, 'inspectOwnerGoals' | 'inspectOwnerVerifiedWorkflowSource'>
     const skills = unwrapService(this.ctx.get('assistantSkills' as never)) as unknown as Pick<AssistantSkillsService, 'inspectOwnerActiveSkills' | 'inspectOwnerSkillCandidates' | 'stageOwnerVerifiedSuccessCandidate'>
@@ -795,26 +932,73 @@ export class AssistantGrowthDriverService extends Service {
       this.#health = { lastWakeAt: startedAt, outcome: 'skipped', reason: 'missing-policy', run: null, ownerAnchored, ...spreadDreamingHealth, ...spreadAssociationHealth }
       return
     }
+    if (policy.getEmergencyStop?.()?.enabled === true) {
+      this.#health = { lastWakeAt: startedAt, outcome: 'skipped', reason: 'policy:emergency-stop', run: null, ownerAnchored, ...spreadDreamingHealth, ...spreadAssociationHealth }
+      return
+    }
+    if (typeof policy.evaluate === 'function') {
+      const decision = policy.evaluate({
+        subject: { kind: 'background', id: wakeId, workspace: config.scope.workspace, principal: config.scope.principalId },
+        action: 'execute',
+        resource: { kind: 'automation', id: config.budgetId ?? 'assistant-growth-driver' },
+        context: { initiator: 'background' },
+      })
+      if (decision.effect === 'deny' && decision.reasonCode !== 'default-deny') {
+        this.#health = { lastWakeAt: startedAt, outcome: 'skipped', reason: `policy:${decision.reasonCode ?? 'denied'}`, run: null, ownerAnchored, ...spreadDreamingHealth, ...spreadAssociationHealth }
+        return
+      }
+    }
 
     let reservationId: string | undefined
     let reservationSettled = false
     let agentSubmitted = false
+    let usingFreeEnergyFallback = false
     if (input.usage === undefined && config.budgetId !== null && config.budgetAmount !== null) {
-      try {
-        const reservation = policy.reserve({
-          budgetId: config.budgetId,
-          subject: { kind: 'background' as const, id: wakeId, workspace: config.scope.workspace, principal: config.scope.principalId },
-          amount: config.budgetAmount,
-          idempotencyKey: `growth-budget:${wakeId}`,
-        })
-        if (reservation.status !== 'reserved') {
-          this.#health = { lastWakeAt: startedAt, outcome: 'skipped', reason: `budget:${reservation.status}`, run: null, ownerAnchored, ...spreadDreamingHealth, ...spreadAssociationHealth }
-          return
+      const canUseFreeEnergyFallback = policy.raySelf !== undefined && config.budgetId === 'assistant-growth-driver-runs'
+      if (canUseFreeEnergyFallback) {
+        if (typeof policy.raySelf!.checkFreeEnergyBudget === 'function') {
+          const check = policy.raySelf!.checkFreeEnergyBudget(1)
+          if (!check.allowed) {
+            this.#health = { lastWakeAt: startedAt, outcome: 'skipped', reason: `budget:${check.reason || 'free-energy-exhausted'}`, run: null, ownerAnchored, ...spreadDreamingHealth, ...spreadAssociationHealth }
+            return
+          }
+        } else if (typeof policy.raySelf!.energySnapshot === 'function') {
+          const snap = policy.raySelf!.energySnapshot()
+          if (snap.windDown || (snap.freeRemainingTokens ?? 0) <= 0 || (snap.remainingDailyTokens ?? 0) <= 0) {
+            this.#health = { lastWakeAt: startedAt, outcome: 'skipped', reason: `budget:${snap.windDown ? 'daily-energy-wind-down' : 'free-energy-exhausted'}`, run: null, ownerAnchored, ...spreadDreamingHealth, ...spreadAssociationHealth }
+            return
+          }
         }
-        reservationId = reservation.reservationId
-      } catch (error) {
-        this.#health = { lastWakeAt: startedAt, outcome: 'skipped', reason: `budget:${errorMessage(error)}`, run: null, ownerAnchored, ...spreadDreamingHealth, ...spreadAssociationHealth }
-        return
+      }
+      const hasBudgetConfig = typeof policy.getBudgetConfig === 'function'
+        ? policy.getBudgetConfig(config.budgetId) !== undefined
+        : true
+      if (!hasBudgetConfig && canUseFreeEnergyFallback) {
+        usingFreeEnergyFallback = true
+      } else {
+        try {
+          const reservation = policy.reserve({
+            budgetId: config.budgetId,
+            subject: { kind: 'background' as const, id: wakeId, workspace: config.scope.workspace, principal: config.scope.principalId },
+            amount: config.budgetAmount,
+            idempotencyKey: `growth-budget:${wakeId}`,
+          })
+          if (reservation.status !== 'reserved') {
+            this.#health = { lastWakeAt: startedAt, outcome: 'skipped', reason: `budget:${reservation.status}`, run: null, ownerAnchored, ...spreadDreamingHealth, ...spreadAssociationHealth }
+            return
+          }
+          reservationId = reservation.reservationId
+        } catch (error) {
+          const code = (error as { code?: unknown } | null)?.code
+          const msg = errorMessage(error)
+          if (canUseFreeEnergyFallback && typeof policy.getBudgetConfig !== 'function'
+            && (code === 'budget-not-configured' || msg.includes('budget-not-configured') || msg.includes('not configured'))) {
+            usingFreeEnergyFallback = true
+          } else {
+            this.#health = { lastWakeAt: startedAt, outcome: 'skipped', reason: `budget:${msg}`, run: null, ownerAnchored, ...spreadDreamingHealth, ...spreadAssociationHealth }
+            return
+          }
+        }
       }
     }
 
@@ -921,6 +1105,11 @@ export class AssistantGrowthDriverService extends Service {
           ...(input.usage === undefined ? [] : [input.usage.signal])]),
       })
       if (reservationId !== undefined) { policy.finalize(reservationId, config.budgetAmount!); reservationSettled = true }
+      if (usingFreeEnergyFallback && run.usage.inputTokens + run.usage.outputTokens === 0) {
+        try {
+          policy.raySelf?.tryConsumeFreeEnergy?.(1, `assistant-growth-driver:${wakeId}`, run.sessionId)
+        } catch { /* best-effort fallback consumption */ }
+      }
       this.#health = { lastWakeAt: startedAt, outcome: 'ran', reason: run.outcome, run, ownerAnchored, ...nextDreamingHealth, ...nextAssociationHealth }
     } catch (error) {
       if (reservationId !== undefined && !reservationSettled) {

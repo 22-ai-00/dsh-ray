@@ -8,7 +8,20 @@ import { promisify } from 'node:util'
 import { isMap, isScalar, isSeq, type Node, type YAMLMap, type YAMLSeq } from 'yaml'
 
 const execFileAsync = promisify(execFile)
-const supportedHostVersions = new Set(['0.2.1-rc.2', '0.2.2-rc.1', '0.2.2-rc.3', '0.2.2-rc.5'])
+const SEMVER_HOST_RE = /^(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})(?:-rc\.(0|[1-9][0-9]{0,5}))?$/u
+
+/** Check whether a DSH host version satisfies `>=0.2.2-rc.5 <0.3.0` on the stable or `rc` channel. */
+export function isSupportedHostVersion(version: string): boolean {
+  const match = SEMVER_HOST_RE.exec(version)
+  if (match === null) return false
+  const major = Number(match[1])
+  const minor = Number(match[2])
+  const patch = Number(match[3])
+  const rc = match[4] === undefined ? undefined : Number(match[4])
+  if (major !== 0 || minor !== 2 || patch < 2) return false
+  if (patch === 2) return rc === undefined || rc >= 5
+  return true
+}
 
 export type Fail = (message: string) => never
 
@@ -327,7 +340,7 @@ async function validateBoundHostExecutable(executable: string, dshHome: string, 
         name?: string; version?: string; bin?: { dsh?: string }
       }
       if (manifest.name === '@deepseek-ai/dsh') {
-        if (!supportedHostVersions.has(manifest.version ?? '') || typeof manifest.bin?.dsh !== 'string'
+        if (!isSupportedHostVersion(manifest.version ?? '') || typeof manifest.bin?.dsh !== 'string'
           || await realpath(join(hostRoot, manifest.bin.dsh)) !== executable
           || !insideDirectory(hostRoot, executable) || insideDirectory(canonicalHome, hostRoot)) {
           fail('selected dsh executable is not an approved Host')
@@ -336,7 +349,7 @@ async function validateBoundHostExecutable(executable: string, dshHome: string, 
         const bootManifest = JSON.parse(await readFile(hostRequire.resolve('@deepseek-ai/dsh-app-boot/package.json'), 'utf8')) as {
           name?: string; version?: string
         }
-        if (bootManifest.name !== '@deepseek-ai/dsh-app-boot' || !supportedHostVersions.has(bootManifest.version ?? '')) {
+        if (bootManifest.name !== '@deepseek-ai/dsh-app-boot' || !isSupportedHostVersion(bootManifest.version ?? '')) {
           fail('selected dsh boot does not match the Host')
         }
         return executable
@@ -385,7 +398,7 @@ export async function resolveBoundHostExecutable(dshHome: string, fail: Fail): P
   const binding = parsed as { schemaVersion?: unknown; cacheRoot?: unknown; version?: unknown; receiptDigest?: unknown }
   if (binding.schemaVersion !== 1 || typeof binding.cacheRoot !== 'string' || !isAbsolute(binding.cacheRoot)
     || resolve(binding.cacheRoot) !== binding.cacheRoot || typeof binding.version !== 'string'
-    || !supportedHostVersions.has(binding.version) || typeof binding.receiptDigest !== 'string'
+    || !isSupportedHostVersion(binding.version) || typeof binding.receiptDigest !== 'string'
     || !/^[a-f0-9]{64}$/u.test(binding.receiptDigest)) {
     fail('bound host file .dsh-ray-host.json names an unsupported or invalid Host')
   }

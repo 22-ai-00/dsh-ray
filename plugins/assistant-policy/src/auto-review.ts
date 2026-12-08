@@ -58,7 +58,7 @@ const DEFAULT_MAX_TOKENS = 512
 // resolving the same verdict slightly earlier changes nothing; the grace only
 // has to cover abort propagation, not a fresh review budget.
 const HARD_TIMEOUT_GRACE_MS = 250
-const MAX_ARGUMENT_BYTES = 8 * 1_024
+const MAX_ARGUMENT_BYTES = 64 * 1_024
 const MAX_INTENT_BYTES = 4 * 1_024
 const MAX_INTENT_MESSAGES = 3
 const MAX_RATIONALE_CHARS = 1_000
@@ -153,15 +153,42 @@ function boundUtf8(value: string, maxBytes: number): { text: string; truncated: 
 
 const reviewSensitiveKey = /(?:api[-_]?key|authorization|cookie|credential|passphrase|passwd|password|private[-_]?key|secret|token)/iu
 const embeddedSecret = /(?:bearer\s+[a-z0-9._~-]+|\b(?:ghp|github_pat|sk|xox[baprs])[-_][a-z0-9_-]+)/giu
-const assignedSecret = /((?:api[-_]?key|authorization|cookie|credential|passphrase|passwd|password|private[-_]?key|secret|token)\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s]+)/giu
-const naturalLanguageSecret = /\b(?:api[-_ ]?key|authorization|cookie|credential|passphrase|passwd|password|private[-_ ]?key|secret|token)\b\s*(?:(?:is|was|equals?|begins?)\s+|[:=]\s*)\S+/iu
+const NON_SECRET_CODE_OR_PROSE_VALUES = new Set([
+  'string', 'number', 'boolean', 'undefined', 'null', 'true', 'false', 'void', 'never', 'unknown', 'any', 'object',
+  'valid', 'invalid', 'expired', 'missing', 'required', 'optional', 'empty', 'present', 'absent', 'set', 'unset',
+  'configured', 'enabled', 'disabled', 'redacted', '[redacted]', 'ok', 'none', 'ignored',
+])
+const assignedSecret = /((?:api[-_]?key|authorization|cookie|credential|passphrase|passwd|password|private[-_]?key|secret|token)\s*[:=]\s*)("[^"]*"|'[^']*'|`[^`]*`|[^\s;,)}]+)/giu
+const naturalLanguageSecret = /\b(?:api[-_ ]?key|authorization|cookie|credential|passphrase|passwd|password|private[-_ ]?key|secret|token)\b\s*(?:(?:is|was|equals?|begins?)\s+|[:=]\s*)("[^"]*"|'[^']*'|`[^`]*`|[^\s;,)}]+)/giu
 const uriUserInfo = /\b[a-z][a-z0-9+.-]*:\/\/[^\s/@:]+:[^\s/@]+@/iu
 const pemPrivateKey = /-----BEGIN (?:EC |OPENSSH |PGP |RSA )?PRIVATE KEY-----/iu
 const jwtToken = /\beyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}\b/u
 const awsAccessKey = /\b(?:AKIA|ASIA)[A-Z0-9]{16}\b/u
 
+function isNonSecretCodeToken(rawToken: string): boolean {
+  const unquoted = rawToken.trim().replace(/^["'`]+|["'`]+$/gu, '')
+  const normalized = unquoted.toLowerCase()
+  if (NON_SECRET_CODE_OR_PROSE_VALUES.has(normalized)) return true
+  if (/^(?:get|set|create|parse|read|check|validate|resolve|is|has)[A-Za-z0-9_]*\(/u.test(unquoted)) return true
+  return false
+}
+
 function redactReviewString(value: string): string {
-  return value.replace(embeddedSecret, '[REDACTED]').replace(assignedSecret, '$1[REDACTED]')
+  return value
+    .replace(embeddedSecret, '[REDACTED]')
+    .replace(assignedSecret, (full, prefix: string, rhs: string) => (
+      isNonSecretCodeToken(rhs) ? full : `${prefix}[REDACTED]`
+    ))
+}
+
+function hasNaturalLanguageSecret(value: string): boolean {
+  naturalLanguageSecret.lastIndex = 0
+  let match: RegExpExecArray | null
+  while ((match = naturalLanguageSecret.exec(value)) !== null) {
+    const rhs = match[1] ?? ''
+    if (!isNonSecretCodeToken(rhs)) return true
+  }
+  return false
 }
 
 function redactReviewValue(value: unknown, depth = 0): unknown {
@@ -181,7 +208,7 @@ function containsReviewSecret(value: unknown, depth = 0): boolean {
   if (depth > 8) return true
   if (typeof value === 'string') {
     return redactReviewString(value) !== value
-      || naturalLanguageSecret.test(value)
+      || hasNaturalLanguageSecret(value)
       || uriUserInfo.test(value)
       || pemPrivateKey.test(value)
       || jwtToken.test(value)

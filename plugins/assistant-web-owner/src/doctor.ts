@@ -320,6 +320,7 @@ export function inspectAutonomyReadiness(source: string, profile: string, dshHom
     details: { expected: readinessBundleSlugs.length, missing, disabled },
   })
 
+  const rayHomeActive = rayHome !== undefined
   const workItemsLoaded = readinessLoaded(rows, 'assistant-work-items')
   const workItemsEnabled = readinessValue(rows, 'assistant-work-items', 'enabled')
   const workItemsMode = readinessValue(rows, 'assistant-work-items', 'mode')
@@ -329,15 +330,29 @@ export function inspectAutonomyReadiness(source: string, profile: string, dshHom
     workItemsReasons.push({ code: 'work-items-unavailable', message: 'assistant-work-items is not installed and loaded, so no observe ledger can be written' })
   } else {
     if (workItemsEnabled !== true) workItemsReasons.push({ code: 'work-items-not-enabled', message: 'assistant-work-items.enabled is off; the ledger is inert' })
-    if (workItemsMode !== 'observe') workItemsReasons.push({ code: 'work-items-not-observe', message: `assistant-work-items.mode is ${JSON.stringify(workItemsMode ?? null)}; the default assembly stays observe-only` })
+    const workItemsModeAllowed = rayHomeActive
+      ? (workItemsMode === undefined || workItemsMode === 'active' || workItemsMode === 'observe')
+      : workItemsMode === 'observe'
+    if (!workItemsModeAllowed) {
+      workItemsReasons.push({
+        code: 'work-items-not-observe',
+        message: rayHomeActive
+          ? `assistant-work-items.mode is ${JSON.stringify(workItemsMode ?? null)}; expected 'active' or 'observe'`
+          : `assistant-work-items.mode is ${JSON.stringify(workItemsMode ?? null)}; the default assembly stays observe-only`,
+      })
+    }
     if (intakeLedger !== true) workItemsReasons.push({ code: 'work-items-intake-disabled', message: 'assistant-work-items.intakeLedger.enabled is off; inbound metadata is not recorded' })
   }
   checks.push({
     id: 'work-items-observe-intake', required: true,
     status: workItemsReasons.length === 0 ? 'ready' : 'not-ready',
-    summary: workItemsReasons.length === 0 ? 'observe ledger enabled with the deterministic intake ledger' : 'observe ledger / intake not assembled',
+    summary: workItemsReasons.length === 0
+      ? (rayHomeActive && (workItemsMode === 'active' || workItemsMode === undefined)
+          ? 'active work-items mode enabled with the deterministic intake ledger under Ray Home'
+          : 'observe ledger enabled with the deterministic intake ledger')
+      : 'observe ledger / intake not assembled',
     reasons: workItemsReasons,
-    details: { enabled: workItemsEnabled === true, mode: workItemsMode ?? null, intakeLedgerEnabled: intakeLedger === true },
+    details: { enabled: workItemsEnabled === true, mode: workItemsMode ?? null, intakeLedgerEnabled: intakeLedger === true, rayHomeActive },
   })
 
   const proactiveLoaded = readinessLoaded(rows, 'assistant-proactive')

@@ -24,8 +24,10 @@ describe('dsh-ray-personal-wiki', () => {
 
   test('ships bounded private defaults and verified rc.1 peers', () => {
     expect(bundle).not.toContain('dshHomePath(')
+    expect(bundle).toContain('approvalMode: autonomous')
     expect(bundle).toContain('readMaxBytes: 8192')
     expect(bundle).toContain('- assistantPolicy')
+    expect(entrypoint.PersonalWikiService.Config({})).toMatchObject({ approvalMode: 'autonomous' })
     expect(manifest.dependencies['@deepseek-ai/schemastery']).toBe('catalog:')
     expect(manifest.peerDependencies['@deepseek-ai/dsh-skill']).toBe('>=0.2.2-rc.5 <0.3.0')
     expect(manifest.peerDependencies['@dsh-ray/assistant-policy']).toBe('>=0.1.0 <0.3.0')

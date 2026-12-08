@@ -1,3 +1,4 @@
+import { acceptanceCanonicalJson } from '@dsh-ray/task-acceptance-contract'
 import { chmodSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -429,7 +430,7 @@ describe('work-item outcome ledger', () => {
     const { path, root } = legacyDatabase(2)
     const reopened = new WorkItemStore(path)
     try {
-      expect(reopened.stats()).toMatchObject({ schemaVersion: 14, items: 1, outcomes: 0, pendingOutcomes: 0 })
+      expect(reopened.stats()).toMatchObject({ schemaVersion: 15, items: 1, outcomes: 0, pendingOutcomes: 0 })
       // The old item and its report survive untouched, claims keep their id.
       expect(reopened.findItemById('item-legacy')).toMatchObject({ state: 'blocked' })
       expect(reopened.reports('item-legacy')).toHaveLength(1)
@@ -448,7 +449,7 @@ describe('work-item outcome ledger', () => {
     const { path, root } = legacyDatabase(3)
     const reopened = new WorkItemStore(path)
     try {
-      expect(reopened.stats()).toMatchObject({ schemaVersion: 14, items: 1, dispatches: 1, outcomes: 0 })
+      expect(reopened.stats()).toMatchObject({ schemaVersion: 15, items: 1, dispatches: 1, outcomes: 0 })
       // The stored identity is preserved verbatim: generation 0 is the
       // admission event, so an in-flight wake stays valid across the upgrade.
       expect(reopened.getDispatch('item-legacy')).toMatchObject({
@@ -472,7 +473,7 @@ describe('work-item outcome ledger', () => {
     const { path, root } = v4Database()
     const reopened = new WorkItemStore(path)
     try {
-      expect(reopened.stats()).toMatchObject({ schemaVersion: 14, items: 1, outcomes: 1, evaluationPending: 1 })
+      expect(reopened.stats()).toMatchObject({ schemaVersion: 15, items: 1, outcomes: 1, evaluationPending: 1 })
       // Existing rows keep their ledger facts and default to an unexported state.
       expect(reopened.latestOutcome('item-legacy')).toMatchObject({
         revision: 2,
@@ -502,7 +503,7 @@ describe('work-item outcome ledger', () => {
     const { path, root } = legacyDatabase(1)
     const reopened = new WorkItemStore(path)
     try {
-      expect(reopened.stats()).toMatchObject({ schemaVersion: 14, items: 1, outcomes: 0 })
+      expect(reopened.stats()).toMatchObject({ schemaVersion: 15, items: 1, outcomes: 0 })
       expect(reopened.reports('item-legacy')).toHaveLength(1)
       // v1 had no surrogate key; the rebuild assigns a fresh claim_id.
       const claimRow = reopened.findClaimByRun('run-legacy')
@@ -510,6 +511,97 @@ describe('work-item outcome ledger', () => {
       expect(claimRow?.claimId).toBeGreaterThan(0)
     } finally {
       reopened.close()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  test('migrates work_item.scope_expires_at to nullable in v15 with foreign keys intact and round-trips omitted expiresAt as SQL NULL', () => {
+    const { path, root } = v4Database()
+    const reopened = new WorkItemStore(path)
+    try {
+      expect(reopened.stats().schemaVersion).toBe(15)
+      const legacy = reopened.findItemById('item-legacy')!
+      expect(legacy.scope.expiresAt).toBe(1_700_086_400_000)
+
+      const nonExpiringScope = {
+        workspace: '/work/alpha',
+        preset: 'primary',
+        principalId: 'owner:me',
+        ownerRouteId: 'route-1',
+      } as const
+      const now = 1_700_000_010_000
+      const created = reopened.admitItem(
+        {
+          id: 'item-non-expiring',
+          dedupKey: 'dedup-non-expiring',
+          dedupBucket: 0,
+          sourceId: 'work-items/v1',
+          kind: 'learning',
+          externalId: 'ext-non-expiring',
+          title: 'Non-expiring local item',
+          brief: 'Brief',
+          briefTruncated: false,
+          originBindingId: 'binding-origin-1',
+          acceptanceRef: null,
+          scope: nonExpiringScope,
+          owner: {
+            principalRecordId: 'principal-1',
+            principalVersion: 7,
+            workspace: '/work/alpha',
+            agentPreset: 'primary',
+            bindingVersion: 3,
+            generation: 2,
+          },
+          workerAutomationId: 'work-items-worker',
+          authority: null,
+          state: 'queued',
+          stateReason: null,
+          attempt: 0,
+          maxAttempts: 3,
+          leaseUntil: null,
+          leaseRunId: null,
+          occurrenceId: null,
+          workDir: '/work/alpha/item-non-expiring',
+          lastReportStatus: null,
+          observed: false,
+          createdAt: now,
+          updatedAt: now,
+        },
+        { kind: 'admitted', actor: 'admission', detail: { reason: 'ootb' } },
+        {
+          itemId: 'item-non-expiring',
+          automationId: 'work-items-worker',
+          eventId: 'evt-non-expiring',
+          occurredAt: now,
+          generation: 0,
+          wakeAttempts: 0,
+          state: 'pending',
+          occurrenceId: null,
+          reason: 'admitted',
+          createdAt: now,
+          updatedAt: now,
+        },
+      )
+      expect('expiresAt' in created.scope).toBe(false)
+      expect(() => acceptanceCanonicalJson(created.scope)).not.toThrow()
+
+      const reloaded = reopened.findItemById('item-non-expiring')!
+      expect('expiresAt' in reloaded.scope).toBe(false)
+      expect(reloaded.scope.expiresAt).toBeUndefined()
+      expect(() => acceptanceCanonicalJson(reloaded.scope)).not.toThrow()
+      reopened.close()
+
+      const raw = new DatabaseSync(path, { readOnly: true })
+      try {
+        const row = raw.prepare('SELECT scope_expires_at FROM work_item WHERE id = ?').get('item-non-expiring') as { scope_expires_at: unknown }
+        expect(row.scope_expires_at).toBeNull()
+        const fkViolations = raw.prepare('PRAGMA foreign_key_check').all()
+        expect(fkViolations).toEqual([])
+      } finally {
+        raw.close()
+      }
+    } finally {
+      if (!reopened.closed) reopened.close()
       rmSync(root, { recursive: true, force: true })
     }
   })

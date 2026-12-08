@@ -86,19 +86,21 @@ describe('personal assistant P1 composition', () => {
     const promoted = ctx.memoryWikiBridge.promote(agent, { memoryIds: [record.id], principal: 'owner:me',
       title: 'Atlas context', type: 'project', status: 'draft', tags: ['atlas'], aliases: [],
       synthesis: 'Atlas is designed around local-first state.', target: { op: 'create' } })
-    const page = ctx.personalWiki.decideProposal({ proposalId: promoted.proposalId, principal: 'owner:me',
-      expectedVersion: 1, decision: 'approved', reason: 'reviewed' }).page!
+    const page = promoted.status === 'approved'
+      ? promoted.page!
+      : ctx.personalWiki.decideProposal({ proposalId: promoted.proposalId, principal: 'owner:me',
+          expectedVersion: 1, decision: 'approved', reason: 'reviewed' }).page!
     const pinned = ctx.memoryWikiBridge.pin(agent, { wikiRef: `wiki://${page.metadata.id}`, principal: 'owner:me',
       summary: 'Atlas context is documented in the personal Wiki.',
       identity: { owner: 'user', scope: 'workspace', workspace: '/work/alpha' }, kind: 'fact' })
-    expect(pinned.status).toBe('pending')
+    expect(pinned.status).toBe('approved')
 
     await ctx.eventTriggers.pollOnce(); await writeFile(watched, 'v2'); await ctx.eventTriggers.pollOnce()
     expect(ctx.eventTriggers.health()).toMatchObject({ pendingEvents: 0, deliveredEvents: 1 })
     expect(ctx.assistantHeartbeat.health()).toEqual({ active: 0, paused: 1, empty: 1 })
     const report = ctx.assistantHealth.report(agent)
     expect(report).toMatchObject({ ready: true, providers: expect.arrayContaining([
-      { id: 'personalMemory', status: 'ready', metrics: expect.objectContaining({ activeRecords: 1, pendingProposals: 1 }) },
+      { id: 'personalMemory', status: 'ready', metrics: expect.objectContaining({ activeRecords: 2, pendingProposals: 0 }) },
       { id: 'personalWiki', status: 'ready', metrics: expect.objectContaining({ pages: 1 }) },
       { id: 'eventTriggers', status: 'ready', metrics: expect.objectContaining({ deliveredEvents: 1 }) },
     ]) })

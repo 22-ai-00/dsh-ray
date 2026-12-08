@@ -65,6 +65,16 @@ test('availability is a current owner and Policy read of the durable finite gran
       expect(runtime.inspectAvailability({ owner })).toMatchObject({ remainingReviews: 0, available: false })
       expect(open({ maxReviews: 3 }).inspectAvailability({ owner })).toMatchObject({ remainingReviews: 0, available: false })
       expect(open({ expiresAt: Date.now() - 1 }).inspectAvailability({ owner })).toMatchObject({ remainingReviews: 0, available: false })
+      const nonExpiringConfig = { ...config }
+      delete nonExpiringConfig.expiresAt
+      const nonExpiring = new MemoryReviewRuntime(ctx, nonExpiringConfig, dbPath)
+      runtimes.push(nonExpiring)
+      expect(nonExpiring.inspectAvailability({ owner })).toEqual({
+        authorityId: config.authorityId,
+        authorityDigest: acceptanceDigest(nonExpiringConfig),
+        remainingReviews: 0,
+        available: false,
+      })
       expect(counts()).toEqual({ grants: 1, reviews: 2 })
       // Unknown claims have no terminal result and must not be dispatched by this probe.
       expect(store.inspect({ ...grant, operationId: 'review:1', requestDigest: 'b'.repeat(64),

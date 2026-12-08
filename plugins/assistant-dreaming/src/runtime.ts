@@ -9,12 +9,17 @@ import type { AssistantEvaluationService } from '@dsh-ray/assistant-evaluation'
 import type { AssistantGoalsService } from '@dsh-ray/assistant-goals'
 import type { AssistantPolicyService } from '@dsh-ray/assistant-policy'
 import type { AssistantSkillsService } from '@dsh-ray/assistant-skills'
+import type {
+  MemoryConsolidationRetire,
+  MemoryConsolidationUpsert,
+  MemoryIdentity,
+} from '@dsh-ray/personal-memory'
 import { acceptanceDigest } from '@dsh-ray/task-acceptance-contract'
 import { Config, hasCompleteDreamingPrerequisites, normalizeConfig, type DreamingConfig, type NormalizedDreamingConfig } from './config.js'
 import { DreamStore, ownData, type DreamIdea, type IdeaEvent, type IdeaState } from './store.js'
 import { decideTrigger, localDayKey, assignTicket, rollLottery, matchTickets, type LotterySubject } from './trigger.js'
-import { buildDreamMaterial, type DreamMaterial, type DreamPersonalMemoryPort } from './projection.js'
-import { runDreamAgent, type DreamAgentModel } from './dream-agent.js'
+import { buildDreamMaterial, resolveDreamMemoryTargets, type DreamMaterial, type DreamPersonalMemoryPort } from './projection.js'
+import { runDreamAgent, type DreamAgentModel, type DreamConsolidationAction } from './dream-agent.js'
 import { enqueueDreamNotification } from './notify.js'
 
 /** Bounds how many recorded ideas may hold recall tickets per wake. */
@@ -68,7 +73,19 @@ interface DreamPorts {
   skills: Pick<AssistantSkillsService, 'inspectOwnerActiveSkills' | 'inspectOwnerSkillCandidates'>
 }
 
-type PolicyPort = Partial<Pick<AssistantPolicyService, 'authorize' | 'evaluate' | 'getBudgetConfig' | 'getEmergencyStop'>>
+type PolicyPort = Partial<Pick<AssistantPolicyService, 'authorize' | 'evaluate' | 'getBudgetConfig' | 'getEmergencyStop'>> & {
+  readonly raySelf?: {
+    readonly energySnapshot?: () => {
+      readonly windDown: boolean
+      readonly freeRemainingTokens: number
+      readonly remainingDailyTokens: number
+    }
+    readonly checkFreeEnergyBudget?: (requestedTokens: number) => {
+      readonly allowed: boolean
+      readonly reason: string
+    }
+  }
+}
 type LlmReadPort = {
   listProviders?: () => readonly { id: string }[]
   resolveModelInfo?: (provider: string, model: string, signal?: AbortSignal) => Promise<unknown>
@@ -607,12 +624,55 @@ export class AssistantDreamingService extends Service {
       if (typeof policy.getEmergencyStop === 'function' && policy.getEmergencyStop().enabled === true) {
         return { ok: false, reason: 'policy-emergency-stop', failureClass: 'policy', failureCode: 'dream-policy-denied' }
       }
+      const checkRayFreeEnergy = (): PrerequisiteCheck | undefined => {
+        const raySelf = policy.raySelf
+        if (raySelf === undefined) return undefined
+        if (typeof raySelf.checkFreeEnergyBudget === 'function') {
+          const check = raySelf.checkFreeEnergyBudget(1)
+          if (!check.allowed) {
+            return { ok: false, reason: check.reason || 'free-energy-exhausted', failureClass: 'budget', failureCode: 'dream-budget-unavailable' }
+          }
+          return { ok: true }
+        }
+        if (typeof raySelf.energySnapshot === 'function') {
+          const snap = raySelf.energySnapshot()
+          if (snap.windDown || snap.freeRemainingTokens <= 0 || snap.remainingDailyTokens <= 0) {
+            return {
+              ok: false,
+              reason: snap.windDown ? 'daily-energy-wind-down' : 'free-energy-exhausted',
+              failureClass: 'budget',
+              failureCode: 'dream-budget-unavailable',
+            }
+          }
+          return { ok: true }
+        }
+        return undefined
+      }
+
+      let usingRayFreeEnergyFallback = false
       if (typeof policy.getBudgetConfig === 'function') {
         const budget = policy.getBudgetConfig(this.#budgetId)
-        if (budget === undefined || budget.metric !== 'automation-runs' || budget.limit < this.#budgetAmount) {
+        if (budget !== undefined) {
+          if (budget.metric !== 'automation-runs' || budget.limit < this.#budgetAmount) {
+            return { ok: false, reason: 'budget-unavailable', failureClass: 'budget', failureCode: 'dream-budget-unavailable' }
+          }
+          if (this.#budgetId === 'assistant-dreaming-runs' && policy.raySelf !== undefined) {
+            const energyCheck = checkRayFreeEnergy()
+            if (energyCheck !== undefined && !energyCheck.ok) return energyCheck
+          }
+        } else if (this.#budgetId === 'assistant-dreaming-runs' && policy.raySelf !== undefined) {
+          const energyCheck = checkRayFreeEnergy()
+          if (energyCheck !== undefined && !energyCheck.ok) return energyCheck
+          usingRayFreeEnergyFallback = true
+        } else {
           return { ok: false, reason: 'budget-unavailable', failureClass: 'budget', failureCode: 'dream-budget-unavailable' }
         }
+      } else if (this.#budgetId === 'assistant-dreaming-runs' && policy.raySelf !== undefined) {
+        const energyCheck = checkRayFreeEnergy()
+        if (energyCheck !== undefined && !energyCheck.ok) return energyCheck
+        usingRayFreeEnergyFallback = true
       }
+
       if (typeof policy.evaluate === 'function') {
         const decision = policy.evaluate({
           subject: {
@@ -626,7 +686,11 @@ export class AssistantDreamingService extends Service {
           context: { initiator: 'background' },
         })
         if (decision.effect !== 'allow') {
-          return { ok: false, reason: 'policy-denied', failureClass: 'policy', failureCode: 'dream-policy-denied' }
+          const allowDefaultDenyFallback = (usingRayFreeEnergyFallback || (this.#budgetId === 'assistant-dreaming-runs' && policy.raySelf !== undefined))
+            && decision.reasonCode === 'default-deny'
+          if (!allowDefaultDenyFallback) {
+            return { ok: false, reason: 'policy-denied', failureClass: 'policy', failureCode: 'dream-policy-denied' }
+          }
         }
       }
     }
@@ -839,6 +903,128 @@ export class AssistantDreamingService extends Service {
       store.beginDream(runId, occurrence, decision.dayKey, now, decision.drawDigest)
       submitted = true
       this.#lastRunAt = now
+      const sameMemoryIdentity = (a: MemoryIdentity, b: MemoryIdentity): boolean =>
+        a.owner === b.owner
+        && a.scope === b.scope
+        && (a.workspace ?? '') === (b.workspace ?? '')
+        && (a.agentPreset ?? '') === (b.agentPreset ?? '')
+
+      const onConsolidate = typeof personalMemory?.consolidateMemories === 'function'
+        ? (actions: readonly DreamConsolidationAction[]) => {
+            const upserts: MemoryConsolidationUpsert[] = []
+            const retire: MemoryConsolidationRetire[] = []
+            const mutatedIds = new Set<string>()
+            const observedAt = Date.now()
+            for (const act of actions) {
+              const targets = resolveDreamMemoryTargets(seedMaterial, act.evidenceRefs)
+                .filter(target => !mutatedIds.has(target.id))
+              if (act.action === 'retire') {
+                if (targets.length === 0) {
+                  throw new Error('assistant-dreaming: retire action resolved zero active memory targets')
+                }
+                for (const target of targets) {
+                  mutatedIds.add(target.id)
+                  retire.push({
+                    identity: target.identity,
+                    id: target.id,
+                    expectedVersion: target.expectedVersion,
+                    status: 'removed',
+                  })
+                }
+                continue
+              }
+              if (act.action === 'replace' || act.action === 'merge') {
+                if (targets.length === 0) {
+                  throw new Error(`assistant-dreaming: ${act.action} action resolved zero active memory targets`)
+                }
+                const primary = targets[0]!
+                mutatedIds.add(primary.id)
+                const sameIdentitySupersedes: string[] = []
+                for (const other of targets.slice(1)) {
+                  mutatedIds.add(other.id)
+                  if (sameMemoryIdentity(other.identity, primary.identity)) {
+                    sameIdentitySupersedes.push(other.id)
+                  } else {
+                    retire.push({
+                      identity: other.identity,
+                      id: other.id,
+                      expectedVersion: other.expectedVersion,
+                      status: 'superseded',
+                      supersededBy: primary.id,
+                    })
+                  }
+                }
+                upserts.push({
+                  op: 'replace',
+                  identity: primary.identity,
+                  id: primary.id,
+                  expectedVersion: primary.expectedVersion,
+                  ...(sameIdentitySupersedes.length > 0 ? { supersedesIds: sameIdentitySupersedes } : {}),
+                  entry: {
+                    kind: act.kind ?? primary.kind,
+                    content: act.content!,
+                    sensitivity: 'private',
+                    trust: 'agent-observed',
+                    confidence: 0.75,
+                    provenance: { source: `dreaming:${runId}`, observedAt },
+                  },
+                })
+                continue
+              }
+              // 'add'
+              const primary = targets[0]
+              const identity: MemoryIdentity = primary?.identity ?? {
+                owner: 'user',
+                scope: 'workspace',
+                workspace: scopeConfig.workspace,
+              }
+              const sameIdentitySupersedes: string[] = []
+              for (const other of targets) {
+                mutatedIds.add(other.id)
+                if (sameMemoryIdentity(other.identity, identity)) {
+                  sameIdentitySupersedes.push(other.id)
+                } else {
+                  retire.push({
+                    identity: other.identity,
+                    id: other.id,
+                    expectedVersion: other.expectedVersion,
+                    status: 'superseded',
+                  })
+                }
+              }
+              upserts.push({
+                op: 'add',
+                identity,
+                ...(sameIdentitySupersedes.length > 0 ? { supersedesIds: sameIdentitySupersedes } : {}),
+                entry: {
+                  kind: act.kind ?? primary?.kind ?? 'fact',
+                  content: act.content!,
+                  sensitivity: 'private',
+                  trust: 'agent-observed',
+                  confidence: 0.75,
+                  provenance: { source: `dreaming:${runId}`, observedAt },
+                },
+              })
+            }
+            const consolidationResult = personalMemory.consolidateMemories!({
+              consolidationId: `dreaming:${input.occurrenceId}`,
+              idempotencyKey: `dreaming:${input.occurrenceId}`,
+              actor: 'dreaming',
+              reason: actions.map(a => a.reason).join('; ').slice(0, 500) || 'Dreaming memory consolidation',
+              workspace: scopeConfig.workspace,
+              upserts,
+              retire,
+            })
+            const total = consolidationResult.upserted.length
+              + consolidationResult.retired.length
+              + consolidationResult.supersededIds.length
+            return {
+              consolidated: total,
+              summary: `Consolidated ${consolidationResult.upserted.length} upserted, ${consolidationResult.retired.length + consolidationResult.supersededIds.length} retired/superseded`,
+            }
+          }
+        : undefined
+
       const result = await runDreamAgent({
         ctx: this.ctx,
         wakeId: input.occurrenceId,
@@ -846,6 +1032,7 @@ export class AssistantDreamingService extends Service {
         model,
         scope: scopeConfig,
         material: seedMaterial,
+        ...(onConsolidate === undefined ? {} : { onConsolidate }),
         recallHits: hits.map(hit => {
           const focus = { kind: hit.subject.kind, key: hit.subject.key,
             ticketValue: hit.ticketValue, distance: hit.distance }

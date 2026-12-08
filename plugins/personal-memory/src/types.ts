@@ -14,7 +14,7 @@ export type MemoryScope = 'user-global' | 'workspace'
 export type MemoryKind = 'experience' | 'fact' | 'instruction' | 'preference'
 export type MemorySensitivity = 'private' | 'sensitive'
 export type MemoryTrust = 'agent-observed' | 'external' | 'user-confirmed'
-export type MemoryStatus = 'active' | 'removed'
+export type MemoryStatus = 'active' | 'removed' | 'superseded'
 
 /**
  * Host-attested durable owner identity. This value is deliberately separate
@@ -77,6 +77,8 @@ export interface MemoryRecord extends MemoryEntryInput, MemoryIdentity {
   id: string
   contentHash: string
   status: MemoryStatus
+  supersededBy?: string
+  supersededAt?: number
   createdAt: number
   updatedAt: number
   version: number
@@ -286,4 +288,76 @@ export interface MemoryExportDocument {
 
 export interface MemoryImportBatchResult {
   proposals: readonly MemoryProposalResult[]
+}
+
+export interface MemoryConflictCluster {
+  readonly kind: 'claim-key' | 'semantic-overlap'
+  readonly key: string
+  readonly reason: string
+  readonly similarity?: number
+  readonly recordIds: readonly string[]
+  readonly records: readonly MemoryRecord[]
+}
+
+export type MemoryConsolidationActor =
+  | 'agent-tool'
+  | 'reflection'
+  | 'dreaming'
+  | 'memory-learning'
+  | 'association'
+  | 'preference-learning'
+
+export interface MemoryConsolidationUpsert {
+  op: 'add' | 'replace'
+  identity: MemoryIdentity
+  id?: string
+  expectedVersion?: number
+  supersedesIds?: readonly string[]
+  entry: MemoryEntryInput
+}
+
+export interface MemoryConsolidationRetire {
+  identity: MemoryIdentity
+  id: string
+  expectedVersion: number
+  status?: 'removed' | 'superseded'
+  supersededBy?: string
+}
+
+export interface MemoryConsolidationInput {
+  consolidationId: string
+  idempotencyKey: string
+  actor: MemoryConsolidationActor
+  reason: string
+  namespace?: MemoryOwnerNamespace
+  workspace?: string
+  upserts?: readonly MemoryConsolidationUpsert[]
+  retire?: readonly MemoryConsolidationRetire[]
+}
+
+export interface MemoryConsolidationResult {
+  readonly consolidationId: string
+  readonly upserted: readonly MemoryRecord[]
+  readonly retired: readonly MemoryRecord[]
+  readonly supersededIds: readonly string[]
+  readonly replayed: boolean
+}
+
+export interface MemoryConsolidationPort {
+  inspectMemorySummary(options?: { workspace?: string; limit?: number }): {
+    records: readonly MemoryRecord[]
+    conflicts: readonly MemoryConflictCluster[]
+  }
+  consolidateMemories(input: MemoryConsolidationInput): MemoryConsolidationResult
+  rollbackConsolidation(consolidationId: string): {
+    reverted: boolean
+    restoredIds: readonly string[]
+  }
+}
+
+export interface MemorySweepResult {
+  readonly expiredCount: number
+  readonly prunedTombstones: number
+  readonly prunedProposals: number
+  readonly prunedIntents: number
 }

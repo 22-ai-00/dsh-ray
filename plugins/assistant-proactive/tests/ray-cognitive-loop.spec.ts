@@ -644,4 +644,335 @@ describe('RayCognitiveLoopRuntime M3.2 scheduler, human-message filter, LLM expl
     expect(topics.some(t => t.includes('Time sampled while preparing turn'))).toBe(false)
     expect(topics.some(t => t.includes('automatically generated checkpoint'))).toBe(false)
   })
+
+  test('classifyTier routes high-score internal ideas to natural_mention + silent_explore and gates only requiresExternalEffect to propose_work', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'proactive-classify-tier-'))
+    roots.push(root)
+    const rayHome = join(root, 'ray-home')
+    const ctx = new Context()
+    contexts.push(ctx)
+
+    ctx.provide('systemPrompt' as never, { context: () => () => {} } as never)
+    ctx.provide('tools' as never, { register: () => () => {} } as never)
+    await ctx.plugin(AssistantPolicyService, {
+      databasePath: join(root, 'policy.sqlite'),
+      rayHome,
+      proposalMaintenanceIntervalMs: 0,
+    })
+    await ctx.assistantPolicy.raySelf!.whenReady()
+    await ctx.plugin(AssistantProactiveService, {
+      databasePath: join(root, 'proactive.sqlite'),
+      profiles: [],
+    })
+    const loop = ctx.assistantProactive.rayCognitiveRuntime()!
+
+    // High-scoring internal idea (combinedScore = 0.9 >= proposeWorkThreshold 0.72) -> natural_mention + silent explore
+    const internalHigh = loop.ingestSignal({
+      ideaId: 'idea-internal-high',
+      source: 'dreaming',
+      title: 'Memory compaction cleanup heuristic',
+      summary: 'Deduplicate redundant workspace preference notes automatically',
+      topic: 'memory-compaction',
+      interestHint: 0.9,
+      ownerValueHint: 0.9,
+      requiresExternalEffect: false,
+      autoExplore: true,
+    })
+    expect(internalHigh.idea.tier).toBe('natural_mention')
+    expect(internalHigh.explorationConsumed).toBe(true)
+    expect(internalHigh.idea.status).toBe('explored')
+
+    const surfaced = loop.surfaceNaturalMention('memory-compaction', 'idea-internal-high')
+    expect(surfaced.surfaced).toBe(true)
+    expect(surfaced.idea?.status).toBe('mentioned')
+
+    // internalOnly stays silent_explore
+    const internalOnly = loop.ingestSignal({
+      ideaId: 'idea-internal-only',
+      source: 'reflection',
+      title: 'Internal index tuning',
+      summary: 'Tune index bucket cache size',
+      interestHint: 0.95,
+      ownerValueHint: 0.95,
+      internalOnly: true,
+      autoExplore: false,
+    })
+    expect(internalOnly.idea.tier).toBe('silent_explore')
+
+    // External effect routes to propose_work and stays blocked from natural mention
+    const externalWork = loop.ingestSignal({
+      ideaId: 'idea-external-work',
+      source: 'conversation',
+      title: 'Send external deployment alert',
+      summary: 'Post notification to external webhook',
+      topic: 'external-webhook',
+      interestHint: 0.95,
+      ownerValueHint: 0.95,
+      requiresExternalEffect: true,
+      autoExplore: true,
+    })
+    expect(externalWork.idea.tier).toBe('propose_work')
+    expect(externalWork.explorationConsumed).toBe(false)
+    const blockedSurface = loop.surfaceNaturalMention('external-webhook', 'idea-external-work')
+    expect(blockedSurface.surfaced).toBe(false)
+    expect(blockedSurface.reason).toBe('propose-work-requires-explicit-owner-consent')
+  })
+
+  test('synthesizeReflectionWithLlm resolves cross-identity conflict cluster + episodic recall without pending approvals', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'proactive-refl-e2e-'))
+    roots.push(root)
+    const rayHome = join(root, 'ray-home')
+    const workspace = join(root, 'ws')
+    const ctx = new Context()
+    contexts.push(ctx)
+
+    const targetUserId = 'mem-user-indent-1'
+    const targetAgentId = 'mem-agent-indent-2'
+    const targetRemoveId = 'mem-obsolete-3'
+    const capturedPrompts: string[] = []
+    const consolidationCalls: Array<{
+      consolidationId: string
+      idempotencyKey: string
+      actor: string
+      upserts?: readonly Record<string, unknown>[]
+      retire?: readonly Record<string, unknown>[]
+    }> = []
+
+    interface MockRecord {
+      id: string
+      version: number
+      kind: 'fact' | 'experience' | 'preference' | 'instruction'
+      content: string
+      sensitivity: 'private' | 'sensitive'
+      owner: 'agent' | 'user'
+      scope: 'user-global' | 'workspace'
+      workspace?: string
+      agentPreset?: string
+      status: 'active' | 'removed' | 'superseded'
+    }
+    const records = new Map<string, MockRecord>([
+      [targetUserId, {
+        id: targetUserId,
+        version: 1,
+        kind: 'preference',
+        content: 'Use 2-space indentation in TypeScript',
+        sensitivity: 'private',
+        owner: 'user',
+        scope: 'workspace',
+        workspace,
+        status: 'active',
+      }],
+      [targetAgentId, {
+        id: targetAgentId,
+        version: 1,
+        kind: 'preference',
+        content: 'Use 4-space indentation in TypeScript',
+        sensitivity: 'private',
+        owner: 'agent',
+        scope: 'workspace',
+        workspace,
+        agentPreset: 'primary',
+        status: 'active',
+      }],
+      [targetRemoveId, {
+        id: targetRemoveId,
+        version: 1,
+        kind: 'fact',
+        content: 'OBSOLETE_TEMP_REMINDER_XYZ',
+        sensitivity: 'private',
+        owner: 'user',
+        scope: 'user-global',
+        status: 'active',
+      }],
+    ])
+
+    const validateIdentity = (identity: {
+      owner?: string
+      scope?: string
+      workspace?: string
+      agentPreset?: string
+    }): void => {
+      if (identity.owner === 'user' && identity.agentPreset !== undefined) {
+        throw new Error('user-owned memory must not carry an agent preset')
+      }
+      if (identity.owner === 'agent' && (!identity.agentPreset || identity.agentPreset.trim() === '')) {
+        throw new Error('agent memory requires a non-empty agent preset')
+      }
+      if (identity.scope === 'workspace' && (!identity.workspace || !identity.workspace.startsWith('/'))) {
+        throw new Error('workspace memory requires an absolute workspace')
+      }
+      if (identity.scope === 'user-global' && identity.workspace !== undefined) {
+        throw new Error('user-global memory must not carry a workspace')
+      }
+    }
+
+    ctx.provide('systemPrompt' as never, { context: () => () => {} } as never)
+    ctx.provide('tools' as never, { register: () => () => {} } as never)
+    ctx.provide('llm' as never, {
+      listProviders: () => [{ id: 'mock' }],
+      listModels: async () => [{ id: 'ray-fast' }],
+      stream: (opts: { messages?: Array<{ content?: Array<{ text?: string }> }> }) => {
+        const text = (opts.messages ?? [])
+          .flatMap(m => m.content ?? [])
+          .map(b => b.text ?? '')
+          .join('\n')
+        capturedPrompts.push(text)
+        return makeTextStream(JSON.stringify({
+          summary: 'Resolved indent conflict via 4-level reflection',
+          memoryActions: [
+            {
+              op: 'merge',
+              targetId: targetUserId,
+              supersedesIds: [targetAgentId],
+              kind: 'preference',
+              content: 'Owner confirmed 2-space indentation for TypeScript',
+              reason: 'User confirmed preference supersedes old agent observation',
+            },
+            {
+              op: 'remove',
+              targetId: targetRemoveId,
+              reason: 'Obsolete temporary reminder',
+            },
+          ],
+          memories: [
+            { content: 'Run oxlint with --deny-warnings before delivery' },
+          ],
+        }), 32)
+      },
+    } as never)
+
+    await ctx.plugin(AssistantPolicyService, {
+      databasePath: join(root, 'policy.sqlite'),
+      rayHome,
+      proposalMaintenanceIntervalMs: 0,
+    })
+    const raySelf = ctx.assistantPolicy.raySelf!
+    await raySelf.whenReady()
+
+    ctx.provide('personalMemory' as never, {
+      inspectMemorySummary: () => {
+        const active = [...records.values()].filter(r => r.status === 'active')
+        const c1 = records.get(targetUserId)
+        const c2 = records.get(targetAgentId)
+        const conflicts = c1?.status === 'active' && c2?.status === 'active'
+          ? [{
+              kind: 'claim-key',
+              key: 'ts.indent',
+              reason: 'Conflicting claim values for ts.indent',
+              recordIds: [c1.id, c2.id],
+              records: [c1, c2],
+            }]
+          : []
+        return { records: active, conflicts }
+      },
+      episodicRuntime: () => ({
+        recall: () => ({
+          episodes: [{ episodeId: 'ep-1', title: 'TS formatting discussion' }],
+          turns: [{ role: 'user', text: 'EPISODIC_RECALL_CANARY: please stick to 2 spaces', tainted: false }],
+        }),
+      }),
+      consolidateMemories: (input: {
+        consolidationId: string
+        idempotencyKey: string
+        actor: string
+        reason: string
+        upserts?: readonly {
+          op: 'add' | 'replace'
+          identity: { owner: 'agent' | 'user'; scope: 'user-global' | 'workspace'; workspace?: string; agentPreset?: string }
+          id?: string
+          expectedVersion?: number
+          supersedesIds?: readonly string[]
+          entry: { kind: MockRecord['kind']; content: string; sensitivity: 'private' }
+        }[]
+        retire?: readonly {
+          identity: { owner: 'agent' | 'user'; scope: 'user-global' | 'workspace'; workspace?: string; agentPreset?: string }
+          id: string
+          expectedVersion: number
+          status?: 'removed' | 'superseded'
+        }[]
+      }) => {
+        expect(input.actor).toBe('reflection')
+        consolidationCalls.push(input as never)
+        for (const u of input.upserts ?? []) {
+          validateIdentity(u.identity)
+          if (u.op === 'replace') {
+            const existing = records.get(u.id!)
+            expect(existing).toBeDefined()
+            expect(existing!.version).toBe(u.expectedVersion)
+            records.set(u.id!, {
+              ...existing!,
+              content: u.entry.content,
+              kind: u.entry.kind,
+              version: existing!.version + 1,
+            })
+          } else {
+            const newId = `mem-added-${records.size + 1}`
+            records.set(newId, {
+              id: newId,
+              version: 1,
+              kind: u.entry.kind,
+              content: u.entry.content,
+              sensitivity: 'private',
+              owner: u.identity.owner,
+              scope: u.identity.scope,
+              ...(u.identity.workspace === undefined ? {} : { workspace: u.identity.workspace }),
+              ...(u.identity.agentPreset === undefined ? {} : { agentPreset: u.identity.agentPreset }),
+              status: 'active',
+            })
+          }
+          for (const supId of u.supersedesIds ?? []) {
+            const target = records.get(supId)
+            expect(target).toBeDefined()
+            // Enforce identity scoping invariant for supersedesIds
+            expect(target!.owner).toBe(u.identity.owner)
+            expect(target!.scope).toBe(u.identity.scope)
+            target!.status = 'superseded'
+          }
+        }
+        for (const r of input.retire ?? []) {
+          validateIdentity(r.identity)
+          const existing = records.get(r.id)
+          expect(existing).toBeDefined()
+          expect(existing!.version).toBe(r.expectedVersion)
+          existing!.status = r.status ?? 'removed'
+        }
+        raySelf.recordAutobiography({
+          kind: 'reflection',
+          summary: input.reason,
+          reason: input.reason,
+          targetRef: `memory-consolidation:${input.consolidationId}`,
+        })
+        return { consolidationId: input.consolidationId, upserted: [], retired: [], supersededIds: [], replayed: false }
+      },
+    } as never)
+
+    await ctx.plugin(AssistantProactiveService, {
+      databasePath: join(root, 'proactive.sqlite'),
+      profiles: [],
+    })
+    const loop = ctx.assistantProactive.rayCognitiveRuntime()!
+    const reflRes = loop.runReflection('daily-diary', { tokens: 100 })
+    expect(reflRes.ok).toBe(true)
+
+    for (let i = 0; i < 60 && loop.schedulerStatus().inFlightTasks > 0; i += 1) {
+      await new Promise(resolve => setTimeout(resolve, 10))
+    }
+    await loop.dispose()
+
+    expect(capturedPrompts.length).toBeGreaterThanOrEqual(1)
+    expect(capturedPrompts[0]).toContain(targetUserId)
+    expect(capturedPrompts[0]).toContain('ts.indent')
+    expect(capturedPrompts[0]).toContain('EPISODIC_RECALL_CANARY')
+
+    expect(consolidationCalls).toHaveLength(1)
+    const active = [...records.values()].filter(r => r.status === 'active')
+    expect(active.some(r => r.content.includes('Owner confirmed 2-space indentation'))).toBe(true)
+    expect(active.some(r => r.content.includes('Run oxlint with --deny-warnings'))).toBe(true)
+    // Cross-identity agent target must have been retired (not skipped in supersedesIds)
+    expect(records.get(targetAgentId)!.status).toBe('superseded')
+    expect(records.get(targetRemoveId)!.status).toBe('removed')
+
+    const bio = raySelf.snapshot(20).recentAutobiography
+    expect(bio.some(e => e.targetRef === `memory-consolidation:reflection:${reflRes.reflection!.reflectionId}`)).toBe(true)
+  })
 })

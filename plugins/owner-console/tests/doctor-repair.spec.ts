@@ -3438,4 +3438,61 @@ describe('setup doctor, self-healing repair, binary discovery and easy feishu se
     const after = await inspectSetupDoctor({ host, status, descriptors: [], prober, platform: 'darwin', env: { RAY_HOME: 'false' }, now: 4002 })
     expect(after.issues.some(i => i.id === 'missing-lark-policy-approval-rule')).toBe(false)
   })
+
+  it('does not flag healthy autonomous-local assistant-memory-learning under active Ray Home and keeps autonomous defaults on repair', async () => {
+    const { dshHome, profileDir, patchPath } = makeTempHome()
+    const rayHome = join(dshHome, '..', 'ray-home')
+    mkdirSync(rayHome, { recursive: true, mode: 0o700 })
+    writeFileSync(patchPath, [
+      '- id: dsh-ray-personal-assistant',
+      '  name: "@dsh-ray/personal-assistant"',
+      '  config:',
+      '    assistantPolicy:',
+      `      rayHome: ${JSON.stringify(rayHome)}`,
+      '- id: dsh-ray-assistant-delivery',
+      '  name: "@dsh-ray/assistant-delivery"',
+      '  config: {}',
+      '- id: dsh-ray-assistant-memory-learning',
+      '  name: "@dsh-ray/assistant-memory-learning"',
+      '  config:',
+      '    enabled: true',
+      '',
+    ].join('\n'), 'utf8')
+
+    const host = makeHost(dshHome, profileDir, 'desktop')
+    const prober = new CodingToolProber(async () => ({ stdout: '', stderr: '', exitCode: 1, errorCode: 'ENOENT' }))
+    const healthyStatus = baseStatus({
+      bundles: [
+        { name: '@dsh-ray/personal-assistant', installed: true, enabled: true, removable: true, rows: [{ rowId: 'dsh-ray-personal-assistant', moduleName: '@dsh-ray/personal-assistant' }] },
+        { name: '@dsh-ray/assistant-delivery', installed: true, enabled: true, removable: true, rows: [{ rowId: 'dsh-ray-assistant-delivery', moduleName: '@dsh-ray/assistant-delivery' }] },
+        { name: '@dsh-ray/assistant-memory-learning', installed: true, enabled: true, removable: true, rows: [{ rowId: 'dsh-ray-assistant-memory-learning', moduleName: '@dsh-ray/assistant-memory-learning' }] },
+      ],
+      plugins: [
+        { entryId: 'web-app', moduleName: '@deepseek-ai/dsh-web-app', enabled: true, fiberPhase: 'active' },
+        { entryId: 'dsh-ray-assistant-memory-learning', moduleName: '@dsh-ray/assistant-memory-learning', enabled: true, fiberPhase: 'active' },
+      ],
+    })
+
+    const report = await inspectSetupDoctor({ host, status: healthyStatus, descriptors: [], prober, platform: 'linux', env: { RAY_HOME: rayHome }, now: 5000 })
+    expect(report.issues.some(i => i.id === 'unconfigured-memory-learning-crash')).toBe(false)
+
+    const repair = await applyDoctorRepair({
+      host, status: healthyStatus, descriptors: [], settings: undefined, manager: undefined, prober, issueIds: [], platform: 'linux', env: { RAY_HOME: rayHome }, now: 5001,
+    })
+    expect(repair.applied).toBe(true)
+    const repairedRows = parseDocument(readFileSync(patchPath, 'utf8'), JS_PARSE_TAG).toJS() as Array<{ id: string; config?: Record<string, any> }>
+    const paCfg = repairedRows.find(r => r.id === 'dsh-ray-personal-assistant')!.config!
+    expect(paCfg['personalMemory']['approvalMode']).toBe('autonomous')
+    expect(paCfg['assistantAutomations']['schedulerEnabled']).toBe(true)
+
+    const crashStatus = baseStatus({
+      bundles: [
+        { name: '@dsh-ray/personal-assistant', installed: true, enabled: true, removable: true, rows: [{ rowId: 'dsh-ray-personal-assistant', moduleName: '@dsh-ray/personal-assistant' }] },
+        { name: '@dsh-ray/assistant-delivery', installed: true, enabled: true, removable: true, rows: [{ rowId: 'dsh-ray-assistant-delivery', moduleName: '@dsh-ray/assistant-delivery' }] },
+        { name: '@dsh-ray/assistant-memory-learning', installed: true, enabled: true, removable: true, error: { code: 'CONFIG_ERROR', diagnostic: 'Invalid memory learning configuration fields' }, rows: [{ rowId: 'dsh-ray-assistant-memory-learning', moduleName: '@dsh-ray/assistant-memory-learning' }] },
+      ],
+    })
+    const crashReport = await inspectSetupDoctor({ host, status: crashStatus, descriptors: [], prober, platform: 'linux', env: { RAY_HOME: rayHome }, now: 5002 })
+    expect(crashReport.issues.some(i => i.id === 'unconfigured-memory-learning-crash')).toBe(true)
+  })
 })

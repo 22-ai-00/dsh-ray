@@ -3,7 +3,7 @@ import { spawn as nodeSpawn } from 'node:child_process'
 import { chmod, mkdtemp, open, rmdir, unlink } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import type { TurnIsolationScope } from '@dsh-ray/assistant-isolation'
+import type { IsolationSandboxMode, TurnIsolationScope } from '@dsh-ray/assistant-isolation'
 import { wrapCodingCliWithOsIsolation } from './isolation.js'
 import type { CliInvocation } from './providers.js'
 
@@ -77,6 +77,8 @@ export interface RunCliTextOptions {
   readonly onSettled?: (context: ProviderFailureContext) => void
   readonly sessionId?: string
   readonly turnIsolationScope?: TurnIsolationScope
+  readonly sandboxMode?: IsolationSandboxMode
+  readonly allowNetwork?: boolean
 }
 
 export type CliProtocolFailureReason =
@@ -361,6 +363,8 @@ export async function* runCliText(invocation: CliInvocation, options: RunCliText
         ...(prepared.promptDir !== undefined ? { extraWritablePaths: [prepared.promptDir] } : {}),
         ...(options.sessionId !== undefined ? { sessionId: options.sessionId } : {}),
         ...(options.turnIsolationScope !== undefined ? { turnIsolationScope: options.turnIsolationScope } : {}),
+        ...(options.sandboxMode !== undefined ? { sandboxMode: options.sandboxMode } : {}),
+        ...(options.allowNetwork !== undefined ? { allowNetwork: options.allowNetwork } : {}),
       })
       cleanupIsolation = isolated.cleanup
       child = defaultSpawn(isolated.command, isolated.args, {

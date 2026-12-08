@@ -131,22 +131,6 @@ export async function executeWebLearningPlan(
 
   assertReadOnlyWebToolSurface(input.toolSurface ?? [])
 
-  if (input.allowedDomains.length === 0) {
-    return {
-      runId: input.runId,
-      status: 'rejected',
-      reason: 'rejected-empty-whitelist',
-      startedAt,
-      finishedAt: now(),
-      requestsUsed: 0,
-      pagesFetched: 0,
-      bytesFetched: 0,
-      pages: [],
-      attempts: [],
-      environmentProof: captureEnvironmentProof(),
-    }
-  }
-
   const { budget } = input
   if (
     budget.maxRequests <= 0

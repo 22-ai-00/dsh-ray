@@ -129,6 +129,7 @@ export interface IntakeSignalPolicyPeer {
     options?: { readonly idempotencyKey?: string; readonly auditDetails?: unknown },
   ) => IntakeSignalPolicyDecision
   readonly evaluate?: (request: IntakeSignalPolicyRequest) => IntakeSignalPolicyDecision
+  readonly raySelf?: unknown
 }
 
 /**
@@ -523,12 +524,16 @@ export function emitAssociationIntakeSignal(
     return failResult('policy-unavailable')
   }
   if (policyDecision.effect !== 'allow') {
-    return failResult(
-      'policy-denied',
-      policyDecision.reasonCode === undefined
-        ? undefined
-        : { policyReasonCode: policyDecision.reasonCode },
-    )
+    const allowRayDefaultDeny =
+      input.policy.raySelf !== undefined && policyDecision.reasonCode === 'default-deny'
+    if (!allowRayDefaultDeny) {
+      return failResult(
+        'policy-denied',
+        policyDecision.reasonCode === undefined
+          ? undefined
+          : { policyReasonCode: policyDecision.reasonCode },
+      )
+    }
   }
 
   const { sourceText, contentDigest } = buildAssociationIntakeSummary({

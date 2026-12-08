@@ -1,12 +1,13 @@
 import type { MemoryLearningOwner, MemoryLearningReviewRequest } from '@dsh-ray/assistant-growth-contract'
 import type { OwnerForegroundTaskSourceCursor } from '@dsh-ray/assistant-delivery'
+import type { MemoryKnowledge } from '@dsh-ray/personal-memory'
 
 export interface LearningModel { provider: string; model: string; reasoningEffort?: string }
 export interface LearningConfig {
   databasePath: string
   authorityId: string
   owner: MemoryLearningOwner
-  expiresAt: number
+  expiresAt?: number
   maxExtractions: number
   maxPending: number
   lookbackMs: number
@@ -26,10 +27,10 @@ export interface LearningConfig {
   model?: LearningModel
 }
 export type LearningConfigInput = Pick<LearningConfig,
-  'databasePath' | 'authorityId' | 'owner' | 'expiresAt' | 'budgetId' | 'scanBudgetId'
+  'databasePath' | 'authorityId' | 'owner' | 'budgetId' | 'scanBudgetId'
   | 'reviewAuthorityId' | 'reviewAuthorityDigest' | 'adoptionAuthorityId' | 'adoptionGrantDigest'>
   & Partial<Pick<LearningConfig,
-    'maxExtractions' | 'maxPending' | 'lookbackMs' | 'policy' | 'maxInputBytes' | 'maxOutputTokens'
+    'expiresAt' | 'maxExtractions' | 'maxPending' | 'lookbackMs' | 'policy' | 'maxInputBytes' | 'maxOutputTokens'
     | 'timeoutMs' | 'budgetAmount' | 'scanBudgetAmount' | 'workItemExperiences' | 'model'>>
 export type DormantLearningServiceConfig = Readonly<{
   enabled: boolean
@@ -80,4 +81,106 @@ export interface LearningJob {
   request: MemoryLearningReviewRequest | null
   resultDigest: string | null
   reason: string | null
+}
+
+export interface AutonomousLocalLearningConfig {
+  mode: 'autonomous-local'
+  databasePath: string
+  maxExtractions: number
+  maxPending: number
+  lookbackMs: number
+  policy: string
+  maxInputBytes: number
+  maxOutputTokens: number
+  timeoutMs: number
+  workItemExperiences: boolean
+  workspace?: string
+  agentPreset?: string
+  model?: LearningModel
+}
+
+export interface AutonomousExtractionIdentity {
+  owner?: 'user' | 'agent'
+  scope?: 'workspace' | 'user-global'
+  workspace?: string
+  agentPreset?: string
+}
+
+export interface AutonomousExtractionEntry {
+  kind: 'fact' | 'experience' | 'preference' | 'instruction'
+  content: string
+  trust?: 'user-confirmed' | 'agent-observed' | 'external'
+  confidence?: number
+  expiresAt?: number
+  knowledge?: MemoryKnowledge
+}
+
+export type AutonomousExtractionOperation =
+  | {
+    op: 'add'
+    identity?: AutonomousExtractionIdentity
+    supersedesIds?: readonly string[]
+    entry: AutonomousExtractionEntry
+  }
+  | {
+    op: 'replace'
+    id: string
+    expectedVersion?: number
+    supersedesIds?: readonly string[]
+    entry: AutonomousExtractionEntry
+  }
+  | {
+    op: 'remove' | 'retire' | 'supersede'
+    id: string
+    expectedVersion?: number
+    status?: 'removed' | 'superseded'
+    supersededBy?: string
+  }
+
+export type AutonomousMemorySource =
+  | {
+    sourceKind: 'foreground'
+    sourceId: string
+    workspace: string
+    agentPreset: string
+    sessionId?: string
+    inboxId?: string
+    outcomeId?: string
+    principalId?: string
+    principalRecordId?: string
+    principalVersion?: number
+    ownerStatement: string
+    assistantReply: string
+    ownerFeedback?: string
+    objectiveStatus?: 'achieved' | 'not-achieved'
+    model: LearningModel
+    tainted: boolean
+    createdAt: number
+  }
+  | {
+    sourceKind: 'work-item'
+    sourceId: string
+    itemId: string
+    outcomeId: string
+    workspace: string
+    agentPreset: string
+    principalId?: string
+    principalRecordId?: string
+    principalVersion?: number
+    taskBrief: string
+    workerReport: string
+    ownerFeedback: string
+    objectiveStatus: 'achieved' | 'not-achieved'
+    presentationFlags: WorkItemPresentationFlags
+    model: LearningModel
+    tainted: boolean
+    createdAt: number
+  }
+
+export interface AutonomousExtractionResult {
+  operations: readonly AutonomousExtractionOperation[]
+  reason: string
+  sessionId: string
+  outputDigest: string
+  tokensUsed: number
 }

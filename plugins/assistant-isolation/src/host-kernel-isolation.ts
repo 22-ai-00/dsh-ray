@@ -53,6 +53,8 @@ import {
 
 export type RayHomeResolver = () => string | undefined
 
+export type IsolationSandboxMode = 'read-only' | 'workspace-write' | 'danger-full-access'
+
 export interface HostKernelIsolationOptions {
   readonly backend?: IsolationBackendConfig
   readonly platform?: NodeJS.Platform
@@ -63,6 +65,7 @@ export interface HostKernelIsolationOptions {
   readonly probeUserns?: (bwrapPath: string) => LinuxBwrapUsernsProbeResult
   readonly extraDenyPaths?: readonly string[]
   readonly extraWritableRoots?: readonly string[]
+  readonly extraAllowedEnvKeys?: readonly string[]
   readonly rayHome?: string
   readonly dshHome?: string
   readonly homeDir?: string
@@ -446,6 +449,103 @@ function resolveInvocationTaintedFlag(ctx: Context | undefined): boolean {
   } catch {
     return true
   }
+}
+
+function parseSandboxModeValue(value: unknown): IsolationSandboxMode | undefined {
+  if (value === 'read-only' || value === 'workspace-write' || value === 'danger-full-access') {
+    return value
+  }
+  return undefined
+}
+
+function mapPresetNameToSandboxMode(
+  presetName: unknown,
+  permissionPresets?: {
+    resolve?: (name: string) => { sandbox?: unknown } | undefined
+  },
+): IsolationSandboxMode | undefined {
+  if (typeof presetName !== 'string' || presetName.length === 0) return undefined
+  const direct = parseSandboxModeValue(presetName)
+  if (direct !== undefined) return direct
+  if (presetName === 'auto') return 'danger-full-access'
+  try {
+    return parseSandboxModeValue(permissionPresets?.resolve?.(presetName)?.sandbox)
+  } catch {
+    return undefined
+  }
+}
+
+export function resolveInvocationSandboxMode(
+  ctx: Context | undefined,
+  agentSession?: unknown,
+): IsolationSandboxMode | undefined {
+  if (!ctx) return undefined
+  let permissionPresets: {
+    current?: (session: unknown) => string
+    resolve?: (name: string) => { sandbox?: unknown } | undefined
+    defaultPreset?: unknown
+  } | undefined
+  try {
+    permissionPresets = ctx.get('permissionPresets' as never) as typeof permissionPresets
+  } catch {
+    // Ignore unavailable permissionPresets service.
+  }
+
+  const sessionObj = agentSession as {
+    snapshotEvents?: () => ReadonlyArray<{ type?: unknown; data?: Record<string, unknown> }>
+  } | undefined
+  if (typeof sessionObj?.snapshotEvents === 'function') {
+    try {
+      const events = sessionObj.snapshotEvents()
+      for (let i = events.length - 1; i >= 0; i -= 1) {
+        const ev = events[i]
+        if (ev?.type === 'sandbox/mode') {
+          const mode = parseSandboxModeValue(ev.data?.['mode'])
+          if (mode !== undefined) return mode
+        } else if (ev?.type === 'permission/preset') {
+          const mapped = mapPresetNameToSandboxMode(ev.data?.['preset'], permissionPresets)
+          if (mapped !== undefined) return mapped
+        }
+      }
+    } catch {
+      // Ignore malformed session snapshotEvents.
+    }
+  }
+
+  if (agentSession !== undefined && typeof permissionPresets?.current === 'function') {
+    try {
+      const currentPreset = permissionPresets.current(agentSession)
+      const mapped = mapPresetNameToSandboxMode(currentPreset, permissionPresets)
+      if (mapped !== undefined) return mapped
+    } catch {
+      // Ignore unprojected or mock sessions.
+    }
+  }
+
+  const defaultPresetMode = mapPresetNameToSandboxMode(permissionPresets?.defaultPreset, permissionPresets)
+  if (defaultPresetMode !== undefined) return defaultPresetMode
+
+  try {
+    const shell = ctx.get('shell' as never) as { sandboxMode?: unknown } | undefined
+    const shellMode = parseSandboxModeValue(shell?.sandboxMode)
+    if (shellMode !== undefined) return shellMode
+  } catch {
+    // Ignore unavailable shell service.
+  }
+
+  try {
+    const sandboxPolicy = ctx.get('sandboxPolicy' as never) as {
+      resolve?: (req?: { session?: unknown }) => { mode?: unknown } | undefined
+    } | undefined
+    const resolvedMode = parseSandboxModeValue(
+      sandboxPolicy?.resolve?.(agentSession !== undefined ? { session: agentSession } : {})?.mode,
+    )
+    if (resolvedMode !== undefined) return resolvedMode
+  } catch {
+    // Ignore unavailable sandboxPolicy service.
+  }
+
+  return undefined
 }
 
 function defaultVerifyExec(path: string, platform: NodeJS.Platform): boolean {
@@ -1351,14 +1451,28 @@ export function installRayHostKernelIsolation(
       ...(opts !== undefined ? { options: opts } : {}),
       denyPaths,
     })
-    const allowNetwork = !scope.tainted
-    if (requestedLark.dirs.length > 0 && (!allowNetwork || scope.tainted !== prelimTainted)) {
+    let agentSession: unknown
+    if (ctx) {
+      try {
+        const agents = ctx.get('agents' as never) as {
+          currentInitiator?: () => { session?: unknown } | undefined
+        } | undefined
+        agentSession = agents?.currentInitiator?.()?.session
+      } catch {
+        // Ignore unavailable agents service.
+      }
+    }
+    const sandboxMode = resolveInvocationSandboxMode(ctx, agentSession)
+    const isRestrictedMode = sandboxMode === 'workspace-write' || sandboxMode === 'read-only'
+    let allowNetwork = !scope.tainted || !isRestrictedMode
+    if (requestedLark.dirs.length > 0 && (scope.tainted || !allowNetwork || scope.tainted !== prelimTainted)) {
       denyPaths = resolveRayHostDenyPaths(resolvers, ctx, opts)
       scope = resolveHostIsolationScope(ctx, resolvers, {
         cwd,
         ...(opts !== undefined ? { options: opts } : {}),
         denyPaths,
       })
+      allowNetwork = !scope.tainted || !isRestrictedMode
     }
     let rayHome: string | undefined
     for (const r of resolvers) {
@@ -1381,15 +1495,17 @@ export function installRayHostKernelIsolation(
         }
       : undefined
     const effectiveLarkDirs = !scope.tainted && allowNetwork ? requestedLark.dirs : []
+    const extraAllowedEnvKeys = [
+      ...(opts?.extraAllowedEnvKeys ?? []),
+      ...(requestedLark.envTriggered && effectiveLarkDirs.length > 0 ? LARK_BUSINESS_ALLOWED_ENV_KEYS : []),
+    ]
     return {
       denyPaths,
       writableRoots: scope.writableRoots,
       ...(effectiveLarkDirs.length > 0 ? { activeLarkBusinessDirs: effectiveLarkDirs } : {}),
-      ...(requestedLark.envTriggered && effectiveLarkDirs.length > 0
-        ? { extraAllowedEnvKeys: LARK_BUSINESS_ALLOWED_ENV_KEYS }
-        : {}),
+      ...(extraAllowedEnvKeys.length > 0 ? { extraAllowedEnvKeys } : {}),
       sandboxCacheDirs,
-      allowNetwork: !scope.tainted && allowNetwork,
+      allowNetwork,
       isTerminal,
       env: mergedEnv,
       ...(effectiveOptions !== undefined ? { options: effectiveOptions } : {}),

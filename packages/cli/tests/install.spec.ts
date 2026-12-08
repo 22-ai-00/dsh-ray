@@ -48,7 +48,7 @@ function makeDeps(installCalls: unknown[], purgeCalls: unknown[] = []): Required
 }
 
 describe('runInstall（薄委托）', () => {
-  test.each(['npm', 'local'] as const)('%s 默认 install 委派 supervised，且不修改原参数', async mode => {
+  test.each(['npm', 'local'] as const)('%s 默认 install 透传原参数而不强制注入 supervised', async mode => {
     const passthrough = Object.freeze(['--yes', '--dry-run'])
     const runInherited = vi.fn(async (_command: string, _args: readonly string[]) => 0)
     const download = vi.fn(async () => '#!/usr/bin/env bash\n')
@@ -58,12 +58,12 @@ describe('runInstall（薄委托）', () => {
       releaseRef: 'v0.1.48', passthrough,
       executor: { download, runInherited },
     })
-    expect(runInherited.mock.calls[0]![1].slice(1)).toEqual(['--yes', '--dry-run', '--scenario', 'supervised'])
+    expect(runInherited.mock.calls[0]![1].slice(1)).toEqual(['--yes', '--dry-run'])
     expect(passthrough).toEqual(['--yes', '--dry-run'])
     expect(download).toHaveBeenCalledTimes(mode === 'npm' ? 1 : 0)
   })
 
-  test('explicit --operation install still selects the supervised default', async () => {
+  test('explicit --operation install delegates without forcing --scenario supervised', async () => {
     const runInherited = vi.fn(async (_command: string, _args: readonly string[]) => 0)
     await runInstall({
       mode: 'local', localRepositoryRoot: '/repo', releaseRef: 'v0.1.48',
@@ -71,7 +71,7 @@ describe('runInstall（薄委托）', () => {
       executor: { download: vi.fn(), runInherited },
     })
     expect(runInherited.mock.calls[0]![1].slice(1)).toEqual([
-      '--operation', 'install', '--dry-run', '--scenario', 'supervised',
+      '--operation', 'install', '--dry-run',
     ])
   })
 
@@ -112,7 +112,7 @@ describe('runInstall（薄委托）', () => {
   })
 
   test.each([
-    { args: ['--lark', 'skip', '--lark', 'configure'], expectedSuffix: ['--scenario', 'supervised'] },
+    { args: ['--lark', 'skip', '--lark', 'configure'], expectedSuffix: [] },
     { args: ['--lark', 'configure', '--lark', 'skip'], expectedSuffix: [] },
     { args: ['--no-service', '--lark', 'skip', '--lark', 'configure'], expectedSuffix: [] },
   ])('repeated Lark choice delegates the final value and service opt-out: $args', async ({ args, expectedSuffix }) => {
@@ -488,9 +488,9 @@ describe('parseArgs：install/reinstall 透传', () => {
 
 describe('main：install / reinstall 分发', () => {
   test.each([
-    { command: ['install', '--dry-run'], expected: ['--dry-run', '--scenario', 'supervised'] },
-    { command: ['reinstall', '--yes', '--dry-run'], expected: ['--yes', '--dry-run', '--scenario', 'supervised'] },
-  ])('public $command entry delegates the supervised default', async ({ command, expected }) => {
+    { command: ['install', '--dry-run'], expected: ['--dry-run'] },
+    { command: ['reinstall', '--yes', '--dry-run'], expected: ['--yes', '--dry-run'] },
+  ])('public $command entry delegates cleanly without forcing --scenario supervised', async ({ command, expected }) => {
     const delegated: string[][] = []
     const install: InstallFn = async options => runInstall({
       ...options,

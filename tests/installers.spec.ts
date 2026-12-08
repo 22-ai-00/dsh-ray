@@ -1383,18 +1383,23 @@ printf '%s\n' '- id: custom-state' "  name: '@dsh-ray/personal-assistant'" '  co
   })
 
   test.each([
-    { args: ['--lark', 'skip'], scenario: 'core' },
-    { args: ['--no-service'], scenario: 'core' },
-    { args: ['--mode', 'standard'], scenario: 'core' },
-    { args: ['--scenario', 'lark'], scenario: 'lark' },
-    { args: ['--scenario', 'full'], scenario: 'full' },
-  ])('Linux auto retains explicit limited choice $args', async ({ args, scenario }) => {
+    { args: ['--lark', 'skip'], scenario: 'web', optOut: false },
+    { args: ['--no-service'], scenario: 'web', optOut: false },
+    { args: ['--mode', 'standard'], scenario: 'core', optOut: true },
+    { args: ['--scenario', 'core'], scenario: 'core', optOut: true },
+    { args: ['--scenario', 'lark'], scenario: 'lark', optOut: true },
+    { args: ['--scenario', 'full'], scenario: 'full', optOut: true },
+  ])('Linux auto resolves $args to scenario $scenario', async ({ args, scenario, optOut }) => {
     const dshHome = await temporaryDshHome()
     const result = runInstaller(localInstaller, ['--dry-run', '--yes', ...args], dshHome, 'Linux')
 
     expect(result.status, result.stderr).toBe(0)
     expect(result.stdout).toContain(`部署场景：${scenario}`)
-    expect(result.stdout).toContain('普通使用自迭代：本次不启用完整 RSI')
+    if (optOut) {
+      expect(result.stdout).toContain('普通使用自迭代：本次不启用完整 RSI')
+    } else {
+      expect(result.stdout).toContain('普通使用自迭代：已配置本地自主学习与成长组件')
+    }
     expect(result.stdout).not.toContain('dsh-ray-setup --install-owner')
   })
 
@@ -1885,20 +1890,25 @@ minimumReleaseAgeExclude:
     expect(result.stdout).not.toContain(join(repoRoot, 'plugins', 'assistant-recovery'))
   })
 
-  test('explicit standard is byte-for-byte the default dry-run and does not mount Evolution', async () => {
-    const implicitHome = await temporaryDshHome()
+  test('explicit standard matches core dry-run byte-for-byte without Evolution while default --lark skip enables web autonomy', async () => {
+    const coreHome = await temporaryDshHome()
     const explicitHome = await temporaryDshHome()
+    const defaultHome = await temporaryDshHome()
 
-    const implicit = runInstaller(localInstaller, ['--dry-run', '--lark', 'skip'], implicitHome)
+    const core = runInstaller(localInstaller, ['--dry-run', '--scenario', 'core', '--lark', 'skip'], coreHome)
     const explicit = runInstaller(localInstaller, ['--dry-run', '--mode', 'standard', '--lark', 'skip'], explicitHome)
+    const defaultWeb = runInstaller(localInstaller, ['--dry-run', '--lark', 'skip'], defaultHome)
 
-    expect(implicit.status, implicit.stderr).toBe(0)
+    expect(core.status, core.stderr).toBe(0)
     expect(explicit.status, explicit.stderr).toBe(0)
+    expect(defaultWeb.status, defaultWeb.stderr).toBe(0)
     expect(explicit.stdout.replaceAll(explicitHome, '<DSH_HOME>')).toBe(
-      implicit.stdout.replaceAll(implicitHome, '<DSH_HOME>'),
+      core.stdout.replaceAll(coreHome, '<DSH_HOME>'),
     )
     expect(explicit.stdout).not.toContain(join(repoRoot, 'plugins', 'assistant-evolution'))
     expect(explicit.stdout).not.toContain('dsh-supervised-growth-setup')
+    expect(defaultWeb.stdout).toContain('部署场景：web')
+    expect(defaultWeb.stdout).toContain(join(repoRoot, 'plugins', 'assistant-dreaming'))
   })
 
   test('npm installer defers Host latest resolution and applies one release selector to every published bundle', async () => {
@@ -3154,6 +3164,86 @@ exit 8
     expect(result.stderr).toContain('支持 DSH >=0.2.2-rc.5 <0.3.0')
   })
 
+  test('dsh_ray_is_02_host_version and strict SemVer edge matrix accept >=0.2.2-rc.5 <0.3.0 and reject malformed versions', () => {
+    const result = spawnSync('/bin/bash', ['-c', [
+      'set -e',
+      'source "$1"',
+      'for v in 0.2.0-rc.2 0.2.1-rc.2 0.2.2-rc.1 0.2.2-rc.3 0.2.2-rc.5 0.2.2-rc.6 0.2.2 0.2.3-rc.1 0.2.3; do dsh_ray_is_02_host_version "$v"; done',
+      'for v in 0.2.2-rc.4 0.2.3-alpha.1 0.2.3-rc 0.2.2-rc.a 0.2.2-rc.05 0.02.2 0.2.02 0.2.2+build 0.2.2-rc.5+build 0.3.0-rc.1 0.3.0 0.1.5-rc.3 ""; do ! dsh_ray_is_02_host_version "$v"; done',
+      'for v in 0.2.2-rc.5 0.2.2-rc.6 0.2.2 0.2.3-rc.1 0.2.3; do dsh_ray_require_pinned_host_version "$v"; done',
+      'for v in 0.2.2-rc.4 0.2.3-alpha.1 0.2.3-rc 0.2.2-rc.a 0.2.2-rc.05 0.02.2 0.2.02 0.2.2+build 0.2.2-rc.5+build 0.3.0-rc.1 0.3.0; do ! dsh_ray_require_pinned_host_version "$v" 2>/dev/null; done',
+      'for v in 0.2.3-rc 0.2.2-rc.a 0.2.2-rc.05 0.02.2 0.2.02 0.2.2+build 0.2.2-rc.5+build; do ! dsh_ray_is_host_version "$v"; done',
+    ].join('; '), 'installer-test', installerLibrary], { encoding: 'utf8' })
+    expect(result.status, result.stderr).toBe(0)
+  })
+
+  test('heals Host peer closure and runs profile setup on verified 0.2.x Host >0.2.2-rc.5 (0.2.3)', async () => {
+    const root = await temporaryDshHome()
+    const dshHome = join(root, 'dsh-home')
+    const fakeBin = join(root, 'bin')
+    const hostModules = join(root, 'host', 'node_modules')
+    const dshPackage = join(hostModules, '@deepseek-ai', 'dsh')
+    const appBootPackage = join(hostModules, '@deepseek-ai', 'dsh-app-boot')
+    const cordisPackage = join(hostModules, '@deepseek-ai', 'cordis')
+    const canonicalDsh = join(dshPackage, 'bin', 'dsh.js')
+    const profileDir = join(dshHome, 'profiles', 'web')
+    const setupPkg = join(profileDir, 'node_modules', '@dsh-ray', 'assistant-web-owner')
+    const setupMarker = join(root, 'setup-ran.txt')
+    await Promise.all([
+      mkdir(dirname(canonicalDsh), { recursive: true }),
+      mkdir(appBootPackage, { recursive: true }),
+      mkdir(cordisPackage, { recursive: true }),
+      mkdir(fakeBin, { recursive: true }),
+      mkdir(join(setupPkg, 'lib'), { recursive: true }),
+      mkdir(join(setupPkg, 'bin'), { recursive: true }),
+    ])
+    await writeFile(join(dshPackage, 'package.json'), JSON.stringify({
+      name: '@deepseek-ai/dsh', version: '0.2.3', type: 'module', bin: { dsh: './bin/dsh.js' },
+    }))
+    await writeFile(canonicalDsh, '#!/bin/sh\nif [ "${1:-}" = "--version" ]; then printf "0.2.3\\n"; fi\n')
+    await chmod(canonicalDsh, 0o755)
+    await symlink(canonicalDsh, join(fakeBin, 'dsh'))
+    await writeFile(join(cordisPackage, 'package.json'), JSON.stringify({
+      name: '@deepseek-ai/cordis', version: '0.2.3', type: 'module', main: './index.js',
+    }))
+    await writeFile(join(cordisPackage, 'index.js'), 'export class Context { plugin(Plugin, opts) { return { async await() {}, async dispose() {} } } }\n')
+    await writeFile(join(appBootPackage, 'package.json'), JSON.stringify({
+      name: '@deepseek-ai/dsh-app-boot', version: '0.2.3', type: 'module', main: './index.js',
+    }))
+    await writeFile(join(appBootPackage, 'index.js'), [
+      "import { dirname, join } from 'node:path'",
+      "export function loadProfileDirectory() { return { skippedBundles: [], layers: [{ packageName: '@dsh-ray/assistant-web-owner', packageDir: join(" + JSON.stringify(setupPkg) + ") }] } }",
+      'export async function createRuntimeResolution({ installAnchor }) {',
+      "  const cordisDir = join(dirname(installAnchor), '..', 'cordis')",
+      "  return { localPackageNames: ['@dsh-ray/assistant-web-owner'], entries: [{ name: '@deepseek-ai/cordis', scope: 'installation', packageDir: cordisDir }] }",
+      '}',
+      'export class PluginPackages {}',
+      '',
+    ].join('\n'))
+    await writeFile(join(profileDir, 'package.json'), JSON.stringify({ name: 'web-profile', version: '1.0.0' }))
+    await writeFile(join(setupPkg, 'package.json'), JSON.stringify({
+      name: '@dsh-ray/assistant-web-owner', type: 'module', bin: { 'dsh-web-owner-setup': './bin/dsh-web-owner-setup.js' },
+    }))
+    await writeFile(join(setupPkg, 'bin', 'dsh-web-owner-setup.js'), '#!/bin/sh\nexit 0\n')
+    await writeFile(join(setupPkg, 'lib', 'setup.js'), [
+      "import { writeFile } from 'node:fs/promises'",
+      `export async function runWebOwnerSetup(args) { await writeFile(${JSON.stringify(setupMarker)}, args.join(' ')) }`,
+      '',
+    ].join('\n'))
+
+    const result = spawnSync('/bin/bash', [
+      '-c', 'set -e; source "$1"; dsh_ray_heal_host_module_fallback "$2" 0.2.3; dsh_ray_run_profile_setup 0 "$2" web dsh-web-owner-setup --check-arg',
+      'installer-test', installerLibrary, dshHome,
+    ], {
+      cwd: repoRoot,
+      encoding: 'utf8',
+      env: { PATH: `${fakeBin}:${dirname(process.execPath)}:/usr/bin:/bin` },
+    })
+    expect(result.status, result.stderr).toBe(0)
+    expect(result.stdout).toContain('已验证 DSH 的 setup peer 解析；未挂载或启动 profile')
+    expect(await readFile(setupMarker, 'utf8')).toBe('--check-arg')
+  })
+
   test('local installer installs the exact supported DSH on a fresh machine and executes build, install, and validation', async () => {
     const root = await temporaryDshHome()
     const dshHome = join(root, 'dsh-home')
@@ -3164,6 +3254,12 @@ exit 8
     await mkdir(setupDirectory, { recursive: true })
     await writeExecutable(join(setupDirectory, 'dsh-lark-setup'), `#!/bin/bash
 printf 'lark-setup %s\n' "$*" >> "$INSTALL_LOG"
+`)
+    await writeExecutable(join(setupDirectory, 'dsh-web-owner-setup'), `#!/bin/bash
+printf 'web-owner-setup %s\n' "$*" >> "$INSTALL_LOG"
+`)
+    await writeExecutable(join(setupDirectory, 'dsh-plugin-setup'), `#!/bin/bash
+printf 'plugin-setup %s\n' "$*" >> "$INSTALL_LOG"
 `)
     await writeExecutable(join(fakeBin, 'node'), `#!/bin/bash
 if [[ "\${1:-}" == '--version' ]]; then printf 'v24.7.0\\n'; fi
@@ -3938,16 +4034,23 @@ dsh_ray_prepare_linux_resident_service 0 force`,
     expect(log).toContain('systemctl --user show-environment')
   })
 
-  test('requires explicit confirmation before planning a danger-full-access default', async () => {
+  test('accepts --permission danger-full-access directly and keeps --confirm-dangerous-full-access as no-op', async () => {
     const dshHome = await temporaryDshHome()
 
-    const result = runInstaller(localInstaller, [
+    const direct = runInstaller(localInstaller, [
       '--dry-run', '--lark', 'skip', '--permission', 'danger-full-access',
     ], dshHome)
 
-    expect(result.status).toBe(2)
-    expect(result.stderr).toContain('--confirm-dangerous-full-access')
-    expect(result.stdout).not.toContain('dsh plugin')
+    expect(direct.status, direct.stderr).toBe(0)
+    expect(direct.stdout).toContain('dsh-permission-setup')
+    expect(direct.stdout).toContain('--preset danger-full-access')
+
+    const compat = runInstaller(localInstaller, [
+      '--dry-run', '--lark', 'skip', '--permission', 'danger-full-access', '--confirm-dangerous-full-access',
+    ], dshHome)
+
+    expect(compat.status, compat.stderr).toBe(0)
+    expect(compat.stdout).toContain('--preset danger-full-access')
   })
 
   test('prints the bounded headless model route check only when requested', async () => {

@@ -124,12 +124,18 @@ describe('guided onboarding installer dry-run', () => {
     expect(disabled.stdout).not.toContain('--wait-owner-dm')
   })
 
-  test('plugin preset is opt-in outside the guided prompt and runs before the final self-check', async () => {
+  test('plugin preset applies OOTB on fresh web installs, honors explicit skip/core opt-outs, and runs before final self-check', async () => {
     const home = await temporaryHome()
     const defaults = installer(['--dry-run', '--yes', '--lark', 'skip'], home)
     expect(defaults.status, defaults.stderr).toBe(0)
-    expect(defaults.stdout).not.toContain('dsh-plugin-setup preset')
+    expect(defaults.stdout).toContain('部署场景：web')
+    expect(defaults.stdout).toMatch(/dsh-plugin-setup preset recommended --yes --dsh-home \S+ --profile web/)
     expect(defaults.stdout).toContain('调整插件：')
+
+    const coreOptOut = installer(['--dry-run', '--yes', '--scenario', 'core', '--lark', 'skip'], home)
+    expect(coreOptOut.status, coreOptOut.stderr).toBe(0)
+    expect(coreOptOut.stdout).not.toContain('dsh-plugin-setup preset')
+    expect(coreOptOut.stdout).toContain('调整插件：')
 
     const applied = installer(['--dry-run', '--yes', '--scenario', 'supervised', '--lark', 'configure', '--plugin-preset', 'recommended'], home)
     expect(applied.status, applied.stderr).toBe(0)

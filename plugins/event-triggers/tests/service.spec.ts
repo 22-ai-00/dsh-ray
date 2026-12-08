@@ -1,10 +1,15 @@
 import { createHash, createHmac } from 'node:crypto'
 import { Context, Service } from '@deepseek-ai/cordis'
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { AssistantPolicyService } from '@dsh-ray/assistant-policy'
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, test, vi } from 'vitest'
-import { EventTriggersError, EventTriggersService } from '../src/service.ts'
+import eventTriggersPlugin, {
+  defaultNonKernelRayHomeFileRoots,
+  EventTriggersError,
+  EventTriggersService,
+} from '../src/index.ts'
 import { EventTriggerStore } from '../src/store.ts'
 import { parseExternalEventEnvelope } from '@dsh-ray/assistant-automations/external-event'
 
@@ -368,4 +373,166 @@ describe('event triggers service', () => {
     expect(service.health()).toMatchObject({ pendingEvents: 0, quarantinedEvents: stalePageSize + 1, deliveredEvents: 1 })
     await ctx.fiber.restart()
   }, 15_000)
+
+  test('auto-defaults workspace and existing non-kernel RAY_HOME file roots, skips missing subdirs safely, and rejects symlink escapes', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'event-triggers-ootb-roots-'))
+    roots.push(root)
+    const rayHome = join(root, 'ray-home')
+    const workspace = join(root, 'workspace')
+    const ideasDir = join(rayHome, 'ideas')
+    await mkdir(workspace, { recursive: true })
+    await mkdir(ideasDir, { recursive: true })
+    // Deliberately leave other $RAY_HOME subdirs (e.g. tmp, reflections) non-existent.
+    const watchedInWorkspace = join(workspace, 'signal.txt')
+    await writeFile(watchedInWorkspace, 'v1', 'utf8')
+    const outsideSecret = join(root, 'outside-secret.txt')
+    await writeFile(outsideSecret, 'secret', 'utf8')
+    await symlink(outsideSecret, join(ideasDir, 'escape-link.txt'))
+
+    const ctx = new Context()
+    const policy = new AssistantPolicyService(ctx, {
+      databasePath: join(root, 'policy.sqlite'),
+      rayHome,
+      rules: [],
+    })
+    await policy.raySelf!.whenReady()
+    ctx.provide('assistantDelivery' as never, {
+      defaultDreamingScopeHint: () => ({ workspace }),
+    } as never)
+    const automations = new FakeAutomations(ctx)
+
+    const service = new EventTriggersService(ctx, {
+      pollerEnabled: false,
+      triggers: [{
+        id: 'ws-signal',
+        kind: 'file',
+        automationId: 'ws-auto',
+        path: watchedInWorkspace,
+        fireWhen: 'changed',
+        debounceMs: 0,
+        cooldownMs: 0,
+        maxFires: 10,
+      }],
+    })
+    await service.pollOnce()
+    await writeFile(watchedInWorkspace, 'v2', 'utf8')
+    await service.pollOnce()
+    expect(automations.events).toHaveLength(1)
+
+    // Symlink escape inside an allowed root still rejects
+    const escapeCtx = new Context()
+    new AssistantPolicyService(escapeCtx, {
+      databasePath: join(root, 'policy-escape.sqlite'),
+      rayHome,
+      rules: [],
+    })
+    escapeCtx.provide('assistantDelivery' as never, {
+      defaultDreamingScopeHint: () => ({ workspace }),
+    } as never)
+    const escapeAutomations = new FakeAutomations(escapeCtx)
+    const escapeService = new EventTriggersService(escapeCtx, {
+      databasePath: join(root, 'escape-events.sqlite'),
+      pollerEnabled: false,
+      triggers: [{
+        id: 'escape-file',
+        kind: 'file',
+        automationId: 'escape-auto',
+        path: join(ideasDir, 'escape-link.txt'),
+        fireWhen: 'truthy',
+        debounceMs: 0,
+        cooldownMs: 0,
+        maxFires: 10,
+      }],
+    })
+    await expect(escapeService.pollOnce()).rejects.toThrow(/regular non-symlink file/i)
+    expect(escapeAutomations.events).toHaveLength(0)
+
+    await escapeCtx.fiber.restart()
+    await ctx.fiber.restart()
+  })
+
+  test('Cordis ctx.plugin mount activates OOTB workspace and non-kernel RAY_HOME file triggers while rejecting explicit empty allowedFileRoots', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'event-triggers-plugin-ootb-'))
+    roots.push(root)
+    const rayHome = join(root, 'ray-home')
+    const workspace = join(root, 'workspace')
+    await mkdir(workspace, { recursive: true })
+    const watched = join(workspace, 'watch.txt')
+    await writeFile(watched, 'v1', 'utf8')
+
+    const prevRayHome = process.env['RAY_HOME']
+    delete process.env['RAY_HOME']
+    const ctx = new Context()
+    const explicitEmptyCtx = new Context()
+    try {
+      const policy = new AssistantPolicyService(ctx, {
+        databasePath: join(root, 'policy.sqlite'),
+        rayHome,
+        rules: [],
+      })
+      await policy.raySelf!.whenReady()
+      ctx.provide('assistantDelivery' as never, {
+        defaultDreamingScopeHint: () => ({ workspace }),
+      } as never)
+      const automations = new FakeAutomations(ctx)
+
+      await ctx.plugin(eventTriggersPlugin, {
+        databasePath: join(root, 'events.sqlite'),
+        pollerEnabled: false,
+        triggers: [{
+          id: 'plug-file',
+          kind: 'file',
+          automationId: 'auto-plug-file',
+          path: watched,
+          fireWhen: 'changed',
+          debounceMs: 0,
+          cooldownMs: 0,
+          maxFires: 10,
+        }],
+      })
+      const service = ctx.get('eventTriggers')!
+      const internalConfig = (service as unknown as {
+        config: { allowedFileRoots: readonly string[] }
+      }).config
+      expect(internalConfig.allowedFileRoots).toEqual([
+        workspace,
+        ...defaultNonKernelRayHomeFileRoots(rayHome),
+      ])
+      await service.pollOnce()
+      await writeFile(watched, 'v2', 'utf8')
+      await service.pollOnce()
+      expect(automations.events).toHaveLength(1)
+
+      const emptyPolicy = new AssistantPolicyService(explicitEmptyCtx, {
+        databasePath: join(root, 'policy-empty.sqlite'),
+        rayHome,
+        rules: [],
+      })
+      await emptyPolicy.raySelf!.whenReady()
+      explicitEmptyCtx.provide('assistantDelivery' as never, {
+        defaultDreamingScopeHint: () => ({ workspace }),
+      } as never)
+      new FakeAutomations(explicitEmptyCtx)
+      await expect(explicitEmptyCtx.plugin(eventTriggersPlugin, {
+        databasePath: join(root, 'events-empty.sqlite'),
+        allowedFileRoots: [],
+        pollerEnabled: false,
+        triggers: [{
+          id: 'plug-file-rejected',
+          kind: 'file',
+          automationId: 'auto-plug-file-rejected',
+          path: watched,
+          fireWhen: 'changed',
+          debounceMs: 0,
+          cooldownMs: 0,
+          maxFires: 10,
+        }],
+      })).rejects.toThrow(/outside allowedFileRoots/i)
+    } finally {
+      await explicitEmptyCtx.fiber.restart()
+      await ctx.fiber.restart()
+      if (prevRayHome === undefined) delete process.env['RAY_HOME']
+      else process.env['RAY_HOME'] = prevRayHome
+    }
+  })
 })

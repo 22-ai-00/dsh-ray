@@ -2,7 +2,7 @@ import { randomBytes } from 'node:crypto'
 import type { Context } from '@deepseek-ai/cordis'
 import { acceptanceCanonicalJson, acceptanceDigest } from '@dsh-ray/task-acceptance-contract'
 import type { HostAutomationExecutorInput, HostAutomationExecutorResult } from '@dsh-ray/assistant-automations'
-import type { NormalizedConfig } from './config.js'
+import { minDefinedExpiry, type NormalizedConfig } from './config.js'
 import type { PeerAutomationsService, PeerDeliveryService, PeerOwnerRouteReceipt, PeerPolicyService, WorkItemReplySource } from './peers.js'
 import type { WorkItemStore } from './store.js'
 import { OPEN_STATES, type WorkItemRecord, type WorkItemReportStatus } from './types.js'
@@ -68,8 +68,9 @@ export class WorkItemContinuation {
   }
   private owner():Readonly<PeerOwnerRouteReceipt> {
     const scope=this.config.scope,settings=this.config.ownerContinuation
+    const expiresAt=minDefinedExpiry(scope?.expiresAt,settings?.expiresAt)
     if(!scope || !settings || !this.config.enabled || this.config.mode!=='active'
-      || Date.now()>=Math.min(scope.expiresAt,settings.expiresAt)) continuationFail('authorization expired or disabled')
+      || (expiresAt!==undefined && Date.now()>=expiresAt)) continuationFail('authorization expired or disabled')
     const delivery=this.context.get('assistantDelivery' as never) as PeerDeliveryService|undefined
     if(!delivery?.validateOwnerRoute) continuationFail('owner route unavailable')
     const receipt=delivery.validateOwnerRoute({authorityId:scope.ownerRouteId,principalId:scope.principalId,workspace:scope.workspace,agentPreset:scope.preset})
@@ -255,8 +256,9 @@ export class WorkItemContinuation {
    * the original execution scope or its deadline. */
   canAcceptReportReply():boolean {
     const scope=this.config.scope,settings=this.config.ownerContinuation
+    const expiresAt=minDefinedExpiry(scope?.expiresAt,settings?.expiresAt)
     return!this.#closed&&!this.#controller.signal.aborted&&!this.store.closed&&this.#activation?.stage==='established'
-      &&this.config.ownerReplyContinuation===true&&!!scope&&!!settings&&Date.now()<Math.min(scope.expiresAt,settings.expiresAt)
+      &&this.config.ownerReplyContinuation===true&&!!scope&&!!settings&&(expiresAt===undefined||Date.now()<expiresAt)
   }
   /** Admission only: the caller must durably ACK this child before any wake. */
   prepareReply(id:string,sourceDigest:string,assertCurrent:()=>void):WorkItemContinuationAdmission {
@@ -290,7 +292,7 @@ export class WorkItemContinuation {
     if(plan.parent.itemId!==record.parentItemId || plan.parent.rootItemId!==record.rootItemId
       || plan.parent.reportRevision!==record.parentReportRevision || plan.parent.outcomeRevision!==record.parentOutcomeRevision
       || plan.source.digest!==record.sourceDigest || plan.source.inputSha256!==record.inputSha256 || plan.source.inputBytes!==record.inputBytes
-      || Date.now()>=plan.authorization.expiresAt) continuationFail('frozen record association changed')
+      || (plan.authorization.expiresAt!==undefined && Date.now()>=plan.authorization.expiresAt)) continuationFail('frozen record association changed')
     const parent=this.store.findItemById(record.parentItemId)
     if(!parent || acceptanceCanonicalJson(this.proof(parent,plan.parent.production.occurrenceId))!==acceptanceCanonicalJson(plan.parent.production)) continuationFail('parent proof changed')
     const requireAcceptance=plan.contract.acceptance!==undefined
@@ -330,8 +332,9 @@ export class WorkItemContinuation {
   /** No peer calls: closes disposal during the final foreign wake check. */
   isWakeCurrent(item:WorkItemRecord):boolean {
     const scope=this.config.scope,settings=this.config.ownerContinuation
+    const expiresAt=minDefinedExpiry(scope?.expiresAt,settings?.expiresAt)
     if(this.#closed || this.#controller.signal.aborted || this.store.closed || this.#activation?.stage!=='established'
-      || this.#runs.size>0 || !scope || !settings || Date.now()>=Math.min(scope.expiresAt,settings.expiresAt)) return false
+      || this.#runs.size>0 || !scope || !settings || (expiresAt!==undefined && Date.now()>=expiresAt)) return false
     const record=this.store.getContinuation(item.id)
     if(!record) return false
     const plan=parseStoredContinuationPlan(record.planJson)

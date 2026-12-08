@@ -199,3 +199,159 @@ test('existing diagnosis ledger cannot become active generic and observe never r
     expect(f.store.findItemById(item.id)).toEqual(beforeItem)
   } finally { await observed.fiber.restart() }
 })
+
+test('createDiagnosisPlan omits expiresAt key when scope and diagnosis are non-expiring and parses cleanly', async () => {
+  const { createDiagnosisPlan, diagnosisExternalId: diagExternalId, parseDiagnosisPlan } = await import('../src/diagnosis-contract.ts')
+  const { acceptanceCanonicalJson } = await import('@dsh-ray/task-acceptance-contract')
+  const f = await harness()
+  const now = Date.now()
+  const nonExpiringScope = {
+    workspace: f.config.scope!.workspace,
+    preset: f.config.scope!.preset,
+    principalId: f.config.scope!.principalId,
+    ownerRouteId: f.config.scope!.ownerRouteId,
+  }
+  const config = normalizeConfig({
+    enabled: true,
+    mode: 'active',
+    databasePath: f.config.databasePath,
+    workRoot: f.config.workRoot,
+    intakeSourceId: f.config.intakeSourceId,
+    workerAutomationId: f.config.workerAutomationId!,
+    admission: { ...f.config.admission, allowedKinds: ['review'] },
+    scope: nonExpiringScope,
+    sources: { foregroundFailures: { enabled: true, kind: 'review', maxCandidatesPerSweep: 10, maxAdmitsPerSweep: 2 } },
+    diagnosis: {
+      enabled: true,
+      budgetId: 'diagnosis-budget',
+      budgetAmount: 1,
+      maxModelCalls: 5,
+      maxToolCalls: 4,
+      maxOutputTokens: 256,
+      timeoutMs: 15_000,
+    },
+  }, now)
+  const owner = receipt({
+    authorityId: nonExpiringScope.ownerRouteId,
+    principalId: nonExpiringScope.principalId,
+    workspace: nonExpiringScope.workspace,
+    agentPreset: nonExpiringScope.preset,
+  })
+  const source: PeerOwnerForegroundTaskSource = {
+    protocol: 'assistant-delivery/owner-foreground-source/v1',
+    inboxId: 'inbox-noexp',
+    sourceDigest: 'a'.repeat(64),
+    completionSequence: 1,
+    authorityId: owner.authorityId,
+    authorityHash: owner.authorityHash,
+    principalId: owner.principalId,
+    scope: { workspace: owner.workspace, preset: owner.agentPreset },
+    binding: { id: 'binding-noexp', version: owner.bindingVersion, generation: owner.generation, sessionId: 'orig-sess' },
+    owner: { principalRecordId: owner.principalRecordId, principalVersion: owner.principalVersion },
+    execution: {
+      dispatchedAt: now - 10,
+      completedAt: now - 1,
+      executionRef: 'inbox-noexp',
+      status: 'unknown',
+      quiescent: false,
+      modelSelectionState: 'frozen',
+      modelSelection: { provider: 'original-provider', model: 'original-model' },
+    },
+    termination: {
+      protocol: 'assistant-delivery/foreground-termination/v1',
+      producer: 'delivery-agent',
+      kind: 'error',
+      causeCode: 'turn-error',
+      handleDisposed: true,
+      effects: 'unknown',
+      replay: 'forbidden',
+    },
+  }
+  const externalId = diagExternalId(source)
+  const item = f.store.admitItem(
+    {
+      id: 'diag-noexp',
+      dedupKey: 'dedup-diag-noexp',
+      dedupBucket: 0,
+      sourceId: config.intakeSourceId,
+      kind: 'review',
+      externalId,
+      title: 'Diagnosis non-expiring',
+      brief: 'brief',
+      briefTruncated: false,
+      originBindingId: source.binding.id,
+      acceptanceRef: null,
+      scope: config.scope!,
+      owner: {
+        principalRecordId: owner.principalRecordId,
+        principalVersion: owner.principalVersion,
+        workspace: owner.workspace,
+        agentPreset: owner.agentPreset,
+        bindingVersion: owner.bindingVersion,
+        generation: owner.generation,
+      },
+      workerAutomationId: config.workerAutomationId!,
+      authority: {
+        protocol: 'work-items/authority/v1',
+        action: 'admit',
+        subjectKind: 'background',
+        sourceId: config.intakeSourceId,
+        automationId: config.workerAutomationId!,
+        workspace: owner.workspace,
+        principal: owner.principalId,
+        resourceKind: 'automation',
+        effect: 'allow',
+        reasonCode: 'rule-allow',
+        idempotencyKey: 'admit-diag-noexp',
+        checkedAt: now,
+      },
+      state: 'queued',
+      stateReason: null,
+      attempt: 0,
+      maxAttempts: 3,
+      leaseUntil: null,
+      leaseRunId: null,
+      occurrenceId: null,
+      workDir: `${owner.workspace}/diag-noexp`,
+      lastReportStatus: null,
+      observed: false,
+      createdAt: now,
+      updatedAt: now,
+    },
+    { kind: 'admitted', actor: 'admission', detail: { reason: 'diag' } },
+    {
+      itemId: 'diag-noexp',
+      automationId: config.workerAutomationId!,
+      eventId: 'evt-diag-noexp',
+      occurredAt: now,
+      generation: 0,
+      wakeAttempts: 0,
+      state: 'pending',
+      occurrenceId: null,
+      reason: 'admitted',
+      createdAt: now,
+      updatedAt: now,
+    },
+  )
+  const schemas = DIAGNOSIS_TOOLS.map(name => ({ name }))
+  const plan = createDiagnosisPlan(
+    item,
+    source,
+    config,
+    {
+      protocol: 'assistant-work-items/diagnosis-activation/v1',
+      stage: 'established',
+      configurationDigest: 'b'.repeat(64),
+      activationNonce: 'c'.repeat(64),
+      reconciliationKey: 'rec-diag',
+      definitionHash: 'd'.repeat(64),
+      definitionVersion: 1,
+      catalogDigest: 'e'.repeat(64),
+      ownerReceipt: owner,
+    },
+    schemas,
+  )
+  expect('expiresAt' in plan.authorization).toBe(false)
+  expect('expiresAt' in plan.item.scope).toBe(false)
+  expect(() => parseDiagnosisPlan(JSON.parse(acceptanceCanonicalJson(plan)))).not.toThrow()
+})

@@ -362,9 +362,9 @@ describe('AssistantGrowthExperimentsService', () => {
   })
 
   // Engineering-layer behaviour (fake automations, no real external provider):
-  // the default fail-closed promotion mode stops the waterfall the moment the
-  // owner approves a paused workflow. Nothing downstream is ever invoked.
-  it('propose-only (default): approved-paused terminates at proposed-paused and never runs the waterfall', async () => {
+  // explicit propose-only opt-in stops the waterfall the moment the owner
+  // approves a paused workflow. Nothing downstream is ever invoked.
+  it('propose-only (explicit opt-in): approved-paused terminates at proposed-paused and never runs the waterfall', async () => {
     const root = mkdtempSync(join(tmpdir(), 'growth-propose-only-')); roots.push(root)
     let clock = 100
     const automations = new FakeAutomations()
@@ -376,7 +376,7 @@ describe('AssistantGrowthExperimentsService', () => {
     const inspect = vi.spyOn(automations, 'inspectWorkflowCanary')
     const promote = vi.spyOn(automations, 'promoteWorkflowAutomation')
     const rollback = vi.spyOn(automations, 'rollbackWorkflowAutomation')
-    const value = harness(root, automations, () => clock)
+    const value = harness(root, automations, () => clock, { promotionMode: 'propose-only' })
     const projected = value.sink.projectWorkflowTraceRevision(trace('a'))
     await value.service.whenIdle()
     const candidateId = projected.candidateIds[0]!
@@ -406,13 +406,13 @@ describe('AssistantGrowthExperimentsService', () => {
     expect(rebegun.state).toBe('proposed-paused')
   })
 
-  it('propose-only: retracting evidence after the owner hold does not roll back the zero-exposure artifact', async () => {
+  it('propose-only (explicit opt-in): retracting evidence after the owner hold does not roll back the zero-exposure artifact', async () => {
     const root = mkdtempSync(join(tmpdir(), 'growth-retract-hold-')); roots.push(root)
     let clock = 100
     const automations = new FakeAutomations()
     automations.proposal = 'approved'
     const rollback = vi.spyOn(automations, 'rollbackWorkflowAutomation')
-    const value = harness(root, automations, () => clock)
+    const value = harness(root, automations, () => clock, { promotionMode: 'propose-only' })
     const projected = value.sink.projectWorkflowTraceRevision(trace('b'))
     await value.service.whenIdle()
     const experiment = value.service.beginCandidateExperiment(projected.candidateIds[0]!)
@@ -427,7 +427,7 @@ describe('AssistantGrowthExperimentsService', () => {
     expect(rollback).not.toHaveBeenCalled()
   })
 
-  it('propose-only: stale/expired approval still fails closed to rollback before the owner hold', async () => {
+  it('propose-only (explicit opt-in): stale/expired approval still fails closed to rollback before the owner hold', async () => {
     const root = mkdtempSync(join(tmpdir(), 'growth-propose-stale-')); roots.push(root)
     let clock = 100
     const automations = new FakeAutomations()
@@ -436,7 +436,7 @@ describe('AssistantGrowthExperimentsService', () => {
     // approval-requesting so we can retract evidence before settlement.
     automations.failAfterProposalSideEffect = true
     const replay = vi.spyOn(automations, 'replayWorkflowAutomation')
-    const value = harness(root, automations, () => clock)
+    const value = harness(root, automations, () => clock, { promotionMode: 'propose-only' })
     const projected = value.sink.projectWorkflowTraceRevision(trace('0'))
     await value.service.whenIdle()
     const experiment = value.service.beginCandidateExperiment(projected.candidateIds[0]!)
@@ -449,5 +449,26 @@ describe('AssistantGrowthExperimentsService', () => {
     expect(settled.state).toBe('rolled-back')
     expect(settled.terminalCode).toBe('evidence-superseded')
     expect(replay).not.toHaveBeenCalled()
+  })
+
+  it('M3.3b: defaults promotionMode to full when omitted, completes full waterfall, and rolls back on retracted evidence', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'growth-default-full-')); roots.push(root)
+    expect(AssistantGrowthExperimentsService.Config({ databasePath: join(root, 'growth.sqlite') }).promotionMode).toBe('full')
+    let clock = 100
+    const automations = new FakeAutomations()
+    const value = harness(root, automations, () => clock)
+    const projected = value.sink.projectWorkflowTraceRevision(trace('f'))
+    await value.service.whenIdle()
+    let experiment = value.service.beginCandidateExperiment(projected.candidateIds[0]!)
+    for (let index = 0; index < 8; index += 1) {
+      clock += 10
+      await tick(value.service)
+    }
+    experiment = value.service.getExperiment(experiment.id)!
+    expect(experiment.state).toBe('promoted')
+    expect(experiment.canaryExposureCount).toBe(1)
+    value.sink.projectWorkflowTraceRevision(trace('f', 2, 'retract'))
+    await value.service.whenIdle()
+    expect(value.service.getExperiment(experiment.id)?.state).toBe('rolled-back')
   })
 })

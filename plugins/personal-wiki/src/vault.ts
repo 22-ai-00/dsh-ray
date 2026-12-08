@@ -661,6 +661,14 @@ export class WikiVault {
   }
 
   applyPreparedWrite(write: PreparedWikiWrite): WikiPage {
+    return this.applyPreparedWriteWithSnapshot(write).page
+  }
+
+  applyPreparedWriteWithSnapshot(write: PreparedWikiWrite): {
+    page: WikiPage
+    previousMarkdown?: string
+    previousRevision?: string
+  } {
     let parsed: WikiPage
     try {
       parsed = parsePage(write.markdown, write.relativePath)
@@ -679,13 +687,87 @@ export class WikiVault {
     if (write.enforceUniqueNames === true) {
       this.assertUniqueNames(parsed.metadata, write.pageId)
     }
-    this.atomicWrite(write.relativePath, write.markdown, write.expectedRevision, write.targetRevision)
+    const prior = this.atomicWrite(write.relativePath, write.markdown, write.expectedRevision, write.targetRevision)
     this.rebuild()
     const page = this.pages.get(write.pageId)
     if (page === undefined || page.revision !== write.targetRevision) {
       throw new WikiVaultError('invalid-page', 'prepared wiki write did not produce its target revision')
     }
-    return page
+    return {
+      page,
+      ...(prior.previousMarkdown === undefined ? {} : { previousMarkdown: prior.previousMarkdown }),
+      ...(prior.previousRevision === undefined ? {} : { previousRevision: prior.previousRevision }),
+    }
+  }
+
+  rollbackWrite(input: {
+    op: 'create' | 'update'
+    relativePath: string
+    expectedCurrentRevision: string
+    previousMarkdown?: string
+    previousRevision?: string
+  }): void {
+    if (input.op === 'update') {
+      if (input.previousMarkdown === undefined || input.previousRevision === undefined
+        || fileHash(input.previousMarkdown) !== input.previousRevision) {
+        throw new WikiVaultError('invalid-page', 'wiki rollback snapshot is missing or corrupt')
+      }
+      if (Buffer.byteLength(input.previousMarkdown, 'utf8') > this.maxPageBytes) {
+        throw new WikiVaultError('page-too-large', 'wiki rollback snapshot exceeds maxPageBytes')
+      }
+    }
+    const target = this.resolveChild(input.relativePath)
+    const lockPath = join(this.root, '.write.lock')
+    let lock: number | undefined
+    let lockIdentity: { dev: bigint | number; ino: bigint | number } | undefined
+    let temporary: string | undefined
+    try {
+      lock = this.acquireWriteLock(lockPath)
+      const lockStat = fstatSync(lock, { bigint: true })
+      lockIdentity = { dev: lockStat.dev, ino: lockStat.ino }
+      writeFileSync(lock, JSON.stringify({
+        pid: process.pid,
+        acquiredAt: this.now(),
+        owner: randomBytes(16).toString('hex'),
+      }))
+      fsyncSync(lock)
+      if (!existsSync(target)) {
+        throw new WikiVaultError('revision-conflict', 'wiki page is missing after autonomous commit; cannot safely roll back')
+      }
+      this.assertContainedRegularFile(target)
+      const actual = fileHash(readFileSync(target, 'utf8'))
+      if (actual !== input.expectedCurrentRevision) {
+        throw new WikiVaultError('revision-conflict', 'wiki page changed after autonomous commit; cannot safely roll back')
+      }
+      if (input.op === 'create') {
+        unlinkSync(target)
+      } else {
+        temporary = join(dirname(target), `.${basename(target)}.tmp-${process.pid}-${randomBytes(6).toString('hex')}`)
+        const output = openSync(temporary, 'wx', 0o600)
+        try {
+          writeFileSync(output, input.previousMarkdown!)
+          fsyncSync(output)
+        } finally {
+          closeSync(output)
+        }
+        renameSync(temporary, target)
+        temporary = undefined
+        chmodSync(target, 0o600)
+      }
+      const directory = openSync(dirname(target), 'r')
+      try {
+        fsyncSync(directory)
+      } finally {
+        closeSync(directory)
+      }
+    } finally {
+      if (temporary !== undefined && existsSync(temporary)) unlinkSync(temporary)
+      if (lock !== undefined) {
+        closeSync(lock)
+        this.removeOwnedLock(lockPath, lockIdentity)
+      }
+    }
+    this.rebuild()
   }
 
   private assertDerivedSources(metadata: WikiPageMetadata, pages: ReadonlyMap<string, WikiPage>): void {
@@ -741,7 +823,7 @@ export class WikiVault {
     markdown: string,
     expectedRevision?: string,
     targetRevision = fileHash(markdown),
-  ): void {
+  ): { previousMarkdown?: string; previousRevision?: string } {
     if (Buffer.byteLength(markdown, 'utf8') > this.maxPageBytes) {
       throw new WikiVaultError('page-too-large', 'wiki page exceeds maxPageBytes')
     }
@@ -750,6 +832,8 @@ export class WikiVault {
     let lock: number | undefined
     let lockIdentity: { dev: bigint | number; ino: bigint | number } | undefined
     let temporary: string | undefined
+    let previousMarkdown: string | undefined
+    let previousRevision: string | undefined
     try {
       lock = this.acquireWriteLock(lockPath)
       const lockStat = fstatSync(lock, { bigint: true })
@@ -762,10 +846,13 @@ export class WikiVault {
       fsyncSync(lock)
       if (existsSync(target)) {
         this.assertContainedRegularFile(target)
-        const actual = fileHash(readFileSync(target, 'utf8'))
-        if (actual === targetRevision) return
+        const existingText = readFileSync(target, 'utf8')
+        const actual = fileHash(existingText)
+        if (actual === targetRevision) return {}
         if (expectedRevision === undefined) throw new WikiVaultError('path-collision', 'wiki page path already exists')
         if (actual !== expectedRevision) throw new WikiVaultError('revision-conflict', 'wiki page revision changed')
+        previousMarkdown = existingText
+        previousRevision = actual
       } else if (expectedRevision !== undefined) {
         throw new WikiVaultError('revision-conflict', 'wiki page disappeared before update')
       }
@@ -785,6 +872,10 @@ export class WikiVault {
         fsyncSync(directory)
       } finally {
         closeSync(directory)
+      }
+      return {
+        ...(previousMarkdown === undefined ? {} : { previousMarkdown }),
+        ...(previousRevision === undefined ? {} : { previousRevision }),
       }
     } finally {
       if (temporary !== undefined && existsSync(temporary)) unlinkSync(temporary)

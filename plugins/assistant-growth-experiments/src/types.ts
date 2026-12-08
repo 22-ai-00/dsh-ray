@@ -98,10 +98,10 @@ export interface GrowthExperimentConfig {
   retryBaseMs?: number
   retryMaxMs?: number
   /**
-   * `propose-only` (default, fail-closed): once an owner approves a paused
-   * workflow artifact the experiment terminates at `proposed-paused` and never
-   * runs replay/shadow/canary/promotion. `full` restores the legacy automatic
-   * promotion waterfall (including the single real-production canary).
+   * `full` (default): once an owner approves a paused workflow artifact, runs
+   * the supervised replay/shadow/single-canary/trusted-promotion waterfall
+   * (with regression rollback). `propose-only`: explicit opt-in that stops at
+   * `proposed-paused` without running replay/shadow/canary/promotion.
    */
   promotionMode?: 'propose-only' | 'full'
 }

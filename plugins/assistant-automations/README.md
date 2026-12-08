@@ -14,7 +14,7 @@ dsh plugin --profile web add @dsh-ray/assistant-automations
 dsh --profile web --dump-config
 ```
 
-默认 `schedulerEnabled: false`，且 assistant-policy 默认拒绝，所以安装后不会在后台调用模型。确认规则和预算后再同时开启调度器与精确的 background allow 规则：
+默认 `schedulerEnabled: true`（在 Ray Home / 基线策略激活时开箱启用后台调度；未授权的任意后台自动化仍由 `assistant-policy` 默认拒绝，如无 Ray Home 需显式配置允许规则和预算，或手动设为 `schedulerEnabled: false` 关闭调度）：
 
 ```yaml
 - id: dsh-ray-assistant-policy
@@ -134,7 +134,7 @@ Growth 的 operation 与 paused artifact 账本。部署必须先停止所有旧
 |---|---:|---|
 | `databasePath` | `$DSH_HOME/assistant-automations/state.sqlite` | automation/occurrence/task/attempt/run/lease/proposal 账本 |
 | `runsPath` | `$DSH_HOME/assistant-automations/runs` | 私有 JSON run artifacts |
-| `schedulerEnabled` | `false` | 是否启动常驻调度 tick |
+| `schedulerEnabled` | `true` | 是否启动常驻调度 tick |
 | `tickIntervalMs` | `5000` | 唤醒频率；不承担调度事实源角色 |
 | `dutyLeaseMs` | `15000` | 单机多进程 owner lease |
 | `taskLeaseMs` | `30000` | claim/running lease |
@@ -145,7 +145,7 @@ Growth 的 operation 与 paused artifact 账本。部署必须先停止所有旧
 | `defaultProposalTtlMs` | `900000` | 默认提案有效期 |
 | `reconcileIntervalMs` | `15000` | 提交“会话结束后才被批准”的提案的轮询间隔；即使 `schedulerEnabled: false` 也会运行；`0` 关闭定时器 |
 | `reconcileLimit` | `50` | 每轮 reconcile 检查的本地待决提案上限 |
-| `allowUnbudgetedExecution` | `false` | 是否允许无人值守 execution 不绑定 Policy budget；默认 fail closed |
+| `allowUnbudgetedExecution` | `false` | 是否允许无人值守 execution 不绑定 Policy budget；默认 fail closed（系统认知/成长自动化在 `RayEnergyRuntime` 激活时可回退至自由精力泳道） |
 | `proposalDefaults` | 见 patch | 模型提案使用的可信 provider/model、工具上限、execution bounds、策略和必填 budget |
 
 ## 延迟审批的提交闭环
@@ -187,7 +187,7 @@ Growth 的 owner-anchored workflow 证据桥（见 `assistant-growth-driver` 的
 - macOS operator inventory 拒绝读取本进程已经打开的同一数据库或 WAL/SHM inode，避免关闭临时描述符时释放该进程持有的 SQLite POSIX 锁；系统 Perl 辅助进程缺失或锁查询无法判定时按数据库忙碌拒绝。
 - `inspectAutomationRetirementSnapshot(databasePath)` 是显式授权的本地升级证明入口，读取真实 v15–v18 而不迁移；普通 `inspectAutomationsOperatorSnapshot` 接受合法 v17/v18，供升级前预览只读旧库且不触发迁移 且不返回定义正文。新证明返回完整规范定义、原创建 key 的摘要、非生命周期原列的 `immutableDigest`、所有绑定的退休回执、每张历史表的行数/摘要和全部原始 schema SQL/摘要。历史行以 SQLite 类型、列名及完整原值字节哈希，流式读取后仅排序固定长度行摘要，支持大整数、BLOB 与 WITHOUT ROWID；不返回 task/run/message 正文。`snapshotDigest` 绑定全部语义证明及主库/WAL `storageDigest`，文件身份另列。调用方必须从可信 before 逐项比较原 schema SQL、定义 immutableDigest 和全部 historyTables，并只允许经授权的精确迁移与生命周期/退休回执变化。v18 同时保存验收表完整摘要、旧列投影摘要与非空 Host 证明数，17→18 迁移只允许精确新增列且旧行全部为 NULL；摘要本身不代表迁移获准。永久标记在定义物理删除后仍完整保留并严格校验自身字段；现存定义必须保持同 owner/hash 的精确退休暂停态，或由正式 delete 回执证明的 deleted 后继（仅再增一个版本，更新时间及完整结果与原子 change 回执一致）。接口拒绝未知表/列/索引/视图、缺失或被改写的退休表/触发器、非规范定义与不一致回执，沿用严格 inventory 的私有路径、固定 inode、写锁、WAL 副本、journal 和源漂移保护，不创建源文件、改权限、checkpoint 或打开可写 SQLite 连接。定义含 prompt/权限，此证明只应交给可信安装器，不能作为普通状态或模型输出。
 - `listActiveAutomationsForReadiness(databasePath)` 仅通过 SQLite 只读事务读取 active 注册及其完整定义，允许现存同 inode WAL 在读取时增长；不执行全库校验、复制或字节哈希。它要求私有 owner 路径、主库及现存 WAL/SHM 的安全 inode 和权限，拒绝不完整 sidecar、替换、错误 schema/定义与忙碌或损坏的数据库。SQLite 在 WAL 模式下必须使用现存 SHM 协调读锁，读操作可能更新 SHM 内容；因此此入口不提供源文件全字节不变保证，也不能替代严格 operator snapshot。没有 sidecar 的 WAL 库会拒绝读取，以免只读连接创建 SHM。
-- 模型成本：每个 occurrence 可产生一个或多个 LLM step。默认要求 immutable `budgetId`/`budgetAmount`，并在 Agent 创建前预留 Policy budget；只有显式设置 `allowUnbudgetedExecution: true` 才能绕过。runner 会通过 Policy 的只读配置接口证明该 budget 的 metric 精确为 `automation-runs`，其他单位在 reserve 和 Agent 创建前 fail closed。reservation 幂等键同时绑定 automation、occurrence、definition hash、metric 和 budget；唯一允许读取 finalized receipt 的 Recovery 恢复路径不会再次结算预算，executor 自身以同一 operation key 返回已有 terminal result。
+- 模型成本：每个 occurrence 可产生一个或多个 LLM step。默认要求 immutable `budgetId`/`budgetAmount`，并在 Agent 创建前预留 Policy budget；对于未绑定静态 `budgetId` 的系统认知/成长自动化（如 `assistant-dreaming`、`assistant-growth-usage`、`assistant-growth-experiments`、`assistant-memory-learning`、`assistant-work-items-*`、`assistant-proactive*`、`assistant-association`、`assistant-heartbeat`、`assistant-goals`），若 `policy.raySelf` 自由精力账本可用，runner 会在 preflight 校验 `emergencyStop`/显式 `deny` 规则，并在 `budget-reservation` 校验 `checkFreeEnergyBudget`（含 85% `windDown` 锁存）、将 session 标记为 `worker-free` 泳道记账，保持 `budgetSettlementState: 'not-required'`；任意无归属或非认知/成长自动化在 `allowUnbudgetedExecution: false` 下仍旧 fail closed。runner 会通过 Policy 的只读配置接口证明静态 budget 的 metric 精确为 `automation-runs`，其他单位在 reserve 和 Agent 创建前 fail closed。reservation 幂等键同时绑定 automation、occurrence、definition hash、metric 和 budget；唯一允许读取 finalized receipt 的 Recovery 恢复路径不会再次结算预算，executor 自身以同一 operation key 返回已有 terminal result。
 - 每次执行使用可信配置的固定 per-run cost，并始终按完整 `budgetAmount` finalize（通常设为 `1`，budget limit 表示周期内允许的运行次数）；provider usage 只保留为执行证据/审计，不参与退款或换算。因此 input/cache/reasoning 的不可知上界和沉默 CLI/ACP route 都不会突破执行前已预留的硬上限。只有能确定 Agent 尚未提交时才 release。
 - 保留与备份：删除 run artifacts 不改变账本，但会失去完整输出；备份时一致性复制 SQLite（含 WAL）和 runs 目录。prompt、输出与 usage 可能含私人信息。
 

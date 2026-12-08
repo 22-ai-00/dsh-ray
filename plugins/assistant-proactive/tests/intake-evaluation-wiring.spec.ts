@@ -363,4 +363,294 @@ describe('intake evaluation production wiring', () => {
     expect(byRule['dsh-intake-webhook-priority']).toMatchObject({ ceiling: 'notify', level: 'notify', wouldAccept: false })
     expect(byRule['dsh-intake-file-watch-change']).toMatchObject({ ceiling: 'digest', level: 'digest', wouldAccept: false })
   })
+
+  it('inherits active route from assistantDelivery.defaultModelSelection() with balanced preset OOTB', async () => {
+    const ctx = new Context(); contexts.push(ctx)
+    const delivery = deliveryPeer()
+    ctx.provide('assistantDelivery' as never, {
+      ...delivery.peer,
+      defaultModelSelection: () => ({ provider: 'mock', model: 'ray-fast' }),
+    } as never)
+    const { llm, calls } = scriptedLlm(call => {
+      const ruleOrder = [
+        'dsh-intake-calendar-imminent',
+        'dsh-intake-file-watch-change',
+        'dsh-intake-github-mention-or-review',
+        'dsh-intake-webhook-priority',
+      ]
+      const ruleId = ruleOrder[(call - 1) % ruleOrder.length]!
+      const level = ruleId === 'dsh-intake-github-mention-or-review'
+        ? 'accept'
+        : ruleId === 'dsh-intake-file-watch-change'
+          ? 'digest'
+          : 'notify'
+      return jsonOutput({
+        ruleId,
+        level,
+        quotes: ['build is red'],
+      })
+    })
+    ;(llm as unknown as { listProviders: () => readonly { id: string }[] }).listProviders = () => [{ id: 'mock' }]
+    ;(llm as unknown as { listModels: (p: string) => Promise<readonly { id: string }[]> }).listModels = async () => [{ id: 'ray-fast' }]
+    ctx.provide('llm' as never, llm as never)
+    const workItems = await mountWorkItems(ctx, { enabled: true, timeoutMs: 5_000, maxConsecutiveFailures: 3, maxPerRun: 5, maxCallsPerHour: 20 })
+    const { service } = await mountProactive(ctx, undefined)
+
+    expect(service.intakeEvaluationHealth()).toMatchObject({
+      enabled: true,
+      registered: true,
+      readiness: 'registered',
+      provider: 'mock',
+      model: 'ray-fast',
+      lastError: null,
+    })
+    expect(workItems.intakeEvaluationHealth()).toMatchObject({
+      enabled: true,
+      registered: true,
+      policyVersion: service.intakeEvaluationHealth().policyVersion,
+    })
+
+    delivery.deliver(inbound())
+    await vi.waitFor(() => expect(workItems.intakeEvaluations('lark-channel', 'om_1')).toHaveLength(4))
+    expect(calls[0]).toMatchObject({ provider: 'mock', model: 'ray-fast' })
+    const byRule = Object.fromEntries(
+      workItems.intakeEvaluations('lark-channel', 'om_1').map(row => [String(row['ruleId']), row]),
+    )
+    expect(byRule['dsh-intake-github-mention-or-review']).toMatchObject({ ceiling: 'accept', level: 'accept' })
+  })
+
+  it('inherits active route from llm.listProviders() + listModels() when agents and defaultModelSelection are absent', async () => {
+    const ctx = new Context(); contexts.push(ctx)
+    const delivery = deliveryPeer()
+    ctx.provide('assistantDelivery' as never, delivery.peer as never)
+    const { llm } = scriptedLlm(() => jsonOutput({
+      ruleId: 'dsh-intake-calendar-imminent',
+      level: 'ignore',
+      quotes: [],
+    }))
+    ;(llm as unknown as { listProviders: () => readonly { id: string }[] }).listProviders = () => [{ id: 'local-auto' }]
+    ;(llm as unknown as { listModels: (p: string) => Promise<readonly { id: string }[]> }).listModels = async () => [{ id: 'auto-fast' }]
+    ctx.provide('llm' as never, llm as never)
+    const workItems = await mountWorkItems(ctx, { enabled: true, timeoutMs: 5_000, maxConsecutiveFailures: 3, maxPerRun: 5, maxCallsPerHour: 20 })
+    const { service } = await mountProactive(ctx, undefined)
+
+    await vi.waitFor(() => expect(service.intakeEvaluationHealth().readiness).toBe('registered'))
+    expect(service.intakeEvaluationHealth()).toMatchObject({
+      enabled: true,
+      registered: true,
+      readiness: 'registered',
+      provider: 'local-auto',
+      model: 'auto-fast',
+    })
+    expect(workItems.intakeEvaluationHealth()).toMatchObject({ registered: true })
+  })
+
+  it('supports late-binding adapter registration in both mount orders and cleans up on disposal', async () => {
+    // Order 1: proactive -> llm (0 providers) -> workItems -> llm/adapters-updated
+    const ctx1 = new Context(); contexts.push(ctx1)
+    let providers1: Array<{ id: string }> = []
+    const delivery1 = deliveryPeer()
+    ctx1.provide('assistantDelivery' as never, {
+      ...delivery1.peer,
+      defaultModelSelection: () => ({ provider: 'mock', model: 'ray-fast' }),
+    } as never)
+    const { llm: llm1 } = scriptedLlm(() => jsonOutput({ ruleId: 'dsh-intake-calendar-imminent', level: 'ignore', quotes: [] }))
+    ;(llm1 as unknown as { listProviders: () => readonly { id: string }[] }).listProviders = () => providers1
+    ;(llm1 as unknown as { listModels: (p: string) => Promise<readonly { id: string }[]> }).listModels = async () => [{ id: 'ray-fast' }]
+    ctx1.provide('llm' as never, llm1 as never)
+    const { fiber: fiber1, service: service1 } = await mountProactive(ctx1, undefined)
+    const workItems1 = await mountWorkItems(ctx1, { enabled: true, timeoutMs: 5_000, maxConsecutiveFailures: 3, maxPerRun: 5, maxCallsPerHour: 20 })
+
+    expect(service1.intakeEvaluationHealth()).toEqual(UNCONFIGURED_INTAKE_EVALUATION_HEALTH)
+    expect(workItems1.intakeEvaluationHealth()).toMatchObject({ registered: false })
+
+    providers1 = [{ id: 'mock' }]
+    ;(ctx1 as unknown as { emit(event: string): void }).emit('llm/adapters-updated')
+    expect(service1.intakeEvaluationHealth()).toMatchObject({
+      enabled: true,
+      registered: true,
+      readiness: 'registered',
+      provider: 'mock',
+      model: 'ray-fast',
+    })
+    expect(workItems1.intakeEvaluationHealth()).toMatchObject({ registered: true })
+
+    await fiber1.dispose()
+    expect(service1.intakeEvaluationHealth()).toMatchObject({
+      enabled: true,
+      registered: false,
+      readiness: 'unavailable',
+    })
+    expect(workItems1.intakeEvaluationHealth()).toMatchObject({ registered: false })
+    ;(ctx1 as unknown as { emit(event: string): void }).emit('llm/adapters-updated')
+    expect(workItems1.intakeEvaluationHealth()).toMatchObject({ registered: false })
+
+    // Order 2: proactive -> llm/adapters-updated -> workItems; disabled stays disabled
+    const ctx2 = new Context(); contexts.push(ctx2)
+    let providers2: Array<{ id: string }> = []
+    const delivery2 = deliveryPeer()
+    ctx2.provide('assistantDelivery' as never, {
+      ...delivery2.peer,
+      defaultModelSelection: () => ({ provider: 'mock', model: 'ray-fast' }),
+    } as never)
+    const { llm: llm2 } = scriptedLlm(() => jsonOutput({ ruleId: 'dsh-intake-calendar-imminent', level: 'ignore', quotes: [] }))
+    ;(llm2 as unknown as { listProviders: () => readonly { id: string }[] }).listProviders = () => providers2
+    ;(llm2 as unknown as { listModels: (p: string) => Promise<readonly { id: string }[]> }).listModels = async () => [{ id: 'ray-fast' }]
+    ctx2.provide('llm' as never, llm2 as never)
+    const { service: service2 } = await mountProactive(ctx2, undefined)
+    providers2 = [{ id: 'mock' }]
+    ;(ctx2 as unknown as { emit(event: string): void }).emit('llm/adapters-updated')
+    const workItems2 = await mountWorkItems(ctx2, { enabled: true, timeoutMs: 5_000, maxConsecutiveFailures: 3, maxPerRun: 5, maxCallsPerHour: 20 })
+    expect(service2.intakeEvaluationHealth()).toMatchObject({
+      enabled: true,
+      registered: true,
+      readiness: 'registered',
+      provider: 'mock',
+      model: 'ray-fast',
+    })
+    expect(workItems2.intakeEvaluationHealth()).toMatchObject({ registered: true })
+
+    // Explicit enabled: false stays disabled even when llm + delivery + workItems are all active
+    const ctx3 = new Context(); contexts.push(ctx3)
+    const delivery3 = deliveryPeer()
+    ctx3.provide('assistantDelivery' as never, {
+      ...delivery3.peer,
+      defaultModelSelection: () => ({ provider: 'mock', model: 'ray-fast' }),
+    } as never)
+    const { llm: llm3 } = scriptedLlm(() => jsonOutput({ ruleId: 'dsh-intake-calendar-imminent', level: 'ignore', quotes: [] }))
+    ;(llm3 as unknown as { listProviders: () => readonly { id: string }[] }).listProviders = () => [{ id: 'mock' }]
+    ctx3.provide('llm' as never, llm3 as never)
+    const workItems3 = await mountWorkItems(ctx3, { enabled: true, timeoutMs: 5_000, maxConsecutiveFailures: 3, maxPerRun: 5, maxCallsPerHour: 20 })
+    const disabled = await mountProactive(ctx3, { enabled: false })
+    expect(disabled.service.intakeEvaluationHealth()).toEqual(DISABLED_INTAKE_EVALUATION_HEALTH)
+    expect(workItems3.intakeEvaluationHealth()).toMatchObject({ registered: false })
+  })
+
+  it('Tier 5: preserves applyIntakeRuleUpdates & reconcileIntakeRuleUpdates overrides across LLM provider swaps', async () => {
+    const ctx = new Context(); contexts.push(ctx)
+    const delivery = deliveryPeer()
+    ctx.provide('assistantDelivery' as never, delivery.peer as never)
+    let activeProvider = 'prov-p1'
+    const calls: StreamCall[] = []
+    const llm = {
+      listProviders: () => [{ id: activeProvider }],
+      listModels: async () => [{ id: 'ray-fast' }],
+      stream(options: StreamCall) {
+        calls.push(options)
+        const req = JSON.parse(options.messages[0]!.content[0]!.text) as { ruleId: string }
+        const chunks = jsonOutput({ ruleId: req.ruleId, level: 'ignore', quotes: [] })
+        return (async function* () {
+          for (const chunk of chunks) yield chunk
+        })()
+      },
+    } as unknown as LlmRuntime
+    ctx.provide('llm' as never, llm as never)
+    const workItems = await mountWorkItems(ctx, { enabled: true, timeoutMs: 5_000, maxConsecutiveFailures: 1, maxPerRun: 5, maxCallsPerHour: 20 })
+    const { service } = await mountProactive(ctx, undefined)
+    await vi.waitFor(() => expect(service.intakeEvaluationHealth()).toMatchObject({
+      readiness: 'registered',
+      provider: 'prov-p1',
+      model: 'ray-fast',
+    }))
+
+    service.applyIntakeRuleUpdates([
+      { ruleId: 'dsh-intake-github-mention-or-review', enabled: false, mode: 'observe' },
+    ])
+    expect(service.intakeRuleOverrides()).toEqual([
+      { ruleId: 'dsh-intake-github-mention-or-review', enabled: false, mode: 'observe' },
+    ])
+
+    // Swap provider p1 -> p2 via llm/adapters-updated
+    activeProvider = 'prov-p2'
+    ;(ctx as unknown as { emit(event: string): void }).emit('llm/adapters-updated')
+    await vi.waitFor(() => expect(service.intakeEvaluationHealth()).toMatchObject({
+      readiness: 'registered',
+      provider: 'prov-p2',
+      model: 'ray-fast',
+    }))
+    expect(service.intakeRuleOverrides()).toEqual([
+      { ruleId: 'dsh-intake-github-mention-or-review', enabled: false, mode: 'observe' },
+    ])
+
+    // Verify the live rebuilt producer on p2 enforces the disabled rule without calling LLM for it
+    delivery.deliver(inbound('om_swap_1'))
+    await vi.waitFor(() => expect(workItems.intakeEvaluations('lark-channel', 'om_swap_1').length).toBeGreaterThanOrEqual(4))
+    const ghRow = workItems.intakeEvaluations('lark-channel', 'om_swap_1').find(r => r['ruleId'] === 'dsh-intake-github-mention-or-review')
+    expect(ghRow).toMatchObject({ status: 'unavailable' })
+    expect(calls).toHaveLength(3)
+    expect(calls.every(c => c.provider === 'prov-p2')).toBe(true)
+
+    // Also verify reconcileIntakeRuleUpdates persists across swap p2 -> p3
+    service.reconcileIntakeRuleUpdates([
+      { ruleId: 'dsh-intake-webhook-priority', enabled: false, minUtility: 25 },
+    ])
+    activeProvider = 'prov-p3'
+    ;(ctx as unknown as { emit(event: string): void }).emit('llm/adapters-updated')
+    await vi.waitFor(() => expect(service.intakeEvaluationHealth()).toMatchObject({
+      readiness: 'registered',
+      provider: 'prov-p3',
+    }))
+    expect(service.intakeRuleOverrides()).toEqual([
+      { ruleId: 'dsh-intake-webhook-priority', enabled: false, minUtility: 25 },
+    ])
+  })
+
+  it('Tier 5: clears stale provider health when assistantWorkItems unmounts and llm swaps', async () => {
+    const ctx = new Context(); contexts.push(ctx)
+    const delivery = deliveryPeer()
+    ctx.provide('assistantDelivery' as never, delivery.peer as never)
+    let activeProvider = 'prov-p2'
+    const { llm } = scriptedLlm(() => jsonOutput({ ruleId: 'dsh-intake-calendar-imminent', level: 'ignore', quotes: [] }))
+    ;(llm as unknown as { listProviders: () => readonly { id: string }[] }).listProviders = () => [{ id: activeProvider }]
+    ;(llm as unknown as { listModels: (p: string) => Promise<readonly { id: string }[]> }).listModels = async () => [{ id: 'ray-fast' }]
+    ctx.provide('llm' as never, llm as never)
+
+    const paths = await statePaths()
+    const module = await import(workItemsSource) as { AssistantWorkItemsService: new (...args: never[]) => unknown }
+    const workItemsFiber = await ctx.plugin(module.AssistantWorkItemsService as never, {
+      enabled: true,
+      mode: 'observe',
+      ...paths,
+      intakeLedger: { enabled: true, evaluation: { enabled: true, timeoutMs: 5_000, maxConsecutiveFailures: 3, maxPerRun: 5, maxCallsPerHour: 20 } },
+    } as never)
+    const { service } = await mountProactive(ctx, undefined)
+
+    await vi.waitFor(() => expect(service.intakeEvaluationHealth()).toMatchObject({
+      registered: true,
+      readiness: 'registered',
+      provider: 'prov-p2',
+      model: 'ray-fast',
+    }))
+
+    // Dispose assistantWorkItems, then swap llm provider prov-p2 -> prov-p3
+    await (workItemsFiber as unknown as { dispose(): Promise<void> }).dispose()
+    activeProvider = 'prov-p3'
+    ;(ctx as unknown as { emit(event: string): void }).emit('llm/adapters-updated')
+
+    const healthAfterUnmount = service.intakeEvaluationHealth()
+    expect(healthAfterUnmount.registered).toBe(false)
+    expect(healthAfterUnmount.provider).not.toBe('prov-p2')
+  })
+
+  it('Tier 5: falls back to ray-fast when listModels() returns an invalid ROUTE_ID model string', async () => {
+    const ctx = new Context(); contexts.push(ctx)
+    const delivery = deliveryPeer()
+    ctx.provide('assistantDelivery' as never, delivery.peer as never)
+    const { llm } = scriptedLlm(() => jsonOutput({ ruleId: 'dsh-intake-calendar-imminent', level: 'ignore', quotes: [] }))
+    ;(llm as unknown as { listProviders: () => readonly { id: string }[] }).listProviders = () => [{ id: 'prov-invalid-model' }]
+    ;(llm as unknown as { listModels: (p: string) => Promise<readonly { id: string }[]> }).listModels = async () => [{ id: 'bad model with spaces' }]
+    ctx.provide('llm' as never, llm as never)
+    const workItems = await mountWorkItems(ctx, { enabled: true, timeoutMs: 5_000, maxConsecutiveFailures: 3, maxPerRun: 5, maxCallsPerHour: 20 })
+    const { service } = await mountProactive(ctx, undefined)
+
+    await vi.waitFor(() => expect(service.intakeEvaluationHealth()).toMatchObject({
+      enabled: true,
+      registered: true,
+      readiness: 'registered',
+      provider: 'prov-invalid-model',
+      model: 'ray-fast',
+      lastError: null,
+    }))
+    expect(workItems.intakeEvaluationHealth()).toMatchObject({ registered: true })
+  })
 })

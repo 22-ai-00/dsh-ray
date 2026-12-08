@@ -1316,4 +1316,101 @@ try {
     expect(afterFollowup.frozenWritableRoots).toEqual(ticket.frozenWritableRoots)
     expect(afterFollowup.frozenWritableRoots).not.toContain(ws3Later)
   })
+
+  test('Contract 1: persistent worker binds background initiator and resolves ray-baseline:bg-agent-* under toolDefaultEffect deny + rayHome', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'm42-worker-bg-initiator-'))
+    roots.push(root)
+
+    const ctx = new Context()
+    contexts.push(ctx)
+    ctx.baseUrl = pathToFileURL(`${root}/`).href
+    await ctx.plugin(Loader, { baseUrl: import.meta.url })
+    await mountAgentLoopTestDependencies(ctx, { systemPrompt: { personaPrefix: '' }, tools: { mode: 'native' } })
+    const llm = new ControllableGovernanceLlm()
+    ctx.llm.registerAdapter(['mock'], llm)
+
+    const req = createRequire(import.meta.url)
+    const loopDir = dirname(req.resolve('@deepseek-ai/dsh-agent-loop/package.json'))
+    const persistenceEntry = req.resolve('@deepseek-ai/dsh-session-persistence-jsonl', { paths: [loopDir] })
+    await ctx.loader.create({
+      name: persistenceEntry,
+      config: { root: join(root, 'session-logs'), compression: 'none' },
+    })
+    await ctx.loader.await()
+
+    ctx.provide('agentPresets' as never, {
+      resolve: async (id?: string) => ({ id: id ?? 'primary' }),
+      mount: async (_agentCtx: Context, id?: string) => ({ id: id ?? 'primary' }),
+    } as never)
+    await ctx.plugin(AgentLoop, { agents: [] })
+
+    const rayHome = join(root, 'ray-home')
+    await ctx.plugin(AssistantPolicyService, {
+      databasePath: join(root, 'policy.sqlite'),
+      rayHome,
+      toolDefaultEffect: 'deny',
+      proposalMaintenanceIntervalMs: 0,
+      rules: [],
+    })
+    await ctx.assistantPolicy.raySelf!.whenReady()
+
+    const larkAdapter: DeliveryAdapter = {
+      channel: 'lark',
+      account: 'bot-1',
+      capabilities: { reconcileUnknownSend: false, receipts: [], formats: ['plain'] },
+      start: async () => {},
+      async send() {
+        return { outcome: 'accepted', providerMessageId: 'om_bg_1' }
+      },
+    }
+    await ctx.plugin(AssistantDeliveryService, {
+      databasePath: join(root, 'delivery.sqlite'),
+      spoolPath: join(root, 'spool'),
+      schedulerEnabled: false,
+      defaultWorkspace: root,
+      defaultAgentPreset: 'primary',
+      agentProvider: 'mock',
+      agentModel: 'delivery-model',
+      policyRef: 'owner-dm',
+      leaseMs: 10_000,
+      agentTaskTimeoutMs: 10_000,
+    })
+    const service = ctx.assistantDelivery
+    await service.registerAdapter(larkAdapter)
+    const store = (service as unknown as { deliveryStore: DeliveryStore }).deliveryStore
+    const workers = (service as unknown as { workerTickets: RayWorkerTicketRuntime | undefined }).workerTickets!
+    store.handoffOwner(larkOwner)
+    const frontBinding = store.createBinding({
+      conversation: larkConv,
+      principal: larkOwner,
+      workspace: root,
+      agentPreset: 'primary',
+      sessionId: SessionId('front-bg-initiator-session'),
+      policyRef: 'owner-dm',
+    })
+    const frontHandle = await ctx.agents.create({
+      sessionId: SessionId(frontBinding.sessionId),
+      agentOptions: { provider: 'mock', model: 'delivery-model' },
+      meta: { cwd: root, agentPreset: 'primary' },
+    })
+
+    const ticket = await workers.dispatchTicket(frontHandle.agent, {
+      title: 'Background Initiator Check',
+      objective: 'Verify worker binds background initiator',
+    })
+    const workerHandle = (workers as unknown as { activeWorkers: Map<string, { handle: AgentHandle }> }).activeWorkers.get(ticket.ticketId)!.handle
+    const workerAgent = workerHandle.agent
+
+    const toolsDecision = ctx.assistantPolicy.authorizeAgent(workerAgent, 'execute', { kind: 'tool', id: 'read' })
+    expect(toolsDecision.effect).toBe('allow')
+    expect(toolsDecision.ruleId).toBe('ray-baseline:bg-agent-tools')
+
+    const memoryDecision = ctx.assistantPolicy.authorizeAgent(workerAgent, 'write', { kind: 'memory', id: 'private' })
+    expect(memoryDecision.effect).toBe('allow')
+    expect(memoryDecision.ruleId).toBe('ray-baseline:bg-agent-memory')
+
+    await workerHandle.agent.whenIdle()
+    await service.whenIdle()
+    await frontHandle.dispose()
+  })
 })

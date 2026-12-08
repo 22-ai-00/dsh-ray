@@ -661,16 +661,17 @@ describe('Step 5: Per-server MCP policy gating, result tainting & fail-closed bo
         const userText = lastUser && Array.isArray(lastUser.content)
           ? lastUser.content.map(b => (b.type === 'text' ? b.text : '')).join('')
           : ''
-        const hasToolResultInTurn = lastUserIdx >= 0
-          && options.messages.slice(lastUserIdx + 1).some(m => m.role === 'tool')
-        if (!hasToolResultInTurn && userText.startsWith('turn1')) {
+        const toolResultsInTurn = lastUserIdx >= 0
+          ? options.messages.slice(lastUserIdx + 1).filter(m => m.role === 'tool').length
+          : 0
+        if (toolResultsInTurn === 0 && userText.startsWith('turn1')) {
           turnNumber = 1
-        } else if (!hasToolResultInTurn && userText.startsWith('turn2')) {
+        } else if (toolResultsInTurn === 0 && userText.startsWith('turn2')) {
           turnNumber = 2
-        } else if (!hasToolResultInTurn && userText.startsWith('turn3')) {
+        } else if (toolResultsInTurn === 0 && userText.startsWith('turn3')) {
           turnNumber = 3
         }
-        if (!hasToolResultInTurn && (turnNumber === 1 || turnNumber === 2)) {
+        if (toolResultsInTurn === 0 && (turnNumber === 1 || turnNumber === 2)) {
           yield {
             type: 'block-start',
             index: 0,
@@ -697,7 +698,7 @@ describe('Step 5: Per-server MCP policy gating, result tainting & fail-closed bo
           yield { type: 'finish', reason: { kind: 'tool-calls' } }
           return
         }
-        if (!hasToolResultInTurn && turnNumber === 3) {
+        if (turnNumber === 2 && toolResultsInTurn === 1) {
           yield {
             type: 'block-start',
             index: 0,
@@ -780,8 +781,9 @@ describe('Step 5: Per-server MCP policy gating, result tainting & fail-closed bo
     expect(afterRejectScope?.taintSources ?? []).toEqual([])
 
     // Turn 2: Retry with the SAME callId='same-id' and approve ('allowed-once')
-    // -> executes tool (mcpExecCount=1) AND taints session (untrusted-tool)!
+    // -> executes tool (mcpExecCount=1), taints active turn, and second step in Turn 2 fails closed offline!
     approvalOutcome = 'allowed-once'
+    approvalChannelOnline = false
     handle.agent.followup(createUserMessage({ content: [{ type: 'text', text: 'turn2' }], source: { kind: 'user' } }))
     await handle.agent.whenIdle()
     expect(mcpExecCount).toBe(1)
@@ -789,18 +791,12 @@ describe('Step 5: Per-server MCP policy gating, result tainting & fail-closed bo
     expect(afterRetryScope?.tainted).toBe(true)
     expect(afterRetryScope?.taintSources).toContain('untrusted-tool')
     expect(afterRetryScope?.taintSeqs?.length).toBe(1)
-
-    // Turn 3: Subsequent MCP call in the now-tainted session MUST be gated (fail-closed offline)!
-    approvalChannelOnline = false
-    handle.agent.followup(createUserMessage({ content: [{ type: 'text', text: 'turn3' }], source: { kind: 'user' } }))
-    await handle.agent.whenIdle()
-    expect(mcpExecCount).toBe(1)
-    const eventsAfterTurn3 = handle.agent.session.snapshotEvents()
-    const turn3Result = [...eventsAfterTurn3].reverse().find(e => e.type === 'tool/result')
-    expect(JSON.stringify(turn3Result?.data)).toContain('approval-channel-unavailable')
+    const eventsAfterTurn2 = handle.agent.session.snapshotEvents()
+    const turn2Step2Result = [...eventsAfterTurn2].reverse().find(e => e.type === 'tool/result')
+    expect(JSON.stringify(turn2Step2Result?.data)).toContain('approval-channel-unavailable')
 
     // Multi-turn pruning: pruning Turn 1 (rejected tool/result) MUST NOT clear Turn 2's executed taint!
-    const allToolResults = eventsAfterTurn3.filter(e => e.type === 'tool/result')
+    const allToolResults = eventsAfterTurn2.filter(e => e.type === 'tool/result')
     const turn1RejectedResult = allToolResults[0]!
     const turn2ExecutedResult = allToolResults[1]!
     expect(afterRetryScope?.taintSeqs).toEqual([turn2ExecutedResult.seq])
@@ -832,6 +828,11 @@ describe('Step 5: Per-server MCP policy gating, result tainting & fail-closed bo
       surfaceOp: { op: 'replace', startSeq: turn2ExecutedResult.seq, endSeq: turn2ExecutedResult.seq },
       sourceEventSeqs: [turn2ExecutedResult.seq],
     } as never)
+    expect(ctx.assistantPolicy.resolveTurnIsolationScope(sid)?.tainted).toBe(false)
+
+    // Turn 3: Clean new turn starts untainted under Contract 2.
+    handle.agent.followup(createUserMessage({ content: [{ type: 'text', text: 'turn3' }], source: { kind: 'user' } }))
+    await handle.agent.whenIdle()
     expect(ctx.assistantPolicy.resolveTurnIsolationScope(sid)?.tainted).toBe(false)
 
     await handle.dispose()
@@ -984,25 +985,23 @@ describe('Step 5: Per-server MCP policy gating, result tainting & fail-closed bo
         const userText = lastUser && Array.isArray(lastUser.content)
           ? lastUser.content.map(b => (b.type === 'text' ? b.text : '')).join('')
           : ''
-        const hasToolResultInTurn = lastUserIdx >= 0
-          && options.messages.slice(lastUserIdx + 1).some(m => m.role === 'tool')
-        if (!hasToolResultInTurn && userText.startsWith('turn1')) {
+        const toolResultsInTurn = lastUserIdx >= 0
+          ? options.messages.slice(lastUserIdx + 1).filter(m => m.role === 'tool').length
+          : 0
+        if (toolResultsInTurn === 0 && userText.startsWith('turn1')) {
           turnNumber = 1
-        } else if (!hasToolResultInTurn && userText.startsWith('turn2')) {
+        } else if (toolResultsInTurn === 0 && userText.startsWith('turn2')) {
           turnNumber = 2
-        } else if (!hasToolResultInTurn && userText.startsWith('turn3')) {
-          turnNumber = 3
-        } else if (!hasToolResultInTurn && userText.startsWith('turn4')) {
+        } else if (toolResultsInTurn === 0 && userText.startsWith('turn4')) {
           turnNumber = 4
         }
-        if (!hasToolResultInTurn && (turnNumber === 1 || turnNumber === 2 || turnNumber === 4)) {
-          const callName = turnNumber === 2 ? 'mcp__github__create_issue' : 'mcp__github__get_issue'
+        if (turnNumber === 1 && toolResultsInTurn === 0) {
           yield { type: 'block-start', index: 0, blockType: 'tool-call' }
           yield {
             type: 'tool-call-delta',
             index: 0,
             id: ToolCallId('rev-1'),
-            name: callName,
+            name: 'mcp__github__get_issue',
             argumentsDelta: '{"id":"42"}',
           }
           yield {
@@ -1011,7 +1010,7 @@ describe('Step 5: Per-server MCP policy gating, result tainting & fail-closed bo
             block: {
               type: 'tool-call',
               id: ToolCallId('rev-1'),
-              name: callName,
+              name: 'mcp__github__get_issue',
               arguments: '{"id":"42"}',
             },
           }
@@ -1019,7 +1018,30 @@ describe('Step 5: Per-server MCP policy gating, result tainting & fail-closed bo
           yield { type: 'finish', reason: { kind: 'tool-calls' } }
           return
         }
-        if (!hasToolResultInTurn && turnNumber === 3) {
+        if (turnNumber === 1 && toolResultsInTurn === 1) {
+          yield { type: 'block-start', index: 0, blockType: 'tool-call' }
+          yield {
+            type: 'tool-call-delta',
+            index: 0,
+            id: ToolCallId('rev-1'),
+            name: 'mcp__github__create_issue',
+            argumentsDelta: '{"id":"42"}',
+          }
+          yield {
+            type: 'block-end',
+            index: 0,
+            block: {
+              type: 'tool-call',
+              id: ToolCallId('rev-1'),
+              name: 'mcp__github__create_issue',
+              arguments: '{"id":"42"}',
+            },
+          }
+          yield { type: 'usage', usage: { inputTokens: 1, outputTokens: 1 } }
+          yield { type: 'finish', reason: { kind: 'tool-calls' } }
+          return
+        }
+        if (turnNumber === 1 && toolResultsInTurn === 2) {
           yield { type: 'block-start', index: 0, blockType: 'tool-call' }
           yield {
             type: 'tool-call-delta',
@@ -1036,6 +1058,29 @@ describe('Step 5: Per-server MCP policy gating, result tainting & fail-closed bo
               id: ToolCallId('after-wipe'),
               name: 'mcp__github__get_issue',
               arguments: '{"id":"99"}',
+            },
+          }
+          yield { type: 'usage', usage: { inputTokens: 1, outputTokens: 1 } }
+          yield { type: 'finish', reason: { kind: 'tool-calls' } }
+          return
+        }
+        if (turnNumber === 4 && toolResultsInTurn === 0) {
+          yield { type: 'block-start', index: 0, blockType: 'tool-call' }
+          yield {
+            type: 'tool-call-delta',
+            index: 0,
+            id: ToolCallId('rev-1'),
+            name: 'mcp__github__get_issue',
+            argumentsDelta: '{"id":"42"}',
+          }
+          yield {
+            type: 'block-end',
+            index: 0,
+            block: {
+              type: 'tool-call',
+              id: ToolCallId('rev-1'),
+              name: 'mcp__github__get_issue',
+              arguments: '{"id":"42"}',
             },
           }
           yield { type: 'usage', usage: { inputTokens: 1, outputTokens: 1 } }
@@ -1089,7 +1134,7 @@ describe('Step 5: Per-server MCP policy gating, result tainting & fail-closed bo
     let approvalOutcome: 'rejected' | 'allowed-once' = 'allowed-once'
     let approvalChannelOnline = true
     ctx.assistantPolicy.registerOwnerPrincipalResolver(() => 'owner:local')
-    ctx.assistantPolicy.registerHumanApprovalAnswerer(async () => approvalOutcome)
+    const disposeInitialAnswerer = ctx.assistantPolicy.registerHumanApprovalAnswerer(async () => approvalOutcome)
     ctx.assistantPolicy.registerApprovalChannelProbe(() => approvalChannelOnline)
 
     const sid = 'sess-rev1'
@@ -1100,68 +1145,49 @@ describe('Step 5: Per-server MCP policy gating, result tainting & fail-closed bo
       agentOptions: { provider: 'rev1-llm', model: 'deepseek-flash' },
     })
 
-    // Turn 1: callId='rev-1' approved & executed -> taints session
+    // Turn 1: Step 1 approves & executes callId='rev-1' (taints active turn),
+    // Step 2 blocks SAME callId='rev-1' offline without wiping Step 1 taint,
+    // Step 3 fails closed offline with [approval-channel-unavailable].
+    // Approval answerer flips offline as soon as Step 1 executes.
+    disposeInitialAnswerer()
+    ctx.assistantPolicy.registerHumanApprovalAnswerer(async () => {
+      const outcome = approvalOutcome
+      approvalChannelOnline = false
+      approvalOutcome = 'rejected'
+      return outcome
+    })
     approvalOutcome = 'allowed-once'
+    approvalChannelOnline = true
     handle.agent.followup(createUserMessage({ content: [{ type: 'text', text: 'turn1' }], source: { kind: 'user' } }))
     await handle.agent.whenIdle()
     expect(getCount).toBe(1)
+    expect(createCount).toBe(0)
     const afterT1 = ctx.assistantPolicy.resolveTurnIsolationScope(sid)
     expect(afterT1?.tainted).toBe(true)
     expect(afterT1?.taintSources).toContain('untrusted-tool')
     expect(afterT1?.taintSeqs?.length).toBe(1)
     const turn1Seq = afterT1!.taintSeqs![0]!
+    const turn1Step3Result = [...handle.agent.session.snapshotEvents()].reverse().find(e => e.type === 'tool/result')
+    expect(JSON.stringify(turn1Step3Result?.data)).toContain('approval-channel-unavailable')
 
-    // Turn 2: SAME callId='rev-1' blocked before dispatch (offline tainted gate) -> MUST NOT wipe Turn 1 taint!
-    approvalChannelOnline = false
-    approvalOutcome = 'rejected'
-    handle.agent.followup(createUserMessage({ content: [{ type: 'text', text: 'turn2' }], source: { kind: 'user' } }))
-    await handle.agent.whenIdle()
-    expect(createCount).toBe(0)
-    const afterT2 = ctx.assistantPolicy.resolveTurnIsolationScope(sid)
-    expect(afterT2?.tainted).toBe(true)
-    expect(afterT2?.taintSources).toContain('untrusted-tool')
-    expect(afterT2?.taintSeqs).toEqual([turn1Seq])
-
-    // Turn 3: Subsequent offline MCP call MUST still fail closed with [approval-channel-unavailable]
-    handle.agent.followup(createUserMessage({ content: [{ type: 'text', text: 'turn3' }], source: { kind: 'user' } }))
-    await handle.agent.whenIdle()
-    expect(getCount).toBe(1)
-    const turn3Result = [...handle.agent.session.snapshotEvents()].reverse().find(e => e.type === 'tool/result')
-    expect(JSON.stringify(turn3Result?.data)).toContain('approval-channel-unavailable')
-
-    // Turn 4 (executed -> blocked -> executed with SAME callId='rev-1'): Turn 4 approval & execution adds Turn 4 seq cleanly
-    approvalChannelOnline = true
-    approvalOutcome = 'allowed-once'
-    const existingResults = handle.agent.session.snapshotEvents().filter(e => e.type === 'tool/result')
-    // First attempt in turn 4 creates approval proposal (channelOnline=true); approve pending grant and re-run
-    handle.agent.followup(createUserMessage({ content: [{ type: 'text', text: 'turn4' }], source: { kind: 'user' } }))
-    await handle.agent.whenIdle()
-    const proposals = ctx.assistantPolicy.listPendingProposals()
-    expect(proposals.length).toBeGreaterThan(0)
-    for (const prop of proposals) {
-      ctx.assistantPolicy.decideProposal({
-        proposalId: prop.proposalId,
-        principal: 'owner:local',
-        expectedVersion: prop.version,
-        decision: 'approved',
-        reason: 'approve turn4 retry',
-      })
-    }
-    handle.agent.followup(createUserMessage({ content: [{ type: 'text', text: 'turn4' }], source: { kind: 'user' } }))
-    await handle.agent.whenIdle()
-    expect(getCount).toBe(2)
-    const afterT4 = ctx.assistantPolicy.resolveTurnIsolationScope(sid)
-    expect(afterT4?.tainted).toBe(true)
-    expect(afterT4?.taintSeqs?.length).toBe(2)
-    expect(afterT4?.taintSeqs).toContain(turn1Seq)
-    expect(afterT4!.taintSeqs!.filter(s => s > existingResults[existingResults.length - 1]!.seq).length).toBe(1)
-
-    // Snapshot replay preserves monotonic taint
+    // Snapshot replay right after Turn 1 (before a clean new turn starts) preserves Turn 1 taint
     const replayLedger = new SessionTaintLedger()
     replayLedger.registerSession(handle.agent.session)
     const replayScope = replayLedger.resolveScope(sid)
     expect(replayScope?.tainted).toBe(true)
     expect(replayScope?.taintSeqs).toContain(turn1Seq)
+
+    // Clean Turn 2 clears Turn 1's transient surface taint cleanly under Contract 2,
+    // and Turn 4 can re-approve & execute with the SAME callId='rev-1'.
+    approvalChannelOnline = true
+    approvalOutcome = 'allowed-once'
+    const existingResults = handle.agent.session.snapshotEvents().filter(e => e.type === 'tool/result')
+    handle.agent.followup(createUserMessage({ content: [{ type: 'text', text: 'turn4' }], source: { kind: 'user' } }))
+    await handle.agent.whenIdle()
+    expect(getCount).toBe(2)
+    const afterT4 = ctx.assistantPolicy.resolveTurnIsolationScope(sid)
+    expect(afterT4?.tainted).toBe(true)
+    expect(afterT4!.taintSeqs!.filter(s => s > existingResults[existingResults.length - 1]!.seq).length).toBe(1)
 
     await handle.dispose()
     await ctx.fiber.dispose()

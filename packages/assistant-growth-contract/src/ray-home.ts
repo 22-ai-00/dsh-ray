@@ -190,6 +190,8 @@ export type AutobiographyKind =
   | 'skill-adopted'
   | 'plugin-adopted'
   | 'evolution-adopted'
+  | 'memory-consolidation'
+  | 'wiki-update'
   | 'owner-veto'
   | 'rollback'
   | 'migration'
@@ -206,6 +208,89 @@ export interface RayAutobiographyEntry {
   readonly targetRef?: string
   readonly vetoedByEntryId?: string
   readonly vetoed?: boolean
+}
+
+export const RAY_REVOCABLE_AUTOBIOGRAPHY_KINDS: ReadonlySet<AutobiographyKind> = new Set<AutobiographyKind>([
+  'persona-update',
+  'name-update',
+  'aspiration-update',
+  'skill-adopted',
+  'plugin-adopted',
+  'evolution-adopted',
+  'memory-consolidation',
+  'wiki-update',
+])
+
+export const RAY_NON_REVOCABLE_AUTOBIOGRAPHY_KINDS: ReadonlySet<AutobiographyKind> = new Set<AutobiographyKind>([
+  'bootstrap',
+  'owner-veto',
+  'rollback',
+  'migration',
+  'kernel-proposal',
+  'reflection',
+])
+
+export function isRevocableTargetRef(ref: string | undefined): boolean {
+  return typeof ref === 'string'
+    && /^(?:evolution:|rule:|skill:|plugin:|memory-consolidation:|wiki:)/u.test(ref.trim())
+}
+
+export function canonicalRayCapabilityRef(ref: string | undefined): string | undefined {
+  if (typeof ref !== 'string') return undefined
+  const trimmed = ref.trim()
+  if (!trimmed) return undefined
+  if (trimmed.startsWith('rule:')) {
+    const id = trimmed.slice('rule:'.length).trim()
+    return id ? `evolution:${id}` : undefined
+  }
+  if (trimmed.startsWith('evolution:')) {
+    const id = trimmed.slice('evolution:'.length).trim()
+    return id ? `evolution:${id}` : undefined
+  }
+  return trimmed
+}
+
+export function capabilityRefFromEntry(entry: RayAutobiographyEntry | undefined): string | undefined {
+  if (entry === undefined) return undefined
+  if (
+    entry.kind === 'skill-adopted'
+    || entry.kind === 'plugin-adopted'
+    || entry.kind === 'evolution-adopted'
+    || entry.kind === 'memory-consolidation'
+    || entry.kind === 'wiki-update'
+    || isRevocableTargetRef(entry.targetRef)
+  ) {
+    return entry.targetRef
+  }
+  return undefined
+}
+
+export function matchesRequestedCapabilityTarget(
+  candidate: RayAutobiographyEntry,
+  requestedCapabilityId: string,
+): boolean {
+  const isCandidateEligible = candidate.kind === 'skill-adopted'
+    || candidate.kind === 'plugin-adopted'
+    || candidate.kind === 'evolution-adopted'
+    || candidate.kind === 'memory-consolidation'
+    || candidate.kind === 'wiki-update'
+    || (!RAY_NON_REVOCABLE_AUTOBIOGRAPHY_KINDS.has(candidate.kind) && isRevocableTargetRef(candidate.targetRef))
+  if (!isCandidateEligible) return false
+  const requestedCanonicalCap = canonicalRayCapabilityRef(requestedCapabilityId)
+  if (
+    (requestedCanonicalCap !== undefined && canonicalRayCapabilityRef(candidate.targetRef) === requestedCanonicalCap)
+    || candidate.targetRef === requestedCapabilityId
+  ) {
+    return true
+  }
+  if (
+    requestedCapabilityId.startsWith('wiki:')
+    && requestedCapabilityId.indexOf(':', 'wiki:'.length) === -1
+    && typeof candidate.targetRef === 'string'
+  ) {
+    return candidate.targetRef.startsWith(`${requestedCapabilityId}:`)
+  }
+  return false
 }
 
 export interface RayCapabilityProvenance {

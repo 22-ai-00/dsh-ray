@@ -52,34 +52,38 @@ async function makeTempDir(prefix: string): Promise<string> {
 const PUBLIC_IPV4_LOOKUP: WebLookup = async () => [{ address: '93.184.216.34', family: 4 }]
 
 describe('S4 web-fetch & sandbox isolation', () => {
-  // T-S4-02: Empty whitelist = fail-closed
-  test('T-S4-02: empty domain whitelist fails closed with zero lookups or fetches', async () => {
-    expect(() => validateWhitelistedWebUrl('https://example.com/docs', { allowedDomains: [] }))
-      .toThrowError(WebFetchError)
+  // T-S4-02: Empty whitelist = open read-only HTTPS mode; non-empty invalid whitelist still fails closed
+  test('T-S4-02: empty domain whitelist allows public HTTPS targets while invalid non-empty whitelist fails closed', async () => {
+    const validatedOpen = validateWhitelistedWebUrl('https://example.com/docs#sec', { allowedDomains: [] })
+    expect(validatedOpen.hostname).toBe('example.com')
+    expect(validatedOpen.canonicalUrl).toBe('https://example.com/docs')
+
+    expect(() => validateWhitelistedWebUrl('https://example.com/docs', { allowedDomains: ['', '  ', '*.evil.com'] }))
+      .toThrowError(/empty/i)
     try {
-      validateWhitelistedWebUrl('https://example.com/docs', { allowedDomains: [] })
+      validateWhitelistedWebUrl('https://example.com/docs', { allowedDomains: ['', '  ', '*.evil.com'] })
     } catch (error) {
       expect(error).toBeInstanceOf(WebFetchError)
       expect((error as WebFetchError).code).toBe('rejected-empty-whitelist')
     }
 
-    expect(() => validateWhitelistedWebUrl('https://example.com/docs', { allowedDomains: ['', '  ', '*.evil.com'] }))
-      .toThrowError(/empty/i)
-
     const lookup = vi.fn(PUBLIC_IPV4_LOOKUP)
-    const fetcher = vi.fn(async () => new Response('ok'))
-    await expect(fetchWebPageReadOnly({
+    const fetcher = vi.fn(async () => new Response('<html><title>Open Docs</title><body><p>Public content</p></body></html>', {
+      status: 200,
+      headers: { 'content-type': 'text/html; charset=utf-8' },
+    }))
+    const fetchedOpen = await fetchWebPageReadOnly({
       url: 'https://example.com/docs',
       allowedDomains: [],
-      maxBytes: 1_024,
+      maxBytes: 4_096,
       requestTimeoutMs: 1_000,
-    }, { lookup, fetcher })).rejects.toMatchObject({ code: 'rejected-empty-whitelist' })
-
-    expect(lookup).not.toHaveBeenCalled()
-    expect(fetcher).not.toHaveBeenCalled()
+    }, { lookup, fetcher })
+    expect(fetchedOpen.finalUrl).toBe('https://example.com/docs')
+    expect(lookup).toHaveBeenCalledTimes(1)
+    expect(fetcher).toHaveBeenCalledTimes(1)
 
     const planResult = await executeWebLearningPlan({
-      runId: 'run-empty-wl',
+      runId: 'run-open-wl',
       allowedDomains: [],
       targets: [{ url: 'https://example.com/docs', interestKey: 'nodejs' }],
       budget: {
@@ -92,13 +96,10 @@ describe('S4 web-fetch & sandbox isolation', () => {
       },
     }, { lookup, fetcher })
 
-    expect(planResult.status).toBe('rejected')
-    expect(planResult.reason).toBe('rejected-empty-whitelist')
-    expect(planResult.requestsUsed).toBe(0)
-    expect(planResult.pagesFetched).toBe(0)
-    expect(planResult.pages).toEqual([])
-    expect(lookup).not.toHaveBeenCalled()
-    expect(fetcher).not.toHaveBeenCalled()
+    expect(planResult.status).toBe('completed')
+    expect(planResult.requestsUsed).toBe(1)
+    expect(planResult.pagesFetched).toBe(1)
+    expect(planResult.pages).toHaveLength(1)
   })
 
   // T-S4-03: Whitelist exact vs subdomain matching, scheme, port, credentials, forbidden hosts
@@ -494,7 +495,7 @@ describe('S4 web-fetch & sandbox isolation', () => {
       },
     })
 
-    expect(prodOutput.status).toBe('rejected')
+    expect(prodOutput.status).toBe('completed')
     expect(prodOutput.environmentProof.envKeys).toEqual(
       expect.arrayContaining(['HOME', 'LANG', 'LC_ALL', 'PATH', 'TMPDIR']),
     )
@@ -859,5 +860,92 @@ describe('S4 web-fetch & sandbox isolation', () => {
     )
     expect(nestedReassembled.text).not.toContain('REASSEMBLED_SECRET')
     expect(nestedReassembled.text).toContain('After')
+  })
+
+  test('empty allowedDomains strictly preserves all SSRF, private-IP/IPv6, redirect, byte-cap, and same-host link guards', async () => {
+    // 1. URL-level rejections (scheme, port, credentials, IP literals, forbidden hosts)
+    expect(() => validateWhitelistedWebUrl('http://example.com/docs', { allowedDomains: [] }))
+      .toThrowError(expect.objectContaining({ code: 'rejected-scheme' }))
+    expect(() => validateWhitelistedWebUrl('https://example.com:8443/docs', { allowedDomains: [] }))
+      .toThrowError(expect.objectContaining({ code: 'rejected-port' }))
+    expect(() => validateWhitelistedWebUrl('https://user:pass@example.com/docs', { allowedDomains: [] }))
+      .toThrowError(expect.objectContaining({ code: 'rejected-credentials' }))
+    for (const ipUrl of ['https://127.0.0.1/secret', 'https://[::1]/secret', 'https://169.254.169.254/latest/meta-data']) {
+      expect(() => validateWhitelistedWebUrl(ipUrl, { allowedDomains: [] }))
+        .toThrowError(expect.objectContaining({ code: 'rejected-ip-literal' }))
+    }
+    for (const forbidden of ['https://localhost/', 'https://app.localhost/', 'https://printer.local/', 'https://meta.internal/', 'https://1.arpa/']) {
+      expect(() => validateWhitelistedWebUrl(forbidden, { allowedDomains: [] }))
+        .toThrowError(expect.objectContaining({ code: 'rejected-forbidden-host' }))
+    }
+
+    // 2. DNS private IPv4 and IPv6 SSRF rejection even with allowedDomains: []
+    const fetcher = vi.fn(async () => new Response('should not fetch', { status: 200 }))
+    for (const privateAddr of ['127.0.0.1', '10.0.0.5', '172.16.0.1', '192.168.1.1', '169.254.169.254']) {
+      await expect(fetchWebPageReadOnly({
+        url: 'https://ssrf-v4.example.org/data',
+        allowedDomains: [],
+        maxBytes: 4_096,
+        requestTimeoutMs: 1_000,
+      }, {
+        lookup: async () => [{ address: privateAddr, family: 4 }],
+        fetcher,
+      })).rejects.toMatchObject({ code: 'rejected-ssrf' })
+    }
+    for (const privateV6 of ['::1', 'fe80::1', 'fc00::1', '::ffff:127.0.0.1']) {
+      await expect(fetchWebPageReadOnly({
+        url: 'https://ssrf-v6.example.org/data',
+        allowedDomains: [],
+        allowIpv6: true,
+        maxBytes: 4_096,
+        requestTimeoutMs: 1_000,
+      }, {
+        lookup: async () => [{ address: privateV6, family: 6 }],
+        fetcher,
+      })).rejects.toMatchObject({ code: 'rejected-ssrf' })
+    }
+    expect(fetcher).not.toHaveBeenCalled()
+
+    // 3. Redirect re-validation blocks redirect to private/forbidden target
+    await expect(fetchWebPageReadOnly({
+      url: 'https://public.example.org/start',
+      allowedDomains: [],
+      maxBytes: 4_096,
+      requestTimeoutMs: 1_000,
+    }, {
+      lookup: async (host) =>
+        host === 'internal.service.local'
+          ? [{ address: '10.0.0.1', family: 4 }]
+          : [{ address: '93.184.216.34', family: 4 }],
+      fetcher: async () => new Response(null, {
+        status: 302,
+        headers: { location: 'https://127.0.0.1/admin' },
+      }),
+    })).rejects.toMatchObject({ code: 'rejected-ssrf' })
+
+    // 4. Size limit still enforced in open mode
+    await expect(fetchWebPageReadOnly({
+      url: 'https://public.example.org/huge',
+      allowedDomains: [],
+      maxBytes: 32,
+      requestTimeoutMs: 1_000,
+    }, {
+      lookup: PUBLIC_IPV4_LOOKUP,
+      fetcher: async () => new Response('x'.repeat(200), {
+        status: 200,
+        headers: { 'content-type': 'text/plain' },
+      }),
+    })).rejects.toMatchObject({ code: 'rejected-size' })
+
+    // 5. Same-host link discovery containment in open mode (never follows off-host links)
+    const extracted = extractPlainTextFromHtml(
+      '<a href="https://docs.example.com/next">same</a><a href="https://evil.org/phish">off-host</a>',
+      {
+        contentType: 'text/html',
+        baseUrl: 'https://docs.example.com/start',
+        allowedDomains: [],
+      },
+    )
+    expect(extracted.links).toEqual(['https://docs.example.com/next'])
   })
 })

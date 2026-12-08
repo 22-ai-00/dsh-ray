@@ -35,7 +35,8 @@ export interface UnboundHostUpdatePlan extends Omit<HostUpdatePlan, 'schemaVersi
 }
 
 function versionOrder(version: string): readonly number[] {
-  const match = /^(\d+)\.(\d+)\.(\d+)(?:-rc\.(\d+))?$/u.exec(version)!
+  const match = /^(\d+)\.(\d+)\.(\d+)(?:-rc\.(\d+))?$/u.exec(version)
+  if (match === null) throw new PurgeError(`请求的 Host 版本不兼容：${version}`)
   return [Number(match[1]), Number(match[2]), Number(match[3]), match[4] === undefined ? Number.MAX_SAFE_INTEGER : Number(match[4])]
 }
 
@@ -187,7 +188,7 @@ export async function prepareUnboundHostUpdatePlan(input: {
   }
   input.signal?.throwIfAborted()
   const selector = input.selector ?? 'latest'
-  if (selector !== 'latest' && selector !== '0.2.2-rc.5') throw new PurgeError('请求的 Host 版本不兼容。')
+  if (selector !== 'latest' && !isSupportedCandidateVersion(selector)) throw new PurgeError('请求的 Host 版本不兼容。')
   const preparedRuntime = await dependencies.prepare({ root: cacheRoot, selector,
     ...(input.signal === undefined ? {} : { signal: input.signal }) })
   if (!isSupportedCandidateVersion(preparedRuntime.version) || selector !== 'latest' && preparedRuntime.version !== selector

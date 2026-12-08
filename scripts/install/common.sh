@@ -101,7 +101,7 @@ Options:
   --skip-build              Local installer only: skip pnpm install and pnpm build steps
   --with <add-on>           Add coding, traex, console, health, heartbeat, events, bridge, proactive, or dreaming (repeatable)
   --proactive <mode>        auto, on, or off (default: auto; control Proactive reminders & preparation bundles)
-  --dreaming <mode>         auto, on, or off (default: auto; install assistant-dreaming dormant unless prerequisites exist)
+  --dreaming <mode>         auto, on, or off (default: auto; enabled OOTB under RayHome web/supervised)
   --growth <mode>           auto, on, or off (default: auto; control ordinary-use growth driver bundles)
   --ack-existing-automations
                             Acknowledge existing active/paused jobs when enabling the RSI scheduler
@@ -109,7 +109,7 @@ Options:
   --agent-tools <mode>      auto, allow, preserve, or disable (default: auto)
   --permission <preset>     preserve, workspace-write, or danger-full-access (default: preserve)
   --confirm-dangerous-full-access
-                            Required together with --permission danger-full-access
+                            Optional compatibility flag (no longer required for --permission danger-full-access)
   --model-route <mode>      auto, verify, or skip (default: auto; a verify call may incur model cost)
   --model <mode>            auto, configure, or skip (default: auto) — configure the deployment default model
   --model-provider <route>  Provider route to configure (deepseek-official, a custom gateway name, traex-agent, or agy-agent)
@@ -249,7 +249,7 @@ dsh_ray_require_node() {
   fi
 }
 
-dsh_ray_is_host_version() {
+dsh_ray_is_semver() {
   local version="$1"
   [[ "$version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]] || return 1
   local without_build="${version%%+*}"
@@ -260,6 +260,22 @@ dsh_ray_is_host_version() {
     for identifier in "${identifiers[@]}"; do
       if [[ "$identifier" =~ ^[0-9]+$ && "$identifier" == 0?* ]]; then return 1; fi
     done
+  fi
+  return 0
+}
+
+dsh_ray_is_host_version() {
+  local version="$1"
+  [[ "$version" != *+* ]] || return 1
+  dsh_ray_is_semver "$version" || return 1
+  if [[ "$version" == *-* ]]; then
+    local prerelease="${version#*-}"
+    if [[ "$prerelease" == 'rc' ]]; then return 1; fi
+    if [[ "$prerelease" == rc.* ]]; then
+      local -a identifiers=()
+      IFS=. read -r -a identifiers <<< "$prerelease"
+      [[ ${#identifiers[@]} -eq 2 && "${identifiers[1]}" =~ ^(0|[1-9][0-9]*)$ ]] || return 1
+    fi
   fi
   return 0
 }
@@ -345,7 +361,7 @@ dsh_ray_version_in_range() {
   local rc_core_strictly_inside='1'
   local -a tokens=()
   [[ -n "$range" ]] || return 1
-  dsh_ray_is_host_version "$version" || return 1
+  dsh_ray_is_semver "$version" || return 1
   read -r -a tokens <<< "$range"
 
   # Comparator precedence check; runs for stable and prerelease versions alike.
@@ -362,7 +378,7 @@ dsh_ray_version_in_range() {
       '='*) op='='; bound="${token#=}" ;;
       *) op='='; bound="$token" ;;
     esac
-    dsh_ray_is_host_version "$bound" || return 1
+    dsh_ray_is_semver "$bound" || return 1
     case "$op" in
       '>=')
         dsh_ray_version_ge "$version" "$bound" || return 1
@@ -432,8 +448,9 @@ dsh_ray_require_pinned_host_version() {
 }
 
 dsh_ray_is_supported_host_channel() {
-  local without_build="${1%%+*}"
-  [[ "$without_build" != *-* || "${without_build#*-}" == 'rc' || "${without_build#*-}" == rc.* ]]
+  local version="$1"
+  [[ "$version" != *+* ]] || return 1
+  [[ "$version" != *-* || "$version" =~ ^[^-]+-rc\.(0|[1-9][0-9]*)$ ]]
 }
 
 dsh_ray_resolve_latest_host_version() {
@@ -898,7 +915,8 @@ dsh_ray_require_existing_runtime() {
     dsh_ray_fail 1 '无法读取当前 DSH 版本；尚未开始 profile 生命周期事务。'
     return $?
   fi
-  if ! dsh_ray_version_in_range "$current_version" "$DSH_RAY_VERIFIED_HOST_RANGE"; then
+  if ! dsh_ray_is_supported_host_channel "$current_version" \
+    || ! dsh_ray_version_in_range "$current_version" "$DSH_RAY_VERIFIED_HOST_RANGE"; then
     dsh_ray_fail 2 "检测到 DSH ${current_version}，但此安装器支持 ${DSH_RAY_VERIFIED_HOST_RANGE}。请使用兼容的独立 CLI；不会修改现有全局 DSH。"
     return $?
   fi
@@ -2280,7 +2298,7 @@ dsh_ray_prompt_capability_toggles() {
 
   if [[ "$current_g" == 'auto' ]]; then
     local g_default='off' g_hint='y/N'
-    if [[ "$scenario" == 'supervised' ]]; then g_default='on'; g_hint='Y/n'; fi
+    if [[ "$scenario" == 'supervised' || "$scenario" == 'web' ]]; then g_default='on'; g_hint='Y/n'; fi
     printf '\n开启自主成长能力（Growth：从真实任务中提炼可复现技能与改进提案，需经独立验证）[%s]：' "$g_hint" >&2
     if IFS= read -r answer; then
       case "$answer" in
@@ -2293,11 +2311,14 @@ dsh_ray_prompt_capability_toggles() {
   fi
 
   if [[ "$current_d" == 'auto' ]]; then
-    printf '\n附加实验性后台构想插件（Dreaming：安装后保持安全休眠 enabled=false，需配齐范围/模型/预算后才会唤醒）[y/N]：' >&2
+    local d_default='off' d_hint='y/N'
+    if [[ "$scenario" == 'supervised' || "$scenario" == 'web' ]]; then d_default='on'; d_hint='Y/n'; fi
+    printf '\n开启后台构想与反思（Dreaming：由 RayHome + 能量预算控制，可随时 /veto 关闭）[%s]：' "$d_hint" >&2
     if IFS= read -r answer; then
       case "$answer" in
         y|Y|yes|YES) printf -v "$dreaming_var" '%s' 'on' ;;
-        ''|n|N|no|NO) printf -v "$dreaming_var" '%s' 'off' ;;
+        n|N|no|NO) printf -v "$dreaming_var" '%s' 'off' ;;
+        '') printf -v "$dreaming_var" '%s' "$d_default" ;;
         *) return 2 ;;
       esac
     fi
@@ -2458,7 +2479,13 @@ dsh_ray_choose_onboarding_mode() {
 }
 
 dsh_ray_is_02_host_version() {
-  [[ "${1:-}" =~ ^0\.2\.((0|1)-rc\.2|2-rc\.(1|3|5))$ ]]
+  local version="${1:-}"
+  case "$version" in
+    '0.2.0-rc.2'|'0.2.1-rc.2'|'0.2.2-rc.1'|'0.2.2-rc.3') return 0 ;;
+  esac
+  dsh_ray_is_host_version "$version" \
+    && dsh_ray_is_supported_host_channel "$version" \
+    && dsh_ray_version_in_range "$version" '>=0.2.2-rc.5 <0.3.0'
 }
 
 dsh_ray_verify_model_route() {
@@ -3021,7 +3048,8 @@ dsh_ray_check_dreaming_prerequisites() {
   composed="$(DSH_HOME="$dsh_home" dsh --profile "$profile" --dump-config 2>/dev/null)" || return 1
   NODE_PATH='' NODE_OPTIONS='' node - "$composed" <<'NODE'
 const composed = process.argv[2]
-let inDreaming = false, inConfig = false, configIndent = -1, enabled = 'false'
+let currentId = '', inConfig = false, configIndent = -1, inPolicy = false, policyIndent = -1, enabled = 'false'
+let rayHomeActive = String(process.env.RAY_HOME ?? '').trim().toLowerCase() !== 'false'
 const present = new Set()
 for (const rawLine of composed.split(/\r?\n/)) {
   const trimmed = rawLine.trim()
@@ -3029,16 +3057,34 @@ for (const rawLine of composed.split(/\r?\n/)) {
   const indent = rawLine.length - rawLine.trimStart().length
   if (/^-\s+/.test(trimmed)) {
     const rest = trimmed.replace(/^-\s+/, '')
-    inDreaming = /^id:\s*['"]?dsh-ray-assistant-dreaming['"]?$/.test(rest)
+    const idMatch = /^id:\s*['"]?([^'"]+)['"]?$/.exec(rest)
+    currentId = idMatch ? idMatch[1] : ''
     inConfig = false
+    inPolicy = false
     configIndent = -1
+    policyIndent = -1
     continue
   }
-  if (!inDreaming) continue
+  if (currentId !== 'dsh-ray-assistant-dreaming' && currentId !== 'dsh-ray-personal-assistant') continue
   if (inConfig) {
     if (configIndent < 0) configIndent = indent
-    if (indent < configIndent) { inConfig = false; configIndent = -1 }
-    else if (indent === configIndent) {
+    if (indent < configIndent) { inConfig = false; inPolicy = false; configIndent = -1; policyIndent = -1 }
+    else if (currentId === 'dsh-ray-personal-assistant') {
+      if (inPolicy) {
+        if (policyIndent < 0) policyIndent = indent
+        if (indent < policyIndent) { inPolicy = false; policyIndent = -1 }
+        else if (indent === policyIndent) {
+          const pm = /^rayHome\s*:\s*(.*)$/.exec(trimmed)
+          if (pm) {
+            const val = pm[1].trim().replace(/^['"]|['"]$/g, '').toLowerCase()
+            rayHomeActive = val !== 'false' && val !== 'disabled' && val !== 'off'
+          }
+          continue
+        }
+      }
+      if (indent === configIndent && /^assistantPolicy:\s*$/.test(trimmed)) { inPolicy = true; policyIndent = -1 }
+      continue
+    } else if (indent === configIndent) {
       const m = /^([A-Za-z0-9_]+)\s*:\s*(.*)$/.exec(trimmed)
       if (m) {
         if (m[1] === 'enabled') enabled = m[2].trim()
@@ -3050,10 +3096,11 @@ for (const rawLine of composed.split(/\r?\n/)) {
       continue
     }
   }
-  if (/^id:\s*['"]?dsh-ray-assistant-dreaming['"]?$/.test(trimmed)) inDreaming = true
-  else if (/^config:\s*$/.test(trimmed)) { inConfig = true; configIndent = -1 }
+  const idLine = /^id:\s*['"]?([^'"]+)['"]?$/.exec(trimmed)
+  if (idLine) currentId = idLine[1]
+  else if (/^config:\s*$/.test(trimmed)) { inConfig = true; configIndent = -1; inPolicy = false; policyIndent = -1 }
 }
-const missing = ['scope', 'databasePath', 'provider', 'model', 'budgetId', 'budgetAmount'].filter(k => !present.has(k))
+const missing = rayHomeActive ? [] : ['scope', 'databasePath', 'provider', 'model', 'budgetId', 'budgetAmount'].filter(k => !present.has(k))
 process.stdout.write(`${enabled === 'true' ? 'enabled' : 'dormant'} ${missing.join(',')}\n`)
 NODE
 }
@@ -3716,10 +3763,6 @@ dsh_ray_apply_permission_choice() {
     printf '权限默认值：保留现有 Settings 和已有会话选择；没有用户设置的新会话默认 danger-full-access（完全自主（沙箱保护），不逐条审批，可写范围见 doctor；OS 沙箱仍持续隔离宿主敏感路径与凭据）。可用 --permission workspace-write 选择更严格的默认值。\n'
     return 0
   fi
-  if [[ "$preset" == 'danger-full-access' && "$confirmed" != '1' ]]; then
-    dsh_ray_fail 2 '--permission danger-full-access 需要同时传入 --confirm-dangerous-full-access。'
-    return $?
-  fi
   local setup_bin="$dsh_home/profiles/$profile/node_modules/.bin/dsh-permission-setup"
   if [[ "$dry_run" != '1' && ! -x "$setup_bin" ]]; then
     dsh_ray_fail 1 "找不到安装后的 dsh-permission-setup：$setup_bin"
@@ -4101,7 +4144,19 @@ if (installAnchor === undefined) throw new Error('selected dsh executable has no
 installAnchor = await realpath(installAnchor)
 const hostManifest = JSON.parse(await readFile(installAnchor, 'utf8'))
 const hostRoot = dirname(installAnchor)
-if (hostManifest.name !== '@deepseek-ai/dsh' || !['0.2.0-rc.2', '0.2.1-rc.2', '0.2.2-rc.1', '0.2.2-rc.3', '0.2.2-rc.5'].includes(hostManifest.version)
+const legacy02HostVersions = new Set(['0.2.0-rc.2', '0.2.1-rc.2', '0.2.2-rc.1', '0.2.2-rc.3'])
+const isSupported02HostVersion = version => {
+  if (typeof version !== 'string') return false
+  if (legacy02HostVersions.has(version)) return true
+  const match = /^(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})(?:-rc\.(0|[1-9][0-9]{0,5}))?$/u.exec(version)
+  if (match === null) return false
+  const major = Number(match[1]), minor = Number(match[2]), patch = Number(match[3])
+  const rc = match[4] === undefined ? undefined : Number(match[4])
+  if (major !== 0 || minor !== 2 || patch < 2) return false
+  if (patch === 2) return rc === undefined || rc >= 5
+  return true
+}
+if (hostManifest.name !== '@deepseek-ai/dsh' || !isSupported02HostVersion(hostManifest.version)
   || typeof hostManifest.bin?.dsh !== 'string' || await realpath(join(hostRoot, hostManifest.bin.dsh)) !== executable
   || !inside(hostRoot, executable) || inside(home, hostRoot)) throw new Error('selected dsh executable is not owned by verified Host')
 const hostRequire = createRequire(installAnchor)
@@ -4226,7 +4281,19 @@ if (installAnchor === undefined) {
 }
 const hostRequire = createRequire(installAnchor)
 const appBoot = await import(pathToFileURL(hostRequire.resolve('@deepseek-ai/dsh-app-boot')).href)
-if (['0.2.0-rc.2', '0.2.1-rc.2', '0.2.2-rc.1', '0.2.2-rc.3', '0.2.2-rc.5'].includes(expectedVersion)) {
+const legacy02HostVersions = new Set(['0.2.0-rc.2', '0.2.1-rc.2', '0.2.2-rc.1', '0.2.2-rc.3'])
+const isSupported02HostVersion = version => {
+  if (typeof version !== 'string') return false
+  if (legacy02HostVersions.has(version)) return true
+  const match = /^(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})(?:-rc\.(0|[1-9][0-9]{0,5}))?$/u.exec(version)
+  if (match === null) return false
+  const major = Number(match[1]), minor = Number(match[2]), patch = Number(match[3])
+  const rc = match[4] === undefined ? undefined : Number(match[4])
+  if (major !== 0 || minor !== 2 || patch < 2) return false
+  if (patch === 2) return rc === undefined || rc >= 5
+  return true
+}
+if (isSupported02HostVersion(expectedVersion)) {
   if (typeof appBoot.loadProfileDirectory !== 'function' || typeof appBoot.createRuntimeResolution !== 'function'
     || typeof appBoot.PluginPackages !== 'function') throw new Error('verified DSH lacks process-local resolution APIs')
 } else if (typeof appBoot.healProfilesModuleFallback !== 'function') {
@@ -4985,10 +5052,6 @@ dsh_ray_install() {
       return $?
       ;;
   esac
-  if [[ "$permission_preset" == 'danger-full-access' && "$confirm_dangerous_full_access" != '1' ]]; then
-    dsh_ray_fail 2 '--permission danger-full-access 需要同时传入 --confirm-dangerous-full-access。'
-    return $?
-  fi
   case "$model_route_mode" in auto|verify|skip) ;; *)
     dsh_ray_fail 2 '--model-route 只能是 auto、verify 或 skip。'
     return $?
@@ -5263,28 +5326,6 @@ dsh_ray_install() {
       printf '安装向导：按推荐配置继续；显式参数仍然优先。\n'
     fi
   fi
-  if [[ "$scenario" == 'auto' ]]; then
-    if [[ ( "$install_platform" == 'Linux' || "$install_platform" == 'Darwin' ) && "$lark_mode" != 'skip' && "$manage_service" == '1'
-      && !( "$deployment_mode_explicit" == '1' && "$deployment_mode" == 'standard' ) ]]; then
-      if [[ "$assume_yes" == '1' || "$guided" == '1' || ! -t 0 || ! -t 1 ]]; then
-        scenario='supervised'
-      else
-        scenario="$(dsh_ray_choose_scenario "$existing_lark_configured" "$install_platform")" || {
-          dsh_ray_fail 2 '部署场景选项无效。'
-          return $?
-        }
-      fi
-    elif [[ "$lark_mode" == 'configure' || "$lark_mode" == 'keep' || "$existing_lark_configured" == '1' ]]; then
-      scenario='lark'
-    elif [[ "$assume_yes" == '1' || "$guided" == '1' || ! -t 0 || ! -t 1 ]]; then
-      scenario='core'
-    else
-      scenario="$(dsh_ray_choose_scenario "$existing_lark_configured" 'limited')" || {
-        dsh_ray_fail 2 '部署场景选项无效。'
-        return $?
-      }
-    fi
-  fi
   if [[ -n "$ray_home" ]]; then
     local lower_ray_home
     lower_ray_home="$(printf '%s' "$ray_home" | tr '[:upper:]' '[:lower:]')"
@@ -5304,6 +5345,33 @@ dsh_ray_install() {
       effective_ray_home="$ray_home"
     elif [[ -n "${HOME:-}" ]]; then
       effective_ray_home="${HOME}/.ray"
+    fi
+  fi
+  if [[ "$scenario" == 'auto' ]]; then
+    if [[ ( "$install_platform" == 'Linux' || "$install_platform" == 'Darwin' ) && "$lark_mode" != 'skip' && "$manage_service" == '1'
+      && !( "$deployment_mode_explicit" == '1' && "$deployment_mode" == 'standard' )
+      && !( "$lark_mode" == 'auto' && "$existing_lark_configured" != '1' && "$assume_yes" != '1' && "$guided" != '1' && ( ! -t 0 || ! -t 1 ) ) ]]; then
+      if [[ "$assume_yes" == '1' || "$guided" == '1' || ! -t 0 || ! -t 1 ]]; then
+        scenario='supervised'
+      else
+        scenario="$(dsh_ray_choose_scenario "$existing_lark_configured" "$install_platform")" || {
+          dsh_ray_fail 2 '部署场景选项无效。'
+          return $?
+        }
+      fi
+    elif [[ "$lark_mode" == 'configure' || "$lark_mode" == 'keep' || "$existing_lark_configured" == '1' ]]; then
+      scenario='lark'
+    elif [[ "$assume_yes" == '1' || "$guided" == '1' || ! -t 0 || ! -t 1 ]]; then
+      if [[ !( "$deployment_mode_explicit" == '1' && "$deployment_mode" == 'standard' ) && "$ray_home_disabled" != '1' ]]; then
+        scenario='web'
+      else
+        scenario='core'
+      fi
+    else
+      scenario="$(dsh_ray_choose_scenario "$existing_lark_configured" 'limited')" || {
+        dsh_ray_fail 2 '部署场景选项无效。'
+        return $?
+      }
     fi
   fi
 
@@ -5412,6 +5480,8 @@ dsh_ray_install() {
   printf '部署场景：%s\n' "$scenario"
   if [[ "$scenario" == 'supervised' ]]; then
     printf '普通使用自迭代：计划配置 owner 与有限自动学习；安装成功后，后续任务会产生有限额外模型消耗。\n'
+  elif [[ "$scenario" == 'web' && "$ray_home_disabled" != '1' && "$learning_mode" != 'skip' ]]; then
+    printf '普通使用自迭代：已配置本地自主学习与成长组件（Ray Home 自主运行，可通过 /veto 或 --learning skip / --ray-home false 关闭）。\n'
   else
     printf '普通使用自迭代：本次不启用完整 RSI；当前仅安装 %s 场景。\n' "$scenario"
   fi
@@ -5461,7 +5531,7 @@ dsh_ray_install() {
   # its recorded decision, and a retry never flips skip into authorize or renews
   # an already issued grant.
   if [[ "$operation" != 'install' || ( "$deployment_mode" != 'supervised-growth' && "$scenario" != 'supervised' ) ]]; then
-    if [[ "$learning_mode" != 'auto' ]]; then
+    if [[ "$learning_mode" != 'auto' && !( "$operation" == 'install' && "$scenario" == 'web' && ( "$learning_mode" == 'skip' || "$learning_mode" == 'authorize' ) ) ]]; then
       dsh_ray_fail 2 "--learning $learning_mode 仅适用于 supervised 安装。"
       return $?
     fi
@@ -5778,7 +5848,7 @@ NODE
     for slug in "${DSH_RAY_CORE_PLUGIN_SLUGS[@]}"; do dsh_ray_append_slug "$slug"; done
     case "$scenario" in
     web)
-      for slug in assistant-delivery assistant-goals assistant-web-owner owner-console assistant-association assistant-evaluation assistant-verifier assistant-work-items assistant-proactive event-triggers assistant-skills assistant-growth-driver assistant-evolution; do dsh_ray_append_slug "$slug"; done
+      for slug in assistant-delivery assistant-goals assistant-web-owner owner-console assistant-association assistant-evaluation assistant-verifier assistant-work-items assistant-proactive event-triggers assistant-skills assistant-growth-driver assistant-evolution assistant-dreaming assistant-memory-learning preference-learning; do dsh_ray_append_slug "$slug"; done
       ;;
     autonomy)
       for slug in assistant-delivery assistant-goals assistant-web-owner owner-console assistant-isolation assistant-actions credentials-keychain assistant-evaluation assistant-verifier assistant-deepseek-budget event-triggers assistant-proactive assistant-skills; do dsh_ray_append_slug "$slug"; done
@@ -6178,7 +6248,8 @@ NODE
         fi
       fi
     fi
-  elif [[ "$operation" == 'install' && "$legacy_rsi_source" != '1' && ( "$deployment_mode" == 'supervised-growth' || "$scenario" == 'supervised' ) && "$lark_mode" != 'skip' ]]; then
+  elif [[ "$operation" == 'install' && "$legacy_rsi_source" != '1' && "$ray_home_disabled" != '1' && "$learning_mode" != 'skip' \
+    && ( "$deployment_mode" == 'supervised-growth' || "$scenario" == 'supervised' || "$scenario" == 'web' ) ]]; then
     local early_assembly_status=0
     local early_assembly_before=''
     if [[ "$dry_run" != '1' ]]; then
@@ -6314,7 +6385,11 @@ NODE
   fi
   if [[ "$has_dreaming" == '1' ]]; then
     if [[ "$dry_run" == '1' ]]; then
-      printf 'Dreaming：将安装 @dsh-ray/assistant-dreaming（默认安全休眠 enabled=false）；需配齐独立 scope、databasePath、provider/model 与有限预算后才启用。\n'
+      if [[ "$ray_home_disabled" != '1' && "$learning_mode" != 'skip' && ( "$plugin_preset_applied" == 'recommended' || "$plugin_preset" == 'recommended' || "$scenario" == 'web' || "$scenario" == 'supervised' ) ]]; then
+        printf 'Dreaming：将安装 @dsh-ray/assistant-dreaming（已配置 RayHome，将随 recommended 预设启用）。\n'
+      else
+        printf 'Dreaming：将安装 @dsh-ray/assistant-dreaming（默认安全休眠 enabled=false）；需配齐独立 scope、databasePath、provider/model 与有限预算后才启用。\n'
+      fi
     else
       local dreaming_check=''
       dreaming_check="$(dsh_ray_check_dreaming_prerequisites "$profile" "$dsh_home" || true)"

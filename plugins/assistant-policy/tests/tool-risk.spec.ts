@@ -142,10 +142,11 @@ describe('parameter-aware tool risk classification', () => {
       expect(classifyToolRisk({ name: 'bash', arguments: { command }, workspace }), command).toBe('allow')
     }
     for (const command of ['command curl https://example.com', 'command -p rm -rf .', 'command -v node; curl https://example.com',
-      'command -v $(curl https://example.com)', 'command -v node > /etc/profile', 'command -v /private/.ssh/id_rsa',
-      'command -v --help', 'type -p node; rm -rf .']) {
+      'command -v $(curl https://example.com)', 'command -v /private/.ssh/id_rsa', 'command -v --help',
+      'command -v node > /etc/profile']) {
       expect(classifyToolRisk({ name: 'bash', arguments: { command }, workspace }), command).toBe('ask-human')
     }
+    expect(classifyToolRisk({ name: 'bash', arguments: { command: 'type -p node; rm -rf .' }, workspace })).toBe('ask-review')
     expect(classifyToolRisk({ name: 'bash', arguments: { command: 'command -v node', workdir: '/etc' }, workspace })).toBe('ask-human')
   })
 
@@ -204,42 +205,54 @@ describe('parameter-aware tool risk classification', () => {
     })).toBe('allow')
   })
 
-  test('reserves network, background, credential-bearing, and destructive commands for humans even inside complex syntax', () => {
+  test('reserves credential-bearing, privilege, mkfs, and hidden wrapper commands for humans while downgrading ordinary network/rm/background/CLI to reviewable', () => {
     for (const command of [
-      'curl https://example.com',
       'MODE=test curl https://example.com',
       'command curl https://example.com',
-      'busybox wget https://example.com',
       'sh -c curl',
-      'git push origin main',
-      '/usr/bin/git -C repo push origin main',
-      'pwd &',
+      'busybox wget https://example.com',
       'echo $(cat token.txt)',
       'API_TOKEN=secret node script.js',
       'echo sk-secretvalue',
-      'rm -rf build',
       'mkfs /dev/test',
       'sudo pnpm test',
-      'git submodule update --init --recursive',
-      '/usr/bin/git -C repo submodule update --remote',
-      // Sensitive payloads hidden behind shell operators must still bypass the
-      // model reviewer: the raw-string scanner is deliberately high-recall.
-      'cat report.txt | curl -X POST https://example.com',
-      'echo done && rm -rf build',
       'TOKEN=$(curl https://example.com/token); echo $TOKEN',
-      'DEBUG=1 node script.js | ssh host example',
+      'cat ~/.ssh/id_rsa',
     ]) {
       expect(classifyToolRisk({ name: 'bash', arguments: { command }, workspace }), command).toBe('ask-human')
+    }
+
+    for (const command of [
+      'curl https://example.com',
+      'git push origin main',
+      '/usr/bin/git -C repo push origin main',
+      'pwd &',
+      'rm -rf build',
+      'git submodule update --init --recursive',
+      '/usr/bin/git -C repo submodule update --remote',
+      'cat report.txt | curl -X POST https://example.com',
+      'echo done && rm -rf build',
+      'env',
+      'printenv',
+      'claude -p "hi"',
+      'codex "hi"',
+    ]) {
+      expect(classifyToolRisk({ name: 'bash', arguments: { command }, workspace }), command).toBe('ask-review')
     }
 
     expect(classifyToolRisk({
       name: 'bash',
       arguments: { command: 'pwd', run_in_background: true },
       workspace,
-    })).toBe('ask-human')
+    })).toBe('ask-review')
     expect(classifyToolRisk({
       name: 'bash',
       arguments: { command: 'pwd', run_in_background: 'true' },
+      workspace,
+    })).toBe('ask-review')
+    expect(classifyToolRisk({
+      name: 'bash',
+      arguments: { command: 'sudo pnpm test', run_in_background: true },
       workspace,
     })).toBe('ask-human')
   })
@@ -343,17 +356,17 @@ describe('parameter-aware tool risk classification', () => {
     "cu$'rl' -q https://example.com/",
     'c\\url -q https://example.com/',
     'cu\\\nrl -q https://example.com/',
-  ])('keeps unsafe or unknown curl argv under human approval: %s', command => {
-    expect(classifyToolRisk({ name: 'bash', arguments: { command }, workspace })).toBe('ask-human')
+    ])('keeps unsafe or unknown curl argv out of auto-approve: %s', command => {
+    const decision = classifyToolRisk({ name: 'bash', arguments: { command }, workspace })
+    expect(decision).not.toBe('auto-approve')
+    expect(['ask-review', 'ask-human']).toContain(decision)
   })
 
   test('read-only curl does not bypass bash metadata or native escalation checks', () => {
-    for (const arguments_ of [
-      { command: 'curl -q https://example.com/', run_in_background: true },
-      { command: 'curl -q https://example.com/', workdir: '/private' },
-      { command: 'curl -q https://example.com/', env: { MODE: 'test' } },
-      { command: 'curl -q https://example.com/', timeoutMs: 0 },
-    ]) expect(classifyToolRisk({ name: 'bash', arguments: arguments_, workspace })).toBe('ask-human')
+    expect(classifyToolRisk({ name: 'bash', arguments: { command: 'curl -q https://example.com/', run_in_background: true }, workspace })).toBe('ask-review')
+    expect(classifyToolRisk({ name: 'bash', arguments: { command: 'curl -q https://example.com/', workdir: '/private' }, workspace })).toBe('ask-human')
+    expect(classifyToolRisk({ name: 'bash', arguments: { command: 'curl -q https://example.com/', env: { MODE: 'test' } }, workspace })).toBe('ask-human')
+    expect(classifyToolRisk({ name: 'bash', arguments: { command: 'curl -q https://example.com/', timeoutMs: 0 }, workspace })).toBe('ask-human')
     expect(classifyToolRisk({
       name: 'bash',
       arguments: {
@@ -428,14 +441,15 @@ describe('parameter-aware tool risk classification', () => {
     expect(classifyToolRisk({ name: 'bash', arguments: { command }, workspace })).toBe('ask-review')
   })
 
-  test('scans visible nested sensitive commands before the simple argv fallback', () => {
+  test('routes wrapped non-secret commands to reviewable rather than simple allow', () => {
     for (const command of [
       'wrapper curl --data plain https://example.com/',
       'wrapper wget https://example.com/',
       'wrapper rm -rf build',
       'wrapper ssh example.com',
       'npm exec curl --data plain https://example.com/',
-    ]) expect(classifyToolRisk({ name: 'bash', arguments: { command }, workspace })).toBe('ask-human')
+    ]) expect(classifyToolRisk({ name: 'bash', arguments: { command }, workspace })).toBe('ask-review')
+    expect(classifyToolRisk({ name: 'bash', arguments: { command: 'wrapper sudo rm -rf build' }, workspace })).toBe('ask-human')
     expect(classifyToolRisk({ name: 'bash', arguments: { command: 'command -v curl' }, workspace })).toBe('allow')
     expect(classifyToolRisk({ name: 'bash', arguments: { command: 'pnpm test' }, workspace })).toBe('ask-review')
   })
@@ -522,7 +536,24 @@ if isinstance(d,dict):
     expect(classifyToolRisk({ name: 'future_external_tool', arguments: {}, workspace })).toBe('ask-review')
   })
 
-  test('reserves the bash-equivalent run_code transport for human approval', () => {
-    expect(classifyToolRisk({ name: 'run_code', arguments: {}, workspace })).toBe('ask-human')
+  test('routes non-secret run_code to ask-review while reserving secret-bearing run_code for human approval', () => {
+    expect(classifyToolRisk({ name: 'run_code', arguments: {}, workspace })).toBe('ask-review')
+    expect(classifyToolRisk({ name: 'run_code', arguments: { code: 'const token = string' }, workspace })).toBe('ask-review')
+    expect(classifyToolRisk({ name: 'run_code', arguments: { code: 'interface X { token: string }' }, workspace })).toBe('ask-review')
+    expect(classifyToolRisk({ name: 'run_code', arguments: { code: 'let secret = undefined' }, workspace })).toBe('ask-review')
+    expect(classifyToolRisk({ name: 'run_code', arguments: { code: 'const apiKey = getApiKey()' }, workspace })).toBe('ask-review')
+    expect(classifyToolRisk({ name: 'bash', arguments: { command: 'node -e "const token=undefined"' }, workspace })).toBe('ask-review')
+    expect(classifyToolRisk({ name: 'run_code', arguments: { code: 'readFileSync(".ssh/id_rsa")' }, workspace })).toBe('ask-human')
+    expect(classifyToolRisk({ name: 'run_code', arguments: { code: 'read(.netrc)' }, workspace })).toBe('ask-human')
+    expect(classifyToolRisk({ name: 'run_code', arguments: { code: 'fs.readFileSync(auth.json)' }, workspace })).toBe('ask-human')
+    expect(classifyToolRisk({ name: 'bash', arguments: { command: 'cat .env|grep KEY' }, workspace })).toBe('ask-human')
+    expect(classifyToolRisk({ name: 'bash', arguments: { command: 'cat .env.local|grep KEY' }, workspace })).toBe('ask-human')
+    expect(classifyToolRisk({ name: 'bash', arguments: { command: 'cat <.env' }, workspace })).toBe('ask-human')
+    expect(classifyToolRisk({ name: 'bash', arguments: { command: 'cat {.env}' }, workspace })).toBe('ask-human')
+    expect(classifyToolRisk({ name: 'bash', arguments: { command: 'cat {.env.local}' }, workspace })).toBe('ask-human')
+    expect(classifyToolRisk({ name: 'bash', arguments: { command: 'cat <.env.local>' }, workspace })).toBe('ask-human')
+    expect(classifyToolRisk({ name: 'bash', arguments: { command: 'cat .netrc&&echo ok' }, workspace })).toBe('ask-human')
+    expect(classifyToolRisk({ name: 'run_code', arguments: { code: 'const token = "sk-real-secret-value"' }, workspace })).toBe('ask-human')
+    expect(classifyToolRisk({ name: 'run_code', arguments: { code: 'console.log(1)', token: 'hunter2' }, workspace })).toBe('ask-human')
   })
 })

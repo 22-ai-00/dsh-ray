@@ -18,7 +18,15 @@ import { DatabaseSync } from 'node:sqlite'
 import type { Context } from '@deepseek-ai/cordis'
 import { createUserMessage, type ContextFormed, type UserMessage } from '@deepseek-ai/dsh-llm'
 import type { Session, SessionSeq } from '@deepseek-ai/dsh-session'
-import { defineTool, type ToolExecution } from '@deepseek-ai/dsh-tools'
+import {
+  defineTool,
+  type PostToolDecision,
+  type ToolExecution,
+  type ToolExecutionResult,
+} from '@deepseek-ai/dsh-tools'
+
+type ToolValue = Extract<ToolExecutionResult, { readonly isError: false }>['value']
+type PostToolContent = ToolExecutionResult['content']
 
 declare module '@deepseek-ai/dsh-llm' {
   interface MessageSourceMap {
@@ -55,14 +63,18 @@ import {
   RAY_KERNEL_FILENAME,
   RAY_KERNEL_PROPOSALS_FILENAME,
   RAY_MANIFEST_FILENAME,
+  RAY_NON_REVOCABLE_AUTOBIOGRAPHY_KINDS,
+  RAY_REVOCABLE_AUTOBIOGRAPHY_KINDS,
   RAY_SELF_DIRNAME,
   RAY_SELF_MODEL_FILENAME,
   RAY_SELF_MODEL_PROTOCOL,
   RAY_TEACHING_PACK_FILENAME,
   RAY_TEACHING_PACK_PROTOCOL,
+  canonicalAllowMissingLeaf,
+  canonicalRayCapabilityRef,
+  capabilityRefFromEntry,
   commandReferencesRayKernel,
   commandReferencesRayProtectedPath,
-  canonicalAllowMissingLeaf,
   compareRayCapabilityVersions,
   createDefaultBodyKernel,
   defaultUserRayHome,
@@ -71,6 +83,8 @@ import {
   isPathInsideRoot,
   isRayKernelPath,
   isRayProtectedPath,
+  isRevocableTargetRef,
+  matchesRequestedCapabilityTarget,
   normalizeKernelExtraWritableRoots,
   normalizeMcpServerPolicyMap,
   registerCatalogAwareTool,
@@ -1004,6 +1018,410 @@ export class RayHomeRuntime {
     return count
   }
 
+  private unwrapFileUriPrefix(raw: string): string {
+    const lower = raw.toLowerCase()
+    if (lower.startsWith('file://localhost/~')) {
+      return raw.slice('file://localhost/'.length)
+    }
+    if (lower.startsWith('file://localhost/')) {
+      return raw.slice('file://localhost'.length)
+    }
+    if (lower.startsWith('file:///') || lower.startsWith('file://~')) {
+      return raw.slice('file://'.length)
+    }
+    return raw
+  }
+
+  private expandToolPathVariants(rawPath: string): string[] {
+    const t = rawPath.trim()
+    if (t === '') return []
+    const variants: string[] = []
+    const pushVariant = (candidate: string): void => {
+      const expanded = expandTildeHomePrefix(this.unwrapFileUriPrefix(candidate))
+      if (expanded !== '' && !variants.includes(expanded)) {
+        variants.push(expanded)
+      }
+    }
+    const unwrapped = this.unwrapFileUriPrefix(t)
+    pushVariant(unwrapped)
+    let cur = unwrapped
+    for (let pass = 0; pass < 2; pass++) {
+      if (!cur.includes('%') || cur.length > 8192) break
+      let decoded: string
+      try {
+        decoded = decodeURIComponent(cur)
+      } catch {
+        break
+      }
+      if (decoded === cur) break
+      pushVariant(decoded)
+      cur = this.unwrapFileUriPrefix(decoded)
+    }
+    return variants
+  }
+
+  private expandToolPathCandidate(rawPath: string): string {
+    const t = rawPath.trim()
+    return expandTildeHomePrefix(this.unwrapFileUriPrefix(t))
+  }
+
+  private extractArgBaseDirs(args: unknown, workspace?: string): string[] {
+    const baseDirs: string[] = []
+    const argsObj = args !== null && typeof args === 'object' && !Array.isArray(args)
+      ? args as Record<string, unknown>
+      : undefined
+    const baseKeys = new Set([
+      'cwd',
+      'working_dir',
+      'workingdirectory',
+      'dir',
+      'directory',
+      'root',
+      'base_dir',
+      'basedir',
+    ])
+    if (argsObj !== undefined) {
+      for (const [k, v] of Object.entries(argsObj)) {
+        if (!baseKeys.has(k.toLowerCase())) continue
+        const rawDirs = typeof v === 'string'
+          ? [v]
+          : Array.isArray(v)
+            ? v.filter((item): item is string => typeof item === 'string')
+            : []
+        for (const rawDir of rawDirs) {
+          for (const expandedDir of this.expandToolPathVariants(rawDir)) {
+            const absDir = isAbsolute(expandedDir)
+              ? expandedDir
+              : workspace !== undefined && isAbsolute(workspace)
+                ? resolve(workspace, expandedDir)
+                : undefined
+            if (absDir !== undefined) {
+              baseDirs.push(absDir, resolveRealPathAllowMissingLeaf(absDir))
+            }
+          }
+        }
+      }
+    }
+    return [...new Set(baseDirs)]
+  }
+
+  private extractDirSearchRoots(args: unknown, workspace?: string): string[] {
+    const searchRoots: string[] = []
+    const argsObj = args !== null && typeof args === 'object' && !Array.isArray(args)
+      ? args as Record<string, unknown>
+      : undefined
+    const rootKeys = new Set([
+      'path',
+      'paths',
+      'directory',
+      'dir',
+      'dir_path',
+      'dirpath',
+      'cwd',
+      'root',
+      'searchpath',
+      'searchdirectory',
+      'targetdir',
+      'search_path',
+      'search_directory',
+      'target_dir',
+      'target_directory',
+      'folder',
+      'base_dir',
+      'basedir',
+      'working_dir',
+      'workingdirectory',
+    ])
+    if (argsObj !== undefined) {
+      for (const [k, v] of Object.entries(argsObj)) {
+        if (!rootKeys.has(k.toLowerCase())) continue
+        const rawRoots = typeof v === 'string'
+          ? [v]
+          : Array.isArray(v)
+            ? v.filter((item): item is string => typeof item === 'string')
+            : []
+        for (const rawRoot of rawRoots) {
+          for (const expandedRoot of this.expandToolPathVariants(rawRoot)) {
+            const absRoot = isAbsolute(expandedRoot)
+              ? expandedRoot
+              : workspace !== undefined && isAbsolute(workspace)
+                ? resolve(workspace, expandedRoot)
+                : undefined
+            if (absRoot !== undefined) {
+              searchRoots.push(absRoot)
+              searchRoots.push(resolveRealPathAllowMissingLeaf(absRoot))
+            }
+          }
+        }
+      }
+    }
+    if (searchRoots.length === 0 && workspace !== undefined && isAbsolute(workspace)) {
+      searchRoots.push(workspace, resolveRealPathAllowMissingLeaf(workspace))
+    }
+    return [...new Set(searchRoots)]
+  }
+
+  private isProtectedSearchResultPath(rawCandidate: string, candidateBases: readonly string[]): boolean {
+    const trimmed = rawCandidate.trim()
+    if (trimmed === '') return false
+    const checkSingle = (value: string): boolean => {
+      const cleaned = value.trim().replace(/^["'`]+|["'`,]+$/gu, '').replace(/[/\\]+$/u, '')
+      if (cleaned === '') return false
+      for (const expanded of this.expandToolPathVariants(cleaned)) {
+        if (isAbsolute(expanded)) {
+          const canonical = resolveRealPathAllowMissingLeaf(expanded)
+          if (isRayProtectedPath(this.rayHome, expanded) || isRayProtectedPath(this.rayHome, canonical)) {
+            return true
+          }
+          continue
+        }
+        for (const base of candidateBases) {
+          if (!isAbsolute(base)) continue
+          const resolved = resolve(base, expanded)
+          const canonical = resolveRealPathAllowMissingLeaf(resolved)
+          if (isRayProtectedPath(this.rayHome, resolved) || isRayProtectedPath(this.rayHome, canonical)) {
+            return true
+          }
+        }
+      }
+      return false
+    }
+
+    if (checkSingle(trimmed)) return true
+    // Strip grep `<path>:<line>(:<col>)?(:<content>)?` suffix, avoiding Windows drive letters.
+    const grepMatch = /^(?:([A-Za-z]:[^:]+)|([^:]+)):\d+(?::\d+)?(?::.*)?$/u.exec(trimmed)
+    const grepPath = grepMatch?.[1] ?? grepMatch?.[2]
+    if (grepPath !== undefined && checkSingle(grepPath)) return true
+    const firstColon = /^[A-Za-z]:/u.test(trimmed) ? trimmed.indexOf(':', 2) : trimmed.indexOf(':')
+    if (firstColon > 0) {
+      const prefix = trimmed.slice(0, firstColon)
+      if (checkSingle(prefix)) return true
+    }
+    return false
+  }
+
+  private lineContainsProtectedSearchEntry(line: string, candidateBases: readonly string[]): boolean {
+    const trimmed = line.trim()
+    if (trimmed === '') return false
+    const isLikelyGrepFilePath = (rawPath: string): boolean => {
+      const candidate = rawPath.trim()
+      if (candidate === '' || /^["'`<[{]/u.test(candidate)) return false
+      if (!/\s/u.test(candidate)) return true
+      const expanded = this.expandToolPathCandidate(candidate)
+      if (/^(?:\/|\.{1,2}[/\\]|[A-Za-z]:[/\\])/u.test(expanded)) return true
+      return candidateBases.some(base => isAbsolute(base) && existsSync(resolve(base, expanded)))
+    }
+    // For standard grep `<path>:<line>(:<col>)?:<content>` lines, inspect only the file path prefix
+    // so legitimate notes in non-protected subdirs mentioning protected paths in text are preserved.
+    const grepMatch = /^(?:([A-Za-z]:[^:]+)|([^:]+)):\d+(?::\d+)?(?::.*)?$/u.exec(trimmed)
+    const grepPath = grepMatch?.[1] ?? grepMatch?.[2]
+    if (grepPath !== undefined) {
+      if (this.isProtectedSearchResultPath(grepPath, candidateBases)) return true
+      if (isLikelyGrepFilePath(grepPath)) return false
+    }
+    if (this.isProtectedSearchResultPath(trimmed, candidateBases)) return true
+    // Check whitespace-delimited tokens, delimiter-split tokens (compact JSON, CSV, <...>), and key:value / key=value RHS.
+    const checkCandidateToken = (token: string): boolean => {
+      if (token === '') return false
+      if (this.isProtectedSearchResultPath(token, candidateBases)) return true
+      const stripped = token.replace(/^["'`([{<]+|["'`,;)\]}>]+$/gu, '')
+      if (stripped !== '' && stripped !== token && this.isProtectedSearchResultPath(stripped, candidateBases)) {
+        return true
+      }
+      const eqIdx = token.indexOf('=')
+      if (eqIdx > 0) {
+        const rhs = token.slice(eqIdx + 1)
+        if (rhs !== '' && checkCandidateToken(rhs)) return true
+      }
+      const colonIdx = /^[A-Za-z]:/u.test(token) ? token.indexOf(':', 2) : token.indexOf(':')
+      if (colonIdx > 0) {
+        const rhs = token.slice(colonIdx + 1)
+        if (rhs !== '' && checkCandidateToken(rhs)) return true
+      }
+      return false
+    }
+    for (const rawToken of trimmed.split(/\s+/u)) {
+      if (checkCandidateToken(rawToken)) return true
+      for (const subToken of rawToken.split(/["'<>|,;()[\]{}]+/u)) {
+        if (checkCandidateToken(subToken)) return true
+      }
+    }
+    // Check all embedded absolute or tilde protected Ray Home paths on the line.
+    const normalizedLine = trimmed.replaceAll('\\', '/')
+    const canonicalRayHome = resolveRealPathAllowMissingLeaf(this.rayHome).replaceAll('\\', '/')
+    const rayHomeNorm = this.rayHome.replaceAll('\\', '/')
+    for (const root of new Set([rayHomeNorm, canonicalRayHome])) {
+      let searchFrom = 0
+      while (searchFrom < normalizedLine.length) {
+        const idx = normalizedLine.indexOf(root, searchFrom)
+        if (idx < 0) break
+        const tail = normalizedLine.slice(idx).split(/[\s"'<>|,;()[\]{}]+/u, 1)[0] ?? ''
+        if (tail !== '' && this.isProtectedSearchResultPath(tail, candidateBases)) return true
+        searchFrom = idx + Math.max(1, root.length)
+      }
+    }
+    const tildeRe = /~\/[^\s"'<>|,;()[\]{}]+/gu
+    let tildeMatch: RegExpExecArray | null
+    while ((tildeMatch = tildeRe.exec(normalizedLine)) !== null) {
+      if (this.isProtectedSearchResultPath(tildeMatch[0], candidateBases)) {
+        return true
+      }
+    }
+    return false
+  }
+
+  private filterSearchResultText(text: string, candidateBases: readonly string[]): { changed: boolean; text: string } {
+    const lines = text.split('\n')
+    const kept: string[] = []
+    let changed = false
+    for (const line of lines) {
+      if (this.lineContainsProtectedSearchEntry(line, candidateBases)) {
+        changed = true
+      } else {
+        kept.push(line)
+      }
+    }
+    return changed ? { changed: true, text: kept.join('\n') } : { changed: false, text }
+  }
+
+  private filterSearchResultValue(
+    value: unknown,
+    candidateBases: readonly string[],
+    depth = 0,
+  ): { changed: boolean; value: unknown } {
+    if (depth > 8 || value === null || value === undefined) return { changed: false, value }
+    if (typeof value === 'string') {
+      const filtered = this.filterSearchResultText(value, candidateBases)
+      return filtered.changed ? { changed: true, value: filtered.text } : { changed: false, value }
+    }
+    if (Array.isArray(value)) {
+      let changed = false
+      const nextArr: unknown[] = []
+      const pathKeys = ['path', 'file', 'filepath', 'filePath', 'file_path', 'relativePath', 'relPath', 'uri', 'target', 'name', 'dir', 'directory']
+      for (const item of value) {
+        if (typeof item === 'string') {
+          if (this.lineContainsProtectedSearchEntry(item, candidateBases)) {
+            changed = true
+            continue
+          }
+          nextArr.push(item)
+          continue
+        }
+        if (item !== null && typeof item === 'object' && !Array.isArray(item)) {
+          const rec = item as Record<string, unknown>
+          const hasProtectedField = pathKeys.some(key => {
+            const field = rec[key]
+            return typeof field === 'string' && this.isProtectedSearchResultPath(field, candidateBases)
+          })
+          if (hasProtectedField) {
+            changed = true
+            continue
+          }
+          const sub = this.filterSearchResultValue(item, candidateBases, depth + 1)
+          if (sub.changed) changed = true
+          nextArr.push(sub.value)
+          continue
+        }
+        const sub = this.filterSearchResultValue(item, candidateBases, depth + 1)
+        if (sub.changed) changed = true
+        nextArr.push(sub.value)
+      }
+      return changed ? { changed: true, value: nextArr } : { changed: false, value }
+    }
+    if (typeof value === 'object') {
+      const rec = value as Record<string, unknown>
+      let changed = false
+      const nextObj: Record<string, unknown> = {}
+      for (const [k, v] of Object.entries(rec)) {
+        const sub = this.filterSearchResultValue(v, candidateBases, depth + 1)
+        if (sub.changed) changed = true
+        nextObj[k] = sub.value
+      }
+      return changed ? { changed: true, value: nextObj } : { changed: false, value }
+    }
+    return { changed: false, value }
+  }
+
+  private filterSearchResultContent(
+    content: PostToolContent,
+    candidateBases: readonly string[],
+  ): { changed: boolean; content: PostToolContent } {
+    let changed = false
+    const nextContent = content.map((block) => {
+      if (block.type === 'text' && typeof block.text === 'string') {
+        const filtered = this.filterSearchResultText(block.text, candidateBases)
+        if (filtered.changed) {
+          changed = true
+          return { ...block, text: filtered.text }
+        }
+      }
+      return block
+    })
+    return changed ? { changed: true, content: nextContent } : { changed: false, content }
+  }
+
+  /**
+   * Filter in-process directory/recursive search tool results (`glob`, `grep`,
+   * `grep_search`, `find_by_name`, `list_dir`, `search_files`) so protected
+   * Body Kernel, Energy, and Credential subpaths are stripped without blocking
+   * legitimate searches rooted at `$RAY_HOME` or its ancestors.
+   */
+  createSearchResultFilterPostExecuteHandler(): (
+    execution: ToolExecution,
+    result: Readonly<ToolExecutionResult>,
+    next: () => Promise<PostToolDecision>,
+  ) => Promise<PostToolDecision> {
+    const dirScopedTools = new Set([
+      'glob',
+      'grep',
+      'grep_search',
+      'find_by_name',
+      'list_dir',
+      'search_files',
+    ])
+    return async (execution, result, next): Promise<PostToolDecision> => {
+      const decision = await next()
+      if (!this.host.isActive()) return decision
+      if (!dirScopedTools.has(execution.name.toLowerCase())) return decision
+      if (execution.signal.aborted || result.isError || decision.kind !== 'accept') return decision
+      const workspace = execution.agent?.session?.header?.cwd
+      const searchRoots = this.extractDirSearchRoots(execution.arguments, workspace)
+      const candidateBases = [...new Set([
+        ...searchRoots,
+        ...(workspace !== undefined && isAbsolute(workspace)
+          ? [workspace, resolveRealPathAllowMissingLeaf(workspace)]
+          : []),
+      ])]
+
+      // Enforce @deepseek-ai/dsh-tools single `content`-or-`value` rule.
+      if (Object.hasOwn(decision, 'content') && decision.content !== undefined) {
+        const filteredContent = this.filterSearchResultContent(decision.content, candidateBases)
+        if (!filteredContent.changed) return decision
+        return decision.additionalContexts !== undefined
+          ? { kind: 'accept', content: filteredContent.content, additionalContexts: decision.additionalContexts }
+          : { kind: 'accept', content: filteredContent.content }
+      }
+
+      const currentValue = Object.hasOwn(decision, 'value') && decision.value !== undefined
+        ? decision.value
+        : result.value
+      const filteredValue = this.filterSearchResultValue(currentValue, candidateBases)
+      if (filteredValue.changed) {
+        return decision.additionalContexts !== undefined
+          ? { kind: 'accept', value: filteredValue.value as ToolValue, additionalContexts: decision.additionalContexts }
+          : { kind: 'accept', value: filteredValue.value as ToolValue }
+      }
+
+      const filteredResultContent = this.filterSearchResultContent(result.content, candidateBases)
+      if (filteredResultContent.changed) {
+        return decision.additionalContexts !== undefined
+          ? { kind: 'accept', content: filteredResultContent.content, additionalContexts: decision.additionalContexts }
+          : { kind: 'accept', content: filteredResultContent.content }
+      }
+      return decision
+    }
+  }
+
   /** Enforce the immutable Body Kernel, Energy, and Credential boundary against any agent tool execution. */
   inspectToolExecutionForKernel(execution: Readonly<ToolExecution>): string | undefined {
     const kernelRoot = join(this.rayHome, RAY_KERNEL_DIRNAME)
@@ -1014,14 +1432,6 @@ export class RayHomeRuntime {
     collectStringValues(execution.arguments, strings)
     const normalizedTool = execution.name.toLowerCase()
     if (normalizedTool === 'ray_read_self') return undefined
-
-    const expandCandidate = (rawPath: string): string => {
-      const t = rawPath.trim()
-      const unwrapped = t.startsWith('file:///') || t.startsWith('file://~')
-        ? t.slice('file://'.length)
-        : t
-      return expandTildeHomePrefix(unwrapped)
-    }
 
     const denyMessageFor = (candidate: string, relativeMode: boolean): string | undefined => {
       const canonical = resolveRealPathAllowMissingLeaf(candidate)
@@ -1039,13 +1449,16 @@ export class RayHomeRuntime {
     }
 
     const checkCandidateWithBase = (rawPath: string, baseDir?: string): string | undefined => {
-      const expanded = expandCandidate(rawPath)
-      if (expanded === '') return undefined
-      if (isAbsolute(expanded)) {
-        return denyMessageFor(expanded, false)
-      }
-      if (baseDir !== undefined && isAbsolute(baseDir)) {
-        return denyMessageFor(resolve(baseDir, expanded), true)
+      for (const expanded of this.expandToolPathVariants(rawPath)) {
+        if (isAbsolute(expanded)) {
+          const hit = denyMessageFor(expanded, false)
+          if (hit) return hit
+          continue
+        }
+        if (baseDir !== undefined && isAbsolute(baseDir)) {
+          const hit = denyMessageFor(resolve(baseDir, expanded), true)
+          if (hit) return hit
+        }
       }
       return undefined
     }
@@ -1058,103 +1471,68 @@ export class RayHomeRuntime {
       'list_dir',
       'search_files',
     ])
-    const recursiveSearchTools = new Set([
-      'glob',
-      'grep',
-      'grep_search',
-      'find_by_name',
-      'search_files',
-    ])
-    const searchRoots: string[] = []
-    if (dirScopedTools.has(normalizedTool)) {
-      const argsObj = execution.arguments && typeof execution.arguments === 'object' && !Array.isArray(execution.arguments)
-        ? execution.arguments as Record<string, unknown>
-        : undefined
-      const rootKeys = new Set([
-        'path',
-        'paths',
-        'directory',
-        'dir',
-        'dir_path',
-        'dirpath',
-        'cwd',
-        'root',
-        'searchpath',
-        'searchdirectory',
-        'targetdir',
-      ])
-      if (argsObj) {
-        for (const [k, v] of Object.entries(argsObj)) {
-          if (!rootKeys.has(k.toLowerCase())) continue
-          const rawRoots = typeof v === 'string'
-            ? [v]
-            : Array.isArray(v)
-              ? v.filter((item): item is string => typeof item === 'string')
-              : []
-          for (const rawRoot of rawRoots) {
-            const expandedRoot = expandCandidate(rawRoot)
-            if (expandedRoot === '') continue
-            const absRoot = isAbsolute(expandedRoot)
-              ? expandedRoot
-              : workspace !== undefined && isAbsolute(workspace)
-                ? resolve(workspace, expandedRoot)
-                : undefined
-            if (absRoot !== undefined) {
-              searchRoots.push(absRoot)
-              searchRoots.push(resolveRealPathAllowMissingLeaf(absRoot))
-            }
-          }
-        }
+    const argBaseDirs = this.extractArgBaseDirs(execution.arguments, workspace)
+    const searchRoots = dirScopedTools.has(normalizedTool)
+      ? this.extractDirSearchRoots(execution.arguments, workspace)
+      : []
+    const candidateBaseDirs = [...new Set([
+      ...(workspace !== undefined && isAbsolute(workspace) ? [workspace] : []),
+      ...argBaseDirs,
+      ...searchRoots,
+    ])]
+    const isContentSearchTool = normalizedTool === 'grep' || normalizedTool === 'grep_search' || normalizedTool === 'search_files'
+    const inspectStrings: string[] = []
+    if (isContentSearchTool && execution.arguments && typeof execution.arguments === 'object' && !Array.isArray(execution.arguments)) {
+      const filteredArgs: Record<string, unknown> = {}
+      for (const [k, v] of Object.entries(execution.arguments as Record<string, unknown>)) {
+        if (k === 'pattern' || k === 'regex' || k === 'query' || k === 'text') continue
+        filteredArgs[k] = v
       }
-      if (searchRoots.length === 0 && workspace !== undefined && isAbsolute(workspace)) {
-        searchRoots.push(workspace, resolveRealPathAllowMissingLeaf(workspace))
-      }
-      if (recursiveSearchTools.has(normalizedTool)) {
-        const canonicalRayHome = resolveRealPathAllowMissingLeaf(this.rayHome)
-        for (const rootCandidate of searchRoots) {
-          if (
-            rootCandidate === this.rayHome
-            || rootCandidate === canonicalRayHome
-            || isPathInsideRoot(rootCandidate, this.rayHome)
-            || isPathInsideRoot(rootCandidate, canonicalRayHome)
-          ) {
-            return `RAY_KERNEL_WRITE_DENIED: 禁止对 Ray Home 根目录或其祖先目录（${this.rayHome}）执行递归检索（${normalizedTool}），请将检索范围限定到非受保护子目录或使用 ray_read_self。`
-          }
-        }
-      }
+      collectStringValues(filteredArgs, inspectStrings)
+    } else {
+      inspectStrings.push(...strings)
     }
 
-    const patchHeaderRe = /^\*\*\*\s+(?:Add File|Update File|Delete File|Move to):\s*(.+)$/gmu
-    for (const raw of strings) {
-      const trimmed = raw.trim()
-      if (trimmed === '') continue
-      const directHit = checkCandidateWithBase(trimmed, workspace)
-      if (directHit) return directHit
-
-      patchHeaderRe.lastIndex = 0
-      let patchMatch: RegExpExecArray | null
-      while ((patchMatch = patchHeaderRe.exec(raw)) !== null) {
-        const patchTarget = (patchMatch[1] ?? '').trim()
-        const patchHit = checkCandidateWithBase(patchTarget, workspace)
-        if (patchHit) return patchHit
+    const checkCommandVariants = (trimmed: string, baseDir?: string): string | undefined => {
+      const candidates = [trimmed]
+      if (trimmed.includes('%') && trimmed.length <= 8192) {
+        try {
+          const decoded = decodeURIComponent(trimmed)
+          if (decoded !== trimmed) candidates.push(decoded)
+        } catch {
+          // Malformed % sequences stay as raw literal command text.
+        }
       }
-
-      for (const searchRoot of searchRoots) {
-        const scopedHit = checkCandidateWithBase(trimmed, searchRoot)
-        if (scopedHit) return scopedHit
-        if (commandReferencesRayProtectedPath(trimmed, this.rayHome, searchRoot)) {
-          if (commandReferencesRayKernel(trimmed, this.rayHome, searchRoot)) {
+      for (const candidate of candidates) {
+        if (commandReferencesRayProtectedPath(candidate, this.rayHome, baseDir)) {
+          if (commandReferencesRayKernel(candidate, this.rayHome, baseDir)) {
             return `RAY_KERNEL_WRITE_DENIED: 检测到引用身体内核路径（${kernelRoot}）；身体内核不可由执行体直接读写，请使用 ray_propose_kernel_change。`
           }
           return `RAY_KERNEL_WRITE_DENIED: 检测到引用受保护精力账本或凭据路径（${energyRoot} / ${credentialsRoot}）；请通过受控运行时接口访问。`
         }
       }
+      return undefined
+    }
 
-      if (commandReferencesRayProtectedPath(trimmed, this.rayHome, workspace)) {
-        if (commandReferencesRayKernel(trimmed, this.rayHome, workspace)) {
-          return `RAY_KERNEL_WRITE_DENIED: 检测到引用身体内核路径（${kernelRoot}）；身体内核不可由执行体直接读写，请使用 ray_propose_kernel_change。`
+    const basesToCheck: Array<string | undefined> = candidateBaseDirs.length > 0 ? candidateBaseDirs : [undefined]
+    const patchHeaderRe = /^\*\*\*\s+(?:Add File|Update File|Delete File|Move to):\s*(.+)$/gmu
+    for (const raw of inspectStrings) {
+      const trimmed = raw.trim()
+      if (trimmed === '') continue
+      for (const baseDir of basesToCheck) {
+        const directHit = checkCandidateWithBase(trimmed, baseDir)
+        if (directHit) return directHit
+
+        patchHeaderRe.lastIndex = 0
+        let patchMatch: RegExpExecArray | null
+        while ((patchMatch = patchHeaderRe.exec(raw)) !== null) {
+          const patchTarget = (patchMatch[1] ?? '').trim()
+          const patchHit = checkCandidateWithBase(patchTarget, baseDir)
+          if (patchHit) return patchHit
         }
-        return `RAY_KERNEL_WRITE_DENIED: 检测到引用受保护精力账本或凭据路径（${energyRoot} / ${credentialsRoot}）；请通过受控运行时接口访问。`
+
+        const cmdHit = checkCommandVariants(trimmed, baseDir)
+        if (cmdHit) return cmdHit
       }
     }
     return undefined
@@ -1861,11 +2239,9 @@ export class RayHomeRuntime {
     }
     if (input.stageGoals !== undefined) {
       const activeCount = input.stageGoals.filter(g => g.status === 'active').length
-      if (activeCount < 2 || activeCount > 4) {
-        throw new Error(`assistant-policy: active stageGoals must contain 2–4 measurable goals (got ${activeCount})`)
-      }
       for (const goal of input.stageGoals) {
-        if (!goal.title.trim() || !goal.completionCriteria.trim()) {
+        if (typeof goal.title !== 'string' || !goal.title.trim()
+          || typeof goal.completionCriteria !== 'string' || !goal.completionCriteria.trim()) {
           throw new Error('assistant-policy: each stageGoal must include non-empty title and completionCriteria')
         }
       }
@@ -2037,51 +2413,9 @@ export class RayHomeRuntime {
       if (e.kind === 'owner-veto' && e.targetRef) vetoedSet.add(e.targetRef)
     }
 
-    const canonicalCapabilityRef = (ref: string | undefined): string | undefined => {
-      if (typeof ref !== 'string') return undefined
-      const trimmed = ref.trim()
-      if (!trimmed) return undefined
-      if (trimmed.startsWith('rule:')) {
-        const id = trimmed.slice('rule:'.length).trim()
-        return id ? `evolution:${id}` : undefined
-      }
-      if (trimmed.startsWith('evolution:')) {
-        const id = trimmed.slice('evolution:'.length).trim()
-        return id ? `evolution:${id}` : undefined
-      }
-      return trimmed
-    }
-
-    const revocableKinds = new Set<AutobiographyKind>([
-      'persona-update',
-      'name-update',
-      'aspiration-update',
-      'skill-adopted',
-      'plugin-adopted',
-      'evolution-adopted',
-    ])
-    const nonRevocableKinds = new Set<AutobiographyKind>([
-      'bootstrap',
-      'owner-veto',
-      'rollback',
-      'migration',
-      'kernel-proposal',
-      'reflection',
-    ])
-    const isRevocableTargetRef = (ref: string | undefined): boolean =>
-      typeof ref === 'string' && /^(?:evolution:|rule:|skill:|plugin:)/u.test(ref)
     const isEntryRevocable = (entry: RayAutobiographyEntry): boolean =>
-      revocableKinds.has(entry.kind) || (!nonRevocableKinds.has(entry.kind) && isRevocableTargetRef(entry.targetRef))
-    const capabilityRefFromEntry = (entry: RayAutobiographyEntry | undefined): string | undefined => (
-      entry !== undefined && (
-        entry.kind === 'skill-adopted'
-        || entry.kind === 'plugin-adopted'
-        || entry.kind === 'evolution-adopted'
-        || isRevocableTargetRef(entry.targetRef)
-      )
-        ? entry.targetRef
-        : undefined
-    )
+      RAY_REVOCABLE_AUTOBIOGRAPHY_KINDS.has(entry.kind)
+      || (!RAY_NON_REVOCABLE_AUTOBIOGRAPHY_KINDS.has(entry.kind) && isRevocableTargetRef(entry.targetRef))
 
     const requestedEntryId = input.targetEntryId?.trim() || undefined
     const requestedCapabilityId = input.targetCapabilityId?.trim() || undefined
@@ -2105,7 +2439,7 @@ export class RayHomeRuntime {
       const prevManifest = this.manifest
       const capabilityLookupKeys = capabilityId === undefined
         ? []
-        : [...new Set([capabilityId, canonicalCapabilityRef(capabilityId), target?.targetRef].filter((k): k is string => Boolean(k)))]
+        : [...new Set([capabilityId, canonicalRayCapabilityRef(capabilityId), target?.targetRef].filter((k): k is string => Boolean(k)))]
       const prevCapKey = capabilityLookupKeys.find(k => this.manifest.capabilities[k]?.active === true)
         ?? capabilityLookupKeys.find(k => this.manifest.capabilities[k] !== undefined)
       const prevCap = prevCapKey !== undefined ? this.manifest.capabilities[prevCapKey] : undefined
@@ -2362,24 +2696,20 @@ export class RayHomeRuntime {
     }
 
     if (requestedCapabilityId !== undefined) {
-      const requestedCanonicalCap = canonicalCapabilityRef(requestedCapabilityId)
       let matched: RayAutobiographyEntry | undefined
+      let alreadyVetoedMatch: RayAutobiographyEntry | undefined
       for (let i = entries.length - 1; i >= 0; i -= 1) {
         const candidate = entries[i]!
-        if (vetoedSet.has(candidate.entryId)) continue
-        if (
-          (candidate.kind === 'skill-adopted'
-            || candidate.kind === 'plugin-adopted'
-            || candidate.kind === 'evolution-adopted'
-            || (!nonRevocableKinds.has(candidate.kind) && isRevocableTargetRef(candidate.targetRef)))
-          && (
-            (requestedCanonicalCap !== undefined && canonicalCapabilityRef(candidate.targetRef) === requestedCanonicalCap)
-            || candidate.targetRef === requestedCapabilityId
-          )
-        ) {
-          matched = candidate
-          break
+        if (!matchesRequestedCapabilityTarget(candidate, requestedCapabilityId)) continue
+        if (vetoedSet.has(candidate.entryId)) {
+          alreadyVetoedMatch ??= candidate
+          continue
         }
+        matched = candidate
+        break
+      }
+      if (matched === undefined && alreadyVetoedMatch !== undefined) {
+        return emitNoop(requestedCapabilityId)
       }
       const attempt = await attemptCandidateVeto(matched, requestedCapabilityId)
       return attempt.status === 'noop' ? emitNoop(requestedCapabilityId) : attempt.result

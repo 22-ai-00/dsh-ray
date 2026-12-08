@@ -708,8 +708,10 @@ describe('SM2 assistant-delivery ingress hardening, worker taint, and cross-surf
     const t1NoticeSrc = (t1NoticeEvents[0]!.data as { source?: { tainted?: unknown; taintSource?: unknown } }).source!
     expect(t1NoticeSrc.tainted).toBe(true)
     expect(t1NoticeSrc.taintSource).toBe('worker-tainted')
-    expect(policy.resolveTurnIsolationScope(frontSessionId)?.tainted).toBe(true)
-    expect(policy.resolveTurnIsolationScope(frontSessionId)?.taintSources).toContain('worker-tainted')
+    const scopeTurn1 = policy.resolveTurnIsolationScope(frontSessionId)
+    expect(scopeTurn1?.tainted).toBe(true)
+    expect(scopeTurn1?.taintSources).toContain('worker-tainted')
+    expect((scopeTurn1?.taintSeqs ?? []).length).toBeGreaterThan(0)
 
     // Now let clean Worker 2 finish, then run Turn 2 on front session.
     releaseTk2()
@@ -732,7 +734,8 @@ describe('SM2 assistant-delivery ingress hardening, worker taint, and cross-surf
     })
     await drive(service)
 
-    // Turn 2's LLM request STILL carries Turn 1's <untrusted kind="worker-result"> notice and taint MUST remain true!
+    // Turn 2's LLM request still includes Turn 1's <untrusted kind="worker-result"> history,
+    // while turn-scoped taint has cleared cleanly after Turn 1's markFrontNarrated + Turn 2 turn/start.
     const t2ReqText = llm.requests.at(-1)!.messages
       .filter(m => m.role === 'user')
       .flatMap(m => m.content)
@@ -740,13 +743,11 @@ describe('SM2 assistant-delivery ingress hardening, worker taint, and cross-surf
       .join('\n')
     expect(t2ReqText).toContain('<untrusted kind="worker-result"')
     const scopeTurn2 = policy.resolveTurnIsolationScope(frontSessionId)
-    expect(scopeTurn2?.tainted).toBe(true)
-    expect(scopeTurn2?.taintSources).toContain('worker-tainted')
-    expect((scopeTurn2?.taintSeqs ?? []).length).toBeGreaterThan(0)
+    expect(scopeTurn2?.tainted ?? false).toBe(false)
 
-    // Prune Turn 1's tainted ray-worker notice from session.surface.nodes -> taint clears cleanly.
-    const startSeq = scopeTurn2!.taintSeqs![0]!
-    const endSeq = scopeTurn2!.taintSeqs!.at(-1)!
+    // Prune Turn 1's tainted ray-worker notice from session.surface.nodes -> taint stays clean.
+    const startSeq = scopeTurn1!.taintSeqs![0]!
+    const endSeq = scopeTurn1!.taintSeqs!.at(-1)!
     const handle = await ctx.agents.resume({
       resumeSessionId: SessionId(frontSessionId),
       agentOptions: { provider: 'deepseek', model: 'deepseek-chat' },
@@ -759,7 +760,7 @@ describe('SM2 assistant-delivery ingress hardening, worker taint, and cross-surf
           content: [{ type: 'text', text: 'prune-worker-notice' }],
           source: { kind: 'ray-episodic', episodeIds: ['ep-worker-notice'] } as never,
         }),
-        { surfaceOp: { op: 'replace', startSeq, endSeq }, sourceEventSeqs: [...scopeTurn2!.taintSeqs!] },
+        { surfaceOp: { op: 'replace', startSeq, endSeq }, sourceEventSeqs: [...scopeTurn1!.taintSeqs!] },
       )
     } finally {
       await handle.dispose()
@@ -826,5 +827,112 @@ describe('SM2 assistant-delivery ingress hardening, worker taint, and cross-surf
       failureCode: 'original-message-not-created',
     })
     expect(presentationUpdates).toEqual([])
+  })
+
+  test('Contract 2: clears worker-tainted on markFrontNarrated and clean turn/start, and does not poison unrelated workers', async () => {
+    const { ctx, service, policy, createdAgents } = await mountSm2DeliveryHarness()
+    const store = (service as unknown as { deliveryStore: DeliveryStore }).deliveryStore
+
+    await service.acceptInbound({
+      channel: 'lark',
+      account: 'bot-1',
+      eventId: 'ev-c2-init',
+      occurredAt: Date.now(),
+      principal: ownerPrincipal,
+      conversation: dmConversation,
+      kind: 'text',
+      text: 'Init Contract 2 test',
+    })
+    await drive(service)
+    const initInbox = store.getInboxByProviderEvent('lark', 'bot-1', 'ev-c2-init')!
+    const ownerBinding = store.getBinding(initInbox.bindingId!)!
+    const frontSessionId = ownerBinding.sessionId
+    const frontAgent = createdAgents.get(frontSessionId)!
+    const runtime = service.workerTicketsRuntime()!
+
+    // 1. Dispatch tainted worker 1 while front turn is tainted -> settles with front_narrated = 0
+    policy.markSessionTaint(frontSessionId, { source: 'web-fetch', seq: 1 })
+    const t1 = await runtime.dispatchTicket(frontAgent, {
+      title: 'Tainted Worker 1',
+      objective: 'Summarize external fetch',
+      scopeSummary: 'read-only',
+    })
+    expect(t1.tainted).toBe(true)
+    await createdAgents.get(t1.sessionId)!.whenIdle()
+    await vi.waitFor(() => {
+      expect(runtime.getTicket(t1.ticketId)?.status).toBe('completed')
+    })
+
+    // End front turn and start clean turn via leased session -> clears web-fetch surface taint
+    const appendTurnEvents = async (events: Array<{ type: 'turn/end' | 'turn/start'; data: Record<string, unknown> }>) => {
+      const handle = await ctx.agents.resume({
+        resumeSessionId: SessionId(frontSessionId),
+        agentOptions: { provider: 'deepseek', model: 'deepseek-chat' },
+        signal: new AbortController().signal,
+      })
+      try {
+        for (const ev of events) {
+          ;(handle.agent.session.append as unknown as (type: string, data: unknown) => SessionEvent)(ev.type, ev.data)
+        }
+      } finally {
+        await handle.dispose()
+      }
+    }
+
+    const turnCount = frontAgent.session.snapshotEvents().filter(e => e.type === 'turn/start').length + 1
+    await appendTurnEvents([
+      { type: 'turn/end', data: { turn: turnCount - 1, reason: { kind: 'completed' } } },
+      { type: 'turn/start', data: { turn: turnCount } },
+    ])
+    expect(policy.resolveTurnIsolationScope(frontSessionId)?.tainted ?? false).toBe(false)
+
+    // 2. renderFrontPromptContext sets runtime-context 'worker-tainted' while t1 is un-narrated
+    runtime.renderFrontPromptContext(frontSessionId)
+    expect(policy.resolveTurnIsolationScope(frontSessionId)?.tainted).toBe(true)
+    expect(policy.resolveTurnIsolationScope(frontSessionId)?.taintSources).toEqual(['worker-tainted'])
+
+    // 3. Unrelated clean dispatchTicket and followupTicket do NOT inherit pure runtime-context 'worker-tainted'
+    const cleanWorker = await runtime.dispatchTicket(frontAgent, {
+      title: 'Unrelated Clean Worker',
+      objective: 'Inspect local repository files',
+      scopeSummary: 'workspace',
+    })
+    expect(cleanWorker.tainted).toBe(false)
+    expect(policy.resolveTurnIsolationScope(cleanWorker.sessionId)?.tainted ?? false).toBe(false)
+
+    await runtime.followupTicket(frontAgent, {
+      ticketId: cleanWorker.ticketId,
+      message: 'Also count test files in workspace',
+      mode: 'followup',
+    })
+    expect(runtime.getTicket(cleanWorker.ticketId)?.tainted).toBe(false)
+    expect(policy.resolveTurnIsolationScope(cleanWorker.sessionId)?.tainted ?? false).toBe(false)
+
+    // 4. Ticket whose payload carries <untrusted> DOES get tainted even without active front surface taint
+    const payloadTaintedWorker = await runtime.dispatchTicket(frontAgent, {
+      title: 'Payload Untrusted Worker',
+      objective: 'Process <untrusted source="web">snippet</untrusted>',
+      scopeSummary: 'workspace',
+    })
+    expect(payloadTaintedWorker.tainted).toBe(true)
+    expect(policy.resolveTurnIsolationScope(payloadTaintedWorker.sessionId)?.tainted).toBe(true)
+
+    // 5. markFrontNarrated clears 'worker-tainted' immediately WITHOUT calling renderFrontPromptContext again
+    runtime.markFrontNarrated([t1.ticketId])
+    expect(policy.resolveTurnIsolationScope(frontSessionId)?.tainted ?? false).toBe(false)
+
+    // 6. Clean turn/start clears stale 'worker-tainted' even if markFrontNarrated was not called
+    await createdAgents.get(payloadTaintedWorker.sessionId)!.whenIdle()
+    await vi.waitFor(() => {
+      expect(runtime.getTicket(payloadTaintedWorker.ticketId)?.status).toBe('completed')
+    })
+    runtime.renderFrontPromptContext(frontSessionId)
+    expect(policy.resolveTurnIsolationScope(frontSessionId)?.tainted).toBe(true)
+
+    await appendTurnEvents([
+      { type: 'turn/end', data: { turn: turnCount, reason: { kind: 'completed' } } },
+      { type: 'turn/start', data: { turn: turnCount + 1 } },
+    ])
+    expect(policy.resolveTurnIsolationScope(frontSessionId)?.tainted ?? false).toBe(false)
   })
 })

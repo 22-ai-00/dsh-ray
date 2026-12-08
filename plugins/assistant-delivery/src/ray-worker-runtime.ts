@@ -357,6 +357,7 @@ export class RayWorkerTicketRuntime {
   private readonly parentSessionByChild = new Map<string, string>()
   private readonly activeWorkers = new Map<string, TrackedWorker>()
   private readonly revivingTickets = new Map<string, Promise<TrackedWorker>>()
+  private readonly runtimeTaintedFrontSessions = new Set<string>()
   private recoveringPromise: Promise<number> | undefined
   private disposing = false
   private closed = false
@@ -509,6 +510,7 @@ export class RayWorkerTicketRuntime {
     if (this.closed) return
     const workers = [...this.activeWorkers.values()]
     this.activeWorkers.clear()
+    this.runtimeTaintedFrontSessions.clear()
     for (const worker of workers) {
       worker.cleanup()
       try { void worker.handle.dispose() } catch {}
@@ -615,6 +617,15 @@ export class RayWorkerTicketRuntime {
     const unsubSessionEvent = on('session/event', (rawSession, rawEvent) => {
       if (this.closed || this.disposing || this.db === undefined) return
       const ev = rawEvent as { type?: unknown } | undefined
+      if (ev?.type === 'turn/start') {
+        const session = rawSession as { id?: unknown } | undefined
+        const sid = typeof session?.id === 'string' ? session.id.trim() : ''
+        if (sid !== '' && this.runtimeTaintedFrontSessions.has(sid)) {
+          this.runtimeTaintedFrontSessions.delete(sid)
+          this.options.policy.setRuntimeContextTaint?.(sid, 'worker-tainted', false)
+        }
+        return
+      }
       if (ev?.type !== 'assistant/message' && ev?.type !== 'turn/end') return
       const session = rawSession as {
         id?: unknown
@@ -797,7 +808,7 @@ export class RayWorkerTicketRuntime {
     if (preparedAgent === undefined) {
       throw new Error('assistant-delivery: worker Agent identity is missing')
     }
-    const unbindInitiator = this.options.policy.bindInitiator(preparedAgent, 'external', ticket.principalId)
+    const unbindInitiator = this.options.policy.bindInitiator(preparedAgent, 'background', ticket.principalId)
     agentCtx.effect(() => unbindInitiator, 'assistant-delivery.ray-worker-initiator')
     this.options.getRaySelf()?.setSessionRole?.(ticket.sessionId, ticket.lane === 'free' ? 'worker-free' : 'worker')
     installModelSelection(agentCtx)
@@ -1044,11 +1055,13 @@ export class RayWorkerTicketRuntime {
       throw new Error('assistant-delivery: active conversation binding not found for front session')
     }
     const route = this.resolveFrozenRoute(frontAgent, binding)
-    const frontScope = this.options.policy.resolveTurnIsolationScope?.(frontSessionId)
-    const frontTainted = frontScope?.tainted === true
-    const provenanceJson = frontScope?.taintSources && frontScope.taintSources.length > 0
-      ? JSON.stringify({ inheritedFromFront: frontScope.taintSources })
-      : null
+    const frontTaint = this.inspectFrontTaintInheritance(frontSessionId, title, objective, scopeSummary)
+    const frontTainted = frontTaint.tainted
+    const provenanceJson = frontTaint.hasDirectFrontTurnTaint && frontTaint.taintSources.length > 0
+      ? JSON.stringify({ inheritedFromFront: frontTaint.taintSources })
+      : frontTaint.payloadCarriesUntrusted
+        ? JSON.stringify({ untrustedPayload: true })
+        : null
     const rawFrozen = this.options.resolveWritableRootsForDispatch?.(frontAgent, binding)
       ?? [binding.workspace, ...(this.options.policy.getExtraWritableRoots?.() ?? [])]
     const frozenWritableRoots = Object.freeze([...new Set(rawFrozen.filter(p => typeof p === 'string' && p.trim() !== ''))])
@@ -1347,8 +1360,7 @@ export class RayWorkerTicketRuntime {
     }
 
     const agent = tracked.handle.agent
-    const frontScope = this.options.policy.resolveTurnIsolationScope?.(String(frontAgent.session.id))
-    const taintFollowup = frontScope?.tainted === true
+    const taintFollowup = this.inspectFrontTaintInheritance(String(frontAgent.session.id), messageText).tainted
     if (taintFollowup) {
       this.withWriteTransaction(txDb => {
         txDb.prepare('UPDATE ray_tickets SET tainted = 1, updated_at = ? WHERE ticket_id = ?').run(now, row.ticket_id)
@@ -1555,12 +1567,52 @@ export class RayWorkerTicketRuntime {
     return recovered
   }
 
+  private hasTaintedPendingNarration(): boolean {
+    if (this.closed || this.db === undefined) return false
+    const row = this.db.prepare(`
+      SELECT 1 FROM ray_tickets
+      WHERE status IN ('completed', 'handed_back', 'failed') AND front_narrated = 0 AND tainted = 1
+      LIMIT 1
+    `).get()
+    return row !== undefined
+  }
+
+  private inspectFrontTaintInheritance(
+    frontSessionId: string,
+    ...payloadTexts: readonly string[]
+  ): {
+    readonly tainted: boolean
+    readonly hasDirectFrontTurnTaint: boolean
+    readonly payloadCarriesUntrusted: boolean
+    readonly taintSources: readonly string[]
+  } {
+    const scope = this.options.policy.resolveTurnIsolationScope?.(frontSessionId)
+    const taintSources = scope?.taintSources ?? []
+    const hasDirectFrontTurnTaint = scope?.tainted === true && (
+      taintSources.some(src => src !== 'worker-tainted')
+      || (scope.taintSeqs ?? []).length > 0
+    )
+    const payloadCarriesUntrusted = payloadTexts.some(text => /<untrusted\b/iu.test(text))
+    return {
+      tainted: hasDirectFrontTurnTaint || payloadCarriesUntrusted,
+      hasDirectFrontTurnTaint,
+      payloadCarriesUntrusted,
+      taintSources,
+    }
+  }
+
   markFrontNarrated(ticketIds: readonly string[]): void {
     if (this.closed || this.db === undefined || ticketIds.length === 0) return
     const now = Date.now()
     const stmt = this.db.prepare('UPDATE ray_tickets SET front_narrated = 1, updated_at = ? WHERE ticket_id = ?')
     for (const ticketId of ticketIds) {
       stmt.run(now, ticketId)
+    }
+    if (!this.hasTaintedPendingNarration() && this.runtimeTaintedFrontSessions.size > 0) {
+      for (const sid of this.runtimeTaintedFrontSessions) {
+        this.options.policy.setRuntimeContextTaint?.(sid, 'worker-tainted', false)
+      }
+      this.runtimeTaintedFrontSessions.clear()
     }
   }
 
@@ -1621,9 +1673,15 @@ export class RayWorkerTicketRuntime {
       : this.listTickets({ limit: 4 }).filter(t => t.status !== 'running')
 
     const hasTaintedPendingNarration = pendingNarration.some(row => row.tainted === 1)
-    if (frontSessionId !== undefined && frontSessionId.trim() !== '') {
+    const cleanFrontSessionId = frontSessionId !== undefined ? frontSessionId.trim() : ''
+    if (cleanFrontSessionId !== '') {
+      if (hasTaintedPendingNarration) {
+        this.runtimeTaintedFrontSessions.add(cleanFrontSessionId)
+      } else {
+        this.runtimeTaintedFrontSessions.delete(cleanFrontSessionId)
+      }
       this.options.policy.setRuntimeContextTaint?.(
-        frontSessionId,
+        cleanFrontSessionId,
         'worker-tainted',
         hasTaintedPendingNarration,
       )
@@ -1702,6 +1760,7 @@ export class RayWorkerTicketRuntime {
     }
     this.clearRuntimeListeners()
     this.parentSessionByChild.clear()
+    this.runtimeTaintedFrontSessions.clear()
     this.runtimeCtx = undefined
     this.closed = true
     try {

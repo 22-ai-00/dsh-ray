@@ -69,6 +69,8 @@ describe('dsh-ray-assistant-dreaming entrypoint', () => {
     expect(config).toMatchObject({ enabled: false, retired: false, scope: null, databasePath: null })
     expect(config.notifyOwner).toBe(false)
     expect(config.maxDreamsPerDay).toBe(3)
+    expect(config.maxToolCalls).toBe(2)
+    expect(config.maxModelCalls).toBe(3)
   })
 
   test('lottery window defaults to 5000 and is bounded and owner-configurable', () => {

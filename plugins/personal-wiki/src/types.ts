@@ -178,3 +178,16 @@ export interface WikiPageChangeEvent {
   readonly previousStatus?: WikiPageStatus
   readonly page?: WikiPage
 }
+
+export interface WikiRollbackSnapshot {
+  readonly targetRef: string
+  readonly proposalId: string
+  readonly op: WikiUpsertMutation['op']
+  readonly pageId: string
+  readonly relativePath: string
+  readonly targetRevision: string
+  readonly previousRevision?: string
+  readonly previousMarkdown?: string
+  readonly createdAt: number
+  readonly revertedAt?: number
+}

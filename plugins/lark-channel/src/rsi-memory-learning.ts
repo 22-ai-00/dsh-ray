@@ -67,8 +67,11 @@ export function validateRsiMemoryLearningSetup(input: unknown, expectedOwner: Me
   }
   const authorities = [learning.authorityId, reviews.authorityId, adoption.authorityId]
   if (authorities.includes(owner.authorityId) || new Set(authorities).size !== 3) fail('learning authorities must be independent')
-  if (learning.expiresAt <= now || reviews.expiresAt <= now || adoption.expiresAt <= now
-    || learning.expiresAt > reviews.expiresAt || learning.expiresAt > adoption.expiresAt) fail('learning authority expiry is invalid')
+  if (typeof learning.expiresAt !== 'number' || typeof reviews.expiresAt !== 'number' || typeof adoption.expiresAt !== 'number'
+    || learning.expiresAt <= now || reviews.expiresAt <= now || adoption.expiresAt <= now
+    || learning.expiresAt > reviews.expiresAt || learning.expiresAt > adoption.expiresAt) {
+    fail('learning authority expiry is invalid')
+  }
   const reviewDigest = growthObjectDigest(reviews)
   if (learning.reviewAuthorityId !== reviews.authorityId || learning.reviewAuthorityDigest !== reviewDigest
     || adoption.reviewAuthorityId !== reviews.authorityId || adoption.reviewAuthorityDigest !== reviewDigest

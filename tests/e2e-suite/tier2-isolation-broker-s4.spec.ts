@@ -346,7 +346,9 @@ describe('Tier 2 — F08–F11: Isolation, Broker, S4 Web Learning & Sandbox Rep
         'validateWhitelistedWebUrl',
       )
 
-      expect(() => validateUrl('https://docs.example.test/a', { allowedDomains: [] })).toThrow(/whitelist/i)
+      expect(() => validateUrl('https://docs.example.test/a', { allowedDomains: [] })).not.toThrow()
+      expect(() => validateUrl('https://docs.example.test/a', { allowedDomains: ['   '] })).toThrow(/whitelist/i)
+      expect(() => validateUrl('https://docs.example.test/a', { allowedDomains: ['other.example.test'] })).toThrow(/whitelist/i)
       expect(() => validateUrl('http://docs.example.test/a', { allowedDomains: ['docs.example.test'] })).toThrow(/HTTPS/i)
       expect(() => validateUrl('file:///etc/passwd', { allowedDomains: ['docs.example.test'] })).toThrow(/HTTPS/i)
       expect(() => validateUrl('javascript:alert(1)', { allowedDomains: ['docs.example.test'] })).toThrow(/HTTPS/i)

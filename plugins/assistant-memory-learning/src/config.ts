@@ -1,7 +1,10 @@
 import Schema from '@deepseek-ai/schemastery'
 import { isAbsolute, resolve } from 'node:path'
-import { validateMemoryLearningOwner } from '@dsh-ray/assistant-growth-contract'
-import type { LearningConfig, LearningModel, LearningServiceConfig, ParsedLearningServiceConfig } from './types.js'
+import { defaultRayPluginStatePath, validateMemoryLearningOwner } from '@dsh-ray/assistant-growth-contract'
+import type { AutonomousLocalLearningConfig, LearningConfig, LearningModel, LearningServiceConfig, ParsedLearningServiceConfig } from './types.js'
+
+export const DEFAULT_AUTONOMOUS_LEARNING_POLICY =
+  'Extract useful durable facts, preferences, instructions, and work-item experiences across turns. Resolve conflicts by replacing, superseding, or retiring stale or contradicted records.'
 
 export const DEFAULT_LEARNING_OPERATIONAL_CONFIG = Object.freeze({
   maxExtractions: 1000,
@@ -20,7 +23,6 @@ const REQUIRED_LEARNING_BINDING_KEYS = [
   'databasePath',
   'authorityId',
   'owner',
-  'expiresAt',
   'budgetId',
   'scanBudgetId',
   'reviewAuthorityId',
@@ -71,7 +73,7 @@ export function validateLearningModel(value: unknown): LearningModel {
   return structuredClone(model) as unknown as LearningModel
 }
 export function validateLearningConfig(value: unknown): LearningConfig {
-  const input = exact(value, REQUIRED_LEARNING_BINDING_KEYS, [...OPERATIONAL_LEARNING_KEYS, 'model', 'workItemExperiences', 'enabled'])
+  const input = exact(value, REQUIRED_LEARNING_BINDING_KEYS, [...OPERATIONAL_LEARNING_KEYS, 'expiresAt', 'model', 'workItemExperiences', 'enabled'])
   if (Object.hasOwn(input, 'enabled') && input.enabled !== undefined && typeof input.enabled !== 'boolean') {
     throw new Error('Invalid memory learning enabled flag')
   }
@@ -80,6 +82,7 @@ export function validateLearningConfig(value: unknown): LearningConfig {
   }
   const normalized = structuredClone(input)
   delete normalized.enabled
+  if (Object.hasOwn(normalized, 'expiresAt') && normalized.expiresAt === undefined) delete normalized.expiresAt
   if (Object.hasOwn(normalized, 'model') && normalized.model === undefined) delete normalized.model
   for (const key of OPERATIONAL_LEARNING_KEYS) {
     if (!Object.hasOwn(normalized, key) || normalized[key] === undefined) {
@@ -92,7 +95,8 @@ export function validateLearningConfig(value: unknown): LearningConfig {
   text(normalized.databasePath, 4096)
   if (!isAbsolute(normalized.databasePath as string) || resolve(normalized.databasePath as string) !== normalized.databasePath || normalized.databasePath === '/') throw new Error('Invalid memory learning database path')
   validateMemoryLearningOwner(normalized.owner)
-  bound(normalized.expiresAt, 1, Number.MAX_SAFE_INTEGER); bound(normalized.maxExtractions, 1, 10_000); bound(normalized.maxPending, 1, 1000)
+  if (Object.hasOwn(normalized, 'expiresAt')) bound(normalized.expiresAt, 1, Number.MAX_SAFE_INTEGER)
+  bound(normalized.maxExtractions, 1, 10_000); bound(normalized.maxPending, 1, 1000)
   bound(normalized.lookbackMs, 1000, 365 * 86_400_000); bound(normalized.maxInputBytes, 4096, 131_072)
   bound(normalized.maxOutputTokens, 1, 8192); bound(normalized.timeoutMs, 1000, 300_000)
   for (const key of ['budgetAmount', 'scanBudgetAmount']) bound(normalized[key], 1, 10_000_000)
@@ -133,3 +137,42 @@ export const Config: Schema<LearningServiceConfig, ParsedLearningServiceConfig> 
   try { return parseLearningServiceConfig(value) }
   catch (error) { throw new Schema.ValidationError(String(error), options ?? { path: [] }) }
 }).default({ enabled: true, configured: false, workItemExperiences: true }) as Schema<LearningServiceConfig, ParsedLearningServiceConfig>
+
+export function resolveAutonomousLocalConfig(input: {
+  rayHome: string
+  workItemExperiences?: boolean
+  workspace?: string
+  agentPreset?: string
+  model?: LearningModel
+  policy?: string
+  maxExtractions?: number
+  maxPending?: number
+  lookbackMs?: number
+  maxInputBytes?: number
+  maxOutputTokens?: number
+  timeoutMs?: number
+}): AutonomousLocalLearningConfig {
+  const rayHome = input.rayHome.trim()
+  if (!rayHome || !isAbsolute(rayHome)) {
+    throw new Error('Invalid Ray Home path for autonomous-local memory learning')
+  }
+  const canonicalHome = resolve(rayHome)
+  const databasePath = defaultRayPluginStatePath(canonicalHome, 'assistant-memory-learning', 'learning.sqlite')
+  const model = input.model === undefined ? undefined : validateLearningModel(input.model)
+  const policyText = input.policy?.trim() ? input.policy.trim() : DEFAULT_AUTONOMOUS_LEARNING_POLICY
+  return {
+    mode: 'autonomous-local',
+    databasePath,
+    maxExtractions: input.maxExtractions ?? DEFAULT_LEARNING_OPERATIONAL_CONFIG.maxExtractions,
+    maxPending: input.maxPending ?? DEFAULT_LEARNING_OPERATIONAL_CONFIG.maxPending,
+    lookbackMs: input.lookbackMs ?? DEFAULT_LEARNING_OPERATIONAL_CONFIG.lookbackMs,
+    policy: policyText,
+    maxInputBytes: input.maxInputBytes ?? DEFAULT_LEARNING_OPERATIONAL_CONFIG.maxInputBytes,
+    maxOutputTokens: input.maxOutputTokens ?? DEFAULT_LEARNING_OPERATIONAL_CONFIG.maxOutputTokens,
+    timeoutMs: input.timeoutMs ?? DEFAULT_LEARNING_OPERATIONAL_CONFIG.timeoutMs,
+    workItemExperiences: input.workItemExperiences ?? DEFAULT_LEARNING_OPERATIONAL_CONFIG.workItemExperiences,
+    ...(input.workspace !== undefined ? { workspace: input.workspace } : {}),
+    ...(input.agentPreset !== undefined ? { agentPreset: input.agentPreset } : {}),
+    ...(model !== undefined ? { model } : {}),
+  }
+}

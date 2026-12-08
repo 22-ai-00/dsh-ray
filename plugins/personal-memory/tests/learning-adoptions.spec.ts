@@ -268,8 +268,8 @@ test('migrates a v6 database once while preserving existing manual records and r
   expect(commit(store, request('new')).record.version).toBe(1)
   store.close()
   const reopened = new DatabaseSync(database, { readOnly: true })
-  expect(reopened.prepare('PRAGMA user_version').get()).toEqual({ user_version: 7 })
-  expect(reopened.prepare("SELECT value FROM schema_meta WHERE key='schema-version'").get()).toEqual({ value: '7' })
+  expect(reopened.prepare('PRAGMA user_version').get()).toEqual({ user_version: 8 })
+  expect(reopened.prepare("SELECT value FROM schema_meta WHERE key='schema-version'").get()).toEqual({ value: '8' })
   reopened.close()
 })
 
@@ -345,5 +345,21 @@ test.each(['replace', 'remove'] as const)('work item %s cannot target an existin
     op, id: fact.id, expectedVersion: fact.version, entry: { kind: 'experience' as const, content: 'Replace the fact as an experience.' } }
   expect(() => commit(store, workItemRequest(`fact-${op}`, mutation), explicit)).toThrow(/must be an experience/)
   expect(store.inspectLearningAdoptionAvailability(explicit)).toMatchObject({ remainingMutations: explicit.maxMutations - 1 })
+  store.close()
+})
+
+test('omitted expiresAt produces a non-expiring local learning grant', () => {
+  const store = new MemoryStore({ path: path(), now: () => 9_000_000_000_000 })
+  const nonExpiring = grant({ authorityId: 'non-expiring-grant' })
+  delete nonExpiring.expiresAt
+  const validated = validateMemoryLearningAdoptionGrant(nonExpiring)
+  expect(Object.hasOwn(validated, 'expiresAt')).toBe(false)
+  expect(validateMemoryLearningAdoptionGrant({ ...nonExpiring, expiresAt: undefined })).toEqual(validated)
+  store.registerLearningGrant(validated)
+  const avail = store.inspectLearningAdoptionAvailability(validated)
+  expect(Object.hasOwn(avail, 'expiresAt')).toBe(false)
+  expect(avail.available).toBe(true)
+  const adopted = commit(store, request('non-expiring-op'), validated)
+  expect(adopted.record.content).toBe('Atlas uses a migration journal')
   store.close()
 })

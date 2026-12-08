@@ -65,6 +65,12 @@ describe('dsh-ray-assistant-memory-learning', () => {
       }
       const normalized = validateLearningConfig(minimal)
       expect(normalized).toEqual({ ...minimal, ...DEFAULT_LEARNING_OPERATIONAL_CONFIG })
+      const nonExpiringInput = { ...minimal }
+      delete (nonExpiringInput as { expiresAt?: number }).expiresAt
+      const normalizedNonExpiring = validateLearningConfig(nonExpiringInput)
+      expect(Object.hasOwn(normalizedNonExpiring, 'expiresAt')).toBe(false)
+      expect(validateLearningConfig({ ...nonExpiringInput, expiresAt: undefined })).toEqual(normalizedNonExpiring)
+      expect(() => validateLearningConfig({ ...minimal, expiresAt: 0 })).toThrow(/bound/)
       expect(validateLearningConfig({ ...normalized, enabled: true })).toEqual(normalized)
       expect(growthObjectDigest(validateLearningConfig({ ...normalized, enabled: false }))).toBe(growthObjectDigest(normalized))
       expect(() => validateLearningConfig({ ...minimal, maxExtractions: 0 })).toThrow(/bound/)
@@ -148,6 +154,151 @@ describe('dsh-ray-assistant-memory-learning', () => {
       expect(ctx.get('assistantMemoryLearning')).toBeUndefined()
     } finally {
       await ctx.fiber.restart(); vi.restoreAllMocks(); rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('activates OOTB in autonomous-local mode when policy.raySelf exists and stays disabled on enabled=false', async () => {
+    const rayHome = realpathSync(mkdtempSync(join(tmpdir(), 'memory-learning-ootb-')))
+    const ctx = new Context()
+    const basePorts = allPorts()
+    const registerDatabase = vi.fn()
+    const registerDatabaseParticipant = vi.fn(() => () => {})
+    const policyPort = {
+      ...basePorts,
+      rayHomeDir: () => rayHome,
+      raySelf: {
+        rayHome,
+        registerDatabase,
+        registerDatabaseParticipant,
+        checkFreeEnergyBudget: () => ({ allowed: true }),
+      },
+      evaluate: vi.fn(() => ({ effect: 'allow' })),
+      authorize: vi.fn(() => ({ effect: 'allow' })),
+      getEmergencyStop: () => ({ enabled: false }),
+    }
+    const memoryPort = {
+      inspectMemorySummary: vi.fn(() => ({ records: [], conflicts: [] })),
+      consolidateMemories: vi.fn(),
+    }
+    const verifierWithoutMemoryReviews = {}
+    try {
+      for (const key of plugin.inject) {
+        if (key === 'assistantPolicy') ctx.provide(key as never, policyPort as never)
+        else if (key === 'personalMemory') ctx.provide(key as never, memoryPort as never)
+        else if (key === 'assistantVerifier') ctx.provide(key as never, verifierWithoutMemoryReviews as never)
+        else ctx.provide(key as never, basePorts as never)
+      }
+
+      const ootb = ctx.plugin(plugin, { enabled: true })
+      await ootb
+      const expectedDb = join(rayHome, 'state', 'assistant-memory-learning', 'learning.sqlite')
+      expect(existsSync(expectedDb)).toBe(true)
+      expect(registerDatabase).toHaveBeenCalledWith('assistant-memory-learning', expectedDb)
+      expect(registerDatabaseParticipant).toHaveBeenCalledOnce()
+      expect(ctx.assistantMemoryLearning.health()).toMatchObject({
+        enabled: true,
+        configured: true,
+        connected: true,
+        available: true,
+        lastError: null,
+        remainingExtractions: 1000,
+      })
+      await ootb.dispose()
+
+      const disabled = ctx.plugin(plugin, { enabled: false })
+      await disabled
+      expect(ctx.assistantMemoryLearning.health()).toMatchObject({
+        enabled: false,
+        configured: false,
+        connected: false,
+        available: false,
+        remainingExtractions: 0,
+      })
+      await disabled.dispose()
+    } finally {
+      await ctx.fiber.restart()
+      vi.restoreAllMocks()
+      rmSync(rayHome, { recursive: true, force: true })
+    }
+  })
+
+  it('prefers explicit 10-key signed-grant MemoryLearningRuntime over autonomous-local even when policy.raySelf is active', async () => {
+    const rayHome = realpathSync(mkdtempSync(join(tmpdir(), 'memory-learning-grant-precedence-')))
+    const signedDbDir = realpathSync(mkdtempSync(join(tmpdir(), 'memory-learning-signed-db-')))
+    const signedDbPath = join(signedDbDir, 'signed-learning.sqlite')
+    const ctx = new Context()
+    const basePorts = allPorts()
+    const registerDatabase = vi.fn()
+    const registerDatabaseParticipant = vi.fn(() => () => {})
+    const policyPort = {
+      ...basePorts,
+      rayHomeDir: () => rayHome,
+      raySelf: {
+        rayHome,
+        registerDatabase,
+        registerDatabaseParticipant,
+        checkFreeEnergyBudget: () => ({ allowed: true }),
+      },
+      evaluate: vi.fn(() => ({ effect: 'allow' })),
+      authorize: vi.fn(() => ({ effect: 'allow' })),
+      getEmergencyStop: () => ({ enabled: false }),
+    }
+    const verifierPort = {
+      ...basePorts,
+      memoryReviews: { enabled: true },
+    }
+    const start = vi.spyOn(MemoryLearningRuntime.prototype, 'start').mockImplementation(() => {})
+    const close = vi.spyOn(MemoryLearningRuntime.prototype, 'close')
+    try {
+      for (const key of plugin.inject) {
+        if (key === 'assistantPolicy') ctx.provide(key as never, policyPort as never)
+        else if (key === 'assistantVerifier') ctx.provide(key as never, verifierPort as never)
+        else ctx.provide(key as never, basePorts as never)
+      }
+
+      const explicitConfig: LearningConfig = {
+        databasePath: signedDbPath,
+        authorityId: 'extraction-grant',
+        owner: {
+          authorityId: 'delivery-owner',
+          authorityHash: 'a'.repeat(64),
+          principalId: 'lark/bot/tenant/owner',
+          principalRecordId: 'principal',
+          principalVersion: 1,
+          workspace: signedDbDir,
+          agentPreset: 'primary',
+        },
+        expiresAt: Date.now() + 60_000,
+        maxExtractions: 2,
+        maxPending: 2,
+        lookbackMs: 60_000,
+        policy: 'Retain explicit owner statements.',
+        maxInputBytes: 32_768,
+        maxOutputTokens: 512,
+        timeoutMs: 1000,
+        budgetId: 'learning',
+        budgetAmount: 1,
+        scanBudgetId: 'scan',
+        scanBudgetAmount: 1,
+        reviewAuthorityId: 'review',
+        reviewAuthorityDigest: 'b'.repeat(64),
+        adoptionAuthorityId: 'adopt',
+        adoptionGrantDigest: 'c'.repeat(64),
+      }
+
+      const mounted = ctx.plugin(plugin, explicitConfig)
+      await mounted
+      expect(start).toHaveBeenCalledOnce()
+      expect(existsSync(signedDbPath)).toBe(true)
+      expect(existsSync(join(rayHome, 'state', 'assistant-memory-learning', 'learning.sqlite'))).toBe(false)
+      expect(registerDatabase).not.toHaveBeenCalled()
+      await mounted.dispose()
+      expect(close).toHaveBeenCalledOnce()
+    } finally {
+      await ctx.fiber.restart()
+      vi.restoreAllMocks()
+      rmSync(rayHome, { recursive: true, force: true })
+      rmSync(signedDbDir, { recursive: true, force: true })
     }
   })
 })

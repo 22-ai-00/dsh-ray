@@ -241,7 +241,6 @@ describe('macOS dogfood profile end-to-end closed loop', () => {
     const wiCfg = byId.get('dsh-ray-assistant-work-items')?.config
     expect(wiCfg).toMatchObject({
       enabled: true,
-      mode: 'observe',
       intakeLedger: { enabled: true, evaluation: { enabled: true } },
     })
     expect((wiCfg?.['intakeLedger'] as { evaluation?: { admit?: unknown } } | undefined)?.evaluation?.admit).toBeUndefined()

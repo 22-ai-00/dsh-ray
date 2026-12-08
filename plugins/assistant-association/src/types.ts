@@ -404,7 +404,7 @@ export const DEFAULT_PARAM_TUNING_CONFIG: NormalizedParamTuningConfig = Object.f
   enabled: true,
   minSample: 20,
   minStepSample: 20,
-  minHoldoutSamples: 20,
+  minHoldoutSamples: 5,
   minSourceSample: 10,
   maxTimeoutRatePpm: 50_000,
   lowUsageRatePpm: 100_000,
@@ -415,11 +415,11 @@ export const DEFAULT_PARAM_TUNING_CONFIG: NormalizedParamTuningConfig = Object.f
   timeoutMarginPpm: 25_000,
   maxTimeoutMarginPpm: 25_000,
   usageDropMarginPpm: 100_000,
-  observationMs: 7 * 86_400_000,
+  observationMs: 86_400_000,
   evaluationWindowMs: 7 * 86_400_000,
   relaxationReplayWindowMs: 30 * 86_400_000,
   relaxationReplayEnabled: true,
-  rollbackCooldownMs: 7 * 86_400_000,
+  rollbackCooldownMs: 86_400_000,
 })
 
 export interface AssocReadEventInput {

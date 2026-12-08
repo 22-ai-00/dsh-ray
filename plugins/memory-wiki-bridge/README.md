@@ -1,11 +1,11 @@
 # @dsh-ray/memory-wiki-bridge
 
-只提供两条显式、可审阅的知识晋升：
+只提供两条显式、可溯源的知识晋升：
 
-- `knowledge_promote`：选定 Memory ids+versions → derived Wiki proposal。
-- `knowledge_pin`：一个 Wiki id+revision 与人工/模型草拟的 bounded summary → Memory proposal。
+- `knowledge_promote`：选定 Memory ids+versions → derived Wiki 页面/提案。
+- `knowledge_pin`：一个 Wiki id+revision 与人工/模型草拟的 bounded summary → Memory 记录/提案。
 
-本包没有数据库、文件、timer、网络或 LLM 调用；只使用 `ctx.personalMemory` / `ctx.personalWiki` 公开 service。目标端仍执行自己的 Agent identity、Policy、proposal、diff、审批与 CAS，Bridge 无法 commit。
+本包没有数据库、文件、timer、网络或 LLM 调用；只使用 `ctx.personalMemory` / `ctx.personalWiki` 公开 service（并在存在时读取可选 `assistantPolicy` 污点围栏与 `assistantDelivery` 路由）。在非污点轮次且底层服务处于 `autonomous` / `delivery-or-headless` 模式时直接执行 CAS 提交（`principal` 可省略，缺省 `'ray-self'`，且受 `/veto` 1 轮回滚保护）；若处于污点轮次或底层服务显式配置为 `delivery-required`，则自动退回审批提案。
 
 ## 安装
 

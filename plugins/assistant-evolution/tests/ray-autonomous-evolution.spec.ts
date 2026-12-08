@@ -10,13 +10,19 @@ import {
   type TrustedAutomationEvaluationClaims,
   type TrustedAutomationEvaluationRegistration,
 } from '@dsh-ray/assistant-evaluation'
-import { AssistantPolicyService } from '@dsh-ray/assistant-policy'
+import { AssistantPolicyService, setApprovalReviewer } from '@dsh-ray/assistant-policy'
 import { agentEvents } from '@deepseek-ai/dsh-agent'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import { afterEach, describe, expect, test } from 'vitest'
-import { AssistantEvolutionService, canonicalEvolutionHostScope } from '../src/service.ts'
+import {
+  AssistantEvolutionError,
+  AssistantEvolutionService,
+  canonicalEvolutionHostScope,
+  SUPERVISED_GROWTH_ANALYST_AUTOMATION_ID,
+} from '../src/service.ts'
 
 const temporaryRoots: string[] = []
 const cleanupContexts: Context[] = []
@@ -417,5 +423,234 @@ describe('M3.1: Ray Home autonomous behavioral evolution & 1-turn /veto', () => 
     })
     expect(bareAfterRetire.ok).toBe(true)
     expect(bareAfterRetire.selfModel.name).toBe(initialName)
+  })
+
+  test('M3.3b: headless reviewSupervisedGrowthAdoption + proposeSupervisedGrowthAdoption succeeds with RaySelf fallback, logs evolution-adopted, supports 1-turn /veto, and enforces emergencyStop / opt-out / missing-binding', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'ray-evo-m33b-analyst-'))
+    temporaryRoots.push(root)
+    const rayHome = join(root, 'ray-home')
+    const workspace = join(root, 'workspace')
+
+    const ctx = new Context()
+    cleanupContexts.push(ctx)
+    await ctx.plugin(SystemPrompt)
+    const policy = new AssistantPolicyService(ctx, {
+      databasePath: join(root, 'policy.sqlite'),
+      rayHome,
+      proposalMaintenanceIntervalMs: 0,
+      rules: [
+        {
+          id: 'analyst-inspect',
+          effect: 'allow',
+          subject: { kind: 'agent', id: 'primary', workspace },
+          actions: ['inspect'],
+          resource: { kind: 'evolution', id: 'analyst-adoption' },
+          context: { initiators: ['background'] },
+        },
+        {
+          id: 'analyst-propose',
+          effect: 'allow',
+          subject: { kind: 'agent', id: 'primary', workspace },
+          actions: ['propose'],
+          resource: { kind: 'evolution', id: 'proposals' },
+          context: { initiators: ['background'] },
+        },
+        {
+          id: 'fg-rules',
+          effect: 'allow',
+          subject: { kind: 'agent', id: 'primary', workspace },
+          actions: ['inspect'],
+          resource: { kind: 'evolution', id: 'rules' },
+          context: { initiators: ['foreground'] },
+        },
+      ],
+    })
+    const raySelf = policy.raySelf!
+    await raySelf.whenReady()
+    const resolver = new FakeAutomationQualityResolver(ctx)
+    const evalSvc = new AssistantEvaluationService(ctx, { databasePath: join(root, 'evaluation.sqlite') })
+    const evoSvc = new AssistantEvolutionService(ctx, {
+      databasePath: join(root, 'evolution.sqlite'),
+      minSample: 3,
+      evaluationWindow: 10,
+      reconcileIntervalMs: 0,
+    })
+
+    const agent = makeAgent(workspace)
+    setApprovalReviewer(agent.session, 'none')
+    agent.session.append('approval/policy', { policy: 'never' })
+    agent.ctx.provide('assistantAutomationExecution' as never, Object.freeze({
+      mode: 'production',
+      automationId: SUPERVISED_GROWTH_ANALYST_AUTOMATION_ID,
+      occurrenceId: 'occ-m33b-1',
+    }) as never)
+
+    const situation = 'automation:analyst-headless'
+    await seedObjectiveFailures(evalSvc, evoSvc, resolver, workspace, situation, 3)
+
+    // 1. Headless (no Delivery): review + propose adopt autonomously and record evolution-adopted
+    const unbindBg = policy.bindInitiator(agent, 'background')
+    let adoptedRuleId = ''
+    try {
+      const review = evoSvc.reviewSupervisedGrowthAdoption(agent)
+      expect(review.contractVersion).toBe('supervised-growth-analyst/v1')
+      expect(review.candidate).toBeDefined()
+
+      const guidance = 'Always run clean verification before closing analyst tasks.'
+      const proposed = evoSvc.proposeSupervisedGrowthAdoption(agent, {
+        reviewToken: review.candidate!.reviewToken,
+        guidance,
+      })
+      expect(proposed.status).toBe('approved')
+      const db1 = new DatabaseSync(join(root, 'evolution.sqlite'))
+      try {
+        expect(db1.prepare('SELECT principal FROM evolution_proposals WHERE id = ?').get(proposed.proposalId)).toEqual({ principal: 'ray-self' })
+      } finally { db1.close() }
+      expect(proposed.rule?.status).toBe('active')
+      expect(proposed.rule?.guidance).toBe(guidance)
+      adoptedRuleId = proposed.rule!.id
+
+      const autoEntry = raySelf.readAutobiography(20).find(
+        e => e.kind === 'evolution-adopted' && e.targetRef === `evolution:${adoptedRuleId}`,
+      )
+      expect(autoEntry).toBeDefined()
+
+      // Emergency stop blocks reviewSupervisedGrowthAdoption, proposeSupervisedGrowthAdoption, and propose
+      policy.setEmergencyStop({ enabled: true, actor: 'owner:test', reason: 'halt analyst' })
+      expect(() => evoSvc.reviewSupervisedGrowthAdoption(agent)).toThrow(/policy denied evolution inspect/)
+      expect(() => evoSvc.proposeSupervisedGrowthAdoption(agent, {
+        reviewToken: review.candidate!.reviewToken,
+        guidance,
+      })).toThrow(/policy denied evolution propose/)
+      policy.setEmergencyStop({ enabled: false, actor: 'owner:test', reason: 'resume analyst' })
+    } finally {
+      unbindBg()
+    }
+
+    // Emergency stop also blocks propose()
+    policy.setEmergencyStop({ enabled: true, actor: 'owner:test', reason: 'halt propose' })
+    expect(() => evoSvc.propose(agent, {
+      mutation: { op: 'adopt', input: { situation, guidance: 'blocked' } },
+    })).toThrow(/policy denied evolution propose/)
+    policy.setEmergencyStop({ enabled: false, actor: 'owner:test', reason: 'resume propose' })
+
+    // 1-turn /veto retires the analyst-adopted rule
+    const vetoed = await raySelf.vetoByOwner({
+      targetCapabilityId: `evolution:${adoptedRuleId}`,
+      ownerProof: 'owner:m33b:analyst-veto',
+      reason: 'Veto analyst-adopted rule',
+    })
+    expect(vetoed.ok).toBe(true)
+    expect(evoSvc.listRules(agent, 'active')).toHaveLength(0)
+
+    // 2. Unpaired Delivery (missing-binding) with RaySelf active falls back to 'ray-self'
+    const unboundCtx = new Context()
+    cleanupContexts.push(unboundCtx)
+    const unboundPolicy = new AssistantPolicyService(unboundCtx, {
+      databasePath: join(root, 'policy-unbound.sqlite'),
+      rayHome,
+      proposalMaintenanceIntervalMs: 0,
+      rules: [
+        {
+          id: 'analyst-inspect-2',
+          effect: 'allow',
+          subject: { kind: 'agent', id: 'primary', workspace },
+          actions: ['inspect'],
+          resource: { kind: 'evolution', id: 'analyst-adoption' },
+          context: { initiators: ['background'] },
+        },
+        {
+          id: 'analyst-propose-2',
+          effect: 'allow',
+          subject: { kind: 'agent', id: 'primary', workspace },
+          actions: ['propose'],
+          resource: { kind: 'evolution', id: 'proposals' },
+          context: { initiators: ['background'] },
+        },
+      ],
+    })
+    await unboundPolicy.raySelf!.whenReady()
+    unboundCtx.provide('assistantDelivery' as never, {
+      prepareAgentApproval: () => {
+        const err = new Error('no active owner binding') as Error & { code?: string }
+        err.code = 'missing-binding'
+        throw err
+      },
+    } as never)
+    const unboundResolver = new FakeAutomationQualityResolver(unboundCtx)
+    const unboundEval = new AssistantEvaluationService(unboundCtx, { databasePath: join(root, 'eval-unbound.sqlite') })
+    const unboundEvo = new AssistantEvolutionService(unboundCtx, {
+      databasePath: join(root, 'evo-unbound.sqlite'),
+      minSample: 3,
+      evaluationWindow: 10,
+      reconcileIntervalMs: 0,
+    })
+    const sitUnbound = 'automation:analyst-unbound'
+    await seedObjectiveFailures(unboundEval, unboundEvo, unboundResolver, workspace, sitUnbound, 3)
+    const unboundAgent = makeAgent(workspace)
+    setApprovalReviewer(unboundAgent.session, 'none')
+    unboundAgent.session.append('approval/policy', { policy: 'never' })
+    unboundAgent.ctx.provide('assistantAutomationExecution' as never, Object.freeze({
+      mode: 'production',
+      automationId: SUPERVISED_GROWTH_ANALYST_AUTOMATION_ID,
+      occurrenceId: 'occ-m33b-2',
+    }) as never)
+    const unbind2 = unboundPolicy.bindInitiator(unboundAgent, 'background')
+    try {
+      const review = unboundEvo.reviewSupervisedGrowthAdoption(unboundAgent)
+      expect(review.candidate).toBeDefined()
+      const proposed = unboundEvo.proposeSupervisedGrowthAdoption(unboundAgent, {
+        reviewToken: review.candidate!.reviewToken,
+        guidance: 'Handle unbound Delivery cleanly.',
+      })
+      expect(proposed.status).toBe('approved')
+      const db2 = new DatabaseSync(join(root, 'evo-unbound.sqlite'))
+      try {
+        expect(db2.prepare('SELECT principal FROM evolution_proposals WHERE id = ?').get(proposed.proposalId)).toEqual({ principal: 'ray-self' })
+      } finally { db2.close() }
+    } finally {
+      unbind2()
+    }
+
+    // 3. Explicit autonomousAdoption: false without Delivery still fails closed on missing-identity
+    const optOutCtx = new Context()
+    cleanupContexts.push(optOutCtx)
+    const optOutPolicy = new AssistantPolicyService(optOutCtx, {
+      databasePath: join(root, 'policy-optout.sqlite'),
+      rayHome,
+      proposalMaintenanceIntervalMs: 0,
+      rules: [{
+        id: 'analyst-inspect-3',
+        effect: 'allow',
+        subject: { kind: 'agent', id: 'primary', workspace },
+        actions: ['inspect'],
+        resource: { kind: 'evolution', id: 'analyst-adoption' },
+        context: { initiators: ['background'] },
+      }],
+    })
+    await optOutPolicy.raySelf!.whenReady()
+    new FakeAutomationQualityResolver(optOutCtx)
+    new AssistantEvaluationService(optOutCtx, { databasePath: join(root, 'eval-optout.sqlite') })
+    const optOutEvo = new AssistantEvolutionService(optOutCtx, {
+      databasePath: join(root, 'evo-optout.sqlite'),
+      minSample: 3,
+      evaluationWindow: 10,
+      reconcileIntervalMs: 0,
+      autonomousAdoption: false,
+    })
+    const optOutAgent = makeAgent(workspace)
+    setApprovalReviewer(optOutAgent.session, 'none')
+    optOutAgent.session.append('approval/policy', { policy: 'never' })
+    optOutAgent.ctx.provide('assistantAutomationExecution' as never, Object.freeze({
+      mode: 'production',
+      automationId: SUPERVISED_GROWTH_ANALYST_AUTOMATION_ID,
+      occurrenceId: 'occ-m33b-3',
+    }) as never)
+    const unbind3 = optOutPolicy.bindInitiator(optOutAgent, 'background')
+    try {
+      expect(() => optOutEvo.reviewSupervisedGrowthAdoption(optOutAgent)).toThrow(AssistantEvolutionError)
+    } finally {
+      unbind3()
+    }
   })
 })

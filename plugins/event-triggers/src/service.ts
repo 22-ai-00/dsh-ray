@@ -1,3 +1,4 @@
+import { existsSync } from 'node:fs'
 import { createHash, createHmac, randomUUID, timingSafeEqual } from 'node:crypto'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import { isAbsolute, resolve } from 'node:path'
@@ -221,11 +222,21 @@ export class EventTriggersService extends Service implements EventSourceReader {
 
   constructor(ctx: Context, input: Config, options: EventTriggersServiceOptions = {}) {
     super(ctx, 'eventTriggers')
+    const hasExplicitFileRoots = input.allowedFileRoots !== undefined
     const policy = ctx.get('assistantPolicy' as never) as AssistantPolicyService | undefined
     const policyRayHome = policy !== undefined
       ? (typeof policy.rayHomeDir === 'function' ? policy.rayHomeDir() ?? null : null)
       : undefined
-    this.config = normalizeEventTriggersConfig(input, policyRayHome)
+    const delivery = ctx.get('assistantDelivery' as never, false) as
+      | { defaultDreamingScopeHint?: () => { workspace?: string } | undefined }
+      | undefined
+    const derivedWorkspace = typeof policyRayHome === 'string' && policyRayHome.trim() !== ''
+      ? delivery?.defaultDreamingScopeHint?.()?.workspace
+      : undefined
+    const defaultWorkspaces = typeof derivedWorkspace === 'string' && derivedWorkspace.trim() !== ''
+      ? [derivedWorkspace]
+      : undefined
+    this.config = normalizeEventTriggersConfig(input, policyRayHome, defaultWorkspaces)
     const automations = ctx.get('assistantAutomations') as AssistantAutomationsService | undefined
     if (policy === undefined || automations === undefined) {
       throw new Error('event-triggers: assistantPolicy and assistantAutomations services are required')
@@ -251,9 +262,17 @@ export class EventTriggersService extends Service implements EventSourceReader {
     this.fetcher = options.fetcher
     this.lookup = options.lookup ?? defaultLookup
     this.fileObserver = options.fileObserver ?? readFileObservation
-    this.pinnedFileRoots = this.config.triggers.some(trigger => trigger.kind === 'file')
-      ? pinFileRoots(this.config.allowedFileRoots)
-      : []
+    if (this.config.triggers.some(trigger => trigger.kind === 'file')) {
+      const rootsToPin = hasExplicitFileRoots
+        ? this.config.allowedFileRoots
+        : this.config.allowedFileRoots.filter(root => existsSync(root))
+      if (!hasExplicitFileRoots && rootsToPin.length === 0) {
+        throw new Error('event-triggers: no existing default allowedFileRoots directory can be pinned')
+      }
+      this.pinnedFileRoots = pinFileRoots(rootsToPin)
+    } else {
+      this.pinnedFileRoots = []
+    }
     this.store = new EventTriggerStore({ path: this.config.databasePath, now: this.now })
     this.intakeAdapter = new EventIntakeAdapter(ctx, options.intakeObserver)
     this.observers = new EventSourceObservers(

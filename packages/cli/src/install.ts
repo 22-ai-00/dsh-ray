@@ -191,24 +191,18 @@ export async function runInstall(options: RunInstallOptions): Promise<number> {
     env.RAY_HOME = ['false', 'disabled', 'off'].includes(normalized) ? normalized : resolve(trimmedRayHome)
   }
   const help = options.passthrough.includes('--help') || options.passthrough.includes('-h')
-  const explicitlySet = (name: string): boolean => {
-    let present = false
+  const validateOptionValue = (name: string): void => {
     for (let index = 0; index < options.passthrough.length; index++) {
       if (options.passthrough[index] !== name) continue
       const selected = options.passthrough[index + 1]
       if (!selected || selected.startsWith('-')) throw new PurgeError(`${name} 必须提供一个值。`)
-      present = true
     }
-    return present
   }
-  const scenarioExplicit = !help && explicitlySet('--scenario')
-  const modeExplicit = !help && explicitlySet('--mode')
-  const larkOptionIndex = options.passthrough.lastIndexOf('--lark')
-  const limitedOptOut = options.passthrough.includes('--no-service')
-    || (larkOptionIndex >= 0 && options.passthrough[larkOptionIndex + 1] === 'skip')
-  const passthrough = operation === 'install' && !help && !scenarioExplicit && !modeExplicit && !limitedOptOut
-    ? [...options.passthrough, '--scenario', 'supervised']
-    : options.passthrough
+  if (!help) {
+    validateOptionValue('--scenario')
+    validateOptionValue('--mode')
+  }
+  const passthrough = options.passthrough
   const inactive = options.passthrough.some(arg => ['--help', '-h', '--dry-run'].includes(arg))
   let installerStaging: string | undefined
   let planStaging: string | undefined

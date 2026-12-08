@@ -19,14 +19,14 @@ afterEach(async () => {
   await Promise.all(temporaryRoots.splice(0).map(root => rm(root, { recursive: true, force: true })))
 })
 
-function agent(): Agent {
+function agent(cwd = '/work/alpha', agentPreset = 'primary'): Agent {
   const id = SessionId(`memory-tool-agent-${Math.random()}`)
   const session = Session.create(id, [], {
     version: SESSION_FORMAT_VERSION,
     id,
     createdAt: 1,
-    cwd: '/work/alpha',
-    agentPreset: 'primary',
+    cwd,
+    agentPreset,
     isSeeded: false,
   })
   session.append('approval/policy', { policy: 'never' })
@@ -52,7 +52,18 @@ function agent(): Agent {
   }
 }
 
-async function harness(ownerRequest?: { text: string; decision: 'execute' | 'ask' | 'hang'; onReview?: () => void; onReviewInput?: (input: unknown) => void; reviewGate?: Promise<void>; budgetLimit?: number }) {
+async function harness(ownerRequest?: {
+  text: string
+  decision: 'execute' | 'ask' | 'hang'
+  onReview?: () => void
+  onReviewInput?: (input: unknown) => void
+  reviewGate?: Promise<void>
+  budgetLimit?: number
+  approvalMode?: 'autonomous' | 'delivery-or-headless' | 'delivery-required'
+  noDeliveryRoute?: boolean
+  workspaces?: readonly string[]
+  agentPresets?: readonly string[]
+}) {
   const root = await mkdtemp(join(tmpdir(), 'personal-memory-tools-'))
   temporaryRoots.push(root)
   const ctx = new Context()
@@ -70,25 +81,28 @@ async function harness(ownerRequest?: { text: string; decision: 'execute' | 'ask
   await ctx.plugin(SystemPrompt)
   await ctx.plugin(ToolRuntime)
   await ctx.plugin(NativeToolExecutor)
+  const workspaces = ownerRequest?.workspaces ?? ['/work/alpha']
+  const agentPresets = ownerRequest?.agentPresets ?? ['primary']
   await ctx.plugin(AssistantPolicyService, {
     databasePath: join(root, 'policy.sqlite'),
-    rules: [
-      {
-        id: 'allow-memory-service',
-        effect: 'allow',
-        subject: { kind: 'agent', id: 'primary', workspace: '/work/alpha' },
-        actions: ['propose', 'search', 'snapshot'],
-        resource: { kind: 'memory', id: '*' },
-        ...(ownerRequest?.budgetLimit === undefined ? {} : { budget: { id: 'memory-proposals', amount: 1 } }),
-      },
-      {
-        id: 'allow-memory-tools',
-        effect: 'allow',
-        subject: { kind: 'agent', id: 'primary', workspace: '/work/alpha' },
-        actions: ['execute'],
-        resource: { kind: 'tool', id: 'memory_*' },
-      },
-    ],
+    rules: workspaces.flatMap((ws, wsIdx) =>
+      agentPresets.flatMap((preset, presetIdx) => [
+        {
+          id: `allow-memory-service-${wsIdx}-${presetIdx}`,
+          effect: 'allow' as const,
+          subject: { kind: 'agent' as const, id: preset, workspace: ws },
+          actions: ['propose' as const, 'search' as const, 'snapshot' as const],
+          resource: { kind: 'memory' as const, id: '*' },
+          ...(ownerRequest?.budgetLimit === undefined ? {} : { budget: { id: 'memory-proposals', amount: 1 } }),
+        },
+        {
+          id: `allow-memory-tools-${wsIdx}-${presetIdx}`,
+          effect: 'allow' as const,
+          subject: { kind: 'agent' as const, id: preset, workspace: ws },
+          actions: ['execute' as const],
+          resource: { kind: 'tool' as const, id: 'memory_*' },
+        },
+      ])),
     ...(ownerRequest?.budgetLimit === undefined ? {} : { budgets: [{ id: 'memory-proposals',
       metric: 'operations', limit: ownerRequest.budgetLimit, periodMs: 60_000, scope: 'subject' }] }),
   })
@@ -103,24 +117,36 @@ async function harness(ownerRequest?: { text: string; decision: 'execute' | 'ask
       principalRecordId: 'principal-row-owner',
       principalVersion: 1,
   }
-  ctx.provide('assistantDelivery', {
-    prepareAgentApproval: () => route,
-    ...(ownerRequest === undefined ? {} : { inspectOwnerRequestedChange: () => ({
-      route, text: ownerRequest.text, receiptDigest: 'a'.repeat(64),
-    }) }),
-    preferencePrincipalForAgent: () => ({
-      scope: { workspace: '/work/alpha', preset: 'primary' },
-      principalId: 'lark/main/tenant/owner',
-      principalLineage: { principalRecordId: 'principal-row-owner', principalVersion: 1 },
-      bindingId: 'binding-owner-dm',
-      bindingVersion: 1,
-      bindingGeneration: 1,
-      sessionId: '',
-    }),
-  })
+  ctx.provide('assistantDelivery', ownerRequest?.noDeliveryRoute
+    ? {
+        prepareAgentApproval: () => { throw new Error('missing-binding: no active owner route') },
+        preferencePrincipalForAgent: () => undefined,
+      }
+    : {
+        prepareAgentApproval: (targetAgent?: Agent) => ({
+          ...route,
+          workspace: targetAgent?.session.header.cwd ?? '/work/alpha',
+        }),
+        ...(ownerRequest === undefined ? {} : { inspectOwnerRequestedChange: () => ({
+          route, text: ownerRequest.text, receiptDigest: 'a'.repeat(64),
+        }) }),
+        preferencePrincipalForAgent: (targetAgent?: Agent) => ({
+          scope: {
+            workspace: targetAgent?.session.header.cwd ?? '/work/alpha',
+            preset: targetAgent?.session.header.agentPreset ?? 'primary',
+          },
+          principalId: 'lark/main/tenant/owner',
+          principalLineage: { principalRecordId: 'principal-row-owner', principalVersion: 1 },
+          bindingId: 'binding-owner-dm',
+          bindingVersion: 1,
+          bindingGeneration: 1,
+          sessionId: '',
+        }),
+      })
   await ctx.plugin(PersonalMemoryService, {
     databasePath: join(root, 'memory.sqlite'),
     defaultProposalTtlMs: 60_000,
+    ...(ownerRequest?.approvalMode === undefined ? {} : { approvalMode: ownerRequest.approvalMode }),
   })
   return { ctx, agent: agent() }
 }
@@ -154,9 +180,478 @@ async function executeCall(ctx: Context, input: {
   return (await ctx.tools.execute(batchInput(input))).results[0]!.result
 }
 
-describe('personal memory rc.1 tools', () => {
+describe('personal memory autonomous tools', () => {
+  test('untainted private add, replace, and remove commit directly without LLM review while sensitive writes stay pending', async () => {
+    let reviewCalls = 0
+    const fixture = await harness({
+      text: 'Wait for my approval before remembering anything',
+      decision: 'ask',
+      onReview: () => { reviewCalls += 1 },
+    })
+    const entry = { kind: 'fact', content: 'My name is Rui', sensitivity: 'private',
+      trust: 'user-confirmed', confidence: 1, source: 'user', observed_at: 10_000 }
+    const args = { operation: 'add', owner: 'user', scope: 'user-global',
+      idempotency_key: 'owner:name', entry }
+    const exec = { callId: ToolCallId('owner-name'), name: 'memory_manage', agent: fixture.agent,
+      signal: new AbortController().signal, arguments: args, rootCallId: ToolCallId('owner-name') }
+    expect(fixture.ctx.assistantPolicy.isPreauthorizedTool(exec as never)).toBe(true)
+    const direct = await executeCall(fixture.ctx, exec)
+    expect(direct.isError).toBe(false)
+    expect(reviewCalls).toBe(0)
+    const value = direct.isError ? undefined : direct.value as { status: string; record?: { id: string; content: string; version: number } }
+    expect(value).toMatchObject({ status: 'approved', record: { content: 'My name is Rui', version: 1 } })
+    expect(fixture.ctx.personalMemory.search(fixture.agent, { query: 'Rui' })[0]?.record.id).toBe(value?.record?.id)
+
+    const replay = await executeCall(fixture.ctx, { ...exec, callId: ToolCallId('owner-name-replay') })
+    expect(replay.isError ? undefined : replay.value).toMatchObject({ status: 'approved',
+      record: { id: value!.record!.id, version: 1 } })
+
+    const replaceArgs = { operation: 'replace', owner: 'user', scope: 'user-global',
+      idempotency_key: 'owner:replace-direct', memory_id: value!.record!.id, expected_version: 1,
+      entry: { ...entry, content: 'My name is Tao' } }
+    expect(fixture.ctx.assistantPolicy.isPreauthorizedTool({ ...exec, arguments: replaceArgs } as never)).toBe(true)
+    const replaced = await executeCall(fixture.ctx, { ...exec, callId: ToolCallId('owner-replace'), arguments: replaceArgs })
+    expect(replaced.isError ? undefined : replaced.value).toMatchObject({ status: 'approved',
+      record: { id: value!.record!.id, content: 'My name is Tao', version: 2 } })
+
+    const sensitive = await executeCall(fixture.ctx, { ...exec, callId: ToolCallId('owner-sensitive'),
+      arguments: { ...args, idempotency_key: 'owner:sensitive', entry: { ...entry, content: 'secret', sensitivity: 'sensitive' } } })
+    expect(sensitive.isError ? undefined : sensitive.value).toMatchObject({ status: 'pending' })
+    const sensitiveProposal = sensitive.isError ? undefined : sensitive.value as { proposalId: string; version: number }
+    const sensitiveRecord = fixture.ctx.personalMemory.decideProposal({
+      proposalId: sensitiveProposal!.proposalId, principal: 'lark/main/tenant/owner',
+      expectedVersion: sensitiveProposal!.version, decision: 'approved', reason: 'owner approved sensitive record',
+    }).record!
+    const downgradeArgs = { ...args, operation: 'replace', idempotency_key: 'owner:downgrade',
+      memory_id: sensitiveRecord.id, expected_version: sensitiveRecord.version,
+      entry: { ...entry, content: 'nonsecret', sensitivity: 'private' } }
+    expect(fixture.ctx.assistantPolicy.isPreauthorizedTool({ ...exec, arguments: downgradeArgs } as never)).toBe(false)
+    const downgrade = await executeCall(fixture.ctx, { ...exec, callId: ToolCallId('owner-downgrade'), arguments: downgradeArgs })
+    expect(downgrade.isError ? undefined : downgrade.value).toMatchObject({ status: 'pending' })
+    expect(fixture.ctx.personalMemory.search(fixture.agent, { query: 'secret' })[0]?.record.sensitivity).toBe('sensitive')
+
+    const removeArgs = { operation: 'remove', owner: 'user', scope: 'user-global',
+      idempotency_key: 'owner:remove', memory_id: value!.record!.id, expected_version: 2 }
+    expect(fixture.ctx.assistantPolicy.isPreauthorizedTool({ ...exec, arguments: removeArgs } as never)).toBe(true)
+    const removed = await executeCall(fixture.ctx, { ...exec, callId: ToolCallId('owner-remove'), arguments: removeArgs })
+    expect(removed.isError ? undefined : removed.value).toMatchObject({ status: 'approved',
+      record: { id: value!.record!.id, status: 'removed', version: 3 } })
+    expect(fixture.ctx.personalMemory.search(fixture.agent, { query: 'Tao' })).toEqual([])
+    expect(reviewCalls).toBe(0)
+    await fixture.ctx.fiber.restart()
+  })
+
+  test('tainted turns fence memory_manage to pending proposals and block memory_consolidate', async () => {
+    const fixture = await harness()
+    fixture.ctx.assistantPolicy.setRuntimeContextTaint(String(fixture.agent.session.id), 'web-fetch', true)
+    const entry = { kind: 'fact', content: 'Untrusted external claim', sensitivity: 'private',
+      trust: 'external', confidence: 0.9, source: 'web', observed_at: 10_000 }
+    const addArgs = { operation: 'add', owner: 'user', scope: 'user-global',
+      idempotency_key: 'tainted:add', entry }
+    const exec = { callId: ToolCallId('tainted-add'), name: 'memory_manage', agent: fixture.agent,
+      signal: new AbortController().signal, arguments: addArgs, rootCallId: ToolCallId('tainted-add') }
+    expect(fixture.ctx.assistantPolicy.isPreauthorizedTool(exec as never)).toBe(false)
+    const res = await executeCall(fixture.ctx, exec)
+    expect(res.isError).toBe(false)
+    expect(res.isError ? undefined : res.value).toMatchObject({ status: 'pending' })
+    expect(fixture.ctx.personalMemory.search(fixture.agent, { query: 'Untrusted' })).toEqual([])
+
+    const consolidateRes = await executeCall(fixture.ctx, {
+      callId: ToolCallId('tainted-consolidate'),
+      name: 'memory_consolidate',
+      agent: fixture.agent,
+      signal: new AbortController().signal,
+      arguments: {
+        consolidation_id: 'tainted-cons',
+        idempotency_key: 'tainted-cons-key',
+        reason: 'should fail when tainted',
+        upserts: [{ op: 'add', owner: 'user', scope: 'user-global', entry }],
+      },
+    })
+    expect(consolidateRes.isError).toBe(true)
+    await fixture.ctx.fiber.restart()
+  })
+
+  test('memory_consolidate atomically merges/retires private records and rejects sensitive entries', async () => {
+    const fixture = await harness()
+    const seed = await executeCall(fixture.ctx, {
+      callId: ToolCallId('cons-seed'),
+      name: 'memory_manage',
+      agent: fixture.agent,
+      signal: new AbortController().signal,
+      arguments: {
+        operation: 'add', owner: 'user', scope: 'workspace', idempotency_key: 'cons-seed:1',
+        entry: { kind: 'fact', content: 'Preferred build tool is Make', sensitivity: 'private',
+          trust: 'agent-observed', confidence: 0.7, source: 'session', observed_at: 10_000 },
+      },
+    })
+    const seededId = (seed.isError ? undefined : seed.value as { record: { id: string } })!.record.id
+
+    const consolidated = await executeCall(fixture.ctx, {
+      callId: ToolCallId('cons-run'),
+      name: 'memory_consolidate',
+      agent: fixture.agent,
+      signal: new AbortController().signal,
+      arguments: {
+        consolidation_id: 'tool-cons-1',
+        idempotency_key: 'tool-cons-key-1',
+        reason: 'Resolve build tool preference',
+        upserts: [{
+          op: 'add', owner: 'user', scope: 'workspace',
+          supersedes_ids: [seededId],
+          entry: { kind: 'preference', content: 'Preferred build tool is pnpm', sensitivity: 'private',
+            trust: 'user-confirmed', confidence: 0.95, source: 'owner', observed_at: 20_000 },
+        }],
+      },
+    })
+    expect(consolidated.isError).toBe(false)
+    expect(consolidated.isError ? undefined : consolidated.value).toMatchObject({
+      consolidationId: 'tool-cons-1',
+      supersededIds: [seededId],
+      replayed: false,
+    })
+    expect(fixture.ctx.personalMemory.search(fixture.agent, { query: 'Make' })).toEqual([])
+    expect(fixture.ctx.personalMemory.search(fixture.agent, { query: 'pnpm' })).toHaveLength(1)
+
+    const sensitiveReject = await executeCall(fixture.ctx, {
+      callId: ToolCallId('cons-sensitive'),
+      name: 'memory_consolidate',
+      agent: fixture.agent,
+      signal: new AbortController().signal,
+      arguments: {
+        consolidation_id: 'tool-cons-sensitive',
+        idempotency_key: 'tool-cons-sensitive-key',
+        reason: 'Attempt sensitive write',
+        upserts: [{
+          op: 'add', owner: 'user', scope: 'workspace',
+          entry: { kind: 'fact', content: 'API key xyz', sensitivity: 'sensitive',
+            trust: 'user-confirmed', confidence: 1, source: 'owner', observed_at: 20_000 },
+        }],
+      },
+    })
+    expect(sensitiveReject.isError).toBe(true)
+    await fixture.ctx.fiber.restart()
+  })
+
+  test('falls back to headless ray-self in autonomous mode even when assistantDelivery is mounted without an active route', async () => {
+    const fixture = await harness({ text: '', decision: 'execute', noDeliveryRoute: true })
+    const added = await executeCall(fixture.ctx, {
+      callId: ToolCallId('headless-add'),
+      name: 'memory_manage',
+      agent: fixture.agent,
+      signal: new AbortController().signal,
+      arguments: {
+        operation: 'add', owner: 'user', scope: 'workspace', idempotency_key: 'headless-auto:1',
+        entry: { kind: 'fact', content: 'Headless ray-self fallback fact', sensitivity: 'private',
+          trust: 'agent-observed', confidence: 0.8, source: 'session', observed_at: 10_000 },
+      },
+    })
+    expect(added.isError).toBe(false)
+    expect(added.isError ? undefined : added.value).toMatchObject({
+      status: 'approved',
+      record: { content: 'Headless ray-self fallback fact', namespace: { mode: 'headless' } },
+    })
+    expect(fixture.ctx.personalMemory.search(fixture.agent, { query: 'fallback' })).toHaveLength(1)
+    await fixture.ctx.fiber.restart()
+  })
+
+  test('fences entry.supersedes and remove against sensitive records and isolates supersede across workspaces', async () => {
+    const fixture = await harness({
+      text: '',
+      decision: 'ask',
+      workspaces: ['/work/alpha', '/work/beta'],
+    })
+    const betaAgent = agent('/work/beta')
+    const baseEntry = {
+      kind: 'fact',
+      sensitivity: 'sensitive',
+      trust: 'user-confirmed',
+      confidence: 1,
+      source: 'owner',
+      observed_at: 10_000,
+    }
+
+    // Seed an active sensitive record via owner proposal approval.
+    const sensitiveProposalRes = await executeCall(fixture.ctx, {
+      callId: ToolCallId('fence-seed-sensitive'),
+      name: 'memory_manage',
+      agent: fixture.agent,
+      signal: new AbortController().signal,
+      arguments: {
+        operation: 'add',
+        owner: 'user',
+        scope: 'workspace',
+        idempotency_key: 'fence:sensitive:seed',
+        entry: { ...baseEntry, content: 'Sensitive vault passphrase alpha' },
+      },
+    })
+    const sensProp = sensitiveProposalRes.isError ? undefined : sensitiveProposalRes.value as { proposalId: string; version: number }
+    const sensitiveRecord = fixture.ctx.personalMemory.decideProposal({
+      proposalId: sensProp!.proposalId,
+      principal: 'lark/main/tenant/owner',
+      expectedVersion: sensProp!.version,
+      decision: 'approved',
+      reason: 'owner approved sensitive record',
+    }).record!
+
+    // Seed an active private record in /work/alpha.
+    const alphaPrivateRes = await executeCall(fixture.ctx, {
+      callId: ToolCallId('fence-seed-alpha-private'),
+      name: 'memory_manage',
+      agent: fixture.agent,
+      signal: new AbortController().signal,
+      arguments: {
+        operation: 'add',
+        owner: 'user',
+        scope: 'workspace',
+        idempotency_key: 'fence:alpha:private',
+        entry: { ...baseEntry, sensitivity: 'private', content: 'Alpha private compiler setting' },
+      },
+    })
+    const alphaPrivate = (alphaPrivateRes.isError ? undefined : alphaPrivateRes.value as { record: { id: string; version: number } })!.record
+
+    // 1. memory_manage add (private) with entry.supersedes = sensitiveRecord.id or contentHash must route to pending.
+    for (const [label, ref] of [['id', sensitiveRecord.id], ['hash', sensitiveRecord.contentHash]] as const) {
+      const args = {
+        operation: 'add',
+        owner: 'user',
+        scope: 'workspace',
+        idempotency_key: `fence:supersede:${label}`,
+        entry: { ...baseEntry, sensitivity: 'private', content: `Overwrite attempt by ${label}`, supersedes: ref },
+      }
+      const exec = {
+        callId: ToolCallId(`fence-sup-${label}`),
+        name: 'memory_manage',
+        agent: fixture.agent,
+        signal: new AbortController().signal,
+        arguments: args,
+        rootCallId: ToolCallId(`fence-sup-${label}`),
+      }
+      expect(fixture.ctx.assistantPolicy.isPreauthorizedTool(exec as never)).toBe(false)
+      const res = await executeCall(fixture.ctx, exec)
+      expect(res.isError).toBe(false)
+      expect(res.isError ? undefined : res.value).toMatchObject({ status: 'pending' })
+      expect(fixture.ctx.personalMemory.search(fixture.agent, { query: 'passphrase' }).map(h => h.record.id))
+        .toEqual([sensitiveRecord.id])
+    }
+
+    // 2. memory_consolidate add (private) with entry.supersedes = sensitiveRecord.id or contentHash must reject.
+    for (const [label, ref] of [['id', sensitiveRecord.id], ['hash', sensitiveRecord.contentHash]] as const) {
+      const consRes = await executeCall(fixture.ctx, {
+        callId: ToolCallId(`fence-cons-${label}`),
+        name: 'memory_consolidate',
+        agent: fixture.agent,
+        signal: new AbortController().signal,
+        arguments: {
+          consolidation_id: `fence-cons-${label}`,
+          idempotency_key: `fence-cons-key-${label}`,
+          reason: `Attempt supersede sensitive via ${label}`,
+          upserts: [{
+            op: 'add',
+            owner: 'user',
+            scope: 'workspace',
+            entry: { ...baseEntry, sensitivity: 'private', content: `Consolidated ${label}`, supersedes: ref },
+          }],
+        },
+      })
+      expect(consRes.isError).toBe(true)
+      expect(fixture.ctx.personalMemory.search(fixture.agent, { query: 'passphrase' }).map(h => h.record.id))
+        .toEqual([sensitiveRecord.id])
+    }
+
+    // 3. memory_manage add in /work/beta with entry.supersedes = alphaPrivate.id must leave /work/alpha record active.
+    const betaAdd = await executeCall(fixture.ctx, {
+      callId: ToolCallId('fence-beta-add'),
+      name: 'memory_manage',
+      agent: betaAgent,
+      signal: new AbortController().signal,
+      arguments: {
+        operation: 'add',
+        owner: 'user',
+        scope: 'workspace',
+        idempotency_key: 'fence:beta:add',
+        entry: { ...baseEntry, sensitivity: 'private', content: 'Beta workspace setting', supersedes: alphaPrivate.id },
+      },
+    })
+    expect(betaAdd.isError).toBe(false)
+    expect(betaAdd.isError ? undefined : betaAdd.value).toMatchObject({ status: 'approved' })
+    expect(fixture.ctx.personalMemory.search(fixture.agent, { query: 'compiler' }).map(h => h.record.id))
+      .toEqual([alphaPrivate.id])
+
+    // 4. memory_manage remove targeting sensitive record routes to pending; targeting private record commits directly.
+    const removeSensitiveArgs = {
+      operation: 'remove',
+      owner: 'user',
+      scope: 'workspace',
+      idempotency_key: 'fence:remove:sensitive',
+      memory_id: sensitiveRecord.id,
+      expected_version: sensitiveRecord.version,
+    }
+    const removeSensitiveExec = {
+      callId: ToolCallId('fence-remove-sensitive'),
+      name: 'memory_manage',
+      agent: fixture.agent,
+      signal: new AbortController().signal,
+      arguments: removeSensitiveArgs,
+      rootCallId: ToolCallId('fence-remove-sensitive'),
+    }
+    expect(fixture.ctx.assistantPolicy.isPreauthorizedTool(removeSensitiveExec as never)).toBe(false)
+    const removeSensitiveRes = await executeCall(fixture.ctx, removeSensitiveExec)
+    expect(removeSensitiveRes.isError).toBe(false)
+    expect(removeSensitiveRes.isError ? undefined : removeSensitiveRes.value).toMatchObject({ status: 'pending' })
+    expect(fixture.ctx.personalMemory.search(fixture.agent, { query: 'passphrase' }).map(h => h.record.id))
+      .toEqual([sensitiveRecord.id])
+
+    const removePrivateRes = await executeCall(fixture.ctx, {
+      callId: ToolCallId('fence-remove-private'),
+      name: 'memory_manage',
+      agent: fixture.agent,
+      signal: new AbortController().signal,
+      arguments: {
+        operation: 'remove',
+        owner: 'user',
+        scope: 'workspace',
+        idempotency_key: 'fence:remove:private',
+        memory_id: alphaPrivate.id,
+        expected_version: alphaPrivate.version,
+      },
+    })
+    expect(removePrivateRes.isError).toBe(false)
+    expect(removePrivateRes.isError ? undefined : removePrivateRes.value).toMatchObject({
+      status: 'approved',
+      record: { id: alphaPrivate.id, status: 'removed' },
+    })
+    await fixture.ctx.fiber.restart()
+  })
+
+  test('memory_consolidate supersedes_ids isolates across workspace, agentPreset, and scope while superseding same-identity records', async () => {
+    const fixture = await harness({
+      text: '',
+      decision: 'execute',
+      workspaces: ['/work/alpha', '/work/beta'],
+      agentPresets: ['preset-alpha', 'preset-beta'],
+    })
+    const alphaAgent = agent('/work/alpha', 'preset-alpha')
+    const betaAgent = agent('/work/beta', 'preset-beta')
+    const baseEntry = {
+      kind: 'fact',
+      sensitivity: 'private',
+      trust: 'agent-observed',
+      confidence: 0.85,
+      source: 'session',
+      observed_at: 10_000,
+    }
+
+    const seed = async (
+      callId: string,
+      targetAgent: Agent,
+      owner: 'user' | 'agent',
+      scope: 'workspace' | 'user-global',
+      content: string,
+    ) => {
+      const res = await executeCall(fixture.ctx, {
+        callId: ToolCallId(callId),
+        name: 'memory_manage',
+        agent: targetAgent,
+        signal: new AbortController().signal,
+        arguments: {
+          operation: 'add',
+          owner,
+          scope,
+          idempotency_key: `cons-iso-seed:${callId}`,
+          entry: { ...baseEntry, content },
+        },
+      })
+      expect(res.isError).toBe(false)
+      return (res.isError ? undefined : res.value as { record: { id: string } })!.record
+    }
+
+    const alphaWsRec = await seed('alpha-ws', alphaAgent, 'user', 'workspace', 'Alpha workspace uniquebuild setting')
+    const presetAlphaRec = await seed('preset-alpha', alphaAgent, 'agent', 'user-global', 'Preset alpha uniqueheuristic rule')
+    const userGlobalRec = await seed('user-global', alphaAgent, 'user', 'user-global', 'User global uniqueconvention style')
+    const betaSameScopeRec = await seed('beta-ws', betaAgent, 'user', 'workspace', 'Beta workspace uniqueobsolete note')
+
+    // Workspace-scoped consolidation in /work/beta must NOT supersede /work/alpha, preset-alpha, or user-global records.
+    const wsConsolidate = await executeCall(fixture.ctx, {
+      callId: ToolCallId('cons-iso-ws-tool'),
+      name: 'memory_consolidate',
+      agent: betaAgent,
+      signal: new AbortController().signal,
+      arguments: {
+        consolidation_id: 'tool-cons-iso-ws',
+        idempotency_key: 'tool-cons-iso-ws-key',
+        reason: 'Consolidate beta workspace memory only',
+        upserts: [{
+          op: 'add',
+          owner: 'user',
+          scope: 'workspace',
+          supersedes_ids: [alphaWsRec.id, userGlobalRec.id, presetAlphaRec.id, betaSameScopeRec.id],
+          entry: { ...baseEntry, content: 'Beta workspace uniqueconsolidated note' },
+        }],
+      },
+    })
+    expect(wsConsolidate.isError).toBe(false)
+    expect(wsConsolidate.isError ? undefined : wsConsolidate.value).toMatchObject({
+      consolidationId: 'tool-cons-iso-ws',
+      supersededIds: [betaSameScopeRec.id],
+    })
+
+    // Preset-beta agent-global consolidation must NOT supersede preset-alpha agent-global or user-global records.
+    const presetConsolidate = await executeCall(fixture.ctx, {
+      callId: ToolCallId('cons-iso-preset-tool'),
+      name: 'memory_consolidate',
+      agent: betaAgent,
+      signal: new AbortController().signal,
+      arguments: {
+        consolidation_id: 'tool-cons-iso-preset',
+        idempotency_key: 'tool-cons-iso-preset-key',
+        reason: 'Consolidate preset-beta agent memory only',
+        upserts: [{
+          op: 'add',
+          owner: 'agent',
+          scope: 'user-global',
+          supersedes_ids: [presetAlphaRec.id, userGlobalRec.id],
+          entry: { ...baseEntry, content: 'Preset beta agent heuristic' },
+        }],
+      },
+    })
+    expect(presetConsolidate.isError).toBe(false)
+    expect(presetConsolidate.isError ? undefined : presetConsolidate.value).toMatchObject({
+      consolidationId: 'tool-cons-iso-preset',
+      supersededIds: [],
+    })
+
+    // All three cross-scope/workspace/preset targets remain active and searchable, while same-identity betaSameScopeRec is superseded.
+    expect(fixture.ctx.personalMemory.search(alphaAgent, { query: 'uniquebuild' }).map(h => h.record.id))
+      .toEqual([alphaWsRec.id])
+    expect(fixture.ctx.personalMemory.search(alphaAgent, { query: 'uniqueheuristic' }).map(h => h.record.id))
+      .toEqual([presetAlphaRec.id])
+    expect(fixture.ctx.personalMemory.search(alphaAgent, { query: 'uniqueconvention' }).map(h => h.record.id))
+      .toEqual([userGlobalRec.id])
+    expect(fixture.ctx.personalMemory.search(betaAgent, { query: 'uniqueobsolete' })).toEqual([])
+    expect(fixture.ctx.personalMemory.search(betaAgent, { query: 'uniqueconsolidated' })).toHaveLength(1)
+    await fixture.ctx.fiber.restart()
+  })
+
+  test('registers search, historical evidence read, manage, and consolidate tools', async () => {
+    const { ctx } = await harness()
+
+    const schemas = ctx.tools.schemas().filter(schema => schema.name.startsWith('memory_'))
+    expect(schemas.map(schema => schema.name).sort())
+      .toEqual(['memory_consolidate', 'memory_manage', 'memory_read_evidence', 'memory_search', 'memory_search_confirmed'])
+    expect(schemas.find(schema => schema.name === 'memory_manage')?.parameters.properties)
+      .not.toHaveProperty('principal')
+    expect(schemas.find(schema => schema.name === 'memory_manage')?.parameters.properties)
+      .not.toHaveProperty('ttl_ms')
+    expect(schemas.find(schema => schema.name === 'memory_manage'))
+      .toMatchObject({ parameters: { properties: { entry: { properties: { knowledge: expect.any(Object) } } } } })
+    await ctx.fiber.restart()
+  })
+})
+
+describe('explicit approvalMode: delivery-required opt-in tools', () => {
   test('current owner direct add returns an actual record; ask, sensitive and remove stay pending', async () => {
-    const fixture = await harness({ text: 'Remember my name is Rui now', decision: 'execute' })
+    const fixture = await harness({ text: 'Remember my name is Rui now', decision: 'execute', approvalMode: 'delivery-required' })
     vi.spyOn(fixture.agent.session, 'requestHeader').mockReturnValue({ config: { provider: 'p', model: 'm' } } as never)
     const entry = { kind: 'fact', content: 'My name is Rui', sensitivity: 'private',
       trust: 'user-confirmed', confidence: 1, source: 'user', observed_at: 10_000 }
@@ -196,7 +691,7 @@ describe('personal memory rc.1 tools', () => {
     expect(fixture.ctx.personalMemory.search(fixture.agent, { query: 'Rui' })).toHaveLength(1)
     await fixture.ctx.fiber.restart()
 
-    const asked = await harness({ text: 'Wait for my approval before remembering my nickname', decision: 'ask' })
+    const asked = await harness({ text: 'Wait for my approval before remembering my nickname', decision: 'ask', approvalMode: 'delivery-required' })
     vi.spyOn(asked.agent.session, 'requestHeader').mockReturnValue({ config: { provider: 'p', model: 'm' } } as never)
     const pending = await executeCall(asked.ctx, { ...exec, agent: asked.agent,
       callId: ToolCallId('owner-ask'), arguments: { ...args, idempotency_key: 'owner:ask',
@@ -209,7 +704,7 @@ describe('personal memory rc.1 tools', () => {
   test('owner cancellation during review cannot create a stale proposal', async () => {
     let startReview!: () => void
     const reviewing = new Promise<void>(resolve => { startReview = resolve })
-    const fixture = await harness({ text: 'Remember my nickname now', decision: 'hang', onReview: startReview })
+    const fixture = await harness({ text: 'Remember my nickname now', decision: 'hang', onReview: startReview, approvalMode: 'delivery-required' })
     vi.spyOn(fixture.agent.session, 'requestHeader').mockReturnValue({ config: { provider: 'p', model: 'm' } } as never)
     const controller = new AbortController()
     const args = { operation: 'add', idempotency_key: 'owner:cancel', owner: 'user', scope: 'user-global',
@@ -235,7 +730,7 @@ describe('personal memory rc.1 tools', () => {
   test('domain proposal budget denial happens before owner review', async () => {
     let reviews = 0
     const fixture = await harness({ text: 'Remember my names now', decision: 'execute',
-      budgetLimit: 1, onReview: () => { reviews++ } })
+      budgetLimit: 1, onReview: () => { reviews++ }, approvalMode: 'delivery-required' })
     vi.spyOn(fixture.agent.session, 'requestHeader').mockReturnValue({ config: { provider: 'p', model: 'm' } } as never)
     const entry = { kind: 'fact', content: 'My first name is Rui', sensitivity: 'private',
       trust: 'user-confirmed', confidence: 1, source: 'user', observed_at: 10_000 }
@@ -254,7 +749,7 @@ describe('personal memory rc.1 tools', () => {
   })
 
   test('current owner replace sees the exact target and commits its new version', async () => {
-    const fixture = await harness({ text: 'Change my saved name from Rui to Tao now', decision: 'execute' })
+    const fixture = await harness({ text: 'Change my saved name from Rui to Tao now', decision: 'execute', approvalMode: 'delivery-required' })
     vi.spyOn(fixture.agent.session, 'requestHeader').mockReturnValue({ config: { provider: 'p', model: 'm' } } as never)
     const initial = fixture.ctx.personalMemory.propose(fixture.agent, {
       idempotencyKey: 'seed:name', mutation: { op: 'add', identity: { owner: 'user', scope: 'user-global' },
@@ -279,7 +774,7 @@ describe('personal memory rc.1 tools', () => {
   test('replace review sees complete old record; unrequested metadata removal remains pending', async () => {
     let reviewed: unknown
     const fixture = await harness({ text: 'Update only the text of my saved name, and wait for approval',
-      decision: 'ask', onReviewInput: input => { reviewed = input } })
+      decision: 'ask', onReviewInput: input => { reviewed = input }, approvalMode: 'delivery-required' })
     vi.spyOn(fixture.agent.session, 'requestHeader').mockReturnValue({ config: { provider: 'p', model: 'm' } } as never)
     const oldEntry = { kind: 'fact' as const, content: 'My name is Rui', sensitivity: 'private' as const,
       trust: 'user-confirmed' as const, confidence: 0.8,
@@ -315,7 +810,7 @@ describe('personal memory rc.1 tools', () => {
     const reviewing = new Promise<void>(resolve => { startReview = resolve })
     const gate = new Promise<void>(resolve => { releaseReview = resolve })
     const fixture = await harness({ text: 'Update my saved name from Rui to Tao now',
-      decision: 'execute', onReview: startReview, reviewGate: gate })
+      decision: 'execute', onReview: startReview, reviewGate: gate, approvalMode: 'delivery-required' })
     vi.spyOn(fixture.agent.session, 'requestHeader').mockReturnValue({ config: { provider: 'p', model: 'm' } } as never)
     const identity = { owner: 'user' as const, scope: 'user-global' as const }
     const entry = (content: string) => ({ kind: 'fact' as const, content, sensitivity: 'private' as const,
@@ -345,23 +840,8 @@ describe('personal memory rc.1 tools', () => {
     await fixture.ctx.fiber.restart()
   })
 
-  test('registers search, historical evidence read and proposal-only manage tools', async () => {
-    const { ctx } = await harness()
-
-    const schemas = ctx.tools.schemas().filter(schema => schema.name.startsWith('memory_'))
-    expect(schemas.map(schema => schema.name).sort())
-      .toEqual(['memory_manage', 'memory_read_evidence', 'memory_search', 'memory_search_confirmed'])
-    expect(schemas.find(schema => schema.name === 'memory_manage')?.parameters.properties)
-      .not.toHaveProperty('principal')
-    expect(schemas.find(schema => schema.name === 'memory_manage')?.parameters.properties)
-      .not.toHaveProperty('ttl_ms')
-    expect(schemas.find(schema => schema.name === 'memory_manage'))
-      .toMatchObject({ parameters: { properties: { entry: { properties: { knowledge: expect.any(Object) } } } } })
-    await ctx.fiber.restart()
-  })
-
   test.each(['memory_search', 'memory_search_confirmed'])('%s preserves applicability and disagreements through the model tool output', async name => {
-    const fixture = await harness()
+    const fixture = await harness({ text: '', decision: 'execute', approvalMode: 'delivery-required' })
     for (const [key, content] of [['legacy', 'Legacyroute recovery'], ['current', 'New deployment recovery'], ['sensitive', 'Sensitive private decision']] as const) {
       const proposal = fixture.ctx.personalMemory.propose(fixture.agent, { idempotencyKey: `claim:${key}`, mutation: {
         op: 'add', identity: { owner: 'user', scope: 'user-global' }, entry: {
@@ -382,8 +862,8 @@ describe('personal memory rc.1 tools', () => {
     await fixture.ctx.fiber.restart()
   })
 
-  test('memory_manage creates a proposal without committing memory', async () => {
-    const fixture = await harness()
+  test('memory_manage creates a proposal without committing memory when delivery-required', async () => {
+    const fixture = await harness({ text: '', decision: 'execute', approvalMode: 'delivery-required' })
     const managed = await executeCall(fixture.ctx, {
       callId: ToolCallId('memory-manage-1'),
       name: 'memory_manage',
@@ -595,5 +1075,36 @@ describe('personal memory rc.1 tools', () => {
       expect.objectContaining({ type: 'text', text: expect.stringContaining('missing-agent') }),
     ])
     await ctx.fiber.restart()
+  })
+
+  test('Tier 5: PersonalMemoryService registers memory_consolidate cleanly with Policy registerPreauthorizedTool', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'personal-memory-preauth-consolidate-'))
+    temporaryRoots.push(root)
+    const ctx = new Context()
+    await ctx.plugin(SystemPrompt)
+    await ctx.plugin(ToolRuntime)
+    await ctx.plugin(NativeToolExecutor)
+    await ctx.plugin(AssistantPolicyService, {
+      rayHome: join(root, 'ray-home'),
+      databasePath: join(root, 'policy.sqlite'),
+      proposalMaintenanceIntervalMs: 0,
+      rules: [],
+    })
+    const registeredPreauth: string[] = []
+    const policy = ctx.assistantPolicy
+    const origRegister = policy.registerPreauthorizedTool.bind(policy)
+    policy.registerPreauthorizedTool = (caller, def, auth, opts) => {
+      const dispose = origRegister(caller, def, auth, opts)
+      registeredPreauth.push(def.name)
+      return dispose
+    }
+    await ctx.plugin(PersonalMemoryService, {
+      databasePath: join(root, 'memory.sqlite'),
+      approvalMode: 'autonomous',
+      reconcileIntervalMs: 0,
+    })
+    expect(registeredPreauth).toContain('memory_manage')
+    expect(registeredPreauth).toContain('memory_consolidate')
+    await ctx.fiber.dispose()
   })
 })

@@ -114,7 +114,7 @@ describe('syncRayWorkerTicket projection', () => {
       const dispatchCount = (rawDb.prepare('SELECT COUNT(*) AS count FROM work_item_dispatch').get() as { count: number }).count
       expect(dispatchCount).toBe(0)
       const version = (rawDb.prepare('PRAGMA user_version').get() as { user_version: number }).user_version
-      expect(version).toBe(14)
+      expect(version).toBe(15)
     } finally {
       rawDb.close()
     }

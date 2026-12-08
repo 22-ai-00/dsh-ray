@@ -366,9 +366,10 @@ describe('dsh-ray upgrade check, readiness, and transactional execution', () => 
     expect(serviceEvents).toEqual(['web:stop', 'web:start'])
   })
 
-  test('clamps newer upstream @deepseek-ai/dsh (0.2.2-rc.9) to validated baseline 0.2.2-rc.5, supports /latest fallback, blocks explicit unvalidated --dsh-version, and warns on older CLI', async () => {
+  test('accepts >=0.2.2-rc.5 <0.3.0 upstream @deepseek-ai/dsh (0.2.2-rc.9), clamps >=0.3.0 to validated baseline 0.2.2-rc.5, blocks explicit out-of-range --dsh-version, and warns on older CLI', async () => {
     const f = await createHomeFixture({ hostVersion: '0.2.2-rc.1' })
     const requestedUrls: string[] = []
+    let upstreamHostVersion = '0.2.2-rc.9'
     const fetchStub = (async (input: string | URL | Request) => {
       const url = String(input)
       requestedUrls.push(url)
@@ -379,11 +380,34 @@ describe('dsh-ray upgrade check, readiness, and transactional execution', () => 
         return new Response(JSON.stringify({ 'dist-tags': { latest: '99.0.0' } }), { status: 200 })
       }
       if (url.endsWith('/@deepseek-ai/dsh/latest')) {
-        return new Response(JSON.stringify({ version: '0.2.2-rc.9' }), { status: 200 })
+        return new Response(JSON.stringify({ version: upstreamHostVersion }), { status: 200 })
       }
       return new Response('{}', { status: 404 })
     }) as typeof globalThis.fetch
 
+    const compatible = await runUpgrade(
+      { dshHome: f.dshHome, profile: f.profile, action: 'check', osHome: f.osHome, platform: 'linux' },
+      {
+        fetch: fetchStub,
+        inspectBoundHost: async () => ({ status: 'ready', bindingPath: f.hostPath, version: '0.2.2-rc.1', dshPath: '/bin/dsh', issues: [] }),
+      },
+    )
+    expect(compatible.exitCode).toBe(0)
+    expect(requestedUrls).toEqual(expect.arrayContaining([
+      'https://registry.npmjs.org/@dsh-ray/cli/latest',
+      'https://registry.npmjs.org/@dsh-ray/cli',
+      'https://registry.npmjs.org/@deepseek-ai/dsh/latest',
+    ]))
+    expect(requestedUrls.some(url => url.includes('%2F'))).toBe(false)
+    expect(compatible.report.registry.latestDshHostVersion).toBe('0.2.2-rc.9')
+    expect(compatible.report.packages.boundHost).toMatchObject({
+      installedVersion: '0.2.2-rc.1',
+      targetVersion: '0.2.2-rc.9',
+      upgradeAvailable: true,
+    })
+
+    // Upstream >=0.3.0 clamps automatic target back to validated baseline 0.2.2-rc.5.
+    upstreamHostVersion = '0.3.0-rc.1'
     const clamped = await runUpgrade(
       { dshHome: f.dshHome, profile: f.profile, action: 'check', osHome: f.osHome, platform: 'linux' },
       {
@@ -391,24 +415,16 @@ describe('dsh-ray upgrade check, readiness, and transactional execution', () => 
         inspectBoundHost: async () => ({ status: 'ready', bindingPath: f.hostPath, version: '0.2.2-rc.1', dshPath: '/bin/dsh', issues: [] }),
       },
     )
-    expect(clamped.exitCode).toBe(0)
-    expect(requestedUrls).toEqual(expect.arrayContaining([
-      'https://registry.npmjs.org/@dsh-ray/cli/latest',
-      'https://registry.npmjs.org/@dsh-ray/cli',
-      'https://registry.npmjs.org/@deepseek-ai/dsh/latest',
-    ]))
-    expect(requestedUrls.some(url => url.includes('%2F'))).toBe(false)
-    expect(clamped.report.registry.latestDshHostVersion).toBe('0.2.2-rc.9')
     expect(clamped.report.packages.boundHost).toMatchObject({
       installedVersion: '0.2.2-rc.1',
       targetVersion: '0.2.2-rc.5',
       upgradeAvailable: true,
     })
 
-    const formatted = formatUpgradeReport(clamped.report)
-    expect(formatted).toContain(`提示：全局 dsh-ray CLI 当前为 ${clamped.report.packages.cliPackageVersion}，可运行 dsh-ray update 同步升级至 99.0.0`)
+    const formatted = formatUpgradeReport(compatible.report)
+    expect(formatted).toContain(`提示：全局 dsh-ray CLI 当前为 ${compatible.report.packages.cliPackageVersion}，可运行 dsh-ray update 同步升级至 99.0.0`)
 
-    // Already on validated baseline 0.2.2-rc.5 -> no host upgrade needed despite upstream 0.2.2-rc.9.
+    // Already on validated baseline 0.2.2-rc.5 with out-of-range upstream 0.3.0-rc.1 -> no host upgrade needed.
     const alreadyBaseline = await runUpgrade(
       { dshHome: f.dshHome, profile: f.profile, action: 'check', osHome: f.osHome, platform: 'linux' },
       {
@@ -422,9 +438,9 @@ describe('dsh-ray upgrade check, readiness, and transactional execution', () => 
       upgradeAvailable: false,
     })
 
-    // Explicit unvalidated --dsh-version without custom upgradeHost fails closed in blockedReasons.
+    // Explicit out-of-range --dsh-version without custom upgradeHost fails closed in blockedReasons.
     const blocked = await runUpgrade(
-      { dshHome: f.dshHome, profile: f.profile, action: 'check', dshVersion: '0.2.2-rc.9', osHome: f.osHome, platform: 'linux' },
+      { dshHome: f.dshHome, profile: f.profile, action: 'check', dshVersion: '0.3.0-rc.1', osHome: f.osHome, platform: 'linux' },
       {
         fetch: fetchStub,
         inspectBoundHost: async () => ({ status: 'ready', bindingPath: f.hostPath, version: '0.2.2-rc.5', dshPath: '/bin/dsh', issues: [] }),

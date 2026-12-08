@@ -279,4 +279,119 @@ describe('personal wiki Cordis service', () => {
     expect(PERSONAL_WIKI_SKILL).not.toMatch(/(?:file|https?):\/\//)
     await ctx.fiber.restart()
   })
+
+  test('exposes approvalMode getter and rolls back autonomous create and update via owner /veto', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'personal-wiki-veto-'))
+    temporaryRoots.push(root)
+    const rayHome = join(root, 'ray-home')
+    const ctx = new Context()
+    await ctx.plugin(SkillRegistry)
+    await ctx.plugin(AssistantPolicyService, {
+      databasePath: join(root, 'policy.sqlite'),
+      rayHome,
+      rules: [{
+        id: 'allow-wiki-service',
+        effect: 'allow',
+        subject: { kind: 'agent', id: 'primary', workspace: '/work/alpha' },
+        actions: ['lint', 'propose', 'read', 'rebuild', 'search'],
+        resource: { kind: 'wiki', id: '*' },
+      }],
+    })
+    await ctx.assistantPolicy.raySelf?.whenReady()
+    await ctx.plugin(PersonalWikiService, {
+      vaultRoot: join(root, 'vault'),
+      databasePath: join(root, 'wiki.sqlite'),
+      defaultProposalTtlMs: 60_000,
+    })
+
+    const service = ctx.personalWiki
+    const raySelf = ctx.assistantPolicy.raySelf!
+    const fixture = agent({ cwd: '/work/alpha', preset: 'primary' })
+    const pageEvents: string[] = []
+    service.onPageChange(event => {
+      pageEvents.push(`${event.kind}:${event.pageId}`)
+    })
+    expect(service.approvalMode).toBe('autonomous')
+
+    const created = service.commitAutonomous(fixture, {
+      idempotencyKey: 'veto:create',
+      mutation: { op: 'create', input: input('Veto created page') },
+    })
+    expect(created.status).toBe('approved')
+    expect(created.page).toBeDefined()
+    const createdId = created.page!.metadata.id
+    const createdRef = `wiki:${createdId}:${created.page!.revision}`
+    expect(raySelf.readAutobiography(20).some(entry =>
+      entry.kind === 'wiki-update' && entry.targetRef === createdRef)).toBe(true)
+
+    const vetoCreate = await raySelf.vetoByOwner({ ownerProof: 'owner:test', reason: 'undo autonomous create' })
+    expect(vetoCreate.ok).toBe(true)
+    expect(vetoCreate.revertedCapabilityId).toBe(createdRef)
+    expect(service.search(fixture, { query: 'Veto created page' })).toEqual([])
+    expect(pageEvents).toContain(`deleted:${createdId}`)
+
+    const dupVeto = await raySelf.vetoByOwner({
+      targetCapabilityId: createdRef,
+      ownerProof: 'owner:test',
+      reason: 'duplicate veto',
+    })
+    expect(dupVeto.ok).toBe(false)
+
+    const seed = service.commitAutonomous(fixture, {
+      idempotencyKey: 'veto:seed-update',
+      mutation: { op: 'create', input: { ...input('Veto update page'), body: '# Veto update page\n\nInitial version.' } },
+    })
+    const initialRev = seed.page!.revision
+    const pageId = seed.page!.metadata.id
+    const updated = service.commitAutonomous(fixture, {
+      idempotencyKey: 'veto:update',
+      mutation: {
+        op: 'update',
+        pageId,
+        expectedRevision: initialRev,
+        input: { ...input('Veto update page'), body: '# Veto update page\n\nAutonomous update.' },
+      },
+    })
+    expect(updated.status).toBe('approved')
+    expect(service.read(fixture, { ref: pageId }).text).toContain('Autonomous update.')
+
+    const vetoUpdate = await raySelf.vetoByOwner({
+      targetCapabilityId: `wiki:${pageId}`,
+      ownerProof: 'owner:test',
+      reason: 'undo autonomous update by prefix',
+    })
+    expect(vetoUpdate.ok).toBe(true)
+    expect(service.read(fixture, { ref: pageId }).revision).toBe(initialRev)
+    expect(service.read(fixture, { ref: pageId }).text).toContain('Initial version.')
+
+    const secondUpdate = service.commitAutonomous(fixture, {
+      idempotencyKey: 'veto:update-2',
+      mutation: {
+        op: 'update',
+        pageId,
+        expectedRevision: initialRev,
+        input: { ...input('Veto update page'), body: '# Veto update page\n\nSecond autonomous update.' },
+      },
+    })
+    const thirdUpdate = service.commitAutonomous(fixture, {
+      idempotencyKey: 'veto:update-3',
+      mutation: {
+        op: 'update',
+        pageId,
+        expectedRevision: secondUpdate.page!.revision,
+        input: { ...input('Veto update page'), body: '# Veto update page\n\nNewer committed edit.' },
+      },
+    })
+    expect(thirdUpdate.status).toBe('approved')
+    const conflictVeto = await raySelf.vetoByOwner({
+      targetCapabilityId: `wiki:${pageId}:${secondUpdate.page!.revision}`,
+      ownerProof: 'owner:test',
+      reason: 'stale target should fail CAS',
+    })
+    expect(conflictVeto.ok).toBe(false)
+    expect(conflictVeto.rollbackErrors?.[0]).toMatch(/changed after autonomous commit/i)
+    expect(service.read(fixture, { ref: pageId }).text).toContain('Newer committed edit.')
+
+    await ctx.fiber.restart()
+  })
 })

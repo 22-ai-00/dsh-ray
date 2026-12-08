@@ -58,21 +58,33 @@ function inside(base: string, path: string): boolean {
   const part = relative(base, path)
   return part === '' || (part !== '..' && !part.startsWith(`..${sep}`) && !isAbsolute(part))
 }
-export function isSupportedReceiptVersion(version: string): boolean {
-  const match15 = /^0\.1\.5(?:-rc\.([0-9]{1,6}))?$/u.exec(version)
-  if (match15 !== null) return match15[1] === undefined || Number(match15[1]) >= 3
-  if (/^0\.1\.(?:[6-9]|[1-9]\d{1,5})(?:-rc\.[0-9]{1,6})?$/u.test(version)) return true
-  return version === '0.2.0-rc.2' || version === '0.2.1-rc.2' || version === '0.2.2-rc.1' || version === '0.2.2-rc.3' || version === '0.2.2-rc.5'
-}
+const CANDIDATE_VERSION_RE = /^(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})(?:-rc\.(0|[1-9][0-9]{0,5}))?$/u
+
 export function isSupportedCandidateVersion(version: string): boolean {
-  return version === '0.2.2-rc.5'
+  const match = CANDIDATE_VERSION_RE.exec(version)
+  if (match === null) return false
+  const major = Number(match[1])
+  const minor = Number(match[2])
+  const patch = Number(match[3])
+  const rc = match[4] === undefined ? undefined : Number(match[4])
+  if (major !== 0 || minor !== 2) return false
+  if (patch < 2) return false
+  if (patch === 2) return rc === undefined || rc >= 5
+  return true
+}
+export function isSupportedReceiptVersion(version: string): boolean {
+  const match15 = /^0\.1\.5(?:-rc\.(0|[1-9][0-9]{0,5}))?$/u.exec(version)
+  if (match15 !== null) return match15[1] === undefined || Number(match15[1]) >= 3
+  if (/^0\.1\.(?:[6-9]|[1-9]\d{1,5})(?:-rc\.(?:0|[1-9][0-9]{0,5}))?$/u.test(version)) return true
+  if (version === '0.2.0-rc.2' || version === '0.2.1-rc.2' || version === '0.2.2-rc.1' || version === '0.2.2-rc.3') return true
+  return isSupportedCandidateVersion(version)
 }
 function validReceiptVersion(version: string): string {
   if (!isSupportedReceiptVersion(version)) fail(`unsupported DSH receipt version ${JSON.stringify(version)}`)
   return version
 }
 function validCandidateVersion(version: string): string {
-  if (!isSupportedCandidateVersion(version)) fail(`unsupported DSH version ${JSON.stringify(version)}; validated candidate is 0.2.2-rc.5`)
+  if (!isSupportedCandidateVersion(version)) fail(`unsupported DSH version ${JSON.stringify(version)}; supported range is >=0.2.2-rc.5 <0.3.0`)
   return version
 }
 function validIntegrity(integrity: string): boolean {
@@ -171,7 +183,7 @@ const VALIDATED_CANDIDATE = '0.2.2-rc.5'
 /** 仅比较 x.y.z 或 x.y.z-rc.N；无法解析时返回 undefined。 */
 function compareCandidate(left: string, right: string): number | undefined {
   const parse = (value: string) => {
-    const match = /^([0-9]{1,6})\.([0-9]{1,6})\.([0-9]{1,6})(?:-rc\.([0-9]{1,6}))?$/u.exec(value)
+    const match = CANDIDATE_VERSION_RE.exec(value)
     return match === null ? undefined : [Number(match[1]), Number(match[2]), Number(match[3]), match[4] === undefined ? Infinity : Number(match[4])]
   }
   const a = parse(left)

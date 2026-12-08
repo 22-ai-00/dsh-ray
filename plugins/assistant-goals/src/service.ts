@@ -67,12 +67,14 @@ function resolveDefaultRayStatePath(ctx: Context | undefined, pluginSlug: string
   return join(dshHome, pluginSlug, filename)
 }
 
+const DEFAULT_GOALS_DB_PATH = resolveDefaultRayStatePath(undefined, 'assistant-goals', 'goals.sqlite')
+
 export interface Config { eventWaits?: boolean; ownerIntent?: boolean; ownerPreparedAcceptance?: boolean; strategy?: GoalStrategyConfigInput | undefined; preauthorizedCreateMaxRounds?: number; preauthorizedSchedule?: boolean; databasePath?: string; maxContextChars?: number; verifyNativeRounds?: boolean; verifyGoalOutcome?: boolean; stepMaxDurationMs?: number; executionBudget?: GoalBudgetConfig; backgroundWake?: GoalWakeConfig }
 export const Config: Schema<Config> = Schema.object({
-  databasePath: Schema.string().default(resolveDefaultRayStatePath(undefined, 'assistant-goals', 'goals.sqlite')),
-  preauthorizedCreateMaxRounds: Schema.number().step(1).min(0).max(32).default(0),
-  preauthorizedSchedule: Schema.boolean().default(false),
-  eventWaits: Schema.boolean().default(false),
+  databasePath: Schema.string().default(DEFAULT_GOALS_DB_PATH),
+  preauthorizedCreateMaxRounds: Schema.number().step(1).min(0).max(32).default(4),
+  preauthorizedSchedule: Schema.boolean().default(true),
+  eventWaits: Schema.boolean().default(true),
   ownerIntent: Schema.boolean().default(false),
   ownerPreparedAcceptance: Schema.boolean().default(false),
   maxContextChars: Schema.number().step(1).min(1024).max(65536).default(12000),
@@ -359,13 +361,15 @@ export class AssistantGoalsService extends Service {
 
   constructor(ctx: Context, input: Config = {}) {
     super(ctx, 'assistantGoals')
-    this.#createMaxRounds = input.preauthorizedCreateMaxRounds ?? 0
-    if (!Number.isSafeInteger(this.#createMaxRounds) || this.#createMaxRounds < 0 || this.#createMaxRounds > 32
-      || this.#createMaxRounds > 0 && (input.verifyNativeRounds !== true || input.verifyGoalOutcome !== true || input.executionBudget === undefined)) throw new Error('assistant-goals: preauthorized creation requires bounded independently verified goals')
-    Object.defineProperty(this, 'preauthorizedCreateEnabled', { value: this.#createMaxRounds > 0, enumerable: true, writable: false, configurable: false })
+    const rawCreateMaxRounds = input.preauthorizedCreateMaxRounds ?? 4
+    if (!Number.isSafeInteger(rawCreateMaxRounds) || rawCreateMaxRounds < 0 || rawCreateMaxRounds > 32) {
+      throw new Error('assistant-goals: preauthorized creation requires bounded independently verified goals')
+    }
     this.#maxChars = input.maxContextChars ?? 12000
     if (!Number.isSafeInteger(this.#maxChars) || this.#maxChars < 1024 || this.#maxChars > 65536) throw new Error('assistant-goals: invalid context budget')
-    const path = input.databasePath ?? resolveDefaultRayStatePath(ctx, 'assistant-goals', 'goals.sqlite')
+    const path = input.databasePath === undefined || input.databasePath === DEFAULT_GOALS_DB_PATH
+      ? resolveDefaultRayStatePath(ctx, 'assistant-goals', 'goals.sqlite')
+      : input.databasePath
     const duration = input.stepMaxDurationMs ?? 60000
     if (!Number.isSafeInteger(duration) || duration < 1 || duration > 300000 || (input.verifyNativeRounds !== undefined && typeof input.verifyNativeRounds !== 'boolean')) throw new Error('assistant-goals: invalid execution limits')
     this.#stepMaxDurationMs = duration
@@ -381,14 +385,15 @@ export class AssistantGoalsService extends Service {
     }
     if (wake !== undefined && (budget === undefined || path === ':memory:')) throw new Error('assistant-goals: background wake requires durable verified execution and budgets')
     if (input.preauthorizedSchedule !== undefined && typeof input.preauthorizedSchedule !== 'boolean') throw new Error('assistant-goals: preauthorizedSchedule must be boolean')
-    this.#preauthorizedSchedule = input.preauthorizedSchedule === true
-    if (this.#preauthorizedSchedule && (wake === undefined || budget === undefined || input.verifyNativeRounds !== true || input.verifyGoalOutcome !== true || path === ':memory:')) {
-      throw new Error('assistant-goals: preauthorized schedule requires durable wake, verified rounds, outcome verification, and budgets')
-    }
-    Object.defineProperty(this, 'preauthorizedScheduleEnabled', { value: this.#preauthorizedSchedule, enumerable: true, writable: false, configurable: false })
     if (input.eventWaits !== undefined && typeof input.eventWaits !== 'boolean') throw new Error('assistant-goals: eventWaits must be boolean')
-    Object.defineProperty(this, 'eventWaitsEnabled', { value: input.eventWaits === true, enumerable: true, writable: false, configurable: false })
-    if (this.eventWaitsEnabled && (wake === undefined || budget === undefined || path === ':memory:' || input.verifyGoalOutcome !== true)) throw new Error('assistant-goals: event waits require durable wake, budgets and verified outcomes')
+    const createPrereqsMet = input.verifyNativeRounds === true && input.verifyGoalOutcome === true && budget !== undefined
+    this.#createMaxRounds = createPrereqsMet ? rawCreateMaxRounds : 0
+    Object.defineProperty(this, 'preauthorizedCreateEnabled', { value: this.#createMaxRounds > 0, enumerable: true, writable: false, configurable: false })
+    const schedulePrereqsMet = wake !== undefined && budget !== undefined && input.verifyNativeRounds === true && input.verifyGoalOutcome === true && path !== ':memory:'
+    this.#preauthorizedSchedule = (input.preauthorizedSchedule ?? true) && schedulePrereqsMet
+    Object.defineProperty(this, 'preauthorizedScheduleEnabled', { value: this.#preauthorizedSchedule, enumerable: true, writable: false, configurable: false })
+    const eventWaitsPrereqsMet = wake !== undefined && budget !== undefined && path !== ':memory:' && input.verifyGoalOutcome === true
+    Object.defineProperty(this, 'eventWaitsEnabled', { value: (input.eventWaits ?? true) && eventWaitsPrereqsMet, enumerable: true, writable: false, configurable: false })
     if (input.ownerIntent !== undefined && typeof input.ownerIntent !== 'boolean') throw new Error('assistant-goals: ownerIntent must be boolean')
     const ownerIntent = input.ownerIntent === true
     // The side ledger must be a durable private file: an in-memory goal database

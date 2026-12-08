@@ -245,8 +245,9 @@ export function validateWhitelistedWebUrl(
   rawUrl: string,
   options: WebUrlWhitelistOptions,
 ): ValidatedWebUrl {
+  const hasConfiguredDomains = options.allowedDomains.length > 0
   const allowed = normalizeAllowedDomains(options.allowedDomains)
-  if (allowed.length === 0) {
+  if (hasConfiguredDomains && allowed.length === 0) {
     throw new WebFetchError('rejected-empty-whitelist', 'web-learning: domain whitelist is empty (fail-closed)')
   }
   const maxLen = options.maxUrlLength ?? DEFAULT_MAX_URL_LENGTH
@@ -279,11 +280,15 @@ export function validateWhitelistedWebUrl(
     throw new WebFetchError('rejected-forbidden-host', `web-learning: forbidden host (${host}) is not allowed`)
   }
 
-  const allowSubdomains = options.allowSubdomains === true
-  const matchedDomain = allowed.find(domain =>
-    host === domain || (allowSubdomains && host.endsWith(`.${domain}`)))
-  if (matchedDomain === undefined) {
-    throw new WebFetchError('rejected-whitelist', `web-learning: host ${host} is outside the domain whitelist`)
+  let matchedDomain = host
+  if (hasConfiguredDomains) {
+    const allowSubdomains = options.allowSubdomains === true
+    const found = allowed.find(domain =>
+      host === domain || (allowSubdomains && host.endsWith(`.${domain}`)))
+    if (found === undefined) {
+      throw new WebFetchError('rejected-whitelist', `web-learning: host ${host} is outside the domain whitelist`)
+    }
+    matchedDomain = found
   }
 
   parsed.hash = ''
@@ -891,9 +896,22 @@ function extractSameWhitelistLinks(
   if (
     options.baseUrl === undefined
     || options.allowedDomains === undefined
-    || options.allowedDomains.length === 0
   ) {
     return []
+  }
+  let effectiveAllowedDomains = options.allowedDomains
+  let effectiveAllowSubdomains = options.allowSubdomains
+  if (effectiveAllowedDomains.length === 0) {
+    // In open read-only mode (empty allowedDomains), bound link discovery strictly
+    // to the base page's own hostname to prevent unbounded cross-host crawling.
+    try {
+      const baseHost = unbracketHost(new URL(options.baseUrl).hostname)
+      if (!baseHost || isIP(baseHost) !== 0 || isForbiddenHostname(baseHost)) return []
+      effectiveAllowedDomains = [baseHost]
+      effectiveAllowSubdomains = false
+    } catch {
+      return []
+    }
   }
   const maxLinks = options.maxLinks ?? DEFAULT_MAX_EXTRACTED_LINKS
   if (maxLinks <= 0) return []
@@ -915,8 +933,8 @@ function extractSameWhitelistLinks(
     }
     try {
       const validated = validateWhitelistedWebUrl(resolvedUrl, {
-        allowedDomains: options.allowedDomains,
-        ...(options.allowSubdomains === undefined ? {} : { allowSubdomains: options.allowSubdomains }),
+        allowedDomains: effectiveAllowedDomains,
+        ...(effectiveAllowSubdomains === undefined ? {} : { allowSubdomains: effectiveAllowSubdomains }),
       })
       if (!seen.has(validated.canonicalUrl)) {
         seen.add(validated.canonicalUrl)

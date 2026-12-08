@@ -24,7 +24,12 @@ import type {
 import { reminderText, reminderExpiresAt } from './reminder.js'
 import { attentionOverlay, proactiveAttentionCohort, tuneProfile, type AttentionOverlay } from './attention-tuning.js'
 import {
-  IntakeEvaluationProducer, resolveServiceIntakeEvaluation,
+  applyIntakeRuleUpdatesToMap,
+  IntakeEvaluationProducer,
+  isValidIntakeRouteId,
+  reconcileIntakeRuleUpdatesToMap,
+  resolveServiceIntakeEvaluation,
+  sortedIntakeRuleOverrides,
   type IntakeEvaluationConfig, type IntakeWorkItemsRegistration, type ProactiveIntakeEvaluationHealth,
   type ProactiveIntakeRuleOverride, type ProactiveIntakeRuleUpdate,
 } from './intake-evaluation.js'
@@ -241,8 +246,17 @@ export class AssistantProactiveService extends Service {
   readonly #preparations: PreparationRuntime
   readonly #engine: OpportunityEngine
   readonly #profiles = new Map<string, OpportunityProfile>()
-  readonly #intakeEvaluation: IntakeEvaluationProducer | undefined
+  readonly #rawIntakeEvaluation: Record<string, unknown> | undefined
+  readonly #intakeEvaluationDisabled: boolean
+  readonly #explicitIntakeRoute: boolean
+  readonly #persistedIntakeRuleOverrides = new Map<string, ProactiveIntakeRuleOverride>()
+  #intakeEvaluation: IntakeEvaluationProducer | undefined
   readonly #intakeEvaluationHealth: ProactiveIntakeEvaluationHealth
+  #intakeLlm: LlmRuntime | undefined
+  #intakeWorkItems: { registerIntakeEvaluator?: (registration: IntakeWorkItemsRegistration) => () => void } | undefined
+  #intakeLogger: { warn(message: string): void } | undefined
+  #intakeRegistration: { producer: IntakeEvaluationProducer; llm: LlmRuntime; unregister: () => void } | undefined
+  #intakeRouteResolveToken = 0
   readonly #lastOwnerActivityByScope = new Map<string, number>()
   readonly #goalUnsubscribeHooks = new Set<ProactiveGoalUnsubscribeHook>()
   readonly #emittedGoalUnsubscribes = new Set<string>()
@@ -254,6 +268,11 @@ export class AssistantProactiveService extends Service {
     super(ctx, 'assistantProactive')
     const resolvedIntake = resolveServiceIntakeEvaluation(config.intakeEvaluation)
     const producer = resolvedIntake.config === undefined ? undefined : new IntakeEvaluationProducer({ config: resolvedIntake.config })
+    this.#intakeEvaluationDisabled = resolvedIntake.health.readiness === 'disabled'
+    this.#explicitIntakeRoute = resolvedIntake.config !== undefined || this.#intakeEvaluationDisabled
+    this.#rawIntakeEvaluation = config.intakeEvaluation !== undefined && config.intakeEvaluation !== null
+      ? { ...(config.intakeEvaluation as unknown as Record<string, unknown>) }
+      : undefined
     this.#intakeEvaluation = producer
     this.#intakeEvaluationHealth = resolvedIntake.health
     for (const input of config.profiles ?? DEFAULT_PROACTIVE_PROFILES) {
@@ -270,6 +289,7 @@ export class AssistantProactiveService extends Service {
     }).on?.('goal/changed', payload => { this.#onGoalChanged(payload) })
     ctx.effect(() => async () => {
       this.#active = false
+      this.#intakeRouteResolveToken += 1
       if (typeof unsubGoalChanged === 'function') {
         try { unsubGoalChanged() } catch {}
       }
@@ -346,43 +366,299 @@ export class AssistantProactiveService extends Service {
         execute: async (args, execution) => { return { context: JSON.stringify(this.feedback(execution.agent, args.decision_id, args.feedback as 'accepted' | 'rejected')) } },
       }))
     })
-    if (producer !== undefined) this.#registerIntakeEvaluation(ctx, producer)
+    if (!this.#intakeEvaluationDisabled) this.#registerIntakeEvaluation(ctx)
   }
   /**
-   * WP20 stage 3 production wiring: register the intake evaluator only while
-   * the LLM and WorkItems services are both active. Both are optional peers, so
-   * a deployment without them (or with WorkItems' evaluation disabled) keeps
-   * the plugin loaded and behavior unchanged; the health snapshot reports why.
+   * WP20 stage 3 / R3 production wiring: register the intake evaluator while
+   * the LLM and WorkItems services are both active. When `provider`/`model`
+   * are omitted in config, dynamically inherit the active model route once
+   * `llm.listProviders()` exposes at least one active provider.
    */
-  #registerIntakeEvaluation(ctx: Context, producer: IntakeEvaluationProducer): void {
+  #unwrapLlm(llm: LlmRuntime | undefined): LlmRuntime | undefined {
+    if (llm === undefined) return undefined
+    const origSym = Symbol.for('cordis.original')
+    return (llm as unknown as Record<symbol, LlmRuntime | undefined>)[origSym] ?? llm
+  }
+  #lookupLlm(): LlmRuntime | undefined {
+    try {
+      return this.ctx.get('llm' as never) as LlmRuntime | undefined
+    } catch {
+      return undefined
+    }
+  }
+  #listLlmProviderIds(llm: LlmRuntime | undefined): string[] {
+    const unwrapped = this.#unwrapLlm(llm)
+    if (unwrapped === undefined || typeof unwrapped.listProviders !== 'function') return []
+    try {
+      const providers = unwrapped.listProviders()
+      if (!Array.isArray(providers)) return []
+      return providers
+        .map(provider => (provider && typeof provider === 'object' ? (provider as { id?: unknown }).id : undefined))
+        .filter((id): id is string => typeof id === 'string' && id.length > 0)
+    } catch {
+      return []
+    }
+  }
+  #isEligibleAgentForRoute(agent: Agent | undefined): boolean {
+    if (!this.#active || agent === undefined || agent.session === undefined) return false
+    const header = agent.session.header as { origin?: unknown; delegationDepth?: unknown } | undefined
+    if (header !== undefined) {
+      if (header.origin === 'subagent') return false
+      const depth = header.delegationDepth
+      if (depth !== undefined && (typeof depth !== 'number' || !Number.isSafeInteger(depth) || depth !== 0)) {
+        return false
+      }
+    }
+    const sessionId = String(agent.session.id ?? '').trim()
+    if (sessionId.startsWith('ray-reflection:') || sessionId.startsWith('ray-internal:') || sessionId.startsWith('ray-worker:')) {
+      return false
+    }
+    try {
+      const policy = this.ctx.get('assistantPolicy' as never) as { raySelf?: { getSessionRole?: (id: string) => string } } | undefined
+      const role = policy?.raySelf?.getSessionRole?.(sessionId)
+      if (role === 'reflection' || role === 'worker-free') return false
+    } catch {
+      // Optional policy lookup failure does not block route inspection.
+    }
+    return true
+  }
+  #resolveSyncIntakeRoute(llm: LlmRuntime): { provider: string; model: string } | undefined {
+    const providerIds = this.#listLlmProviderIds(llm)
+    if (providerIds.length === 0) return undefined
+    const hasProvider = (id: string) => providerIds.includes(id)
+    const raw = this.#rawIntakeEvaluation
+    const explicitProvider = typeof raw?.['provider'] === 'string' ? raw['provider'] : undefined
+    const explicitModel = typeof raw?.['model'] === 'string' ? raw['model'] : undefined
+    if (explicitProvider !== undefined && !hasProvider(explicitProvider)) return undefined
+
+    let listedAgents: readonly Agent[] = []
+    try {
+      const agentsSvc = this.ctx.get('agents' as never) as { list?: () => readonly Agent[] } | undefined
+      const rawList = agentsSvc?.list?.()
+      if (Array.isArray(rawList)) listedAgents = rawList
+    } catch {
+      listedAgents = []
+    }
+    for (const agent of listedAgents) {
+      if (!this.#isEligibleAgentForRoute(agent)) continue
+      let current: { provider?: unknown; model?: unknown } | undefined
+      try { current = agent.model?.current?.() } catch { current = undefined }
+      const p = typeof current?.provider === 'string' && current.provider.length > 0 ? current.provider : undefined
+      const m = typeof current?.model === 'string' && current.model.length > 0 ? current.model : undefined
+      if (p === undefined || !hasProvider(p)) continue
+      if (explicitProvider !== undefined && p !== explicitProvider) continue
+      const resolvedModel = explicitModel ?? m
+      if (resolvedModel !== undefined) return { provider: p, model: resolvedModel }
+    }
+
+    let delivSel: { provider?: unknown; model?: unknown } | undefined
+    try {
+      const delivery = this.ctx.get('assistantDelivery' as never) as {
+        defaultModelSelection?: () => { provider?: unknown; model?: unknown } | undefined
+      } | undefined
+      delivSel = delivery?.defaultModelSelection?.()
+    } catch {
+      delivSel = undefined
+    }
+    const delivProvider = typeof delivSel?.provider === 'string' && delivSel.provider.length > 0 ? delivSel.provider : undefined
+    const delivModel = typeof delivSel?.model === 'string' && delivSel.model.length > 0 ? delivSel.model : undefined
+    if (delivProvider !== undefined && hasProvider(delivProvider) && (explicitProvider === undefined || delivProvider === explicitProvider)) {
+      const resolvedModel = explicitModel ?? delivModel
+      if (resolvedModel !== undefined) return { provider: delivProvider, model: resolvedModel }
+    }
+
+    if (explicitProvider !== undefined && explicitModel !== undefined) {
+      return { provider: explicitProvider, model: explicitModel }
+    }
+    if (explicitModel !== undefined) {
+      return { provider: providerIds[0]!, model: explicitModel }
+    }
+    const targetProvider = explicitProvider ?? providerIds[0]!
+    const unwrapped = this.#unwrapLlm(llm)
+    if (typeof unwrapped?.listModels !== 'function') {
+      return { provider: targetProvider, model: 'ray-fast' }
+    }
+    return undefined
+  }
+  #buildDynamicIntakeEvaluation(provider: string, model: string) {
+    try {
+      const base = this.#rawIntakeEvaluation ?? {}
+      return resolveServiceIntakeEvaluation({
+        ...base,
+        enabled: true,
+        provider: typeof base['provider'] === 'string' ? base['provider'] : provider,
+        model: typeof base['model'] === 'string' ? base['model'] : model,
+      })
+    } catch {
+      return undefined
+    }
+  }
+  #ensureDynamicProducer(provider: string, model: string): IntakeEvaluationProducer | undefined {
+    const resolved = this.#buildDynamicIntakeEvaluation(provider, model)
+    if (resolved?.config === undefined) return undefined
+    if (this.#intakeEvaluation !== undefined
+      && this.#intakeEvaluation.config.provider === resolved.config.provider
+      && this.#intakeEvaluation.config.model === resolved.config.model) {
+      return this.#intakeEvaluation
+    }
+    const producer = new IntakeEvaluationProducer({ config: resolved.config })
+    if (this.#persistedIntakeRuleOverrides.size > 0) {
+      producer.reconcileIntakeRuleUpdates([...this.#persistedIntakeRuleOverrides.values()])
+    }
+    this.#intakeEvaluation = producer
+    return producer
+  }
+  #attachAndRegisterIntakeProducer(
+    producer: IntakeEvaluationProducer,
+    llm: LlmRuntime,
+    workItems: { registerIntakeEvaluator?: (registration: IntakeWorkItemsRegistration) => () => void },
+  ): void {
+    if (!this.#active || this.#intakeRegistration !== undefined || typeof workItems.registerIntakeEvaluator !== 'function') return
+    producer.attach(llm)
+    let unregister: () => void
+    try {
+      unregister = workItems.registerIntakeEvaluator(producer.registration())
+    } catch (error) {
+      // WorkItems refuses when its own intakeLedger.evaluation is disabled or
+      // another supplier is registered. Nothing was registered, so nothing changes.
+      producer.detach(llm)
+      producer.markUnavailable(error)
+      this.#intakeLogger?.warn(`assistant-proactive: intake evaluator not registered: ${error instanceof Error ? error.message : String(error)}`)
+      return
+    }
+    producer.markRegistered(true)
+    this.#intakeRegistration = { producer, llm, unregister }
+  }
+  #unregisterCurrentIntake(expectedLlm?: LlmRuntime): void {
+    const activeReg = this.#intakeRegistration
+    if (activeReg === undefined) return
+    if (expectedLlm !== undefined && activeReg.llm !== expectedLlm) return
+    this.#intakeRegistration = undefined
+    activeReg.producer.markRegistered(false)
+    activeReg.producer.detach(activeReg.llm)
+    try { activeReg.unregister() } catch {}
+  }
+  #teardownIntakeRegistration(
+    llm: LlmRuntime,
+    workItems: { registerIntakeEvaluator?: (registration: IntakeWorkItemsRegistration) => () => void },
+  ): void {
+    this.#intakeRouteResolveToken += 1
+    if (this.#intakeLlm === llm && this.#intakeWorkItems === workItems) {
+      this.#intakeLlm = undefined
+      this.#intakeWorkItems = undefined
+      this.#intakeLogger = undefined
+    }
+    this.#unregisterCurrentIntake(llm)
+    if (!this.#explicitIntakeRoute) {
+      this.#intakeEvaluation = undefined
+    }
+  }
+  async #resolveAsyncAndRegisterIntakeRoute(
+    llm: LlmRuntime,
+    workItems: { registerIntakeEvaluator?: (registration: IntakeWorkItemsRegistration) => () => void },
+    providerIds: readonly string[],
+  ): Promise<void> {
+    const token = ++this.#intakeRouteResolveToken
+    const raw = this.#rawIntakeEvaluation
+    const explicitProvider = typeof raw?.['provider'] === 'string' ? raw['provider'] : undefined
+    const explicitModel = typeof raw?.['model'] === 'string' ? raw['model'] : undefined
+    const targetProvider = explicitProvider !== undefined
+      ? (providerIds.includes(explicitProvider) ? explicitProvider : undefined)
+      : providerIds[0]
+    if (targetProvider === undefined) return
+    let model = explicitModel
+    if (model === undefined) {
+      const unwrapped = this.#unwrapLlm(llm)
+      try {
+        const models = typeof unwrapped?.listModels === 'function' ? await unwrapped.listModels(targetProvider) : []
+        const validModel = Array.isArray(models)
+          ? models
+            .map(entry => (entry && typeof entry === 'object' ? (entry as { id?: unknown }).id : undefined))
+            .find((id): id is string => isValidIntakeRouteId(id))
+          : undefined
+        model = validModel ?? 'ray-fast'
+      } catch {
+        model = 'ray-fast'
+      }
+    }
+    if (!this.#active || token !== this.#intakeRouteResolveToken) return
+    if (this.#intakeLlm !== llm || this.#intakeWorkItems !== workItems || this.#intakeRegistration !== undefined) return
+    if (!this.#listLlmProviderIds(llm).includes(targetProvider)) return
+    const producer = this.#ensureDynamicProducer(targetProvider, model)
+    if (producer === undefined) return
+    this.#attachAndRegisterIntakeProducer(producer, llm, workItems)
+  }
+  #syncIntakeRegistration(): void {
+    if (!this.#active || this.#intakeEvaluationDisabled) return
+    const llm = this.#intakeLlm
+    const workItems = this.#intakeWorkItems
+    if (llm === undefined || workItems === undefined || typeof workItems.registerIntakeEvaluator !== 'function') return
+    if (this.#intakeRegistration !== undefined) {
+      if (this.#explicitIntakeRoute) return
+      const activeProvider = this.#intakeRegistration.producer.config.provider
+      if (this.#listLlmProviderIds(llm).includes(activeProvider)) return
+      this.#unregisterCurrentIntake(llm)
+      this.#intakeEvaluation = undefined
+    }
+    if (this.#explicitIntakeRoute) {
+      if (this.#intakeEvaluation !== undefined) {
+        this.#attachAndRegisterIntakeProducer(this.#intakeEvaluation, llm, workItems)
+      }
+      return
+    }
+    const syncRoute = this.#resolveSyncIntakeRoute(llm)
+    if (syncRoute !== undefined) {
+      this.#intakeRouteResolveToken += 1
+      const producer = this.#ensureDynamicProducer(syncRoute.provider, syncRoute.model)
+      if (producer !== undefined) {
+        this.#attachAndRegisterIntakeProducer(producer, llm, workItems)
+      }
+      return
+    }
+    const providerIds = this.#listLlmProviderIds(llm)
+    if (providerIds.length === 0) return
+    void this.#resolveAsyncAndRegisterIntakeRoute(llm, workItems, providerIds)
+  }
+  #registerIntakeEvaluation(ctx: Context): void {
     ctx.inject(['llm', 'assistantWorkItems'] as never, runtime => {
+      if (!this.#active || this.#intakeEvaluationDisabled) return
       const llm = runtime.get('llm' as never) as LlmRuntime | undefined
       const workItems = runtime.get('assistantWorkItems' as never) as
         { registerIntakeEvaluator?: (registration: IntakeWorkItemsRegistration) => () => void } | undefined
       if (llm === undefined || typeof workItems?.registerIntakeEvaluator !== 'function') return
-      producer.attach(llm)
-      runtime.effect(() => () => producer.detach(llm), 'assistant-proactive.intake-evaluation-llm')
-      let unregister: () => void
-      try {
-        unregister = workItems.registerIntakeEvaluator(producer.registration())
-      } catch (error) {
-        // WorkItems refuses when its own intakeLedger.evaluation is disabled or
-        // another supplier is registered. Nothing was registered, so nothing changes.
-        producer.markUnavailable(error)
-        runtime.logger.warn(`assistant-proactive: intake evaluator not registered: ${error instanceof Error ? error.message : String(error)}`)
-        return
-      }
-      producer.markRegistered(true)
-      runtime.effect(() => () => { producer.markRegistered(false); unregister() }, 'assistant-proactive.intake-evaluation')
+      this.#intakeLlm = llm
+      this.#intakeWorkItems = workItems
+      this.#intakeLogger = runtime.logger
+      runtime.effect(() => () => {
+        this.#teardownIntakeRegistration(llm, workItems)
+      }, 'assistant-proactive.intake-evaluation')
+      this.#syncIntakeRegistration()
     })
+    if (!this.#explicitIntakeRoute) {
+      const unsubAdapters = (ctx as unknown as {
+        on?: (event: string, listener: () => void) => (() => void) | undefined
+      }).on?.('llm/adapters-updated', () => {
+        this.#syncIntakeRegistration()
+      })
+      if (typeof unsubAdapters === 'function') {
+        ctx.effect(() => () => {
+          try { unsubAdapters() } catch {}
+        }, 'assistant-proactive.intake-evaluation-adapters')
+      }
+      ctx.inject(['assistantDelivery'] as never, () => {
+        if (!this.#active || this.#intakeEvaluationDisabled) return
+        this.#syncIntakeRegistration()
+      })
+    }
     ctx.inject(['assistantEvaluation'] as never, evalCtx => {
-      if (!this.#active) return
+      if (!this.#active || this.#intakeEvaluationDisabled) return
       const evaluation = evalCtx.get('assistantEvaluation' as never) as unknown as {
         onAttentionTuningChanged?: (cb: (event: Record<string, unknown>) => void) => () => void
         onAttentionLooseningAdopted?: (cb: (event: Record<string, unknown>) => void) => () => void
       } | undefined
       const applyEvent = (event: unknown): void => {
-        if (!this.#active || event === null || typeof event !== 'object') return
+        const producer = this.#intakeEvaluation
+        if (!this.#active || producer === undefined || event === null || typeof event !== 'object') return
         const payload = event as Record<string, unknown>
         const action = payload['action']
         const rawParams = payload['parameters']
@@ -402,7 +678,7 @@ export class AssistantProactiveService extends Service {
             ? params['intakeRuleUpdates'] as readonly unknown[]
             : []
           try {
-            producer.reconcileIntakeRuleUpdates(targetRules)
+            this.reconcileIntakeRuleUpdates(targetRules as readonly ProactiveIntakeRuleUpdate[])
           } catch (error) {
             evalCtx.logger.warn(`assistant-proactive: failed to reconcile intakeRuleUpdates from evaluation: ${error instanceof Error ? error.message : String(error)}`)
           }
@@ -411,7 +687,7 @@ export class AssistantProactiveService extends Service {
         const updates = payload['intakeRuleUpdates']
         if (!Array.isArray(updates) || updates.length === 0) return
         try {
-          producer.applyIntakeRuleUpdates(updates)
+          this.applyIntakeRuleUpdates(updates as readonly ProactiveIntakeRuleUpdate[])
         } catch (error) {
           evalCtx.logger.warn(`assistant-proactive: failed to apply intakeRuleUpdates from evaluation: ${error instanceof Error ? error.message : String(error)}`)
         }
@@ -428,20 +704,45 @@ export class AssistantProactiveService extends Service {
     })
   }
   /** Host-only read-only readiness/health for operators and doctor; grants nothing. */
-  intakeEvaluationHealth = (): ProactiveIntakeEvaluationHealth => this.#intakeEvaluation?.health() ?? this.#intakeEvaluationHealth
+  intakeEvaluationHealth = (): ProactiveIntakeEvaluationHealth => {
+    if (this.#intakeEvaluation !== undefined) return this.#intakeEvaluation.health()
+    if (this.#active && !this.#intakeEvaluationDisabled && !this.#explicitIntakeRoute) {
+      const llm = this.#intakeLlm ?? this.#lookupLlm()
+      if (llm !== undefined) {
+        const syncRoute = this.#resolveSyncIntakeRoute(llm)
+        if (syncRoute !== undefined) {
+          const preview = this.#buildDynamicIntakeEvaluation(syncRoute.provider, syncRoute.model)
+          if (preview !== undefined) return preview.health
+        }
+      }
+    }
+    return this.#intakeEvaluationHealth
+  }
   /** Host-only live rule overrides (`enabled`, `mode`, thresholds) without bumping `policy().version`. */
   applyIntakeRuleUpdates = (updates: readonly ProactiveIntakeRuleUpdate[]): readonly ProactiveIntakeRuleOverride[] => {
     if (!this.#active) throw new Error('assistant-proactive: disposed')
-    return this.#intakeEvaluation?.applyIntakeRuleUpdates(updates) ?? Object.freeze([])
+    if (this.#intakeEvaluationDisabled) return Object.freeze([])
+    const applied = applyIntakeRuleUpdatesToMap(this.#persistedIntakeRuleOverrides, updates)
+    if (this.#intakeEvaluation !== undefined) {
+      return this.#intakeEvaluation.reconcileIntakeRuleUpdates(applied)
+    }
+    return applied
   }
   /** Host-only authoritative rule override reconciliation without bumping `policy().version`. */
   reconcileIntakeRuleUpdates = (updates: readonly ProactiveIntakeRuleUpdate[]): readonly ProactiveIntakeRuleOverride[] => {
     if (!this.#active) throw new Error('assistant-proactive: disposed')
-    return this.#intakeEvaluation?.reconcileIntakeRuleUpdates(updates) ?? Object.freeze([])
+    if (this.#intakeEvaluationDisabled) return Object.freeze([])
+    const reconciled = reconcileIntakeRuleUpdatesToMap(this.#persistedIntakeRuleOverrides, updates)
+    if (this.#intakeEvaluation !== undefined) {
+      return this.#intakeEvaluation.reconcileIntakeRuleUpdates(reconciled)
+    }
+    return reconciled
   }
   intakeRuleOverrides = (): readonly ProactiveIntakeRuleOverride[] => {
     if (!this.#active) throw new Error('assistant-proactive: disposed')
-    return this.#intakeEvaluation?.intakeRuleOverrides() ?? Object.freeze([])
+    if (this.#intakeEvaluation !== undefined) return this.#intakeEvaluation.intakeRuleOverrides()
+    if (this.#intakeEvaluationDisabled) return Object.freeze([])
+    return sortedIntakeRuleOverrides(this.#persistedIntakeRuleOverrides)
   }
   assertProfile = (profileId: string): void => {
     if (!this.#active || !this.#profiles.has(profileId)) throw new Error('assistant-proactive: configured active opportunity profile required')

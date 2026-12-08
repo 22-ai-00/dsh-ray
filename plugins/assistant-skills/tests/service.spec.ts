@@ -2435,3 +2435,148 @@ test('clean-git-worktree-and-policy-grant neutralizes [include], [includeIf], an
     vi.unstubAllEnvs()
   }
 })
+
+test('M3.3b: defaults allowedTools to read/glob/grep/write/edit OOTB while preserving explicit override and holdout qualification', async () => {
+  expect(AssistantSkillsService.Config({}).allowedTools).toEqual(['read', 'glob', 'grep', 'write', 'edit'])
+
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'assistant-skills-ootb-tools-')))
+  cleanups.push(() => rm(root, { recursive: true, force: true }))
+  await writeFile(join(root, 'target.txt'), 'needle\n', 'utf8')
+
+  const ctx = new Context()
+  cleanups.push(() => ctx.fiber.restart())
+  const owner = makeAgent(ctx, root, 'ootb-owner', 'ootb-owner')
+  const scope = { principalId: 'owner', principalRecordId: 'owner-record', principalVersion: 1, workspace: root, preset: 'primary' }
+  const principal = () => ({ principalId: 'owner', principalLineage: { principalRecordId: 'owner-record', principalVersion: 1 }, scope: { workspace: root, preset: 'primary' } })
+  ctx.provide('agents' as never, { get: () => owner, list: () => [owner] } as never)
+  ctx.provide('assistantDelivery' as never, { preferencePrincipalForAgent: principal, currentPreferenceTurn: principal } as never)
+  ctx.provide('assistantPolicy' as never, {
+    evaluate: () => ({ effect: 'allow' }),
+    authorize: () => ({ effect: 'allow' }),
+    evaluateAgent: () => ({ effect: 'allow' }),
+    authorizeAgent: () => ({ effect: 'allow' }),
+  } as never)
+  const source = {
+    protocol: 'assistant-goals/verified-workflow-source/v1' as const,
+    scope,
+    goal: { id: 'source-goal', definition: { version: 1, digest: 'a'.repeat(64), objective: 'Inspect workspace via glob and grep' }, sessionId: String(owner.session.id), nativeGoalId: 'native-source-goal' },
+    runId: 'verified-run',
+    turn: 1,
+    acceptance: { contractId: 'contract', contractDigest: 'b'.repeat(64), receiptDigest: 'c'.repeat(64), verifiedAt: Date.now(), validUntil: Date.now() + 60000 },
+    steps: [
+      { id: 'step-glob', toolName: 'glob', arguments: { pattern: '*.txt' } },
+      { id: 'step-grep', toolName: 'grep', arguments: { pattern: 'needle' } },
+    ],
+    failedObservations: [],
+  }
+  ctx.provide('assistantGoals' as never, {
+    ctx,
+    [Service.tracker]: { associate: 'assistantGoals', property: 'ctx' },
+    inspectVerifiedWorkflowSource: () => source,
+    inspectWorkflowRunContext: (_agent: Agent, goalId: string) => ({
+      scope, goalId, sessionId: String(owner.session.id), goalExecutionRunId: `goal-exec-${goalId}`, nativeGoalId: `native-${goalId}`, definition: { version: 1, digest: 'd'.repeat(64) },
+    }),
+  } as never)
+  await new Promise<void>(resolve => setImmediate(resolve))
+  await ctx.plugin(SystemPrompt)
+  await ctx.plugin(ToolRuntime)
+  await ctx.plugin(NativeToolExecutor)
+  await ctx.plugin(SkillRegistry)
+  const dispatches: string[] = []
+  ctx.tools.register(defineTool({
+    name: 'glob',
+    description: 'Glob files',
+    parameters: { pattern: { type: 'string', required: true } },
+    output: { schema: { type: 'string' }, render: (_a, v) => [{ type: 'text', text: v }] },
+    execute: async () => { dispatches.push('glob'); return 'target.txt' },
+  }))
+  ctx.tools.register(defineTool({
+    name: 'grep',
+    description: 'Grep files',
+    parameters: { pattern: { type: 'string', required: true } },
+    output: { schema: { type: 'string' }, render: (_a, v) => [{ type: 'text', text: v }] },
+    execute: async () => { dispatches.push('grep'); return 'target.txt:1:needle' },
+  }))
+
+  await ctx.plugin(AssistantSkillsService, { databasePath: join(root, 'skills.sqlite') })
+  await expect.poll(() => ctx.tools.get('skill_save')).toBeDefined()
+  const execute = async (name: string, args: unknown) =>
+    (await owner.ctx.get('tools')!.execute({
+      calls: [{ type: 'tool-call', id: ToolCallId(`call-${Math.random()}`), name, arguments: JSON.stringify(args) }],
+      signal: new AbortController().signal,
+      agent: owner,
+    })).results[0]!.result
+
+  const saved = result(await execute('skill_save', {
+    goal_id: 'source-goal',
+    name: 'ootb-inspect-skill',
+    description: 'Uses glob and grep out of the box.',
+    bindings_json: JSON.stringify([{ name: 'pattern', stepId: 'step-grep', path: '/pattern' }]),
+    expected_version: 0,
+  })) as { version: number }
+  expect(saved.version).toBe(1)
+
+  const runRes = await execute('skill_run', {
+    goal_id: 'run-goal-1',
+    name: 'ootb-inspect-skill',
+    version: 1,
+    inputs_json: '{"pattern":"needle"}',
+    invocation_id: 'ootb-inv-1',
+  })
+  expect(runRes.isError, JSON.stringify(runRes)).toBe(false)
+  expect(dispatches).toEqual(['glob', 'grep'])
+
+  // Holdout qualification requirement remains intact even with expanded default allowedTools
+  const qualifyFail = await execute('skill_qualify', {
+    candidate_id: 'missing-candidate',
+    profile_id: 'missing-profile',
+    invocation_id: 'ootb-qualify-1',
+  })
+  expect(qualifyFail.isError).toBe(true)
+
+  // Explicit allowedTools override still restricts glob/write
+  const readOnlyRoot = await realpath(await mkdtemp(join(tmpdir(), 'assistant-skills-readonly-')))
+  cleanups.push(() => rm(readOnlyRoot, { recursive: true, force: true }))
+  const readOnlyCtx = new Context()
+  cleanups.push(() => readOnlyCtx.fiber.restart())
+  const readOnlyOwner = makeAgent(readOnlyCtx, readOnlyRoot, 'ro-owner', 'ro-owner')
+  const roScope = { principalId: 'owner', principalRecordId: 'owner-record', principalVersion: 1, workspace: readOnlyRoot, preset: 'primary' }
+  const roPrincipal = () => ({ principalId: 'owner', principalLineage: { principalRecordId: 'owner-record', principalVersion: 1 }, scope: { workspace: readOnlyRoot, preset: 'primary' } })
+  readOnlyCtx.provide('agents' as never, { get: () => readOnlyOwner, list: () => [readOnlyOwner] } as never)
+  readOnlyCtx.provide('assistantDelivery' as never, { preferencePrincipalForAgent: roPrincipal, currentPreferenceTurn: roPrincipal } as never)
+  readOnlyCtx.provide('assistantPolicy' as never, {
+    evaluate: () => ({ effect: 'allow' }),
+    authorize: () => ({ effect: 'allow' }),
+    evaluateAgent: () => ({ effect: 'allow' }),
+    authorizeAgent: () => ({ effect: 'allow' }),
+  } as never)
+  readOnlyCtx.provide('assistantGoals' as never, {
+    ctx: readOnlyCtx,
+    [Service.tracker]: { associate: 'assistantGoals', property: 'ctx' },
+    inspectVerifiedWorkflowSource: () => ({ ...source, scope: roScope }),
+  } as never)
+  await new Promise<void>(resolve => setImmediate(resolve))
+  await readOnlyCtx.plugin(SystemPrompt)
+  await readOnlyCtx.plugin(ToolRuntime)
+  await readOnlyCtx.plugin(NativeToolExecutor)
+  await readOnlyCtx.plugin(SkillRegistry)
+  await readOnlyCtx.plugin(AssistantSkillsService, { databasePath: join(readOnlyRoot, 'skills.sqlite'), allowedTools: ['read'] })
+  await expect.poll(() => readOnlyCtx.tools.get('skill_save')).toBeDefined()
+  const roSave = (await readOnlyOwner.ctx.get('tools')!.execute({
+    calls: [{
+      type: 'tool-call',
+      id: ToolCallId('ro-save'),
+      name: 'skill_save',
+      arguments: JSON.stringify({
+        goal_id: 'source-goal',
+        name: 'ro-blocked-skill',
+        description: 'Blocked by explicit allowedTools.',
+        bindings_json: '[]',
+        expected_version: 0,
+      }),
+    }],
+    signal: new AbortController().signal,
+    agent: readOnlyOwner,
+  })).results[0]!.result
+  expect(roSave.isError).toBe(true)
+})

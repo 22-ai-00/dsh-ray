@@ -753,4 +753,85 @@ describe('Host automation execution contract', () => {
     })
     expect(reserve).not.toHaveBeenCalled()
   })
+
+  test('falls back to RayEnergyRuntime free-energy lane for system cognitive/growth Host automations and enforces guards', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'assistant-automations-host-ray-energy-'))
+    temporaryRoots.push(root)
+    const ctx = new Context()
+    const policy = new AssistantPolicyService(ctx, {
+      databasePath: join(root, 'policy.sqlite'),
+      rayHome: join(root, 'ray-home'),
+      rules: [{
+        id: 'deny-explicit-host',
+        effect: 'deny',
+        subject: { kind: 'background', id: 'denied-growth-host' },
+        actions: ['execute'],
+        resource: { kind: 'automation', id: 'denied-growth-host' },
+        context: { initiators: ['background'] },
+      }],
+    })
+    await policy.raySelf!.whenReady()
+
+    const registry = new HostAutomationExecutorRegistry()
+    const execute = vi.fn(async () => ({
+      outcome: 'succeeded' as const, failureClass: 'none' as const, failurePhase: 'none' as const,
+      failureCode: 'none', sideEffectState: 'none' as const, retryability: 'safe' as const,
+    }))
+    registry.register(executor({ execute }))
+    const runner = new HostAutomationRunner(registry, policy, { allowUnbudgetedExecution: false })
+
+    const unbudgetedDef = normalizeAutomationDefinition(hostDefinition({
+      budgetId: undefined,
+      budgetAmount: undefined,
+    })) as HostAutomationDefinition
+
+    // 1. Non-cognitive owner (assistant-recovery) stays fail-closed without budgetId
+    await expect(runner.run(runnerInput(unbudgetedDef))).rejects.toMatchObject({
+      diagnostic: {
+        failureClass: 'budget', failurePhase: 'budget-reservation', failureCode: 'automation-budget-required',
+        budgetSettlementState: 'not-required',
+      },
+    })
+    expect(execute).not.toHaveBeenCalled()
+
+    // 2. System cognitive/growth owner (assistant-growth-usage) runs on free energy
+    const growthInput = runnerInput(unbudgetedDef, { automationId: 'growth-usage-scan', occurrenceId: 'occ-1' })
+    growthInput.automation = { ...growthInput.automation, owner: 'assistant-growth-usage' }
+    const result = await runner.run(growthInput)
+    expect(result.outcome).toBe('succeeded')
+    expect(result.diagnostic?.budgetSettlementState).toBe('not-required')
+    expect(policy.raySelf!.energySnapshot().freeTokensUsed).toBe(1)
+
+    // 3. Explicit deny rule fails closed as policy preflight
+    const deniedInput = runnerInput(unbudgetedDef, { automationId: 'denied-growth-host', occurrenceId: 'occ-2' })
+    deniedInput.automation = { ...deniedInput.automation, owner: 'assistant-growth-usage' }
+    await expect(runner.run(deniedInput)).rejects.toMatchObject({
+      diagnostic: {
+        failureClass: 'policy', failurePhase: 'preflight', budgetSettlementState: 'not-required',
+      },
+    })
+
+    // 4. Emergency stop fails closed as policy preflight
+    policy.setEmergencyStop({ enabled: true, actor: 'owner:test', reason: 'halt' })
+    const stoppedInput = runnerInput(unbudgetedDef, { automationId: 'growth-usage-scan', occurrenceId: 'occ-3' })
+    stoppedInput.automation = { ...stoppedInput.automation, owner: 'assistant-growth-usage' }
+    await expect(runner.run(stoppedInput)).rejects.toMatchObject({
+      diagnostic: {
+        failureClass: 'policy', failurePhase: 'preflight', failureCode: 'emergency-stop',
+        budgetSettlementState: 'not-required',
+      },
+    })
+    policy.setEmergencyStop({ enabled: false, actor: 'owner:test', reason: 'resume' })
+
+    // 5. windDown fails closed as budget reservation
+    const snap = policy.raySelf!.energySnapshot()
+    policy.raySelf!.consumeOwnerEnergy(Math.floor(snap.dailyTokenCap * 0.85), 'owner-heavy')
+    await expect(runner.run(stoppedInput)).rejects.toMatchObject({
+      diagnostic: {
+        failureClass: 'budget', failurePhase: 'budget-reservation', failureCode: 'daily-energy-wind-down',
+        budgetSettlementState: 'not-required',
+      },
+    })
+    await ctx.fiber.restart()
+  })
 })

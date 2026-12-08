@@ -2,7 +2,10 @@
 
 普通任务驱动的持久事实与经验学习：前台对话可形成事实与经验；`workItemExperiences` 默认开启（`true`，可显式设 `false` 关闭），在配置相应有限授权后，后台 WorkItem 的认证主人结果反馈也可形成经验。一次 owner 配置与有限授权后，原生 Automations 发现来源，原生 Agent 提取候选，独立 Verifier 重读来源审查，Personal Memory 在授权范围内采用。后续任务沿 Memory 的动态检索与 System Prompt seam 使用已采用记录。无需逐条调用捕获或批准工具。
 
-验证基线以仓库[兼容性基线](../../docs/compatibility.md)为准（DSH、Cordis、Node.js 与同批 Delivery、Evaluation、Automations、Policy、Verifier、Memory）。安装本包不会启用其他 bundle。发布 patch 默认激活该稳定行，在未提供 owner 绑定与有限授权前以 fail-closed `awaiting-owner-binding` 休眠态挂载（不打开 SQLite、不注册 Automations 执行器）；也可显式配置 `enabled: false` 关闭。
+验证基线以仓库[兼容性基线](../../docs/compatibility.md)为准（DSH、Cordis、Node.js 与同批 Delivery、Evaluation、Automations、Policy、Verifier、Memory）。安装本包不会启用其他 bundle。发布 patch 默认激活该稳定行：
+- **`autonomous-local` 开箱默认模式**：当未传入 10 项 `signed-grant` 绑定键且 `enabled !== false` 时，若 `assistantPolicy.raySelf`（Ray Home）就绪，本包自动以 `autonomous-local` 模式启动（数据库自动推导为 `$RAY_HOME/state/assistant-memory-learning/learning.sqlite`，以 `0700`/`0600` WAL 私有路径持久化并向 `raySelf` 注册数据库及备份参与者）；在未配对 owner 前也保持 `configured: true, connected: true, available: true`。由 `onForegroundTaskCompletion`、`onTrustedTaskChange`、`onSchedulerWake` 与 `session/event` (`turn/end`) 驱动零工具原生提取，向模型注入完整活跃私有记忆（`user` 与 `agent` 归属）与冲突簇，支持跨轮综合、语义矛盾替换/淘汰（跨身份 `supersedesIds` 自动拆分为 `retire`）与 `personalMemory.consolidateMemories({ actor: 'memory-learning', ... })` 原子落盘（保留 1 轮 `/veto` 回滚与 `RayEnergyRuntime` 自由精力计量，跳过冗余的第二轮 LLM 评审，并严格过滤污点轮次与已撤回修订）。
+- **`awaiting-owner-binding` / 显式停用**：当未挂载 `raySelf` 且省略 10 项绑定键时，以 `configured: false` 安全休眠；显式配置 `enabled: false` 时始终以停用态挂载（即使存在 `raySelf`）。
+- **`signed-grant` 显式授信模式**：传入完整 10 项向导绑定键时继续沿用原有 `MemoryLearningRuntime`、独立 `assistantVerifier` 审查及 `adoptReviewedLearning` 有限授信流水线。
 
 ```sh
 dsh plugin --profile assistant add @dsh-ray/assistant-memory-learning

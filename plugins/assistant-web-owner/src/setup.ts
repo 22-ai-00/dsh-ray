@@ -490,8 +490,8 @@ export async function runWebOwnerSetup(argv = process.argv.slice(2)): Promise<vo
           owner: result.owner,
           modelRoute: result.modelRoute,
           budgetTier: result.budgetTier,
-          leaseDays: result.leaseDays,
-          expiresAt: result.expiresAt,
+          ...(result.leaseDays !== undefined ? { leaseDays: result.leaseDays } : {}),
+          ...(result.expiresAt !== undefined ? { expiresAt: result.expiresAt } : {}),
           enabled: result.enabled,
           policyIds: result.policyIds,
           prerequisites: result.prerequisites,
@@ -499,9 +499,10 @@ export async function runWebOwnerSetup(argv = process.argv.slice(2)): Promise<vo
         process.stdout.write(`${JSON.stringify(jsonPayload)}\n`)
         return
       }
+      const leaseLabel = result.leaseDays !== undefined ? `${result.leaseDays}d` : 'non-expiring (local)'
       process.stdout.write(
         `Web owner RSI autonomy ${result.dryRun ? 'previewed (dry-run)' : 'configured'} for ${result.profile}: ${result.patchPath}\n`
-        + `Owner route: ${result.owner.authorityId} (${result.owner.principalId}); model: ${result.modelRoute.provider}/${result.modelRoute.model}; tier: ${result.budgetTier}; lease: ${result.leaseDays}d.\n`
+        + `Owner route: ${result.owner.authorityId} (${result.owner.principalId}); model: ${result.modelRoute.provider}/${result.modelRoute.model}; tier: ${result.budgetTier}; lease: ${leaseLabel}.\n`
         + `Enabled: memoryLearning=${result.enabled.memoryLearning}, dreaming=${result.enabled.dreaming}, growth=${result.enabled.growth}, usageLearning=${result.enabled.usageLearning}, workItemExperiences=${result.enabled.workItemExperiences}.\n`,
       )
       return

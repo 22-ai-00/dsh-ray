@@ -8,6 +8,7 @@ import { deliverySchemaVersion, ensurePrincipalLocally } from '@dsh-ray/assistan
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { parseDocument, stringify } from 'yaml'
 import { formatAutonomyReadiness, inspectAutonomyOwner, inspectAutonomyProfile, inspectAutonomyReadiness, runAutonomyDoctor } from '../src/doctor.js'
+import { isSupportedHostVersion } from '../src/host-dsh.js'
 
 const roots: string[] = []
 function databaseFingerprint(path: string) {
@@ -339,8 +340,21 @@ describe('autonomy doctor static readiness snapshot', () => {
   })
 
   it('marks an unsafe or incomplete assembly not-ready with the exact reason', () => {
-    const wrongMode = readinessBundles.replace('    mode: observe', '    mode: active')
-    const mode = inspectAutonomyReadiness(wrongMode, 'web')
+    const activeWithRayHome = readinessBundles
+      .replace('    mode: observe', '    mode: active')
+      .replace(
+        '  config:\n    personalMemory:',
+        `  config:\n    assistantPolicy:\n      rayHome: ${join(tmpdir(), 'doctor-ray-home')}\n    personalMemory:`,
+      )
+    expect(readinessCheck(inspectAutonomyReadiness(activeWithRayHome, 'web'), 'work-items-observe-intake').status).toBe('ready')
+
+    const wrongModeWithoutRayHome = readinessBundles
+      .replace('    mode: observe', '    mode: active')
+      .replace(
+        '  config:\n    personalMemory:',
+        '  config:\n    rayHome: false\n    personalMemory:',
+      )
+    const mode = inspectAutonomyReadiness(wrongModeWithoutRayHome, 'web')
     expect(readinessCheck(mode, 'work-items-observe-intake').reasons.map(reason => reason.code))
       .toContain('work-items-not-observe')
 
@@ -532,6 +546,19 @@ describe('autonomy doctor static readiness snapshot', () => {
       else process.env.PATH = savedPath
       if (savedFixture === undefined) delete process.env.BOUND_READINESS_FIXTURE
       else process.env.BOUND_READINESS_FIXTURE = savedFixture
+    }
+  })
+
+  it('validates bound DSH host versions with the canonical >=0.2.2-rc.5 <0.3.0 SemVer range', () => {
+    for (const valid of ['0.2.2-rc.5', '0.2.2-rc.6', '0.2.2', '0.2.3-rc.1', '0.2.3', '0.2.10']) {
+      expect(isSupportedHostVersion(valid), valid).toBe(true)
+    }
+    for (const invalid of [
+      '0.2.1-rc.2', '0.2.2-rc.1', '0.2.2-rc.4', '0.2.2-rc', '0.2.3-rc', '0.2.2-rc.a',
+      '0.2.2-rc.05', '0.02.2', '0.2.02', '0.2.2-rc.1.0', '0.2.2+build', '0.2.2-rc.5+build',
+      '0.2.3-alpha.1', '0.2.3-beta.1', '0.3.0-rc.1', '0.3.0', 'invalid',
+    ]) {
+      expect(isSupportedHostVersion(invalid), invalid).toBe(false)
     }
   })
 })

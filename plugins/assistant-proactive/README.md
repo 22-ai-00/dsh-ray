@@ -77,7 +77,7 @@ intakeEvaluation:
 
 ### 主动 intake 判断（`intakeEvaluation`，默认开启）
 
-本插件可以为 `assistant-work-items` 的 inferred intake 评估提供生产模型判断者。默认开启（`enabled: true`）：未配置 `provider`/`model` 时插件照常加载、不读取 `llm`、不注册、不产生任何模型调用，并由 `intakeEvaluationHealth()` 报告 `readiness: 'unavailable'`（显式设置 `enabled: false` 时报告 `disabled`）。配置 `provider`/`model` 后（若未写 `rules` 与 `preset` 则自动使用 `balanced` 预设），只有本插件、`llm` 服务和已启用 `intakeLedger.evaluation` 的 `assistant-work-items` 同时就绪时才注册；任一缺失时插件照常加载、保持不注册，并由 `intakeEvaluationHealth()` 报出原因。
+本插件可以为 `assistant-work-items` 的 inferred intake 评估提供生产模型判断者。默认开启（`enabled: true`）：当配置省略 `provider`/`model` 且宿主 `llm` 尚未注册活跃 provider（`listProviders()` 为空或未提供该接口）时，插件照常加载、不注册、不产生任何模型调用，并由 `intakeEvaluationHealth()` 报告 `readiness: 'unavailable'`（显式设置 `enabled: false` 时报告 `disabled`）。一旦 `llm.listProviders()` 存在活跃 provider（含运行期延迟触发 `llm/adapters-updated`），若未显式固定 `provider`/`model`，本插件会自动按 `agents` -> `assistantDelivery.defaultModelSelection()` -> `llm.listProviders()[0]` + `listModels()` 继承当前活跃模型路由（若未写 `rules` 与 `preset` 则自动使用 `balanced` 预设），并在本插件、`llm` 服务与已启用 `intakeLedger.evaluation` 的 `assistant-work-items` 同时就绪时注册；任一缺失或拒绝时插件照常加载、保持不注册，并由 `intakeEvaluationHealth()` 报出原因。
 
 - 配置即授权：`rules[]` 的 `ruleId` 与 `ceiling`（`ignore | digest | notify | accept`，work-items 协议 1 的枚举）固定在这里；也可设置可选 `preset: 'conservative' | 'balanced'`（不设 `preset` 时完全保持既有行为与政策摘要），自动展开四条对应 Policy 模板的有限规则（`dsh-intake-github-mention-or-review`：`conservative` 上限 `notify` / `balanced` 上限 `accept`；`dsh-intake-calendar-imminent` 与 `dsh-intake-webhook-priority`：上限 `notify`；`dsh-intake-file-watch-change`：上限 `digest`），并支持与显式 `rules[]` 合并覆盖（总数 ≤ 16）。模型只能把等级下调到 ceiling 或更低，不能上调。`provider`/`model` 在运行期冻结。`maxCallsPerHour`、`timeoutMs`、`maxConsecutiveFailures` 约束本地产者：预算耗尽、连续失败断路和超时都会失败关闭（抛错），由 WorkItems 记录 `unavailable` 并按其自身退避/上限重试。
 - 输入输出契约：一次调用只携带一个规则的 `ruleId`、其 ceiling 与已认证的入站正文；`tools: []`、输出 token 与流字节有界，模型只能返回 `{"ruleId","level","quotes"}`。规则 `ruleId` 必须与请求一致，`quotes` 必须是正文的精确子串（最多 4 段、每段最多 280 个 UTF-16 单元）；非严格 JSON、额外字段、非子串引文、非 ignore 却无引文都会抛错，WorkItems 队列还会再校验一次引文与 ceiling。
@@ -116,7 +116,7 @@ intakeEvaluation:
 
 ## 当前边界
 
-提醒为结构化文本；Web 读取继承固定主人会话能力，并重查当前发送权限，不另设独立的消息读取 Policy 动作。`prepare` 只有显式 `preparation` 配置才生成模型草稿。准备队列持久化：重启发现 `running` 记录时标为 `unknown` 且不自动重试；撤销授权、目标/来源变化、静默截止或目标截止、主人拒绝都会阻止排队或在途准备。已经写成的 draft 不会因后续 feedback 删除。草稿未经独立验收，不能作为原目标完成、业务事实或主动性效果的证明。`intakeEvaluation` 默认开启（未配置 `provider`/`model` 时处于 `unavailable` 就绪状态且不调用模型，可显式设 `enabled: false` 关闭）；注册后只评估到达的 inferred 行（入站正文从不落盘，重启不会重放历史正文），评估本身是 observe 证据，不是工作项准入、执行成功或主动性收益的证明。当前提供动态上下文感知的机会筛选，未证明长期主动性收益；长期观察可在交付后的使用中进行。
+提醒为结构化文本；Web 读取继承固定主人会话能力，并重查当前发送权限，不另设独立的消息读取 Policy 动作。`prepare` 只有显式 `preparation` 配置才生成模型草稿。准备队列持久化：重启发现 `running` 记录时标为 `unknown` 且不自动重试；撤销授权、目标/来源变化、静默截止或目标截止、主人拒绝都会阻止排队或在途准备。已经写成的 draft 不会因后续 feedback 删除。草稿未经独立验收，不能作为原目标完成、业务事实或主动性效果的证明。`intakeEvaluation` 默认开启（省略 `provider`/`model` 时仅在 `llm` 注册活跃 provider 后自动继承活跃模型路由并默认 `balanced` 预设，否则保持 `unavailable` 就绪状态且不调用模型；可显式设 `enabled: false` 关闭）；注册后只评估到达的 inferred 行（入站正文从不落盘，重启不会重放历史正文），评估本身是 observe 证据，不是工作项准入、执行成功或主动性收益的证明。当前提供动态上下文感知的机会筛选，未证明长期主动性收益；长期观察可在交付后的使用中进行。
 
 ## 兼容性
 

@@ -698,12 +698,25 @@ export async function healLocalSourceProfileModuleFallback({ homePath, profile, 
   if (bootManifest.name !== '@deepseek-ai/dsh-app-boot' || bootManifest.version !== dshManifest.version
     || !inside(dirname(bootManifestPath), bootPath)) fail('pinned DSH boot module identity differs')
   const { loadProfileDirectory, healProfilesModuleFallback, createRuntimeResolution } = await import(pathToFileURL(bootPath).href)
+  const legacy02HostVersions = new Set(['0.2.0-rc.2', '0.2.1-rc.2', '0.2.2-rc.1', '0.2.2-rc.3'])
+  const is02HostVersion = version => {
+    if (typeof version !== 'string') return false
+    if (legacy02HostVersions.has(version)) return true
+    const match = /^(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})(?:-rc\.(0|[1-9][0-9]{0,5}))?$/u.exec(version)
+    if (match === null) return false
+    const major = Number(match[1]), minor = Number(match[2]), patch = Number(match[3])
+    const rc = match[4] === undefined ? undefined : Number(match[4])
+    if (major !== 0 || minor !== 2 || patch < 2) return false
+    if (patch === 2) return rc === undefined || rc >= 5
+    return true
+  }
+  const is02Host = is02HostVersion(dshManifest.version)
   if (typeof loadProfileDirectory !== 'function') {
-    fail(['0.2.0-rc.2', '0.2.1-rc.2', '0.2.2-rc.1', '0.2.2-rc.3', '0.2.2-rc.5'].includes(dshManifest.version) ? 'pinned DSH boot module lacks native profile loading API'
+    fail(is02Host ? 'pinned DSH boot module lacks native profile loading API'
       : 'pinned DSH boot module lacks native fallback healing APIs')
   }
   const loaded = loadProfileDirectory('dsh', join(homePath, 'profiles', profile), dshManifestPath)
-  if (['0.2.0-rc.2', '0.2.1-rc.2', '0.2.2-rc.1', '0.2.2-rc.3', '0.2.2-rc.5'].includes(dshManifest.version)) {
+  if (is02Host) {
     if (typeof createRuntimeResolution !== 'function' || loaded.skippedBundles?.length) {
       fail('pinned DSH boot module cannot resolve the complete profile')
     }

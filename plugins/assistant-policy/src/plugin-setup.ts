@@ -724,10 +724,11 @@ function isValidDreamingPath(node: unknown): boolean {
   return typeof value === 'string' && value.length > 0 && isAbsolute(value) && !value.includes('\0') && resolve(value) === value
 }
 
-function assertDreamingEnableAllowed(effective: YAMLMap): void {
+function assertDreamingEnableAllowed(effective: YAMLMap, rayHomeActive = false): void {
   if (effective.get('retired') === true) {
     fail('assistant-dreaming.retired is true; set retired=false before enabling dreaming')
   }
+  if (rayHomeActive) return
   const missing: string[] = []
   const scope = effective.get('scope', true)
   if (!isMap(scope)) {
@@ -876,10 +877,11 @@ export async function setPluginEnabled(
     profileRow(patch, id, effective).set('disabled', !target.enabled)
     changes.push({ id, key: 'disabled', from: !wasLoaded, to: !target.enabled })
   }
+  const rayHomeActive = isRayHomeActiveForProfile(installed)
   const gate = effective.get('enabled')
   const shouldSetDreamingEnabled = id === 'dsh-ray-assistant-dreaming' && (target.enabled || gate === true)
   if (id === 'dsh-ray-assistant-dreaming') {
-    if (target.enabled) assertDreamingEnableAllowed(effective)
+    if (target.enabled) assertDreamingEnableAllowed(effective, rayHomeActive)
     else if (effective.get('retired') === true) {
       fail('assistant-dreaming.retired is true; set retired=false before disabling dreaming')
     }
@@ -910,8 +912,9 @@ export async function setPluginConfigValue(
   const parent = segments.length > 1 ? effective.getIn(segments.slice(0, -1), true) : effective
   if (parent !== undefined && !isMap(parent)) fail(`${segments.slice(0, -1).join('.')} is not a mapping`)
   const value = coerceConfigValue(id, target.key, target.value, current, target.force === true)
+  const rayHomeActive = isRayHomeActiveForProfile(installed)
   if (id === 'dsh-ray-assistant-dreaming') {
-    if (target.key === 'enabled' && value === true) assertDreamingEnableAllowed(effective)
+    if (target.key === 'enabled' && value === true) assertDreamingEnableAllowed(effective, rayHomeActive)
     if (target.key === 'enabled' && value === false && effective.get('retired') === true) {
       fail('assistant-dreaming.retired is true; set retired=false before setting enabled=false')
     }
@@ -1358,6 +1361,78 @@ function addPresetSkip(skipped: PluginSkip[], id: string, reason: string): void 
   if (!skipped.some(skip => skip.id === id && skip.reason === reason)) skipped.push({ id, reason })
 }
 
+function extractRayHomeConfigValue(raw: unknown): string | false | undefined {
+  if (raw === false) return false
+  if (typeof raw === 'string' && raw.trim() !== '') return raw
+  return undefined
+}
+
+function findRayHomePluginRow(installed: InstalledPlugins, canonicalId: string, packageName: string): YAMLMap | undefined {
+  const directId = resolvePluginId(canonicalId, installed.rows.keys())
+    ?? resolvePluginId(packageName, installed.rows.keys())
+  if (directId !== undefined) return installed.rows.get(directId)
+  const slug = packageName.startsWith(packageScope) ? packageName.slice(packageScope.length) : canonicalId
+  for (const [id, row] of installed.rows.entries()) {
+    if (
+      nodeValue(row.get('name', true)) === packageName
+      || id.startsWith(`${canonicalId}:`)
+      || id.startsWith(`${slug}:`)
+    ) {
+      return row
+    }
+  }
+  return undefined
+}
+
+function isRayHomeActiveForProfile(installed: InstalledPlugins): boolean {
+  const policyRow = findRayHomePluginRow(installed, 'dsh-ray-assistant-policy', '@dsh-ray/assistant-policy')
+  const personalAssistantRow = findRayHomePluginRow(installed, 'dsh-ray-personal-assistant', '@dsh-ray/personal-assistant')
+  const policyLoaded = policyRow !== undefined && policyRow.get('disabled') !== true
+  const personalAssistantLoaded = personalAssistantRow !== undefined && personalAssistantRow.get('disabled') !== true
+  if (!policyLoaded && !personalAssistantLoaded) return false
+
+  const policyRayHome = policyLoaded
+    ? extractRayHomeConfigValue(nodeValue(rowConfig(policyRow).get('rayHome', true)))
+    : undefined
+  const personalAssistantRayHome = personalAssistantLoaded
+    ? extractRayHomeConfigValue(nodeValue(rowConfig(personalAssistantRow).getIn(['assistantPolicy', 'rayHome'], true)))
+    : undefined
+
+  if (policyRayHome === false || personalAssistantRayHome === false) return false
+  try {
+    if (policyRayHome !== undefined && resolveConfiguredRayHome(policyRayHome) === undefined) return false
+    if (personalAssistantRayHome !== undefined && resolveConfiguredRayHome(personalAssistantRayHome) === undefined) return false
+    const configuredRayHome = policyRayHome ?? personalAssistantRayHome
+    return resolveConfiguredRayHome(configuredRayHome) !== undefined
+  } catch {
+    return false
+  }
+}
+
+function resolveItemRequirements(
+  item: PresetItem,
+  installed: InstalledPlugins,
+  rayHomeActive: boolean,
+): readonly PresetRequirement[] {
+  const base = item.requires ?? []
+  if (!rayHomeActive || base.length === 0) return base
+  if (item.requires === dreamingAuthorization) {
+    return dreamingAuthorization.slice(0, 1)
+  }
+  if (item.requires === intakeEvaluationAuthorization) {
+    const proactiveId = resolvePluginId('dsh-ray-assistant-proactive', installed.rows.keys())
+    const proactiveRow = proactiveId === undefined ? undefined : installed.rows.get(proactiveId)
+    if (proactiveRow === undefined || proactiveRow.get('disabled') === true) {
+      return base
+    }
+    return [{ ...intakeEvaluationAuthorization[0]!, optional: true }]
+  }
+  if (item.id === 'dsh-ray-assistant-memory-learning' && item.set.some(([k]) => k === 'workItemExperiences')) {
+    return []
+  }
+  return base
+}
+
 /** Undefined when the requirement is already satisfied; otherwise the owner-facing reason. */
 function unmetRequirement(requirement: PresetRequirement, installed: InstalledPlugins, dshHome: string): string | undefined {
   const id = resolvePluginId(requirement.plugin, installed.rows.keys())
@@ -1393,6 +1468,7 @@ export async function applyPluginPreset(
   const preset = pluginPresets.get(presetName)
   if (preset === undefined) fail(`unknown preset ${JSON.stringify(presetName)}; available: ${[...pluginPresets.keys()].join(', ')}`)
   const installed = await readInstalled(target, options.readDump ?? readEffectiveProfileDump)
+  const rayHomeActive = isRayHomeActiveForProfile(installed)
   const patch = await loadProfilePatch(target.dshHome, installed.profile)
   const changes: PluginChange[] = []
   const skipped: PluginSkip[] = []
@@ -1413,7 +1489,8 @@ export async function applyPluginPreset(
       continue
     }
     if (item.manual !== undefined) { addPresetSkip(skipped, item.id, item.manual); continue }
-    const unmet = [...new Set((item.requires ?? [])
+    const requirements = resolveItemRequirements(item, installed, rayHomeActive)
+    const unmet = [...new Set(requirements
       .map(requirement => unmetRequirement(requirement, installed, target.dshHome))
       .filter((reason): reason is string => reason !== undefined))]
     if (unmet.length > 0) { addPresetSkip(skipped, item.id, `waiting for explicit configuration: ${unmet.join('; ')}`); continue }

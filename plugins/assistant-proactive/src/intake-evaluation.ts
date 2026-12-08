@@ -250,8 +250,15 @@ function optionalInteger(value: unknown, label: string, min: number, max: number
   return value === undefined ? fallback : boundedInteger(value, label, min, max)
 }
 
+export function isValidIntakeRouteId(value: unknown): value is string {
+  return typeof value === 'string'
+    && value.length > 0
+    && value.length <= MAX_PROVIDER_MODEL_CHARS
+    && ROUTE_ID.test(value)
+}
+
 function routeId(value: unknown, label: string): string {
-  if (typeof value !== 'string' || value.length === 0 || value.length > MAX_PROVIDER_MODEL_CHARS || !ROUTE_ID.test(value)) {
+  if (!isValidIntakeRouteId(value)) {
     fail(`${label} must be a configured provider/model id of at most ${MAX_PROVIDER_MODEL_CHARS} characters`)
   }
   return value
@@ -450,6 +457,107 @@ const COUNTED_FAILURES: ReadonlySet<IntakeEvaluationErrorCode> = new Set([
 const MAX_INTAKE_RULE_OVERRIDES = 32
 const RULE_UPDATE_KEYS = ['ruleId', 'enabled', 'mode', 'confidenceThresholdPpm', 'minUtility'] as const
 
+function parseIntakeRuleUpdates(updates: readonly unknown[]): ProactiveIntakeRuleUpdate[] {
+  if (!Array.isArray(updates) || updates.length > MAX_INTAKE_RULE_OVERRIDES) {
+    throw new Error(`assistant-proactive: intakeRuleUpdates must be an array of at most ${MAX_INTAKE_RULE_OVERRIDES} rules`)
+  }
+  const seen = new Set<string>()
+  const parsed: ProactiveIntakeRuleUpdate[] = []
+  for (const entry of updates) {
+    const record = plainObject(entry, 'intake rule update')
+    rejectUnknown(record, RULE_UPDATE_KEYS, 'intake rule update')
+    const ruleId = record['ruleId']
+    if (typeof ruleId !== 'string' || !POLICY_ID.test(ruleId)) {
+      throw new Error('assistant-proactive: intakeRuleUpdates.ruleId is invalid')
+    }
+    if (seen.has(ruleId)) {
+      throw new Error(`assistant-proactive: intakeRuleUpdates repeats ruleId ${ruleId}`)
+    }
+    seen.add(ruleId)
+    const enabled = record['enabled']
+    if (enabled !== undefined && typeof enabled !== 'boolean') {
+      throw new Error('assistant-proactive: intakeRuleUpdates.enabled must be a boolean')
+    }
+    const mode = record['mode']
+    if (mode !== undefined && mode !== 'observe' && mode !== 'auto') {
+      throw new Error('assistant-proactive: intakeRuleUpdates.mode must be "observe" or "auto"')
+    }
+    const confidenceThresholdPpm = record['confidenceThresholdPpm']
+    if (confidenceThresholdPpm !== undefined && (typeof confidenceThresholdPpm !== 'number'
+      || !Number.isSafeInteger(confidenceThresholdPpm) || confidenceThresholdPpm < 0 || confidenceThresholdPpm > 1_000_000)) {
+      throw new Error('assistant-proactive: intakeRuleUpdates.confidenceThresholdPpm must be an integer between 0 and 1000000')
+    }
+    const minUtility = record['minUtility']
+    if (minUtility !== undefined && (typeof minUtility !== 'number' || !Number.isFinite(minUtility))) {
+      throw new Error('assistant-proactive: intakeRuleUpdates.minUtility must be a finite number')
+    }
+    parsed.push(Object.freeze({
+      ruleId,
+      ...(enabled === undefined ? {} : { enabled }),
+      ...(mode === undefined ? {} : { mode }),
+      ...(confidenceThresholdPpm === undefined ? {} : { confidenceThresholdPpm }),
+      ...(minUtility === undefined ? {} : { minUtility }),
+    }))
+  }
+  return parsed
+}
+
+export function sortedIntakeRuleOverrides(
+  overrides: ReadonlyMap<string, ProactiveIntakeRuleOverride>,
+): readonly ProactiveIntakeRuleOverride[] {
+  return Object.freeze(
+    [...overrides.values()].sort((a, b) => (a.ruleId < b.ruleId ? -1 : a.ruleId > b.ruleId ? 1 : 0)),
+  )
+}
+
+export function applyIntakeRuleUpdatesToMap(
+  overrides: Map<string, ProactiveIntakeRuleOverride>,
+  updates: readonly unknown[],
+): readonly ProactiveIntakeRuleOverride[] {
+  const parsed = parseIntakeRuleUpdates(updates)
+  const staged = new Map(overrides)
+  for (const item of parsed) {
+    const prior = staged.get(item.ruleId)
+    const enabled = item.enabled ?? prior?.enabled ?? true
+    const mode = item.mode ?? prior?.mode
+    const confidenceThresholdPpm = item.confidenceThresholdPpm ?? prior?.confidenceThresholdPpm
+    const minUtility = item.minUtility ?? prior?.minUtility
+    staged.set(item.ruleId, Object.freeze({
+      ruleId: item.ruleId,
+      enabled,
+      ...(mode === undefined ? {} : { mode }),
+      ...(confidenceThresholdPpm === undefined ? {} : { confidenceThresholdPpm }),
+      ...(minUtility === undefined ? {} : { minUtility }),
+    }))
+  }
+  if (staged.size > MAX_INTAKE_RULE_OVERRIDES) {
+    throw new Error(`assistant-proactive: at most ${MAX_INTAKE_RULE_OVERRIDES} intake rule overrides may be active`)
+  }
+  overrides.clear()
+  for (const [key, value] of staged) overrides.set(key, value)
+  return sortedIntakeRuleOverrides(overrides)
+}
+
+export function reconcileIntakeRuleUpdatesToMap(
+  overrides: Map<string, ProactiveIntakeRuleOverride>,
+  updates: readonly unknown[],
+): readonly ProactiveIntakeRuleOverride[] {
+  const parsed = parseIntakeRuleUpdates(updates)
+  const next = new Map<string, ProactiveIntakeRuleOverride>()
+  for (const item of parsed) {
+    next.set(item.ruleId, Object.freeze({
+      ruleId: item.ruleId,
+      enabled: item.enabled ?? true,
+      ...(item.mode === undefined ? {} : { mode: item.mode }),
+      ...(item.confidenceThresholdPpm === undefined ? {} : { confidenceThresholdPpm: item.confidenceThresholdPpm }),
+      ...(item.minUtility === undefined ? {} : { minUtility: item.minUtility }),
+    }))
+  }
+  overrides.clear()
+  for (const [key, value] of next) overrides.set(key, value)
+  return sortedIntakeRuleOverrides(overrides)
+}
+
 export class IntakeEvaluationProducer {
   readonly #config: NormalizedIntakeEvaluation
   readonly #policy: IntakeEvaluationPolicy
@@ -472,78 +580,12 @@ export class IntakeEvaluationProducer {
 
   get config(): NormalizedIntakeEvaluation { return this.#config }
 
-  #parseIntakeRuleUpdates(updates: readonly unknown[]): ProactiveIntakeRuleUpdate[] {
-    if (!Array.isArray(updates) || updates.length > MAX_INTAKE_RULE_OVERRIDES) {
-      throw new Error(`assistant-proactive: intakeRuleUpdates must be an array of at most ${MAX_INTAKE_RULE_OVERRIDES} rules`)
-    }
-    const seen = new Set<string>()
-    const parsed: ProactiveIntakeRuleUpdate[] = []
-    for (const entry of updates) {
-      const record = plainObject(entry, 'intake rule update')
-      rejectUnknown(record, RULE_UPDATE_KEYS, 'intake rule update')
-      const ruleId = record['ruleId']
-      if (typeof ruleId !== 'string' || !POLICY_ID.test(ruleId)) {
-        throw new Error('assistant-proactive: intakeRuleUpdates.ruleId is invalid')
-      }
-      if (seen.has(ruleId)) {
-        throw new Error(`assistant-proactive: intakeRuleUpdates repeats ruleId ${ruleId}`)
-      }
-      seen.add(ruleId)
-      const enabled = record['enabled']
-      if (enabled !== undefined && typeof enabled !== 'boolean') {
-        throw new Error('assistant-proactive: intakeRuleUpdates.enabled must be a boolean')
-      }
-      const mode = record['mode']
-      if (mode !== undefined && mode !== 'observe' && mode !== 'auto') {
-        throw new Error('assistant-proactive: intakeRuleUpdates.mode must be "observe" or "auto"')
-      }
-      const confidenceThresholdPpm = record['confidenceThresholdPpm']
-      if (confidenceThresholdPpm !== undefined && (typeof confidenceThresholdPpm !== 'number'
-        || !Number.isSafeInteger(confidenceThresholdPpm) || confidenceThresholdPpm < 0 || confidenceThresholdPpm > 1_000_000)) {
-        throw new Error('assistant-proactive: intakeRuleUpdates.confidenceThresholdPpm must be an integer between 0 and 1000000')
-      }
-      const minUtility = record['minUtility']
-      if (minUtility !== undefined && (typeof minUtility !== 'number' || !Number.isFinite(minUtility))) {
-        throw new Error('assistant-proactive: intakeRuleUpdates.minUtility must be a finite number')
-      }
-      parsed.push(Object.freeze({
-        ruleId,
-        ...(enabled === undefined ? {} : { enabled }),
-        ...(mode === undefined ? {} : { mode }),
-        ...(confidenceThresholdPpm === undefined ? {} : { confidenceThresholdPpm }),
-        ...(minUtility === undefined ? {} : { minUtility }),
-      }))
-    }
-    return parsed
-  }
-
   /**
    * WP22 live rule overrides (`enabled`, `mode`, thresholds) without bumping
    * `policy().version` or inventing ceilings.
    */
   applyIntakeRuleUpdates(updates: readonly unknown[]): readonly ProactiveIntakeRuleOverride[] {
-    const parsed = this.#parseIntakeRuleUpdates(updates)
-    const staged = new Map(this.#ruleOverrides)
-    for (const item of parsed) {
-      const prior = staged.get(item.ruleId)
-      const enabled = item.enabled ?? prior?.enabled ?? true
-      const mode = item.mode ?? prior?.mode
-      const confidenceThresholdPpm = item.confidenceThresholdPpm ?? prior?.confidenceThresholdPpm
-      const minUtility = item.minUtility ?? prior?.minUtility
-      staged.set(item.ruleId, Object.freeze({
-        ruleId: item.ruleId,
-        enabled,
-        ...(mode === undefined ? {} : { mode }),
-        ...(confidenceThresholdPpm === undefined ? {} : { confidenceThresholdPpm }),
-        ...(minUtility === undefined ? {} : { minUtility }),
-      }))
-    }
-    if (staged.size > MAX_INTAKE_RULE_OVERRIDES) {
-      throw new Error(`assistant-proactive: at most ${MAX_INTAKE_RULE_OVERRIDES} intake rule overrides may be active`)
-    }
-    this.#ruleOverrides.clear()
-    for (const [key, value] of staged) this.#ruleOverrides.set(key, value)
-    return this.intakeRuleOverrides()
+    return applyIntakeRuleUpdatesToMap(this.#ruleOverrides, updates)
   }
 
   /**
@@ -551,26 +593,11 @@ export class IntakeEvaluationProducer {
    * without bumping `policy().version`: clears removed rules and reverted fields.
    */
   reconcileIntakeRuleUpdates(updates: readonly unknown[]): readonly ProactiveIntakeRuleOverride[] {
-    const parsed = this.#parseIntakeRuleUpdates(updates)
-    const next = new Map<string, ProactiveIntakeRuleOverride>()
-    for (const item of parsed) {
-      next.set(item.ruleId, Object.freeze({
-        ruleId: item.ruleId,
-        enabled: item.enabled ?? true,
-        ...(item.mode === undefined ? {} : { mode: item.mode }),
-        ...(item.confidenceThresholdPpm === undefined ? {} : { confidenceThresholdPpm: item.confidenceThresholdPpm }),
-        ...(item.minUtility === undefined ? {} : { minUtility: item.minUtility }),
-      }))
-    }
-    this.#ruleOverrides.clear()
-    for (const [key, value] of next) this.#ruleOverrides.set(key, value)
-    return this.intakeRuleOverrides()
+    return reconcileIntakeRuleUpdatesToMap(this.#ruleOverrides, updates)
   }
 
   intakeRuleOverrides(): readonly ProactiveIntakeRuleOverride[] {
-    return Object.freeze(
-      [...this.#ruleOverrides.values()].sort((a, b) => (a.ruleId < b.ruleId ? -1 : a.ruleId > b.ruleId ? 1 : 0)),
-    )
+    return sortedIntakeRuleOverrides(this.#ruleOverrides)
   }
 
   /** The exact Host-only registration WorkItems accepts. */

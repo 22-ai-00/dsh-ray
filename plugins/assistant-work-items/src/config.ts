@@ -141,7 +141,7 @@ export interface NormalizedDiagnosis {
   readonly maxToolCalls: number
   readonly maxOutputTokens: number
   readonly timeoutMs: number
-  readonly expiresAt: number
+  readonly expiresAt?: number
 }
 
 export interface ScopeConfig {
@@ -358,11 +358,11 @@ const scopeSchema = Schema.object({
   preset: Schema.string().required(),
   principalId: Schema.string().required(),
   ownerRouteId: Schema.string().required(),
-  expiresAt: Schema.number().step(1).required(),
+  expiresAt: Schema.number().step(1),
 })
 
 const admissionSchema = Schema.object({
-  allowedKinds: Schema.array(Schema.string()).default([]),
+  allowedKinds: Schema.union([Schema.const(undefined), Schema.array(Schema.string())]),
   maxOpenItems: Schema.number().step(1).min(1).max(100).default(8),
   maxAdmitsPerHour: Schema.number().step(1).min(1).max(100).default(4),
   dedupWindowMs: Schema.number().step(1).min(3_600_000).max(2_592_000_000).default(604_800_000),
@@ -407,7 +407,7 @@ const sourcesSchema = Schema.object({
 /** Synchronous Standard-Schema validator used by DSH before construction. */
 export const ConfigSchema = Schema.object({
   enabled: Schema.boolean().default(true),
-  mode: Schema.union(['observe', 'active'] as const).default('observe'),
+  mode: Schema.union(['observe', 'active'] as const),
   databasePath: Schema.string(),
   workRoot: Schema.string(),
   intakeSourceId: Schema.string().default('work-items/v1'),
@@ -448,18 +448,18 @@ export const ConfigSchema = Schema.object({
   }),
   ownerRecall: Schema.object({ enabled: Schema.boolean(), linkedAliases: Schema.array(Schema.string()) }),
   ownerReportRouting: Schema.object({ linkedFallback: Schema.array(Schema.string()), prefer: Schema.union(['origin', 'recent'] as const) }),
-  ownerContinuation: Schema.object({
+  ownerContinuation: Schema.union([Schema.const(undefined), Schema.object({
     enabled: Schema.boolean().default(false), automationId: Schema.string(), allowedTools: Schema.array(Schema.string()),
     budgetId: Schema.string(), budgetAmount: Schema.number().step(1),
     maxModelCalls: Schema.number().step(1), maxToolCalls: Schema.number().step(1),
     maxOutputTokens: Schema.number().step(1), timeoutMs: Schema.number().step(1), expiresAt: Schema.number().step(1),
-  }),
-  diagnosis: Schema.object({
+  })]),
+  diagnosis: Schema.union([Schema.const(undefined), Schema.object({
     enabled: Schema.boolean().default(false),
     budgetId: Schema.string(), budgetAmount: Schema.number().step(1),
     maxModelCalls: Schema.number().step(1), maxToolCalls: Schema.number().step(1),
     maxOutputTokens: Schema.number().step(1), timeoutMs: Schema.number().step(1), expiresAt: Schema.number().step(1),
-  }),
+  })]),
 }) as Schema<Config>
 
 function fail(code: WorkItemErrorCode, message: string): never {
@@ -528,15 +528,18 @@ function normalizeScope(raw: ScopeConfig | undefined, now: number, historicalFee
   if (raw === undefined) return null
   const scope = plainObject(raw, 'scope')
   rejectUnknown(scope, SCOPE_KEYS, 'scope')
+  const expiresAt = scope['expiresAt'] === undefined
+    ? undefined
+    : integer(scope['expiresAt'], 'scope.expiresAt', 1, Number.MAX_SAFE_INTEGER)
   const normalized: WorkItemScope = {
     workspace: assertAbsolute(text(scope['workspace'], 'scope.workspace', 4_096), 'scope.workspace'),
     preset: text(scope['preset'], 'scope.preset', 128),
     principalId: text(scope['principalId'], 'scope.principalId', 256),
     ownerRouteId: text(scope['ownerRouteId'], 'scope.ownerRouteId', 256),
-    expiresAt: integer(scope['expiresAt'], 'scope.expiresAt', 1, Number.MAX_SAFE_INTEGER),
+    ...(expiresAt === undefined ? {} : { expiresAt }),
   }
   if (!PRESET.test(normalized.preset)) fail('invalid-input', 'scope.preset has an invalid shape')
-  if (!historicalFeedback && normalized.expiresAt <= now) fail('invalid-input', 'scope.expiresAt must be in the future')
+  if (!historicalFeedback && expiresAt !== undefined && expiresAt <= now) fail('invalid-input', 'scope.expiresAt must be in the future')
   return Object.freeze(normalized)
 }
 
@@ -637,14 +640,19 @@ function normalizeDiagnosis(raw: DiagnosisConfig | undefined, scope: WorkItemSco
   if (value['enabled'] === undefined || value['enabled'] === false) return undefined
   if (value['enabled'] !== true) fail('invalid-input', 'diagnosis.enabled must be a boolean')
   if (scope === null) fail('invalid-input', 'diagnosis requires an explicit owner scope')
-  const expiresAt = integer(value['expiresAt'], 'diagnosis.expiresAt', 1, Number.MAX_SAFE_INTEGER)
-  if ((!historicalFeedback && expiresAt <= now) || expiresAt > scope.expiresAt) fail('invalid-input', 'diagnosis expiry must be future and no later than the owner scope')
+  const expiresAt = value['expiresAt'] === undefined
+    ? undefined
+    : integer(value['expiresAt'], 'diagnosis.expiresAt', 1, Number.MAX_SAFE_INTEGER)
+  if (expiresAt !== undefined && ((!historicalFeedback && expiresAt <= now) || (scope.expiresAt !== undefined && expiresAt > scope.expiresAt))) {
+    fail('invalid-input', 'diagnosis expiry must be future and no later than the owner scope')
+  }
   return Object.freeze({ enabled: true, budgetId: text(value['budgetId'], 'diagnosis.budgetId', 200),
     budgetAmount: integer(value['budgetAmount'], 'diagnosis.budgetAmount', 1, 10_000_000),
     maxModelCalls: integer(value['maxModelCalls'], 'diagnosis.maxModelCalls', 1, 100),
     maxToolCalls: integer(value['maxToolCalls'], 'diagnosis.maxToolCalls', 1, 1000),
     maxOutputTokens: integer(value['maxOutputTokens'], 'diagnosis.maxOutputTokens', 1, 131072),
-    timeoutMs: integer(value['timeoutMs'], 'diagnosis.timeoutMs', 1000, 300000), expiresAt })
+    timeoutMs: integer(value['timeoutMs'], 'diagnosis.timeoutMs', 1000, 300000),
+    ...(expiresAt === undefined ? {} : { expiresAt }) })
 }
 
 /** True when at least one automatic signal source is armed. */
@@ -987,6 +995,13 @@ function normalizeOwnerContinuation(raw: unknown, scope: WorkItemScope | null, w
     fail('invalid-input', 'continuation tools require claim/report/context and cannot include foreground or diagnosis capabilities')
   }
   return Object.freeze({ ...budget, automationId: id, allowedTools: Object.freeze(tools.sort()) })
+}
+
+/** Return the earlier defined expiry timestamp, if any. */
+export function minDefinedExpiry(a?: number, b?: number): number | undefined {
+  if (a === undefined) return b
+  if (b === undefined) return a
+  return Math.min(a, b)
 }
 
 /** True only when external admission and dispatch may happen. */

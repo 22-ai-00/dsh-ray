@@ -25,7 +25,7 @@ import type { AgentPresetRegistry as AgentPresets } from '@deepseek-ai/dsh-agent
 import { ReasoningEffortId, createUserMessage, type GenerateOptions, type LlmRuntime, type StreamChunk } from '@deepseek-ai/dsh-llm'
 import { appendPluginRecord, SessionId, type SessionEvent } from '@deepseek-ai/dsh-session'
 import type { AssistantDeliveryService } from '@dsh-ray/assistant-delivery'
-import type { AssistantPolicyService, PolicyBudgetConfig } from '@dsh-ray/assistant-policy'
+import type { AssistantPolicyService, PolicyBudgetConfig, PolicyDecision, PolicyRequest } from '@dsh-ray/assistant-policy'
 import { resolveLlmRouteCapability } from '@dsh-ray/llm-route-capabilities'
 import {
   HostAutomationExecutorRegistry,
@@ -179,6 +179,102 @@ export class AutomationBudgetReplayError extends AutomationRunnerFailureError {
 
 export const AUTOMATION_RUN_BUDGET_METRIC = 'automation-runs'
 const RECOVERY_HOST_EXECUTOR_ID = 'assistant-recovery'
+
+const SYSTEM_COGNITIVE_GROWTH_OWNERS = new Set<string>([
+  'assistant-dreaming',
+  'assistant-growth-usage',
+  'assistant-growth-experiments',
+  'assistant-memory-learning',
+  'assistant-work-items-diagnosis',
+  'assistant-work-items-continuation',
+  'assistant-proactive',
+  'assistant-proactive/v1',
+  'assistant-association',
+  'assistant-heartbeat',
+  'assistant-goals',
+])
+
+interface RayFreeEnergyPort {
+  energySnapshot?: () => {
+    windDown?: boolean
+    freeRemainingTokens?: number
+  }
+  checkFreeEnergyBudget?: (requestedTokens: number) => {
+    allowed: boolean
+    reason: string
+  }
+  tryConsumeFreeEnergy?: (tokens: number, source: string, sessionId?: string) => unknown
+  setSessionRole?: (
+    sessionId: string,
+    role: 'front-consciousness' | 'worker-free' | 'worker-owner' | 'reflection',
+  ) => void
+}
+
+function isSystemCognitiveGrowthAutomation(automation: AutomationRunnerInput['automation']): boolean {
+  return automation.owner !== undefined && SYSTEM_COGNITIVE_GROWTH_OWNERS.has(automation.owner)
+}
+
+function resolveRayFreeEnergyPort(policy: AssistantPolicyService): RayFreeEnergyPort | undefined {
+  const raySelf = (policy as { raySelf?: RayFreeEnergyPort } | undefined)?.raySelf
+  if (raySelf === undefined || raySelf === null || typeof raySelf !== 'object') return undefined
+  if (typeof raySelf.checkFreeEnergyBudget !== 'function' && typeof raySelf.energySnapshot !== 'function') {
+    return undefined
+  }
+  return raySelf
+}
+
+function checkSystemCognitivePreflightPolicy(
+  policy: AssistantPolicyService,
+  automation: AutomationRunnerInput['automation'],
+  definition: AutomationRunnerInput['automation']['definition'],
+): string | undefined {
+  const policyExt = policy as {
+    getEmergencyStop?: () => { enabled?: boolean }
+    evaluate?: (request: PolicyRequest) => PolicyDecision
+  }
+  if (policyExt.getEmergencyStop?.()?.enabled === true) {
+    return 'emergency-stop'
+  }
+  if (typeof policyExt.evaluate === 'function') {
+    const decision = policyExt.evaluate({
+      subject: {
+        kind: 'background',
+        id: automation.id,
+        workspace: definition.workspace,
+        principal: definition.principal,
+      },
+      action: 'execute',
+      resource: { kind: 'automation', id: automation.id },
+      context: { initiator: 'background' },
+    })
+    if (decision.effect === 'deny' && decision.reasonCode !== 'default-deny') {
+      return /^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$/u.test(decision.reasonCode)
+        ? decision.reasonCode
+        : 'policy-denied'
+    }
+  }
+  return undefined
+}
+
+function checkFreeEnergyDeniedCode(freeEnergyPort: RayFreeEnergyPort): string | undefined {
+  if (typeof freeEnergyPort.checkFreeEnergyBudget === 'function') {
+    const check = freeEnergyPort.checkFreeEnergyBudget(1)
+    if (!check.allowed) {
+      return /^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$/u.test(check.reason)
+        ? check.reason
+        : 'free-energy-exhausted'
+    }
+    return undefined
+  }
+  if (typeof freeEnergyPort.energySnapshot === 'function') {
+    const snap = freeEnergyPort.energySnapshot()
+    if (snap.windDown === true) return 'daily-energy-wind-down'
+    if (typeof snap.freeRemainingTokens === 'number' && snap.freeRemainingTokens <= 0) {
+      return 'free-energy-exhausted'
+    }
+  }
+  return undefined
+}
 
 /**
  * Bind a Host reservation to the exact immutable execution snapshot.  The
@@ -352,9 +448,31 @@ class NativeAgentExecution implements AutomationRunner {
       }
       const allowed = new Set(input.occurrence.dryRun ? [] : definition.allowedTools)
       if (input.signal.aborted) throw new Error('assistant-automations: run was cancelled before Agent creation')
+      const freeEnergyPort = budgetId === undefined && !this.allowUnbudgetedExecution
+        && isSystemCognitiveGrowthAutomation(input.automation)
+        ? resolveRayFreeEnergyPort(this.policy)
+        : undefined
+      if (freeEnergyPort !== undefined) {
+        const denyCode = checkSystemCognitivePreflightPolicy(this.policy, input.automation, definition)
+        if (denyCode !== undefined) {
+          throw Object.assign(
+            new Error(`assistant-automations: background execution denied by policy: ${denyCode}`),
+            { name: 'AssistantPolicyError', code: denyCode },
+          )
+        }
+      }
       phase = 'budget-reservation'
       if (budgetId === undefined && !this.allowUnbudgetedExecution) {
-        throw new Error('assistant-automations: a configured budget is required for unattended execution')
+        if (freeEnergyPort === undefined) {
+          throw new Error('assistant-automations: a configured budget is required for unattended execution')
+        }
+        const freeDenyCode = checkFreeEnergyDeniedCode(freeEnergyPort)
+        if (freeDenyCode !== undefined) {
+          throw Object.assign(
+            new Error(`assistant-automations: free-energy budget denied: ${freeDenyCode}`),
+            { code: freeDenyCode },
+          )
+        }
       }
       if (budgetId !== undefined) assertAutomationRunBudget(this.policy, budgetId)
       const agentPresets = (this.hostContract ? undefined : this.ctx.get('agentPresets')) as Pick<AgentPresets, 'mount' | 'resolve'> | undefined
@@ -400,6 +518,9 @@ class NativeAgentExecution implements AutomationRunner {
         if (resolved.provider !== contract.provider || resolved.model !== contract.model || resolved.reasoningEffort !== contract.reasoningEffort
           || resolved.maxTokens !== contract.maxOutputTokens) throw new Error('assistant-automations: resolved Host supplier differs from frozen contract')
         this.hostContract.deadline.check()
+      }
+      if (freeEnergyPort !== undefined) {
+        freeEnergyPort.setSessionRole?.(input.sessionId, 'worker-free')
       }
       phase = 'agent-creation'
       agentCreationSubmitted = true
@@ -669,6 +790,17 @@ class NativeAgentExecution implements AutomationRunner {
       sideEffectState = 'possible'
       phase = 'session-flush'
       await sessions.flush(agent.session)
+      if (freeEnergyPort !== undefined && !input.occurrence.dryRun) {
+        const recordedSessionTokens = (typeof summary.usage.inputTokens === 'number' ? summary.usage.inputTokens : 0)
+          + (typeof summary.usage.outputTokens === 'number' ? summary.usage.outputTokens : 0)
+        if (recordedSessionTokens === 0) {
+          try {
+            freeEnergyPort.tryConsumeFreeEnergy?.(1, `assistant-automations:${input.automation.id}`, input.sessionId)
+          } catch {
+            // Best-effort accounting: capacity was already checked before execution.
+          }
+        }
+      }
       if (reservationId !== undefined) {
         phase = 'budget-settlement'
         this.policy.finalize(reservationId, definition.budgetAmount!)
@@ -884,17 +1016,61 @@ export class HostAutomationRunner implements AutomationRunner {
     let replayedFinalizedRecoveryBudget = false
     let executionStarted = false
     let settlementAttempted = false
+    let freeEnergyConsumed = false
     let nativeResult: AutomationRunnerResult | undefined
+    const freeEnergyPort = budgetId === undefined && !this.allowUnbudgetedExecution
+      && isSystemCognitiveGrowthAutomation(input.automation)
+      ? resolveRayFreeEnergyPort(this.policy)
+      : undefined
+    const recordFreeEnergyRun = () => {
+      if (freeEnergyPort === undefined || input.occurrence.dryRun || freeEnergyConsumed) return
+      freeEnergyConsumed = true
+      const nativeUsage = nativeResult?.usage
+      const nativeTokens = (typeof nativeUsage?.inputTokens === 'number' ? nativeUsage.inputTokens : 0)
+        + (typeof nativeUsage?.outputTokens === 'number' ? nativeUsage.outputTokens : 0)
+      if (nativeTokens > 0) return
+      try {
+        freeEnergyPort.tryConsumeFreeEnergy?.(1, `assistant-automations:${input.automation.id}`, input.sessionId)
+      } catch {
+        // Best-effort accounting: free-energy capacity was checked before execution.
+      }
+    }
     try {
+      if (freeEnergyPort !== undefined) {
+        const denyCode = checkSystemCognitivePreflightPolicy(this.policy, input.automation, definition)
+        if (denyCode !== undefined) {
+          throw new AutomationRunnerFailureError(
+            `assistant-automations: background Host execution denied by policy: ${denyCode}`,
+            this.hostDiagnostic(definition, {
+              failureClass: 'policy', failurePhase: 'preflight',
+              failureCode: denyCode, sideEffectState: 'none',
+              retryability: 'after-intervention', budgetSettlementState,
+            }),
+          )
+        }
+      }
       if (budgetId === undefined && !this.allowUnbudgetedExecution) {
-        throw new AutomationRunnerFailureError(
-          'assistant-automations: a configured budget is required for unattended Host execution',
-          this.hostDiagnostic(definition, {
-            failureClass: 'budget', failurePhase: 'budget-reservation',
-            failureCode: 'automation-budget-required', sideEffectState: 'none',
-            retryability: 'after-intervention', budgetSettlementState,
-          }),
-        )
+        if (freeEnergyPort === undefined) {
+          throw new AutomationRunnerFailureError(
+            'assistant-automations: a configured budget is required for unattended Host execution',
+            this.hostDiagnostic(definition, {
+              failureClass: 'budget', failurePhase: 'budget-reservation',
+              failureCode: 'automation-budget-required', sideEffectState: 'none',
+              retryability: 'after-intervention', budgetSettlementState,
+            }),
+          )
+        }
+        const freeDenyCode = checkFreeEnergyDeniedCode(freeEnergyPort)
+        if (freeDenyCode !== undefined) {
+          throw new AutomationRunnerFailureError(
+            `assistant-automations: free-energy budget denied for Host execution: ${freeDenyCode}`,
+            this.hostDiagnostic(definition, {
+              failureClass: 'budget', failurePhase: 'budget-reservation',
+              failureCode: freeDenyCode, sideEffectState: 'none',
+              retryability: 'after-intervention', budgetSettlementState,
+            }),
+          )
+        }
       }
       if (budgetId !== undefined) {
         assertAutomationRunBudget(this.policy, budgetId)
@@ -997,6 +1173,9 @@ export class HostAutomationRunner implements AutomationRunner {
           'Host executor changed between availability proof and execution',
         )
       }
+      if (freeEnergyPort !== undefined) {
+        freeEnergyPort.setSessionRole?.(input.sessionId, 'worker-free')
+      }
       executionStarted = true
       let hostResult = await this.registry.execute(exactProof, {
         occurrenceId: input.occurrence.id,
@@ -1019,6 +1198,7 @@ export class HostAutomationRunner implements AutomationRunner {
         this.policy.finalize(reservationId, definition.budgetAmount!)
         budgetSettlementState = 'finalized'
       }
+      recordFreeEnergyRun()
       // Reserving/finalizing a durable budget is itself an external effect.
       const sideEffectState: AutomationSideEffectState = nativeResult?.outcome === 'unknown' ? 'unknown'
         : reservationId === undefined && !replayedFinalizedRecoveryBudget ? hostResult.sideEffectState : 'possible'
@@ -1043,6 +1223,7 @@ export class HostAutomationRunner implements AutomationRunner {
       }
     } catch (error) {
       if (!executionStarted && (error instanceof AutomationRunnerFailureError || error instanceof AutomationRunnerAmbiguousError)) throw error
+      if (executionStarted) recordFreeEnergyRun()
       let settlementFailed = settlementAttempted && budgetSettlementState === 'reserved'
       if (settlementFailed) budgetSettlementState = 'unknown'
       if (reservationId !== undefined && budgetSettlementState === 'reserved' && !settlementAttempted) {

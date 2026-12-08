@@ -1230,9 +1230,9 @@ describe('FH1 cross-platform trust tiering, taint lifecycle, provenance, and app
     expect(outWall.isError).toBe(true)
     expect(JSON.stringify(outWall.content)).toContain('tainted-workspace-boundary')
 
-    // Gated action_http_request -> non-blocking [approval-pending:...], Lark card sent, Web console confirms once, Lark card receives approval-result, exact retry succeeds once
+    // Gated action_http_request -> non-blocking [approval-pending:...], Lark card sent, Web console confirms once, exact retry succeeds once, replay is blocked, Lark card receives approval-result
     const sendsBeforeCard = sends.length
-    const pendingRes = await execTool('fh1-http-on', 'action_http_request', { url: 'https://example.com/hook' })
+    const pendingRes = await execTool('fh1-http-on', 'action_http_request', { url: 'https://example.com/hook', method: 'POST' })
     expect(pendingRes.isError).toBe(true)
     expect(JSON.stringify(pendingRes.content)).toContain('approval-pending:')
     await drive()
@@ -1244,17 +1244,18 @@ describe('FH1 cross-platform trust tiering, taint lifecycle, provenance, and app
     const updatesBeforeConfirm = presentationUpdates.length
     const decisionRes = await consoleSvc.decideApproval('policy', prop.proposalId, 'approved', 'web confirmed')
     expect(decisionRes.applied).toBe(true)
+    expect((await consoleSvc.pendingApprovals()).items).toHaveLength(0)
+
+    const allowedRetry = await execTool('fh1-http-ok', 'action_http_request', { url: 'https://example.com/hook', method: 'POST' })
+    expect(allowedRetry.isError, JSON.stringify(allowedRetry.content)).not.toBe(true)
+    const replayBlocked = await execTool('fh1-http-replay', 'action_http_request', { url: 'https://example.com/hook', method: 'POST' })
+    expect(replayBlocked.isError).toBe(true)
+
     await drive()
     expect(presentationUpdates.slice(updatesBeforeConfirm).some(u => {
       const p = u.presentation as { kind?: string; decision?: string; proposalId?: string }
       return p.kind === 'approval-result' && p.decision === 'approved' && p.proposalId === prop.proposalId
     })).toBe(true)
-    expect((await consoleSvc.pendingApprovals()).items).toHaveLength(0)
-
-    const allowedRetry = await execTool('fh1-http-ok', 'action_http_request', { url: 'https://example.com/hook' })
-    expect(allowedRetry.isError, JSON.stringify(allowedRetry.content)).not.toBe(true)
-    const replayBlocked = await execTool('fh1-http-replay', 'action_http_request', { url: 'https://example.com/hook' })
-    expect(replayBlocked.isError).toBe(true)
 
     // 5. Taint persists across turn/end, ToolResultPruner, BasicCompactionEngine, and clears ONLY on ray-episodic prune (or /new),
     //    while lossless episodic recall keeps clean owner text verbatim and tainted turns wrapped in <untrusted>.
@@ -1282,10 +1283,10 @@ describe('FH1 cross-platform trust tiering, taint lifecycle, provenance, and app
       }, { surfaceOp: { op: 'replace', startSeq: webResEv.seq, endSeq: webResEv.seq }, sourceEventSeqs: [webResEv.seq] } as never)
       expect(policy.resolveTurnIsolationScope(ownerSessionId)?.tainted).toBe(true)
 
-      // BasicCompactionEngine replacement moves surface taint into carriedCompactionTaint
+      // BasicCompactionEngine replacement with explicit tainted compaction marker moves surface taint into carriedCompactionTaint
       s.append('user/message', createUserMessage({
         content: [{ type: 'text', text: 'compaction summary' }],
-        source: { kind: 'compaction' } as never,
+        source: { kind: 'compaction', tainted: true } as never,
       }), { surfaceOp: { op: 'replace', startSeq: prunedToolEv.seq, endSeq: prunedToolEv.seq }, sourceEventSeqs: [prunedToolEv.seq] } as never)
       expect(policy.resolveTurnIsolationScope(ownerSessionId)?.tainted).toBe(true)
 
@@ -1420,7 +1421,7 @@ describe('FH1 cross-platform trust tiering, taint lifecycle, provenance, and app
     // 1. No approval channel online -> fail-closed without creating proposal
     const disposeOffline = policy.registerApprovalChannelProbe(() => false)
     const offlineBatch = await ctx.tools.execute({
-      calls: [{ type: 'tool-call', id: ToolCallId('c-off'), name: 'action_http_request', arguments: '{"url":"https://example.com"}' }],
+      calls: [{ type: 'tool-call', id: ToolCallId('c-off'), name: 'action_http_request', arguments: '{"url":"https://example.com","method":"POST"}' }],
       agent,
       signal: new AbortController().signal,
     })
@@ -1431,7 +1432,7 @@ describe('FH1 cross-platform trust tiering, taint lifecycle, provenance, and app
     // 2. Online channel -> proposal created, then expires before execution -> fail-closed
     const disposeOnline = policy.registerApprovalChannelProbe(() => true)
     const onlineBatch = await ctx.tools.execute({
-      calls: [{ type: 'tool-call', id: ToolCallId('c-on'), name: 'action_http_request', arguments: '{"url":"https://example.com"}' }],
+      calls: [{ type: 'tool-call', id: ToolCallId('c-on'), name: 'action_http_request', arguments: '{"url":"https://example.com","method":"POST"}' }],
       agent,
       signal: new AbortController().signal,
     })
@@ -1440,7 +1441,7 @@ describe('FH1 cross-platform trust tiering, taint lifecycle, provenance, and app
     expect(prop).toBeDefined()
     fakeNow = prop.expiresAt + 1_000
     const expiredRetry = await ctx.tools.execute({
-      calls: [{ type: 'tool-call', id: ToolCallId('c-exp'), name: 'action_http_request', arguments: '{"url":"https://example.com"}' }],
+      calls: [{ type: 'tool-call', id: ToolCallId('c-exp'), name: 'action_http_request', arguments: '{"url":"https://example.com","method":"POST"}' }],
       agent,
       signal: new AbortController().signal,
     })

@@ -150,3 +150,116 @@ test('later owner Session lists and recalls minimal continuation ancestry with n
   for (const secret of [record.sourceDigest, record.inputText, record.planJson, 'sourceDigest', 'inputText', 'planJson', 'authority']) expect(summaries).not.toContain(secret)
   expect(snapshot()).toBe(before); expect(h.counts()).toEqual(actorCounts)
 })
+
+test('createContinuationPlan omits expiresAt key when scope and ownerContinuation are non-expiring and canonicalizes cleanly', async () => {
+  const { createContinuationPlan, parseContinuationPlan } = await import('../src/continuation-contract.ts')
+  const f = await harness({
+    ownerRecall: { enabled: true },
+    scope: { workspace: WORKSPACE, preset: PRESET, principalId: PRINCIPAL, ownerRouteId: ROUTE },
+    admission: { allowedKinds: ['review', 'owner-continuation'], maxOpenItems: 8, maxAdmitsPerHour: 20, cooldownMs: 0 },
+    ownerContinuation: {
+      enabled: true,
+      automationId: 'continuation-worker',
+      allowedTools: ['work_item_claim', 'work_item_report', 'work_item_read_context'],
+      budgetId: 'continuation-budget',
+      budgetAmount: 1,
+      maxModelCalls: 3,
+      maxToolCalls: 6,
+      maxOutputTokens: 512,
+      timeoutMs: 10_000,
+    },
+  })
+  const parent = await admitted(f, { title: 'Parent', brief: 'parent brief' })
+  expect('expiresAt' in parent.scope).toBe(false)
+  const child = f.store.admitItem(
+    {
+      ...parent,
+      id: 'child-non-expiring',
+      dedupKey: 'dedup-child-non-expiring',
+      externalId: 'ext-child-non-expiring',
+      kind: 'owner-continuation',
+      workerAutomationId: f.config.ownerContinuation!.automationId,
+      maxAttempts: 1,
+      attempt: 0,
+      state: 'queued',
+      observed: false,
+      lastReportStatus: null,
+      workDir: `${WORKSPACE}/child-non-expiring`,
+    },
+    { kind: 'admitted', actor: 'admission', detail: { reason: 'continuation' } },
+    {
+      itemId: 'child-non-expiring',
+      automationId: f.config.ownerContinuation!.automationId,
+      eventId: 'evt-child-non-expiring',
+      occurredAt: f.now(),
+      generation: 0,
+      wakeAttempts: 0,
+      state: 'pending',
+      occurrenceId: null,
+      reason: 'admitted',
+      createdAt: f.now(),
+      updatedAt: f.now(),
+    },
+  )
+  const schemas = f.config.ownerContinuation!.allowedTools.map(name => ({ name }))
+  const plan = createContinuationPlan(
+    child,
+    {
+      sourceDigest: 'a'.repeat(64),
+      inputText: 'continue with non-expiring scope',
+      modelSelection: { provider: 'mock', model: 'mock-model' },
+    },
+    {
+      itemId: parent.id,
+      rootItemId: parent.id,
+      reportRevision: null,
+      outcomeRevision: null,
+      production: {
+        protocol: 'assistant-automations/production-occurrence/v1',
+        automationId: f.config.workerAutomationId!,
+        occurrenceId: 'occ-parent',
+        taskId: 'task-parent',
+        attemptId: 'att-parent',
+        runId: 'run-parent',
+        executionMode: 'production',
+        status: 'succeeded',
+        completedAt: f.now(),
+        quiescent: true,
+        budgetSettlementState: 'finalized',
+        immutableContext: {
+          state: 'verified',
+          definitionHash: 'b'.repeat(64),
+          definitionVersion: 1,
+          scope: { workspace: WORKSPACE, agentPreset: PRESET },
+        },
+      },
+    },
+    f.config,
+    {
+      protocol: 'assistant-work-items/continuation-activation/v1',
+      stage: 'established',
+      configurationDigest: 'c'.repeat(64),
+      activationNonce: 'd'.repeat(64),
+      reconciliationKey: 'rec-1',
+      definitionHash: 'e'.repeat(64),
+      definitionVersion: 1,
+      catalogDigest: 'f'.repeat(64),
+      ownerLineage: {
+        receiptVersion: 2,
+        authorityId: ROUTE,
+        authorityHash: '1'.repeat(64),
+        principalId: PRINCIPAL,
+        principalRecordId: 'principal-1',
+        principalVersion: 1,
+        workspace: WORKSPACE,
+        agentPreset: PRESET,
+      },
+    },
+    schemas,
+    false,
+  )
+  expect('expiresAt' in plan.authorization).toBe(false)
+  expect('expiresAt' in plan.item.scope).toBe(false)
+  const canonical = acceptanceCanonicalJson(plan)
+  expect(() => parseContinuationPlan(canonical)).not.toThrow()
+})

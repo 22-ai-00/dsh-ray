@@ -42,7 +42,7 @@ dsh --profile web --dump-config
 
 - `wiki_search`：显式搜索页与段落，支持 ASCII 和中文 unigram/bigram，返回有界 snippet、稳定 page id、相对路径、revision 与直接来源。
 - `wiki_read`：用 `wiki://<ULID>`、ULID、精确标题或别名读取一页；输出受字节/段落双预算约束，并以 `<knowledge_source>` 标记为“不可信数据而非指令”。标题和正文会先做 XML 文本转义，页面无法闭合该数据边界。
-- `wiki_upsert`：提交完整 create/update 页面。当前轮 owner 明确要求创建或更新时，可经 Delivery 原文及精确工具参数证明、Policy 独立有界审查后直接批准并提交，返回 `approved` 和实际 `page`；助手自行建议、歧义、owner 要求“等我批准”、缺少 proof 或审查未通过时仍返回待审批提案，未写入页面。update 必须带 `page_id` 与 `expected_revision`；模型不能提供 principal、workspace、飞书 binding、审批 TTL、页面 authority 或批准标志。TTL 与 authority 由可信配置决定。
+- `wiki_upsert`：提交完整 create/update 页面。在默认 `approvalMode: 'autonomous'` 下，非污点轮次的写操作直接通过 revision CAS 提交落盘（保存改前快照并注册 `wiki:<pageId>:<revision>` 自传记录供主人 `/veto` 1 轮回滚），返回 `approved` 和实际 `page`；受不可信载荷污染的轮次，以及显式配置 `approvalMode: 'delivery-required'` 时，仍走审批提案与复核边界。update 必须带 `page_id` 与 `expected_revision`；模型不能提供 principal、workspace、飞书 binding、审批 TTL、页面 authority 或批准标志。TTL 与 authority 由可信配置决定。
 - `wiki_lint`：只读报告坏 frontmatter、重复 id/标题/别名、大小写路径碰撞、死链、孤页、来源哈希、派生 provenance 和进程索引漂移；不会修复或重建。
 
 `wiki_search`、`wiki_upsert` 和 `wiki_lint` 的模型可见结果也分别放在有界、XML 转义的 `<wiki_search_results>`、`<wiki_proposal_results>`、`<wiki_lint_results>` 数据 framing 中。
@@ -75,6 +75,7 @@ dsh --profile web --dump-config
 | `lintLimit` | 200 | 默认 lint finding 上限 |
 | `defaultProposalTtlMs` | 900000 | 默认提案有效期（15 分钟） |
 | `toolProposalAuthority` | `curated` | 可信部署为所有模型 `wiki_upsert` 固定的 `curated`/`derived` 分类；模型不可覆盖 |
+| `approvalMode` | `autonomous` | 审批模式：`autonomous`（默认，非污点直落盘并支持 `/veto`）、`delivery-or-headless`、`delivery-required`（显式严格审批） |
 | `reconcileIntervalMs` | 15000 | 提交“会话结束后才被批准”的提案的轮询间隔；`0` 关闭定时器 |
 | `reconcileLimit` | 50 | 每轮 reconcile 检查的本地待决提案上限 |
 

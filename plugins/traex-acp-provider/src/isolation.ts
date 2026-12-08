@@ -3,6 +3,7 @@ import {
   resolveSandboxCacheDirs,
   resolveUnifiedDenyPaths,
   wrapHostArgvWithOsIsolation,
+  type IsolationSandboxMode,
   type TurnIsolationScope,
   type TurnIsolationScopeProvider,
 } from '@dsh-ray/assistant-isolation'
@@ -44,8 +45,23 @@ function assertCommandExistsOnHost(command: string, pathEnv: string | undefined)
 }
 
 const BLOCKED_HOST_RUNTIME_ENV_KEYS = new Set(['DBUS_SESSION_BUS_ADDRESS', 'XDG_RUNTIME_DIR'])
+const OFFLINE_STRIPPED_NETWORK_ENV_KEYS = new Set([
+  'HTTP_PROXY',
+  'HTTPS_PROXY',
+  'ALL_PROXY',
+  'FTP_PROXY',
+  'NO_PROXY',
+  'SSL_CERT_FILE',
+  'SSL_CERT_DIR',
+  'NODE_EXTRA_CA_CERTS',
+  'REQUESTS_CA_BUNDLE',
+  'CURL_CA_BUNDLE',
+])
 
-function sanitizeIsolationInputEnv(env: NodeJS.ProcessEnv): {
+function sanitizeIsolationInputEnv(
+  env: NodeJS.ProcessEnv,
+  allowNetwork: boolean,
+): {
   readonly scrubbedEnv: Record<string, string>
   readonly extraAllowedEnvKeys: string[]
 } {
@@ -53,7 +69,9 @@ function sanitizeIsolationInputEnv(env: NodeJS.ProcessEnv): {
   const extraAllowedEnvKeys: string[] = []
   for (const [key, value] of Object.entries(env)) {
     if (typeof value !== 'string') continue
-    if (BLOCKED_HOST_RUNTIME_ENV_KEYS.has(key.toUpperCase()) || isForbiddenSandboxEnvKey(key)) continue
+    const upper = key.toUpperCase()
+    if (BLOCKED_HOST_RUNTIME_ENV_KEYS.has(upper) || isForbiddenSandboxEnvKey(key)) continue
+    if (!allowNetwork && OFFLINE_STRIPPED_NETWORK_ENV_KEYS.has(upper)) continue
     scrubbedEnv[key] = value
     extraAllowedEnvKeys.push(key)
   }
@@ -69,12 +87,18 @@ export function wrapTraexWithOsIsolation(input: {
   readonly sessionId?: string
   readonly turnIsolationScope?: TurnIsolationScope
   readonly resolveTurnIsolationScope?: TurnIsolationScopeProvider
+  readonly sandboxMode?: IsolationSandboxMode
+  readonly allowNetwork?: boolean
 }): IsolatedAcpSpawnConfig {
   assertCommandExistsOnHost(input.command, input.env['PATH'])
 
   const scope = input.turnIsolationScope ?? input.resolveTurnIsolationScope?.(input.sessionId)
   const tainted = scope?.tainted === true
   const workspaceRoot = tainted && scope?.boundWorkspace ? scope.boundWorkspace : input.cwd
+  const isRestrictedMode = input.sandboxMode === 'workspace-write' || input.sandboxMode === 'read-only'
+  const allowNetwork = input.allowNetwork !== undefined
+    ? input.allowNetwork
+    : (!tainted || !isRestrictedMode)
 
   const homeDir = homedir()
   const dshHome = process.env['DSH_HOME'] && isAbsolute(process.env['DSH_HOME'])
@@ -105,14 +129,14 @@ export function wrapTraexWithOsIsolation(input: {
   }
 
   const sandboxCacheDirs = resolveSandboxCacheDirs(dshHome)
-  const { scrubbedEnv, extraAllowedEnvKeys } = sanitizeIsolationInputEnv(input.env)
+  const { scrubbedEnv, extraAllowedEnvKeys } = sanitizeIsolationInputEnv(input.env, allowNetwork)
   const wrapped = wrapHostArgvWithOsIsolation({
     argv: [input.command, ...input.args],
     cwd: workspaceRoot,
     denyPaths,
     writableRoots: [workspaceRoot, ...stateWritableDirs],
     sandboxCacheDirs,
-    allowNetwork: !tainted,
+    allowNetwork,
     env: scrubbedEnv,
     extraAllowedEnvKeys,
     options: {
