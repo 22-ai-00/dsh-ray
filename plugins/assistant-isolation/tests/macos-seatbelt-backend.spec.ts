@@ -34,6 +34,8 @@ import {
 import { reconcileIsolation, revokeIsolationGrant } from '../src/cli.js'
 import { IsolationLedger } from '../src/ledger.js'
 
+const TEST_MAC_UID = process.platform === 'darwin' && (process.getuid?.() ?? 0) > 0 ? process.getuid!() : 501
+
 const roots: string[] = []
 afterEach(async () => {
   for (const dir of roots.splice(0)) await rm(dir, { recursive: true, force: true })
@@ -150,7 +152,7 @@ describe('macos-seatbelt generic command profile, env, and adapter execution', (
     // Wrong platform / root uid / missing sandbox-exec
     expect(await runMacosSeatbeltCommand({
       workspacePath: ws, tmpPath: tmp, command: 'echo ok', deadline: Date.now() + 10_000, maxOutputBytes: 4096, signal: new AbortController().signal,
-    }, { platform: 'linux', uid: 501 })).toMatchObject({ status: 'failed', quiescent: true, reason: 'non-root-macos-required' })
+    }, { platform: 'linux', uid: TEST_MAC_UID })).toMatchObject({ status: 'failed', quiescent: true, reason: 'non-root-macos-required' })
 
     expect(await runMacosSeatbeltCommand({
       workspacePath: ws, tmpPath: tmp, command: 'echo ok', deadline: Date.now() + 10_000, maxOutputBytes: 4096, signal: new AbortController().signal,
@@ -158,26 +160,26 @@ describe('macos-seatbelt generic command profile, env, and adapter execution', (
 
     expect(await runMacosSeatbeltCommand({
       workspacePath: ws, tmpPath: tmp, command: 'echo ok', deadline: Date.now() + 10_000, maxOutputBytes: 4096, signal: new AbortController().signal,
-    }, { platform: 'darwin', uid: 501, verifySandboxExec: async () => false })).toMatchObject({ status: 'failed', quiescent: true, reason: 'sandbox-exec-unavailable' })
+    }, { platform: 'darwin', uid: TEST_MAC_UID, verifySandboxExec: async () => false })).toMatchObject({ status: 'failed', quiescent: true, reason: 'sandbox-exec-unavailable' })
 
     // Overbroad read-only root and writablePaths rejected
     expect(await runMacosSeatbeltCommand({
       workspacePath: ws, tmpPath: tmp, command: 'echo ok', readOnlyRoots: ['/Users'], deadline: Date.now() + 10_000, maxOutputBytes: 4096, signal: new AbortController().signal,
-    }, { platform: 'darwin', uid: 501, verifySandboxExec: async () => true })).toMatchObject({ status: 'failed', quiescent: true, reason: 'overbroad-read-only-root' })
+    }, { platform: 'darwin', uid: TEST_MAC_UID, verifySandboxExec: async () => true })).toMatchObject({ status: 'failed', quiescent: true, reason: 'overbroad-read-only-root' })
 
     expect(await runMacosSeatbeltCommand({
       workspacePath: ws, tmpPath: tmp, command: 'echo ok', writablePaths: ['/Users'], deadline: Date.now() + 10_000, maxOutputBytes: 4096, signal: new AbortController().signal,
-    }, { platform: 'darwin', uid: 501, verifySandboxExec: async () => true })).toMatchObject({ status: 'failed', quiescent: true, reason: 'overbroad-writable-path' })
+    }, { platform: 'darwin', uid: TEST_MAC_UID, verifySandboxExec: async () => true })).toMatchObject({ status: 'failed', quiescent: true, reason: 'overbroad-writable-path' })
 
     expect(await runMacosSeatbeltCommand({
       workspacePath: ws, tmpPath: tmp, command: 'echo ok', writablePaths: ['relative/w'], deadline: Date.now() + 10_000, maxOutputBytes: 4096, signal: new AbortController().signal,
-    }, { platform: 'darwin', uid: 501, verifySandboxExec: async () => true })).toMatchObject({ status: 'failed', quiescent: true, reason: 'invalid-writable-paths' })
+    }, { platform: 'darwin', uid: TEST_MAC_UID, verifySandboxExec: async () => true })).toMatchObject({ status: 'failed', quiescent: true, reason: 'invalid-writable-paths' })
 
     // Symlink in workspace rejected before spawn
     await symlink('/etc/hosts', join(ws, 'escape'))
     expect(await runMacosSeatbeltCommand({
       workspacePath: ws, tmpPath: tmp, command: 'echo ok', deadline: Date.now() + 10_000, maxOutputBytes: 4096, signal: new AbortController().signal,
-    }, { platform: 'darwin', uid: 501, verifySandboxExec: async () => true })).toMatchObject({ status: 'failed', quiescent: true, reason: 'invalid-private-workspace' })
+    }, { platform: 'darwin', uid: TEST_MAC_UID, verifySandboxExec: async () => true })).toMatchObject({ status: 'failed', quiescent: true, reason: 'invalid-private-workspace' })
     await rm(join(ws, 'escape'))
 
     // Mocked spawn exercising stdout, PGID SIGKILL on output limit, and artifact collection
@@ -224,7 +226,7 @@ describe('macos-seatbelt generic command profile, env, and adapter execution', (
       signal: new AbortController().signal,
     }, {
       platform: 'darwin',
-      uid: 501,
+      uid: TEST_MAC_UID,
       verifySandboxExec: async () => true,
       spawn: makeSpawn('ok'),
     })
@@ -249,7 +251,7 @@ describe('macos-seatbelt generic command profile, env, and adapter execution', (
       signal: new AbortController().signal,
     }, {
       platform: 'darwin',
-      uid: 501,
+      uid: TEST_MAC_UID,
       verifySandboxExec: async () => true,
       spawn: makeSpawn('ok'),
     })
@@ -266,7 +268,7 @@ describe('macos-seatbelt generic command profile, env, and adapter execution', (
       signal: new AbortController().signal,
     }, {
       platform: 'darwin',
-      uid: 501,
+      uid: TEST_MAC_UID,
       verifySandboxExec: async () => true,
       spawn: makeSpawn('overflow'),
       killProcessGroup: (pid, sig) => {
@@ -283,7 +285,7 @@ describe('macos-seatbelt generic command profile, env, and adapter execution', (
     let calls = 0
     const adapter: MacosSeatbeltAdapter = {
       platform: 'darwin',
-      uid: 501,
+      uid: TEST_MAC_UID,
       verifySandboxExec: async () => true,
       runCommand: async (input, policy) => {
         calls += 1
@@ -312,7 +314,7 @@ describe('macos-seatbelt generic command profile, env, and adapter execution', (
       maxDurationMs: 5_000,
       maxOutputBytes: 4096,
       adapter,
-    }, { platform: 'darwin', uid: 501, allowHostPaths: true })
+    }, { platform: 'darwin', uid: TEST_MAC_UID, allowHostPaths: true })
 
     try {
       const first = await runner.run('key-1', 'payload', 'stdin-val', new AbortController().signal)
@@ -371,7 +373,7 @@ describe('macos-seatbelt generic command profile, env, and adapter execution', (
 
     const macosAdapter: MacosSeatbeltAdapter = {
       platform: 'darwin',
-      uid: 501,
+      uid: TEST_MAC_UID,
       verifySandboxExec: async () => true,
       runCommand: async input => {
         const infile = await readFile(join(input.workspacePath, 'input.txt'), 'utf8')
@@ -403,7 +405,7 @@ describe('macos-seatbelt generic command profile, env, and adapter execution', (
         maxRuns: 3,
         maxTotalDurationMs: 30_000,
       }],
-    }, { platform: 'darwin', uid: 501, allowHostPaths: true, macosAdapter })
+    }, { platform: 'darwin', uid: TEST_MAC_UID, allowHostPaths: true, macosAdapter })
 
     const agentHandle = await ctx.agents.create({ sessionId: SessionId('mac-sess'), meta: { cwd: project, agentPreset: 'primary' } })
     try {
@@ -673,6 +675,58 @@ describe.skipIf(process.platform !== 'darwin')('real macOS sandbox-exec command 
     expect(taintedParsed['netConnected']).toBeUndefined()
     expect(['EPERM', 'EACCES', 'ECONNREFUSED']).toContain(taintedParsed['netErr'])
 
+    // Loopback TCP bind (used by local ACP language servers such as `agy acp`) is allowed
+    // when allowNetwork=true and denied with EPERM when allowNetwork=false (tainted turns).
+    const loopbackBindScript = [
+      'const net = require("node:net");',
+      'const srv = net.createServer();',
+      'srv.once("error", e => { console.log(JSON.stringify({ ok: false, code: e.code })); process.exit(0); });',
+      'srv.listen(0, "127.0.0.1", () => { const addr = srv.address(); srv.close(() => { console.log(JSON.stringify({ ok: true, port: addr.port })); }); });',
+    ].join(' ')
+    const onlineBind = wrapHostArgvWithOsIsolation({
+      argv: [process.execPath, '-e', loopbackBindScript],
+      cwd: ws1,
+      denyPaths: denyResult.denyPaths,
+      writableRoots: [ws1, cacheDirs.cacheRoot, cacheDirs.tmpDir],
+      sandboxCacheDirs: cacheDirs,
+      allowNetwork: true,
+      options: { backend: 'macos-seatbelt', platform: 'darwin', dshHome, homeDir, rayHome },
+    })
+    let onlineBindOut = ''
+    try {
+      onlineBindOut = execFileSync(onlineBind.argv[0]!, onlineBind.argv.slice(1), {
+        cwd: ws1,
+        env: onlineBind.env,
+        encoding: 'utf8',
+        timeout: 15_000,
+      })
+    } finally {
+      onlineBind.cleanup()
+    }
+    expect(JSON.parse(onlineBindOut)).toMatchObject({ ok: true })
+
+    const offlineBind = wrapHostArgvWithOsIsolation({
+      argv: [process.execPath, '-e', loopbackBindScript],
+      cwd: ws1,
+      denyPaths: denyResult.denyPaths,
+      writableRoots: [ws1, cacheDirs.cacheRoot, cacheDirs.tmpDir],
+      sandboxCacheDirs: cacheDirs,
+      allowNetwork: false,
+      options: { backend: 'macos-seatbelt', platform: 'darwin', dshHome, homeDir, rayHome },
+    })
+    let offlineBindOut = ''
+    try {
+      offlineBindOut = execFileSync(offlineBind.argv[0]!, offlineBind.argv.slice(1), {
+        cwd: ws1,
+        env: offlineBind.env,
+        encoding: 'utf8',
+        timeout: 15_000,
+      })
+    } finally {
+      offlineBind.cleanup()
+    }
+    expect(JSON.parse(offlineBindOut)).toMatchObject({ ok: false, code: 'EPERM' })
+
     // Empty denyPaths fails closed without spawning sandbox-exec.
     expect(() => wrapHostArgvWithOsIsolation({
       argv: [process.execPath, '-e', 'console.log("ok")'],
@@ -710,7 +764,7 @@ describe('macOS Seatbelt denyPaths & host access rules', () => {
       deadline: Date.now() + 10_000,
       maxOutputBytes: 4096,
       signal: new AbortController().signal,
-    }, { platform: 'darwin', uid: 501, verifySandboxExec: async () => true })
+    }, { platform: 'darwin', uid: TEST_MAC_UID, verifySandboxExec: async () => true })
     expect(res).toMatchObject({ status: 'failed', reason: 'denied-path-conflict' })
   })
 
@@ -735,6 +789,8 @@ describe('macOS Seatbelt denyPaths & host access rules', () => {
     expect(profile).toContain('(allow file-read* (subpath "/"))')
     expect(profile).toContain('(allow process-exec)')
     expect(profile).toContain('(allow network-outbound)')
+    expect(profile).toContain('(allow network-bind (local ip "localhost:*"))')
+    expect(profile).toContain('(allow network-inbound (local ip "localhost:*"))')
     // Must allow /private/var and /private/tmp firmlink equivalents of writablePaths
     expect(profile).toContain('(subpath "/private/var/tmp/mac-ws")')
     expect(profile).toContain('(subpath "/private/tmp/mac-tmp")')
@@ -767,7 +823,7 @@ describe('macOS Seatbelt denyPaths & host access rules', () => {
         deadline: Date.now() + 10_000,
         maxOutputBytes: 4096,
         signal: new AbortController().signal,
-      }, { platform: 'darwin', uid: 501, verifySandboxExec: async () => true })
+      }, { platform: 'darwin', uid: TEST_MAC_UID, verifySandboxExec: async () => true })
       expect(res).toMatchObject({ status: 'failed', reason: 'overbroad-writable-path' })
     }
 
@@ -794,6 +850,8 @@ describe('macOS Seatbelt denyPaths & host access rules', () => {
     expect(taintedProfile).toContain(`(subpath ${JSON.stringify(ws1)})`)
     expect(taintedProfile).not.toContain(`(subpath ${JSON.stringify(ws2)})`)
     expect(taintedProfile).not.toContain('(allow network-outbound)')
+    expect(taintedProfile).not.toContain('(allow network-bind')
+    expect(taintedProfile).not.toContain('(allow network-inbound')
 
     const rayMemCwdWrapped = wrapHostArgvWithOsIsolation({
       argv: ['/bin/sh', '-c', 'pwd'],
@@ -831,7 +889,7 @@ describe('macOS Seatbelt denyPaths & host access rules', () => {
       signal: new AbortController().signal,
     }, {
       platform: 'darwin',
-      uid: 501,
+      uid: TEST_MAC_UID,
       verifySandboxExec: async () => true,
       spawn: (() => {
         macSpawnCalled = true

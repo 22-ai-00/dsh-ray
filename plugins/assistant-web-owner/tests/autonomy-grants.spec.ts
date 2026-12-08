@@ -726,4 +726,31 @@ describe('web-owner RSI autonomy grants', () => {
       else process.env.RAY_HOME = savedRayHome
     }
   })
+
+  test('accepts reasoningEffort max (e.g. TraeX/DeepSeek max effort) across compileWebOwnerAutonomyGrants and plugin validators', async () => {
+    const f = await createWebAutonomyFixture({ rayHome: false })
+    const explicitMax = compileWebOwnerAutonomyGrants(
+      {
+        dshHome: f.dshHome,
+        profile: 'web',
+        memoryLearning: true,
+        dreaming: 'enabled',
+        growth: true,
+        modelProvider: 'traex-agent',
+        modelId: 'deepseek-v4.1-flash',
+        reasoningEffort: 'max',
+        dailyBudget: 5,
+      },
+      readFileSync(f.patchPath, 'utf8'),
+      f.effective,
+    )
+    expect(explicitMax.modelRoute).toEqual({
+      provider: 'traex-agent',
+      model: 'deepseek-v4.1-flash',
+      reasoningEffort: 'max',
+    })
+    expect(validateLearningConfig(rowConfig(explicitMax.patch, 'dsh-ray-assistant-memory-learning'))).toBeDefined()
+    expect(validateDreamingConfig(rowConfig(explicitMax.patch, 'dsh-ray-assistant-dreaming')).reasoningEffort).toBe('max')
+    expect(validateGrowthConfig(rowConfig(explicitMax.patch, 'dsh-ray-assistant-growth-driver')).reasoningEffort).toBe('max')
+  })
 })

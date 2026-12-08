@@ -17,6 +17,7 @@ describe('configuration', () => {
       cwd: '.',
       cwdMode: 'session',
       models: ['default'],
+      traexMode: 'default',
       agyEnabled: false,
       agyCommand: 'agy',
       agyModels: ['default'],
@@ -50,6 +51,8 @@ describe('configuration', () => {
     expect(() => Config({ command: ' ' } as never)).toThrow()
     expect(() => Config({ agyCommand: ' ' } as never)).toThrow()
     expect(() => Config({ agyMode: 'bypass' } as never)).toThrow()
+    expect(() => Config({ traexMode: 'bypass_permissions' } as never)).toThrow()
+    expect(() => Config({ traexMode: 'auto' } as never)).toThrow()
     expect(() => Config({ cwdMode: 'anywhere' } as never)).toThrow()
     expect(() => Config({ contextWindow: 1024 } as never)).toThrow()
     expect(() => Config({ agyContextWindow: 1024 } as never)).toThrow()
@@ -80,6 +83,7 @@ describe('live-editable provider fields', () => {
     expect(schema.dict['agyEnabled']?.meta?.volatile).toBe(true)
     expect(schema.dict['agyCommand']?.meta?.volatile).toBe(true)
     expect(schema.dict['cwdMode']?.meta?.volatile).toBe(true)
+    expect(schema.dict['traexMode']?.meta?.volatile).toBe(true)
     expect(schema.dict['agyMode']?.meta?.volatile).toBe(true)
     expect(schema.dict['agyDisableTelemetry']?.meta?.volatile).toBe(true)
     expect(schema.dict['logDiagnostics']?.meta?.volatile).toBe(true)

@@ -11,6 +11,7 @@ export interface ModelSetupArgs {
   profile?: string
   provider: string
   model: string
+  reasoningEffort?: string
   apiKeyEnv: string
   baseURL?: string
   api?: ModelApiProtocol
@@ -29,6 +30,7 @@ export interface ResolvedModelSetup {
   profile?: string
   provider: string
   model: string
+  reasoningEffort?: string
   apiKeyEnv: string
   kind: 'deepseek' | 'gateway' | 'agent'
   custom?: {
@@ -152,6 +154,7 @@ export function parseModelSetupArgs(argv: readonly string[]): ModelSetupArgs {
     else if (option === '--profile') result.profile = argumentValue(argv, index++, option)
     else if (option === '--provider') result.provider = argumentValue(argv, index++, option)
     else if (option === '--model') result.model = argumentValue(argv, index++, option)
+    else if (option === '--reasoning-effort') result.reasoningEffort = argumentValue(argv, index++, option)
     else if (option === '--api-key-env') result.apiKeyEnv = argumentValue(argv, index++, option)
     else if (option === '--base-url') result.baseURL = argumentValue(argv, index++, option)
     else if (option === '--api') result.api = argumentValue(argv, index++, option) as ModelApiProtocol
@@ -190,6 +193,10 @@ export function resolveModelSetup(args: ModelSetupArgs): ResolvedModelSetup {
   if (args.agentCommand !== undefined && (!isAbsolute(args.agentCommand) || /[\p{Cc}]/u.test(args.agentCommand))) {
     throw new Error('assistant-policy model setup: --agent-command must be an absolute path without control characters')
   }
+  if (args.reasoningEffort !== undefined
+    && (args.reasoningEffort.length === 0 || args.reasoningEffort.length > 128 || /[\p{Cc}\s]/u.test(args.reasoningEffort))) {
+    throw new Error('assistant-policy model setup: --reasoning-effort must be 1..128 characters without whitespace or control characters')
+  }
   const apiKeyEnv = args.apiKeyEnv.length > 0 ? args.apiKeyEnv : deriveApiKeyEnv(args.provider)
   if (!posixIdentifierPattern.test(apiKeyEnv)) {
     throw new Error('assistant-policy model setup: --api-key-env must be a POSIX shell identifier')
@@ -213,6 +220,7 @@ export function resolveModelSetup(args: ModelSetupArgs): ResolvedModelSetup {
       ...(args.profile !== undefined ? { profile: args.profile } : {}),
       provider: args.provider,
       model: args.model.length > 0 ? args.model : agentRoute.model,
+      ...(args.reasoningEffort !== undefined ? { reasoningEffort: args.reasoningEffort } : {}),
       apiKeyEnv,
       kind: 'agent',
       agent: {
@@ -239,6 +247,7 @@ export function resolveModelSetup(args: ModelSetupArgs): ResolvedModelSetup {
     dshHome: args.dshHome,
     ...(args.profile !== undefined ? { profile: args.profile } : {}),
     provider: args.provider,
+    ...(args.reasoningEffort !== undefined ? { reasoningEffort: args.reasoningEffort } : {}),
     apiKeyEnv,
     storeKey: args.storeKey,
     keyEnvVar: args.keyEnvVar,
@@ -339,6 +348,9 @@ async function writeSettings(resolved: ResolvedModelSetup): Promise<string> {
   }
   document.setIn(['agent-default-model', 'provider'], resolved.provider)
   document.setIn(['agent-default-model', 'model'], resolved.model)
+  if (resolved.reasoningEffort !== undefined) {
+    document.setIn(['agent-default-model', 'reasoningEffort'], resolved.reasoningEffort)
+  }
 
   if (resolved.custom !== undefined) {
     const piAi = document.get('llm-pi-ai', true)
@@ -441,6 +453,9 @@ async function writeProfilePatch(resolved: ResolvedModelSetup, nativeConfigs: Re
     const modelConfig = profileRowConfig(document, sequence, nativeConfigs.get('agent-default-model')!, 'agent-default-model')
     modelConfig.set('provider', resolved.provider)
     modelConfig.set('model', resolved.model)
+    if (resolved.reasoningEffort !== undefined) {
+      modelConfig.set('reasoningEffort', resolved.reasoningEffort)
+    }
     if (resolved.custom !== undefined) {
       const gatewayConfig = profileRowConfig(document, sequence, nativeConfigs.get('llm-pi-ai')!, 'llm-pi-ai')
       const providers = gatewayConfig.get('providers', true)
@@ -479,6 +494,9 @@ async function writeProfilePatch(resolved: ResolvedModelSetup, nativeConfigs: Re
       const modelConfig = profileRowConfig(document, sequence, nativeConfigs.get('agent-default-model')!, 'agent-default-model')
       modelConfig.set('provider', resolved.provider)
       modelConfig.set('model', resolved.model)
+      if (resolved.reasoningEffort !== undefined) {
+        modelConfig.set('reasoningEffort', resolved.reasoningEffort)
+      }
       defaultAction = 'set'
     }
   }
@@ -598,7 +616,7 @@ export async function applyModelSetup(
 export function modelSetupUsage(): string {
   return [
     'Usage: dsh-model-setup [--dsh-home <absolute-path>] [--profile <name>] [--provider <route>] [--model <id>]',
-    '                       [--api-key-env <VAR>] [--store-key] [--key-env-var <VAR>]',
+    '                       [--reasoning-effort <level>] [--api-key-env <VAR>] [--store-key] [--key-env-var <VAR>]',
     '                       [--base-url <url>] [--api <openai-completions|openai-responses|anthropic-messages>]',
     '                       [--display-name <name>] [--enable-in-profile <profile>]',
     '                       [--enable-only | --default-if-absent] [--agent-command <absolute-path>]',
@@ -634,9 +652,10 @@ export async function runModelSetup(
   }
   const resolved = resolveModelSetup(args)
   const result = await applyModelSetup(resolved, readConfig)
+  const effortSuffix = resolved.reasoningEffort === undefined ? '' : ` reasoningEffort=${resolved.reasoningEffort}`
   if (result.settingsUpdated) {
     process.stdout.write(
-      `Updated ${result.settingsPath}: agent-default-model provider=${resolved.provider} model=${resolved.model}\n`,
+      `Updated ${result.settingsPath}: agent-default-model provider=${resolved.provider} model=${resolved.model}${effortSuffix}\n`,
     )
   }
   if (resolved.custom !== undefined) {
@@ -650,7 +669,7 @@ export async function runModelSetup(
       if (result.agentCommandAction === 'set') process.stdout.write(`Set agent command ${resolved.agentCommand} in ${result.profilePatchPath}\n`)
       if (result.agentCommandAction === 'preserved') process.stdout.write(`Preserved existing agent command in ${result.profilePatchPath}\n`)
       if (result.profileDefaultAction === 'set') {
-        process.stdout.write(`Set profile default model provider=${resolved.provider} model=${resolved.model} in ${result.profilePatchPath}\n`)
+        process.stdout.write(`Set profile default model provider=${resolved.provider} model=${resolved.model}${effortSuffix} in ${result.profilePatchPath}\n`)
       } else if (result.profileDefaultAction !== undefined) {
         const source = result.profileDefaultAction === 'preserved-settings' ? result.settingsPath
           : result.profileDefaultAction === 'preserved-home-patch' ? join(resolved.dshHome, 'cordis.patch.yml')

@@ -5,7 +5,7 @@ import type {
 } from './typert.js'
 
 const DEFAULT_PROVIDER_TIMEOUT_MS = 6_000
-const DEFAULT_ACP_PROVIDER_TIMEOUT_MS = 18_000
+const DEFAULT_ACP_PROVIDER_TIMEOUT_MS = 35_000
 const DEFAULT_CACHE_TTL_MS = 30_000
 const DEGRADED_CACHE_TTL_MS = 5_000
 const MAX_PROVIDERS = 64
@@ -187,6 +187,14 @@ async function resolveProviderCatalog(
   if (kind === 'acp' && !seenModelIds.has('default') && models.length < MAX_MODELS) {
     seenModelIds.add('default')
     models.unshift(fallbackDefaultModelItem(id))
+  }
+  if (kind === 'acp'
+    && diagnostic === ''
+    && models.length === 1
+    && models[0]!.id === 'default'
+    && models[0]!.efforts.length === 0
+    && !models[0]!.name.includes('(')) {
+    diagnostic = '未能从本地 ACP 获取完整模型与思考等级目录，当前仅显示默认入口；请点击“刷新模型”或“重新探测”重试'
   }
   if (clipText(status.defaultModel.provider, 200) === id && status.defaultModel.model !== '') {
     const defId = clipText(status.defaultModel.model, 256)

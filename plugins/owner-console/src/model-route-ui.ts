@@ -269,7 +269,7 @@ export function resolveEffortOptions(
   const options = currentEffort !== ''
     ? [{ value: currentEffort, label: `${currentEffort}（当前值）` }]
     : []
-  const defaultLabel = catalog.fromHostCatalog && providerEntry?.active === true && modelEntry !== undefined
+  const defaultLabel = catalog.fromHostCatalog && providerEntry?.active === true && modelEntry !== undefined && !providerEntry.diagnostic
     ? '默认（当前模型无可选 Effort）'
     : '默认（跟随模型/工具）'
   return { defaultLabel, options }

@@ -1191,6 +1191,9 @@ export function wrapHostArgvWithOsIsolation(input: {
     if (!canonicalAbsolutePath(sandboxExec, 'darwin') || !verify(sandboxExec)) {
       throw new Error(`assistant-isolation: sandbox-exec unavailable for host kernel isolation (${sandboxExec})`)
     }
+    if (process.platform === 'darwin' && !options?.verifyExecutable) {
+      ensureSandboxCacheDirs(sandboxCacheDirs)
+    }
     const macRayHome = options?.rayHome
     const macCandidateRoots = input.writableRoots !== undefined
       ? [

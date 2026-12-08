@@ -1,5 +1,6 @@
 import Schema from '@deepseek-ai/schemastery'
 
+export type TraexSessionMode = 'default' | 'plan'
 export type AgySessionMode = 'default' | 'plan'
 export type AcpCwdMode = 'session' | 'exact'
 
@@ -32,6 +33,8 @@ export interface TraexAcpProviderConfig {
    * TraeX's active model. Execution always validates model and reasoning selections against the fresh session.
    */
   models: string[]
+  /** Session permission mode selected after `traex acp serve` `session/new`. */
+  traexMode: TraexSessionMode
   /** Register the Antigravity CLI route (`agy-agent`) over `agy acp`. */
   agyEnabled: boolean
   /** Antigravity executable name or absolute path. No shell parsing is performed. */
@@ -108,6 +111,7 @@ const schema = Schema.object({
   cwd: Schema.string().min(1).default('.'),
   cwdMode: Schema.union(['session', 'exact'] as const).default('session').volatile(),
   models: Schema.array(modelId).min(1).default(['default']),
+  traexMode: Schema.union(['default', 'plan'] as const).default('default').volatile(),
   agyEnabled: Schema.boolean().default(false).volatile(),
   agyCommand: command.default('agy').volatile(),
   agyModels: Schema.array(modelId).min(1).default(['default']),
@@ -136,6 +140,7 @@ export const TRAEX_ACP_VOLATILE_FIELDS: ReadonlySet<keyof TraexAcpProviderConfig
   'enabled',
   'command',
   'cwdMode',
+  'traexMode',
   'agyEnabled',
   'agyCommand',
   'agyDisableTelemetry',

@@ -73,7 +73,7 @@ const ROUTE_SPECS: Readonly<Record<AcpProviderRoute, RouteSpec>> = {
     args: () => [...SAFE_TRAEX_ARGS],
     contextWindow: config => config.contextWindow,
     maxPromptBytes: config => config.maxPromptBytes,
-    configRevision: config => config.models.join(','),
+    configRevision: config => `${config.models.join(',')};mode=${config.traexMode}`,
   },
   [AGY_PROVIDER_ROUTE]: {
     route: AGY_PROVIDER_ROUTE,
@@ -806,6 +806,7 @@ export class TraexAcpAdapter extends LlmAdapter {
           ...(images === undefined ? {} : { images }),
           ...(options.model === 'default' ? {} : { model: options.model }),
           ...(options.reasoningEffort === undefined ? {} : { reasoningEffort: String(options.reasoningEffort) }),
+          ...(spec.backend === 'traex' && this.config.traexMode !== 'default' ? { traexMode: this.config.traexMode } : {}),
           ...(spec.backend === 'agy' ? { agyMode: this.config.agyMode } : {}),
         }
       } catch (error: unknown) {

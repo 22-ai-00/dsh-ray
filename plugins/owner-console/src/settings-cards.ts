@@ -503,6 +503,7 @@ export function useConsoleActions(
       if (tool === 'traex') setTraexProbe(result.value)
       else setAgyProbe(result.value)
       if (announce) setNotice(result.value.summary)
+      if (force || result.value.ready) void refreshModelCatalog(force)
     } catch (cause) {
       if (mounted.current && announce) setError(cause instanceof Error ? cause.message : '探测失败')
     } finally {
@@ -1129,7 +1130,9 @@ export function CodingToolsCard({ ctrl }: Readonly<{ ctrl: ConsoleController }>)
         disabled: busy,
         onClick: () => {
           userEditedRouteRef.current = false
-          void ctrl.run(() => ctrl.remote.setDefaultModelRoute!(provider, 'default', ''))
+          const targetModel = activeProvider === provider ? (activeModel || 'default') : 'default'
+          const targetEffort = activeProvider === provider ? activeEffort : ''
+          void ctrl.run(() => ctrl.remote.setDefaultModelRoute!(provider, targetModel, targetEffort))
         },
       }, (provider === 'traex-agent' && isTraexDefault) || (provider === 'agy-agent' && isAgyDefault)
         ? `当前默认（${label}）` : `启用并设为默认`)
@@ -3945,6 +3948,7 @@ export function GeneralCodingToolItem({ remote, navigation }: Readonly<{
   const { status, modelCatalog, busy, probingTool, traexProbe, agyProbe } = ctrl
   const activeProvider = status?.defaultModel?.provider ?? ''
   const activeModel = status?.defaultModel?.model ?? ''
+  const activeEffort = status?.defaultModel?.reasoningEffort ?? ''
   const effectiveCatalog = resolveEffectiveModelCatalog({ modelCatalog, status })
   const apiFallback = (status?.llmProviders ?? []).find(p => p.id !== 'traex-agent' && p.id !== 'agy-agent')
   const apiFallbackModel = apiFallback === undefined
@@ -3958,7 +3962,11 @@ export function GeneralCodingToolItem({ remote, navigation }: Readonly<{
       type: 'button',
       style: idle(selected ? primaryButtonStyle : buttonStyle, busy),
       disabled: busy || typeof remote.setDefaultModelRoute !== 'function',
-      onClick: () => void ctrl.run(() => remote.setDefaultModelRoute!(provider, 'default', '')),
+      onClick: () => void ctrl.run(() => remote.setDefaultModelRoute!(
+        provider,
+        selected ? (activeModel || 'default') : 'default',
+        selected ? activeEffort : '',
+      )),
     }, selected ? `${label}（默认）` : enabled ? label : `启用 ${label}`)
   }
   return el('div', {
@@ -4005,13 +4013,76 @@ export function ModelsCodingAgentsFooter({ remote, navigation }: Readonly<{
   navigation: OwnerConsoleNavigation
 }>) {
   const ctrl = useStandaloneConsoleController(remote, navigation)
-  const { status, busy, probingTool, traexProbe, agyProbe } = ctrl
+  const { status, modelCatalog, loadingModelCatalog, busy, probingTool, traexProbe, agyProbe } = ctrl
+  const [traexModel, setTraexModel] = useState('default')
+  const [traexEffort, setTraexEffort] = useState('')
+  const [agyModel, setAgyModel] = useState('default')
+  const [agyEffort, setAgyEffort] = useState('')
+  const editedRef = useRef<{ traex: boolean; agy: boolean }>({ traex: false, agy: false })
   const btn = (style: Readonly<Record<string, unknown>> = buttonStyle) => idle(style, busy)
   const activeProvider = status?.defaultModel?.provider ?? ''
+  const effectiveCatalog = resolveEffectiveModelCatalog({ modelCatalog, status })
+
+  useEffect(() => {
+    if (status === undefined) return
+    if (!editedRef.current.traex && status.defaultModel?.provider === 'traex-agent') {
+      setTraexModel(status.defaultModel.model || 'default')
+      setTraexEffort(status.defaultModel.reasoningEffort ?? '')
+    }
+    if (!editedRef.current.agy && status.defaultModel?.provider === 'agy-agent') {
+      setAgyModel(status.defaultModel.model || 'default')
+      setAgyEffort(status.defaultModel.reasoningEffort ?? '')
+    }
+  }, [status?.defaultModel?.provider, status?.defaultModel?.model, status?.defaultModel?.reasoningEffort])
+
+  const renderFooterSelects = (tool: 'traex' | 'agy', routeId: 'traex-agent' | 'agy-agent', label: string) => {
+    const selectedModel = tool === 'traex' ? traexModel : agyModel
+    const selectedEffort = tool === 'traex' ? traexEffort : agyEffort
+    const setModel = tool === 'traex' ? setTraexModel : setAgyModel
+    const setEffort = tool === 'traex' ? setTraexEffort : setAgyEffort
+    const catalogProvider = effectiveCatalog.providers.find(p => p.id === routeId)
+    const modelOptions = [...(catalogProvider?.models ?? [])]
+    if (!modelOptions.some(m => m.id === 'default')) {
+      modelOptions.unshift({ id: 'default', name: `${tool === 'agy' ? 'Antigravity' : 'TraeX'} 默认模型 (default)`, efforts: [] })
+    }
+    if (selectedModel !== '' && !modelOptions.some(m => m.id === selectedModel)) {
+      modelOptions.push({ id: selectedModel, name: `${selectedModel}（当前值）`, efforts: [] })
+    }
+    const effortInfo = resolveEffortOptions(effectiveCatalog, routeId, selectedModel, selectedEffort)
+    const compactSelectStyle = { ...inputStyle, padding: '4px 8px', fontSize: 12, width: 'auto', minWidth: 120 }
+    return el('div', { style: { ...actionsStyle, alignItems: 'center' } },
+      el('select', {
+        'aria-label': `${label} 模型选择`,
+        'data-footer-model-select': tool,
+        value: selectedModel,
+        disabled: busy,
+        style: compactSelectStyle,
+        onChange: (event: { target: { value: string } }) => {
+          editedRef.current[tool] = true
+          const next = cascadeModelChange(effectiveCatalog, routeId, event.target.value, selectedEffort)
+          setModel(next.model)
+          setEffort(next.reasoningEffort)
+        },
+      }, ...modelOptions.map(opt => el('option', { key: opt.id, value: opt.id },
+        opt.name !== opt.id ? `${opt.name} (${opt.id})` : opt.id))),
+      el('select', {
+        'aria-label': `${label} 思考等级`,
+        'data-footer-effort-select': tool,
+        value: selectedEffort,
+        disabled: busy,
+        style: compactSelectStyle,
+        onChange: (event: { target: { value: string } }) => {
+          editedRef.current[tool] = true
+          setEffort(event.target.value)
+        },
+      },
+      el('option', { value: '' }, effortInfo.defaultLabel),
+      ...effortInfo.options.map(opt => el('option', { key: opt.value, value: opt.value }, opt.label))))
+  }
 
   return el('div', { 'data-owner-console-models-footer': '', style: { marginTop: 16 } },
     card('本地编程工具（ACP：TraeX / Antigravity）',
-      el('p', { style: hintStyle }, '本机已安装的编程 Agent 可通过 ACP 作为 DSH 模型路由复用；修改后立即对新会话生效。'),
+      el('p', { style: hintStyle }, '本机已安装的编程 Agent 可通过 ACP 作为 DSH 模型路由复用；可按模型与思考等级切换，修改后立即对新会话生效。'),
       jsx(StatusBanners, { ctrl }),
       status === undefined ? placeholder('正在读取 ACP 状态…') : el('div', { style: gridStyle },
         el('div', { style: listStyle },
@@ -4019,21 +4090,35 @@ export function ModelsCodingAgentsFooter({ remote, navigation }: Readonly<{
             pill(status.traex.enabled ? '已启用' : '未启用', status.traex.enabled ? 'ok' : 'neutral'),
             activeProvider === 'traex-agent' ? pill('默认', 'ok') : null,
             traexProbe ? pill(traexProbe.state, probeTone(traexProbe)) : null)),
+          typeof remote.setDefaultModelRoute === 'function' ? renderFooterSelects('traex', 'traex-agent', 'TraeX') : null,
           row('Antigravity (agy-agent)', el('span', { style: actionsStyle },
             pill(status.agy?.enabled ? '已启用' : '未启用', status.agy?.enabled ? 'ok' : 'neutral'),
             activeProvider === 'agy-agent' ? pill('默认', 'ok') : null,
-            agyProbe ? pill(agyProbe.state, probeTone(agyProbe)) : null))),
+            agyProbe ? pill(agyProbe.state, probeTone(agyProbe)) : null)),
+          typeof remote.setDefaultModelRoute === 'function' ? renderFooterSelects('agy', 'agy-agent', 'Antigravity') : null),
         el('div', { style: actionsStyle },
           typeof remote.setDefaultModelRoute !== 'function' ? null : el('button', {
             style: btn(activeProvider === 'traex-agent' ? buttonStyle : primaryButtonStyle),
             disabled: busy,
-            onClick: () => void ctrl.run(() => remote.setDefaultModelRoute!('traex-agent', 'default', '')),
+            onClick: () => {
+              editedRef.current.traex = false
+              void ctrl.run(() => remote.setDefaultModelRoute!('traex-agent', traexModel || 'default', traexEffort))
+            },
           }, activeProvider === 'traex-agent' ? 'TraeX 已是默认' : '启用 TraeX 并设为默认'),
           typeof remote.setDefaultModelRoute !== 'function' ? null : el('button', {
             style: btn(activeProvider === 'agy-agent' ? buttonStyle : primaryButtonStyle),
             disabled: busy,
-            onClick: () => void ctrl.run(() => remote.setDefaultModelRoute!('agy-agent', 'default', '')),
+            onClick: () => {
+              editedRef.current.agy = false
+              void ctrl.run(() => remote.setDefaultModelRoute!('agy-agent', agyModel || 'default', agyEffort))
+            },
           }, activeProvider === 'agy-agent' ? 'Antigravity 已是默认' : '启用 Antigravity 并设为默认'),
+          typeof remote.modelCatalog !== 'function' ? null : el('button', {
+            type: 'button',
+            style: btn(),
+            disabled: busy || loadingModelCatalog,
+            onClick: () => void ctrl.refreshModelCatalog(true),
+          }, loadingModelCatalog ? '加载模型中…' : '刷新模型'),
           typeof remote.probeCodingTool !== 'function' ? null : el('button', {
             style: btn(),
             disabled: busy || probingTool !== undefined,
@@ -4267,11 +4352,13 @@ export function ModelsProviderSetupCard({ provider, configured, keyConfigured, r
   navigation: OwnerConsoleNavigation
 }>) {
   const ctrl = useStandaloneConsoleController(remote, navigation)
-  const { status, modelCatalog, busy, probingTool, traexProbe, agyProbe } = ctrl
+  const { status, modelCatalog, loadingModelCatalog, busy, probingTool, traexProbe, agyProbe } = ctrl
   const [traexModel, setTraexModel] = useState('default')
   const [traexEffort, setTraexEffort] = useState('')
   const [agyModel, setAgyModel] = useState('default')
   const [agyEffort, setAgyEffort] = useState('')
+  const [customTool, setCustomTool] = useState<'traex' | 'agy' | null>(null)
+  const [customDraft, setCustomDraft] = useState('')
   const editedToolsRef = useRef<{ traex: boolean; agy: boolean }>({ traex: false, agy: false })
   const autoProbedRef = useRef(false)
   const btn = (style: Readonly<Record<string, unknown>> = buttonStyle) => idle(style, busy)
@@ -4321,7 +4408,25 @@ export function ModelsProviderSetupCard({ provider, configured, keyConfigured, r
       modelOptions.push({ id: selectedModel, name: `${selectedModel}（当前值）`, efforts: [] })
     }
     const effortInfo = resolveEffortOptions(effectiveCatalog, routeId, selectedModel, selectedEffort)
+    const otherModelsHaveEfforts = selectedModel === 'default'
+      && effortInfo.options.length === 0
+      && (catalogProvider?.models.some(m => m.id !== 'default' && m.efforts.length > 0) ?? false)
+    const isCustomMode = customTool === tool
     const compactSelectStyle = { ...inputStyle, padding: '4px 8px', fontSize: 12, width: 'auto', minWidth: 130 }
+    const toolStatus = tool === 'traex' ? status?.traex : status?.agy
+    const acpEntry = toolStatus?.entry
+    const currentMode = toolStatus?.mode ?? 'default'
+    const currentCwdMode = toolStatus?.cwdMode ?? 'session'
+    const currentDisableTelemetry = status?.agy?.disableTelemetry !== false
+    const commitCustomModel = () => {
+      const trimmed = customDraft.trim()
+      if (trimmed === '') return
+      editedToolsRef.current[tool] = true
+      const next = cascadeModelChange(effectiveCatalog, routeId, trimmed, selectedEffort)
+      setModel(next.model)
+      setEffort(next.reasoningEffort)
+      setCustomTool(null)
+    }
 
     return el('div', {
       key: routeId,
@@ -4338,34 +4443,126 @@ export function ModelsProviderSetupCard({ provider, configured, keyConfigured, r
       probe !== undefined
         ? `${probe.summary}${probe.discoveredPath ? ` · 路径：${probe.discoveredPath}` : ''}`
         : `当前配置命令：${command || tool}${configured === true ? '（条目已配置）' : ''}${keyConfigured === true ? '（Host 标记已就绪）' : ''}`),
-    typeof remote.setDefaultModelRoute !== 'function' ? null : el('div', { style: { ...actionsStyle, alignItems: 'center' } },
-      el('select', {
-        'aria-label': `${label} 模型选择`,
-        'data-model-route-select': 'model',
-        value: selectedModel,
-        disabled: busy,
-        style: compactSelectStyle,
-        onChange: (event: { target: { value: string } }) => {
-          editedToolsRef.current[tool] = true
-          const next = cascadeModelChange(effectiveCatalog, routeId, event.target.value, selectedEffort)
-          setModel(next.model)
-          setEffort(next.reasoningEffort)
+    loadingModelCatalog && catalogProvider === undefined
+      ? el('p', { style: hintStyle }, '正在读取本地 ACP 模型与思考等级目录…')
+      : null,
+    catalogProvider?.diagnostic
+      ? el('p', { role: 'status', 'data-models-catalog-diagnostic': tool, style: { ...hintStyle, color: accent } }, catalogProvider.diagnostic)
+      : null,
+    typeof remote.setDefaultModelRoute !== 'function' ? null : el('div', { style: { display: 'grid', gap: 6 } },
+      el('div', { style: { ...actionsStyle, alignItems: 'center' } },
+        el('select', {
+          'aria-label': `${label} 模型选择`,
+          'data-model-route-select': 'model',
+          value: isCustomMode ? CUSTOM_MODEL_OPTION : selectedModel,
+          disabled: busy,
+          style: compactSelectStyle,
+          onChange: (event: { target: { value: string } }) => {
+            const val = event.target.value
+            if (val === CUSTOM_MODEL_OPTION) {
+              setCustomDraft(selectedModel === 'default' ? '' : selectedModel)
+              setCustomTool(tool)
+              return
+            }
+            setCustomTool(prev => prev === tool ? null : prev)
+            editedToolsRef.current[tool] = true
+            const next = cascadeModelChange(effectiveCatalog, routeId, val, selectedEffort)
+            setModel(next.model)
+            setEffort(next.reasoningEffort)
+          },
         },
-      }, ...modelOptions.map(opt => el('option', { key: opt.id, value: opt.id },
-        opt.name !== opt.id ? `${opt.name} (${opt.id})` : opt.id))),
-      el('select', {
-        'aria-label': `${label} 推理强度`,
-        'data-model-route-select': 'effort',
-        value: selectedEffort,
-        disabled: busy,
-        style: compactSelectStyle,
-        onChange: (event: { target: { value: string } }) => {
-          editedToolsRef.current[tool] = true
-          setEffort(event.target.value)
+        ...modelOptions.map(opt => el('option', { key: opt.id, value: opt.id },
+          opt.name !== opt.id ? `${opt.name} (${opt.id})` : opt.id)),
+        el('option', { value: CUSTOM_MODEL_OPTION }, '手动输入其他模型 ID…')),
+        el('select', {
+          'aria-label': `${label} 推理强度`,
+          'data-model-route-select': 'effort',
+          value: selectedEffort,
+          disabled: busy,
+          style: compactSelectStyle,
+          onChange: (event: { target: { value: string } }) => {
+            editedToolsRef.current[tool] = true
+            setEffort(event.target.value)
+          },
         },
-      },
-      el('option', { value: '' }, effortInfo.defaultLabel),
-      ...effortInfo.options.map(opt => el('option', { key: opt.value, value: opt.value }, opt.label)))),
+        el('option', { value: '' }, effortInfo.defaultLabel),
+        ...effortInfo.options.map(opt => el('option', { key: opt.value, value: opt.value }, opt.label)))),
+      isCustomMode
+        ? el('div', { style: { ...actionsStyle, alignItems: 'center' } },
+          el('input', {
+            type: 'text',
+            'aria-label': `${label} 自定义模型 ID`,
+            'data-models-custom-input': tool,
+            placeholder: '输入模型 ID',
+            value: customDraft,
+            disabled: busy,
+            style: { ...inputStyle, padding: '4px 8px', fontSize: 12, flex: '1 1 180px' },
+            onChange: (event: { target: { value: string } }) => setCustomDraft(event.target.value),
+            onKeyDown: (event: { key: string; preventDefault(): void }) => {
+              if (event.key === 'Enter') {
+                event.preventDefault()
+                commitCustomModel()
+              }
+            },
+          }),
+          el('button', {
+            type: 'button',
+            style: btn(primaryButtonStyle),
+            disabled: busy || customDraft.trim() === '',
+            onClick: commitCustomModel,
+          }, '应用模型 ID'),
+          el('button', {
+            type: 'button',
+            style: btn(),
+            disabled: busy,
+            onClick: () => setCustomTool(null),
+          }, '取消'))
+        : null,
+      otherModelsHaveEfforts
+        ? el('p', { 'data-models-effort-hint': tool, style: hintStyle }, '当前默认模型不支持单独调节思考等级；可从上方选择具体支持推理的模型以配置思考等级。')
+        : null),
+    enabled && acpEntry !== undefined && typeof remote.configureBundle === 'function'
+      ? el('div', { 'data-acp-params': tool, style: { ...actionsStyle, alignItems: 'center' } },
+        el('select', {
+          'aria-label': `${label} 会话模式`,
+          'data-acp-param': 'mode',
+          value: currentMode,
+          disabled: busy,
+          style: compactSelectStyle,
+          onChange: (event: { target: { value: string } }) => {
+            const key = tool === 'traex' ? 'traexMode' : 'agyMode'
+            void ctrl.run(() => remote.configureBundle(acpEntry, { [key]: event.target.value }))
+          },
+        },
+        el('option', { value: 'default' }, '会话模式：默认 (default)'),
+        el('option', { value: 'plan' }, '会话模式：规划 (plan)')),
+        el('select', {
+          'aria-label': `${label} 工作目录模式`,
+          'data-acp-param': 'cwdMode',
+          value: currentCwdMode,
+          disabled: busy,
+          style: compactSelectStyle,
+          onChange: (event: { target: { value: string } }) => {
+            void ctrl.run(() => remote.configureBundle(acpEntry, { cwdMode: event.target.value }))
+          },
+        },
+        el('option', { value: 'session' }, '工作目录：跟随会话 (session)'),
+        el('option', { value: 'exact' }, '工作目录：固定 cwd (exact)')),
+        tool === 'agy'
+          ? el('select', {
+            'aria-label': 'Antigravity 遥测开关',
+            'data-acp-param': 'disableTelemetry',
+            value: String(currentDisableTelemetry),
+            disabled: busy,
+            style: compactSelectStyle,
+            onChange: (event: { target: { value: string } }) => {
+              void ctrl.run(() => remote.configureBundle(acpEntry, { agyDisableTelemetry: event.target.value === 'true' }))
+            },
+          },
+          el('option', { value: 'true' }, '遥测：已禁用'),
+          el('option', { value: 'false' }, '遥测：允许'))
+          : null)
+      : null,
     el('div', { style: actionsStyle },
       typeof configureFn === 'function' && (!enabled || probe?.needsPathPin)
         ? el('button', {
@@ -4382,9 +4579,19 @@ export function ModelsProviderSetupCard({ provider, configured, keyConfigured, r
           disabled: busy,
           onClick: () => {
             editedToolsRef.current[tool] = false
+            setCustomTool(prev => prev === tool ? null : prev)
             void ctrl.run(() => remote.setDefaultModelRoute!(routeId, selectedModel || 'default', selectedEffort))
           },
         }, isExactDefault ? '当前已是默认' : isDefault ? '更新默认模型' : `设为默认模型 (${routeId})`)
+        : null,
+      typeof remote.modelCatalog === 'function'
+        ? el('button', {
+          type: 'button',
+          'data-models-refresh-catalog': tool,
+          style: btn(),
+          disabled: busy || loadingModelCatalog,
+          onClick: () => void ctrl.refreshModelCatalog(true),
+        }, loadingModelCatalog ? '加载模型中…' : '刷新模型')
         : null,
       typeof remote.probeCodingTool === 'function'
         ? el('button', {

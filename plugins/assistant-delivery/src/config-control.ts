@@ -133,6 +133,7 @@ const ALLOWED_TRAEX_FIELDS = new Set([
   'enabled',
   'agyEnabled',
   'cwdMode',
+  'traexMode',
   'agyMode',
   'agyDisableTelemetry',
   'logDiagnostics',
@@ -709,7 +710,7 @@ async function buildRoutingCategory(input: {
       for (const p of providers) {
         try {
           const models = await input.llm.listModels(p.id)
-          for (const m of models.slice(0, 15)) {
+          for (const m of models.slice(0, 25)) {
             addRoute(p.id, m.id, `${p.name} / ${m.name === m.id ? m.id : `${m.name} (${m.id})`}`)
           }
         } catch {
@@ -734,8 +735,26 @@ async function buildRoutingCategory(input: {
       { value: 'low', label: '低（low）' },
       { value: 'medium', label: '中（medium）' },
       { value: 'high', label: '高（high）' },
+      { value: 'xhigh', label: '极高（xhigh）' },
       { value: 'max', label: '最高（max）' },
     ]
+    if (input.llm !== undefined && typeof input.llm.resolveModelInfo === 'function'
+      && currentProvider !== '' && currentModel !== '') {
+      try {
+        const resolved = await input.llm.resolveModelInfo(currentProvider, currentModel)
+        for (const effort of resolved?.reasoning?.efforts ?? []) {
+          const effortId = typeof effort?.id === 'string' ? effort.id.trim() : ''
+          if (effortId === '' || effortOptions.some(opt => opt.value === effortId)) continue
+          const effortName = typeof effort?.name === 'string' ? effort.name.trim() : ''
+          effortOptions.push({
+            value: effortId,
+            label: effortName !== '' && effortName !== effortId ? `${effortName}（${effortId}）` : effortId,
+          })
+        }
+      } catch {
+        // Best-effort effort discovery; keep baseline effort options on failure.
+      }
+    }
     if (currentEffort !== '' && !effortOptions.some(opt => opt.value === currentEffort)) {
       effortOptions.push({ value: currentEffort, label: currentEffort })
     }
@@ -765,6 +784,17 @@ async function buildRoutingCategory(input: {
           { value: 'exact', label: '固定 cwd（exact）' },
         ],
         currentValue: val['cwdMode'] === 'exact' ? 'exact' : 'session',
+      },
+      {
+        kind: 'select',
+        key: 'acpTraexMode',
+        label: 'TraeX 会话模式（traexMode）',
+        description: '控制 traex acp serve session/new 后的权限模式',
+        options: [
+          { value: 'default', label: '默认执行模式（default）' },
+          { value: 'plan', label: '只读规划模式（plan）' },
+        ],
+        currentValue: val['traexMode'] === 'plan' ? 'plan' : 'default',
       },
       {
         kind: 'select',
@@ -1361,15 +1391,17 @@ export async function applyNonPreferenceConfigMutation(input: {
 
       // TraeX / Antigravity ACP volatile flags
       const acpOps: SettingsPathOpLike[] = []
-      const acpFieldMap: readonly [string, string, 'bool' | 'cwdMode' | 'agyMode'][] = [
+      const acpFieldMap: readonly [string, string, 'bool' | 'cwdMode' | 'sessionMode'][] = [
         ['acpEnabled', 'enabled', 'bool'],
         ['enabled', 'enabled', 'bool'],
         ['acpAgyEnabled', 'agyEnabled', 'bool'],
         ['agyEnabled', 'agyEnabled', 'bool'],
         ['acpCwdMode', 'cwdMode', 'cwdMode'],
         ['cwdMode', 'cwdMode', 'cwdMode'],
-        ['acpAgyMode', 'agyMode', 'agyMode'],
-        ['agyMode', 'agyMode', 'agyMode'],
+        ['acpTraexMode', 'traexMode', 'sessionMode'],
+        ['traexMode', 'traexMode', 'sessionMode'],
+        ['acpAgyMode', 'agyMode', 'sessionMode'],
+        ['agyMode', 'agyMode', 'sessionMode'],
         ['acpAgyDisableTelemetry', 'agyDisableTelemetry', 'bool'],
         ['agyDisableTelemetry', 'agyDisableTelemetry', 'bool'],
         ['acpLogDiagnostics', 'logDiagnostics', 'bool'],
@@ -1388,7 +1420,7 @@ export async function applyNonPreferenceConfigMutation(input: {
           acpOps.push({ op: 'set', path: [targetKey], value: val })
         } else {
           const val = rawVal.trim()
-          if (val !== 'default' && val !== 'plan') return { ok: false, message: 'agyMode 仅支持 default 或 plan' }
+          if (val !== 'default' && val !== 'plan') return { ok: false, message: `${targetKey} 仅支持 default 或 plan` }
           acpOps.push({ op: 'set', path: [targetKey], value: val })
         }
       }

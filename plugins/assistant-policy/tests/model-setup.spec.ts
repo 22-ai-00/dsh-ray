@@ -686,4 +686,68 @@ describe('model setup', () => {
       process.env.PATH = previousPath
     }
   })
+
+  test('supports --reasoning-effort across settings.yaml, --profile, and --default-if-absent while rejecting invalid values', async () => {
+    expect(() => resolveModelSetup(parseModelSetupArgs([
+      '--dsh-home', '/tmp/dsh', '--provider', 'agy-agent', '--model', 'gemini-4-neon', '--reasoning-effort', 'bad value',
+    ]))).toThrow('--reasoning-effort must be 1..128 characters')
+    expect(() => resolveModelSetup(parseModelSetupArgs([
+      '--dsh-home', '/tmp/dsh', '--provider', 'agy-agent', '--model', 'gemini-4-neon', '--reasoning-effort', 'x'.repeat(129),
+    ]))).toThrow('--reasoning-effort must be 1..128 characters')
+    expect(() => resolveModelSetup(parseModelSetupArgs([
+      '--dsh-home', '/tmp/dsh', '--provider', 'agy-agent', '--model', 'gemini-4-neon', '--reasoning-effort', '',
+    ]))).toThrow('--reasoning-effort must be 1..128 characters')
+
+    // 1. Legacy settings.yaml with concrete ACP model + xhigh effort
+    const legacyHome = await temporaryHome()
+    const legacyResolved = resolveModelSetup(parseModelSetupArgs([
+      '--dsh-home', legacyHome, '--provider', 'agy-agent', '--model', 'gemini-4-neon', '--reasoning-effort', 'xhigh',
+    ]))
+    expect(legacyResolved.reasoningEffort).toBe('xhigh')
+    const legacyRes = await applyModelSetup(legacyResolved)
+    const legacySettings = parse(await readFile(legacyRes.settingsPath, 'utf8')) as any
+    expect(legacySettings['agent-default-model']).toEqual({
+      provider: 'agy-agent',
+      model: 'gemini-4-neon',
+      reasoningEffort: 'xhigh',
+    })
+
+    // 2. Explicit --profile with traex-agent + concrete model + max effort, then omit --reasoning-effort to preserve it
+    const profileHome = await temporaryHome()
+    const chunks: string[] = []
+    const out = vi.spyOn(process.stdout, 'write').mockImplementation(chunk => { chunks.push(String(chunk)); return true })
+    try {
+      await runModelSetup([
+        '--dsh-home', profileHome, '--profile', 'web', '--provider', 'traex-agent',
+        '--model', 'deepseek-v4.1-flash', '--reasoning-effort', 'max', '--enable-in-profile', 'web',
+      ], fixtureEffectiveConfig)
+    } finally { out.mockRestore() }
+    expect(chunks.join('')).toContain('provider=traex-agent model=deepseek-v4.1-flash reasoningEffort=max')
+    const profilePatchPath = join(profileHome, 'profiles', 'web', 'cordis.patch.yml')
+    const patchWithEffort = await readFile(profilePatchPath, 'utf8')
+    expect(patchWithEffort).toContain('provider: traex-agent')
+    expect(patchWithEffort).toContain('model: deepseek-v4.1-flash')
+    expect(patchWithEffort).toContain('reasoningEffort: max')
+
+    // Omitting --reasoning-effort preserves existing reasoningEffort in profile patch
+    await applyModelSetup(resolveModelSetup(parseModelSetupArgs([
+      '--dsh-home', profileHome, '--profile', 'web', '--provider', 'traex-agent',
+      '--model', 'gpt-6.2-sol', '--enable-in-profile', 'web',
+    ])))
+    const patchPreserved = await readFile(profilePatchPath, 'utf8')
+    expect(patchPreserved).toContain('model: gpt-6.2-sol')
+    expect(patchPreserved).toContain('reasoningEffort: max')
+
+    // 3. --default-if-absent writes reasoningEffort on fresh profile
+    const absentHome = await temporaryHome()
+    const absentRes = await applyModelSetup(resolveModelSetup(parseModelSetupArgs([
+      '--dsh-home', absentHome, '--profile', 'web', '--provider', 'agy-agent',
+      '--model', 'gemini-4-neon', '--reasoning-effort', 'xhigh', '--enable-in-profile', 'web', '--default-if-absent',
+    ])))
+    expect(absentRes.profileDefaultAction).toBe('set')
+    const absentPatch = await readFile(absentRes.profilePatchPath!, 'utf8')
+    expect(absentPatch).toContain('provider: agy-agent')
+    expect(absentPatch).toContain('model: gemini-4-neon')
+    expect(absentPatch).toContain('reasoningEffort: xhigh')
+  })
 })

@@ -387,7 +387,7 @@ export async function runWebOwnerSetup(argv = process.argv.slice(2)): Promise<vo
     else if (option === '--model-provider') { autonomyModelProvider = value; explicitAutonomyFlag = true }
     else if (option === '--model-id') { autonomyModelId = value; explicitAutonomyFlag = true }
     else if (option === '--reasoning-effort') {
-      if (!['none', 'minimal', 'low', 'medium', 'high', 'xhigh'].includes(value)) failSetup(`invalid --reasoning-effort '${value}'`, 2)
+      if (!['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'].includes(value)) failSetup(`invalid --reasoning-effort '${value}'`, 2)
       autonomyReasoningEffort = value as AutonomyReasoningEffort; explicitAutonomyFlag = true
     }
     else if (option === '--budget-tier') {

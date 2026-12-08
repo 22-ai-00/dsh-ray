@@ -9,7 +9,7 @@ import Loader from '@deepseek-ai/cordis-plugin-loader'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import AgentLoop from '@deepseek-ai/dsh-agent-loop'
 import { mountAgentLoopTestDependencies } from '@deepseek-ai/dsh-agent-loop-testkit'
-import { LlmAdapter, type GenerateOptions, type LlmModelInfo, type LlmResolvedModelInfo, type StreamChunk } from '@deepseek-ai/dsh-llm'
+import { LlmAdapter, ReasoningEffortId, type GenerateOptions, type LlmModelInfo, type LlmResolvedModelInfo, type StreamChunk } from '@deepseek-ai/dsh-llm'
 import { KNOWN_SESSION_EVENT_TYPES, SessionLogOffset, type SessionEvent, type SessionHeader, type SessionId } from '@deepseek-ai/dsh-session'
 import { AssistantPolicyService } from '@dsh-ray/assistant-policy'
 import { afterEach, describe, expect, test, vi } from 'vitest'
@@ -1266,6 +1266,88 @@ describe('/config delivery control plane, DM secret gate, and persistence', () =
     expect(h.sends.at(-1)!.text).toContain('showProcessLogs')
     expect(h.recordedEvents).toHaveLength(initialEvents)
     expect(h.settings!.mutateCalls).toHaveLength(initialMutates)
+
+    await h.ctx.fiber.dispose()
+  })
+
+  test('routing exposes up to 25 models per provider, xhigh + dynamic resolveModelInfo efforts, and traexMode validation/mutation', async () => {
+    expect(isAllowedConfigField('dsh-ray-traex-acp-provider', 'traexMode')).toBe(true)
+
+    const h = await mountConfigHarness()
+    const manyModels = Array.from({ length: 20 }, (_, i) => `agy-model-${i + 1}`)
+    class RichAcpAdapter extends LlmAdapter {
+      override providerInfo(provider: string) {
+        return { id: provider, name: 'Antigravity ACP' }
+      }
+      override async listModels(provider: string): Promise<readonly LlmModelInfo[]> {
+        return manyModels.map(id => ({ provider, id, name: id }))
+      }
+      override async resolveModel(provider: string, model: string): Promise<LlmResolvedModelInfo> {
+        return {
+          provider,
+          id: model,
+          name: model,
+          reasoning: {
+            efforts: [
+              { id: ReasoningEffortId('xhigh'), name: 'Extra High' },
+              { id: ReasoningEffortId('turbo_deep'), name: 'Turbo Deep' },
+            ],
+            defaultEffort: ReasoningEffortId('xhigh'),
+          },
+        }
+      }
+      override async * stream(): AsyncIterable<StreamChunk> {
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      }
+    }
+    h.ctx.llm.registerAdapter(['agy-agent'], new RichAcpAdapter())
+    const agentDefault = (h.ctx as unknown as {
+      agentDefaultModel: { saveSelection(next: { provider: string; model: string; reasoningEffort?: string }): Promise<void> }
+    }).agentDefaultModel
+    await agentDefault.saveSelection({ provider: 'agy-agent', model: 'agy-model-20', reasoningEffort: 'xhigh' })
+
+    await h.service.acceptInbound(inbound('evt-routing-acp', '/config routing'))
+    await drive(h.service)
+    const picker = h.sends.at(-1)!.configPicker!
+    const routingCat = picker.categories.find(c => c.id === 'routing')!
+    expect(routingCat.available).toBe(true)
+
+    const routeField = routingCat.fields.find(f => f.key === 'defaultRoute')!
+    expect(routeField.kind).toBe('select')
+    if (routeField.kind === 'select') {
+      expect(routeField.options.some(o => o.value === 'agy-agent/agy-model-18')).toBe(true)
+      expect(routeField.options.some(o => o.value === 'agy-agent/agy-model-20')).toBe(true)
+    }
+
+    const effortField = routingCat.fields.find(f => f.key === 'defaultReasoningEffort')!
+    expect(effortField.kind).toBe('select')
+    if (effortField.kind === 'select') {
+      const effortValues = effortField.options.map(o => o.value)
+      expect(effortValues).toContain('xhigh')
+      expect(effortValues).toContain('max')
+      expect(effortValues).toContain('turbo_deep')
+    }
+
+    const traexModeField = routingCat.fields.find(f => f.key === 'acpTraexMode')!
+    expect(traexModeField).toMatchObject({ kind: 'select', currentValue: 'default' })
+
+    const okRes = await applyNonPreferenceConfigMutation({
+      category: 'routing',
+      conversationKind: 'dm',
+      values: { acpTraexMode: 'plan' },
+      settings: h.settings!,
+    })
+    expect(okRes.ok).toBe(true)
+    expect(h.settings!.descriptors.get('dsh-ray-traex-acp-provider')!.value.traexMode).toBe('plan')
+
+    const badRes = await applyNonPreferenceConfigMutation({
+      category: 'routing',
+      conversationKind: 'dm',
+      values: { acpTraexMode: 'bypass_permissions' },
+      settings: h.settings!,
+    })
+    expect(badRes.ok).toBe(false)
+    expect(badRes.message).toContain('traexMode 仅支持 default 或 plan')
 
     await h.ctx.fiber.dispose()
   })

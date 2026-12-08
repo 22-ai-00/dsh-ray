@@ -20,10 +20,10 @@ const MAX_LEASE_DAYS = 365
 const PROFILE_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/u
 const CONTROL_CHAR_RE = /[\p{Cc}]/u
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/u
-const REASONING_EFFORTS = new Set(['none', 'minimal', 'low', 'medium', 'high', 'xhigh'] as const)
+const REASONING_EFFORTS = new Set(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'] as const)
 
 export type AutonomyBudgetTier = 'conservative' | 'balanced'
-export type AutonomyReasoningEffort = 'none' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh'
+export type AutonomyReasoningEffort = 'none' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max'
 export type DreamingMode = 'enabled' | 'paused' | 'disabled'
 
 export interface WebOwnerAutonomyModelRoute {

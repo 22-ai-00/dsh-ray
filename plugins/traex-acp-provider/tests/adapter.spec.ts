@@ -2901,4 +2901,47 @@ describe('TraeX ACP LLM adapter', () => {
     })
     expect(runTextSpy).not.toHaveBeenCalled()
   })
+
+  it('forwards traexMode=plan on traex-agent streams and scopes catalog cache keys by traexMode', async () => {
+    let capturedInvocation: TraexAcpInvocation | undefined
+    const discoverModels = vi.fn(async () => ({
+      currentValue: 'deepseek-v4.1-flash',
+      modelValues: ['deepseek-v4.1-flash'],
+      models: [{
+        id: 'deepseek-v4.1-flash',
+        name: 'DeepSeek-V4.1-Flash',
+        reasoning: {
+          efforts: [{ id: 'low', name: 'Low' }, { id: 'max', name: 'Max' }],
+          defaultEffort: 'max',
+        },
+      }],
+      completeReasoning: true,
+      observedAt: 1,
+    }))
+    const adapter = new TraexAcpAdapter(Config({ enabled: true, traexMode: 'plan' } as never), {
+      verifyAuth: async () => {},
+      discoverModels,
+      runText: (inv, opts) => {
+        capturedInvocation = inv
+        return (async function* () {
+          yield 'planned'
+          opts?.onStopReason?.('end_turn')
+        })()
+      },
+    })
+
+    await adapter.listModels(TRAEX_PROVIDER_ROUTE)
+    expect(discoverModels).toHaveBeenCalledTimes(1)
+
+    for await (const _chunk of adapter.stream(request('deepseek-v4.1-flash', 'max'))) { /* drain */ }
+    expect(capturedInvocation).toMatchObject({
+      model: 'deepseek-v4.1-flash',
+      reasoningEffort: 'max',
+      traexMode: 'plan',
+    })
+
+    // Switching volatile traexMode changes the catalog cache revision cleanly.
+    adapter.updateConfig(Config({ enabled: true, traexMode: 'default' } as never))
+    expect(adapter.peekObservedCatalog(TRAEX_PROVIDER_ROUTE)).toBeUndefined()
+  })
 })

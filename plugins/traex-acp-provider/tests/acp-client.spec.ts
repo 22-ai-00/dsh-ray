@@ -1735,4 +1735,187 @@ describe('Antigravity ACP subprocess transport', () => {
       }
     }
   })
+
+  it('accepts session/update (available_commands_update) delivered in the same stdout chunk as session/new response', async () => {
+    const createChunkedSpawn = (options: {
+      readonly wrongSessionId?: boolean
+      readonly withThoughtLevelIdOnly?: boolean
+      readonly withModeOption?: boolean
+    } = {}): { readonly spawn: SpawnProcess; readonly configCalls: Array<{ configId: string; value: string }> } => {
+      const configCalls: Array<{ configId: string; value: string }> = []
+      const spawn: SpawnProcess = () => {
+        const state: FakeState = {
+          initialize: [],
+          sessions: [],
+          prompts: [],
+          modelSelections: [],
+          closedSessions: [],
+          wireMethods: [],
+          wireMessages: [],
+          kills: [],
+        }
+        const child = new FakeProcess(state, true, true)
+        let currentModel = 'model-a'
+        let currentEffort = 'high'
+        let currentMode = 'default'
+        const buildConfigOptions = (): SessionConfigOption[] => [
+          ...(options.withModeOption
+            ? [{
+                id: 'mode',
+                name: 'Mode',
+                category: 'mode' as const,
+                type: 'select' as const,
+                currentValue: currentMode,
+                options: [
+                  { value: 'default', name: 'Default' },
+                  { value: 'plan', name: 'Plan' },
+                ],
+              }]
+            : []),
+          {
+            id: 'model',
+            name: 'Model',
+            category: 'model',
+            type: 'select',
+            currentValue: currentModel,
+            options: [
+              { value: 'model-a', name: 'Model A' },
+              { value: 'model-b', name: 'Model B' },
+            ],
+          },
+          ...(currentModel === 'model-b'
+            ? [{
+                id: options.withThoughtLevelIdOnly ? 'thought_level' : 'reasoning_effort',
+                name: 'Thinking Level',
+                ...(options.withThoughtLevelIdOnly ? {} : { category: 'thought_level' as const }),
+                type: 'select' as const,
+                currentValue: currentEffort,
+                options: [
+                  { value: 'low', name: 'Low' },
+                  { value: 'high', name: 'High' },
+                  { value: 'max', name: 'Max' },
+                ],
+              }]
+            : []),
+        ]
+        let buf = ''
+        child.stdin.on('data', (chunk: Buffer) => {
+          buf += chunk.toString('utf8')
+          while (true) {
+            const idx = buf.indexOf('\n')
+            if (idx < 0) return
+            const line = buf.slice(0, idx)
+            buf = buf.slice(idx + 1)
+            const msg = JSON.parse(line) as { id?: number | string; method?: string; params?: Record<string, unknown> }
+            if (msg.method === 'initialize') {
+              child.stdout.write(`${JSON.stringify({
+                jsonrpc: '2.0',
+                id: msg.id,
+                result: {
+                  protocolVersion: PROTOCOL_VERSION,
+                  agentInfo: { name: 'traecli-acp', title: 'TRAE CLI', version: '0.219.0' },
+                  authMethods: [{ id: 'trae-sso', name: 'Login with Trae' }],
+                  agentCapabilities: { sessionCapabilities: { close: {} } },
+                },
+              })}\n`)
+            } else if (msg.method === 'session/new') {
+              const sid = 'sess-chunked-1'
+              // Write session/new response AND available_commands_update in the EXACT SAME stdout chunk.
+              const combined = `${JSON.stringify({
+                jsonrpc: '2.0',
+                id: msg.id,
+                result: { sessionId: sid, configOptions: buildConfigOptions() },
+              })}\n${JSON.stringify({
+                jsonrpc: '2.0',
+                method: 'session/update',
+                params: {
+                  sessionId: options.wrongSessionId ? 'sess-wrong' : sid,
+                  update: { sessionUpdate: 'available_commands_update', availableCommands: [] },
+                },
+              })}\n`
+              child.stdout.write(combined)
+            } else if (msg.method === 'session/set_config_option') {
+              const configId = String(msg.params?.['configId'] ?? '')
+              const value = String(msg.params?.['value'] ?? '')
+              configCalls.push({ configId, value })
+              if (configId === 'model') currentModel = value
+              if (configId === 'reasoning_effort' || configId === 'thought_level') currentEffort = value
+              if (configId === 'mode') currentMode = value
+              child.stdout.write(`${JSON.stringify({
+                jsonrpc: '2.0',
+                id: msg.id,
+                result: { configOptions: buildConfigOptions() },
+              })}\n`)
+            } else if (msg.method === 'session/prompt') {
+              child.stdout.write(`${JSON.stringify({
+                jsonrpc: '2.0',
+                method: 'session/update',
+                params: {
+                  sessionId: 'sess-chunked-1',
+                  update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'chunked-ok' } },
+                },
+              })}\n${JSON.stringify({
+                jsonrpc: '2.0',
+                id: msg.id,
+                result: { stopReason: 'end_turn' },
+              })}\n`)
+            } else if (msg.method === 'session/close') {
+              child.stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: {} })}\n`)
+            }
+          }
+        })
+        return child
+      }
+      return { spawn, configCalls }
+    }
+
+    // 1. Catalog discovery succeeds with same-chunk available_commands_update AND id='thought_level' without category.
+    const catHarness = createChunkedSpawn({ withThoughtLevelIdOnly: true })
+    const obs = await discoverTraexAcpModels({
+      command: 'traex',
+      args: safeArgs,
+      cwd: process.cwd(),
+    }, { spawn: catHarness.spawn })
+    expect(obs.completeReasoning).toBe(true)
+    expect(obs.modelValues).toEqual(['model-a', 'model-b'])
+    expect(obs.models.find(m => m.id === 'model-b')?.reasoning).toEqual({
+      efforts: [
+        { id: 'low', name: 'Low' },
+        { id: 'high', name: 'High' },
+        { id: 'max', name: 'Max' },
+      ],
+      defaultEffort: 'high',
+    })
+
+    // 2. Prompt execution succeeds with same-chunk notification AND applies model + thought_level + traexMode='plan'.
+    const promptHarness = createChunkedSpawn({ withThoughtLevelIdOnly: true, withModeOption: true })
+    const chunks = await collect({
+      ...invocation,
+      model: 'model-b',
+      reasoningEffort: 'max',
+      traexMode: 'plan',
+    }, { spawn: promptHarness.spawn })
+    expect(chunks).toEqual(['chunked-ok'])
+    expect(promptHarness.configCalls).toEqual([
+      { configId: 'model', value: 'model-b' },
+      { configId: 'thought_level', value: 'max' },
+      { configId: 'mode', value: 'plan' },
+    ])
+
+    // 3. Mismatched sessionId in same-chunk session/update still fails closed with protocol error.
+    const wrongHarness = createChunkedSpawn({ wrongSessionId: true })
+    await expect(discoverTraexAcpModels({
+      command: 'traex',
+      args: safeArgs,
+      cwd: process.cwd(),
+    }, { spawn: wrongHarness.spawn })).rejects.toMatchObject({ cause: 'protocol' })
+
+    // 4. traexMode is rejected in catalog-only operation.
+    await expect(collect({
+      ...invocation,
+      prompt: '',
+      operation: 'catalog',
+      traexMode: 'plan',
+    }, { spawn: promptHarness.spawn })).rejects.toMatchObject({ cause: 'protocol' })
+  })
 })

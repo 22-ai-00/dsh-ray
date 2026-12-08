@@ -267,7 +267,7 @@ export function buildMacosSeatbeltCommandProfile(input: MacosSeatbeltCommandProf
       ...[...expandedWritables].sort().map(w => `(subpath ${quote(w)})`),
     ]
     const networkRules = input.allowNetwork
-      ? ' (allow system-socket) (allow network-outbound)'
+      ? ' (allow system-socket) (allow network-outbound) (allow network-bind (local ip "localhost:*")) (allow network-inbound (local ip "localhost:*"))'
       : ''
     const denySuffix = denyRules ? ` ${denyRules}` : ''
     return `(version 1) (deny default) (allow process-fork) (allow process-exec) (allow signal (target same-sandbox)) (allow process-info* (target same-sandbox)) (allow sysctl-read) (allow mach-lookup) (allow ipc-posix-shm*) (allow file-read-metadata) (allow file-read* (subpath "/")) (allow file-write* ${writeTargets.join(' ')})${networkRules}${denySuffix}`

@@ -9,12 +9,13 @@ import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { AssistantChatRegistry } from '../src/assistant-chat.ts'
 import {
+  apply as applyOwnerConsoleClient,
   AutonomyWizardCard, CodingToolsCard, WenyaoSettingsSection,
   type ConsoleRemote,
 } from '../src/client.ts'
 import type { ConsoleController } from '../src/settings-cards.ts'
 import { ModelCatalogReader, readOwnerConsoleModelCatalog } from '../src/model-catalog.ts'
-import { resolveEffectiveModelCatalog } from '../src/model-route-ui.ts'
+import { resolveEffectiveModelCatalog, resolveEffortOptions } from '../src/model-route-ui.ts'
 import { CodingToolProber } from '../src/probes.ts'
 import { OwnerConsoleService } from '../src/service.ts'
 import type { SettingsDescriptor, SettingsService } from '../src/settings.ts'
@@ -875,5 +876,121 @@ describe('/model cascading dropdowns and settings category filter UI', () => {
     await act(async () => { enableButtons[0]!.click() })
     await flush()
     expect(configureTraex).toHaveBeenCalledWith(true, '/opt/custom/bin/traex')
+  })
+
+  it('flags degraded single-default ACP fallback with diagnostic, exposes ACP status params, and warms catalog on cold UNSUPPORTED_REASONING_EFFORT', async () => {
+    const ctx = new Context()
+    await ctx.plugin(TypertRegistry)
+    const settings = fakeSettings([
+      {
+        ns: 'dsh-ray-traex-acp-provider',
+        value: {
+          enabled: true,
+          command: 'traex',
+          cwdMode: 'exact',
+          traexMode: 'plan',
+          agyEnabled: true,
+          agyCommand: 'agy',
+          agyMode: 'plan',
+          agyDisableTelemetry: false,
+        },
+      },
+      { ns: 'agent-default-model', value: { provider: 'traex-agent', model: 'default' } },
+    ])
+    ctx.provide('settings' as never, settings.service as never)
+    ctx.provide('pluginManager' as never, {
+      listBundles: async () => [
+        { name: '@dsh-ray/traex-acp-provider', version: '0.3.9', enabled: true, installed: true, removable: true, optional: true, rows: [] },
+      ],
+      listPlugins: async () => [],
+    } as never)
+    ctx.provide('llm' as never, {
+      listProviders: () => [{ id: 'traex-agent', name: 'TraeX Agent (local ACP)' }],
+      listModels: async () => [{ id: 'default', name: 'TraeX active model' }],
+      resolveModelInfo: async () => ({ provider: 'traex-agent', id: 'default', name: 'TraeX active model' }),
+    } as never)
+
+    let nowMs = 10_000
+    const reader = new ModelCatalogReader({ now: () => nowMs, cacheTtlMs: 30_000 })
+    const service = new OwnerConsoleService(ctx, { feishuAppId: '' }, new CodingToolProber(), undefined, reader)
+    try {
+      const st = await service.status()
+      expect(st.traex).toMatchObject({ cwdMode: 'exact', mode: 'plan' })
+      expect(st.agy).toMatchObject({ cwdMode: 'exact', mode: 'plan', disableTelemetry: false })
+
+      const cat1 = await service.modelCatalog(false)
+      const traex = cat1.providers.find(p => p.id === 'traex-agent')
+      expect(traex?.diagnostic).toContain('未能从本地 ACP 获取完整模型与思考等级目录')
+
+      const eff = resolveEffortOptions(resolveEffectiveModelCatalog({ modelCatalog: cat1, status: st }), 'traex-agent', 'default', '')
+      expect(eff.defaultLabel).toBe('默认（跟随模型/工具）')
+
+      // Degraded catalog uses 5s TTL instead of 30s.
+      nowMs += 6_000
+      const cat2 = await service.modelCatalog(false)
+      expect(cat2).not.toBe(cat1)
+    } finally {
+      await ctx.fiber.dispose()
+    }
+
+    // Client selectSessionModel warms modelCatalog(true) and retries once on cold UNSUPPORTED_REASONING_EFFORT.
+    let capturedMainPanel: ((seats: Record<string, unknown>) => unknown) | undefined
+    const selectModel = vi.fn()
+      .mockResolvedValueOnce({
+        ok: false as const,
+        error: { code: 'UNSUPPORTED_REASONING_EFFORT', message: 'provider "agy-agent" model "gemini-4-neon" does not support reasoning effort "xhigh"' },
+      })
+      .mockResolvedValueOnce({ ok: true as const, value: { applied: true } })
+    const modelCatalogRemote = vi.fn(async () => ({ ok: true as const, value: sampleCatalog() }))
+    const disposeClient = await applyOwnerConsoleClient({
+      remote: {
+        $mount: async () => async () => {},
+      },
+      get: <T,>(name: string): T | undefined => {
+        if (name === 'remote.session') return { selectModel } as unknown as T
+        return undefined
+      },
+      inject: (_deps, callback) => {
+        callback({
+          remote: {
+            ownerConsole: {
+              status: vi.fn(async () => ({ ok: true as const, value: sampleStatus() })),
+              trendSnapshots: vi.fn(),
+              intakeAgreement: vi.fn(),
+              intakeAgreementHistory: vi.fn(),
+              configureFeishu: vi.fn(),
+              configureTraex: vi.fn(),
+              configureBundle: vi.fn(),
+              setBundleEnabled: vi.fn(),
+              setPluginEnabled: vi.fn(),
+              installProjectBundle: vi.fn(),
+              removeProjectBundle: vi.fn(),
+              modelCatalog: modelCatalogRemote,
+            },
+          },
+          slots: {
+            inject: (_name, factory) => {
+              factory()
+              return () => {}
+            },
+            register: (opts: { name?: string }, comp: unknown) => {
+              if (opts?.name === 'main') capturedMainPanel = comp as (seats: Record<string, unknown>) => unknown
+              return () => {}
+            },
+          },
+        })
+        return { dispose: async () => {} }
+      },
+    })
+    try {
+      expect(capturedMainPanel).toBeDefined()
+      const element = capturedMainPanel!({}) as { props: { runtime: { selectSessionModel: (s: string, p: string, m: string, e: string) => Promise<{ ok: boolean }> } } }
+      const res = await element.props.runtime.selectSessionModel('sess-1', 'agy-agent', 'gemini-4-neon', 'xhigh')
+      expect(res.ok).toBe(true)
+      expect(modelCatalogRemote).toHaveBeenCalledWith(true)
+      expect(selectModel).toHaveBeenCalledTimes(2)
+    } finally {
+      await disposeClient()
+    }
   })
 })

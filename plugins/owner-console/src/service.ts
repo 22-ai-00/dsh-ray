@@ -1003,12 +1003,17 @@ export class OwnerConsoleService extends TypertRemoteService {
         installed: traexInstalled,
         enabled: traexValue['enabled'] === true,
         command: typeof traexValue['command'] === 'string' ? traexValue['command'] : '',
+        ...(traexValue['cwdMode'] === 'session' || traexValue['cwdMode'] === 'exact' ? { cwdMode: traexValue['cwdMode'] } : {}),
+        ...(traexValue['traexMode'] === 'default' || traexValue['traexMode'] === 'plan' ? { mode: traexValue['traexMode'] } : {}),
       }),
       agy: Object.freeze({
         ...(traex === undefined ? {} : { entry: traex.ns }),
         installed: traexInstalled,
         enabled: traexValue['agyEnabled'] === true,
         command: typeof traexValue['agyCommand'] === 'string' ? traexValue['agyCommand'] : '',
+        ...(traexValue['cwdMode'] === 'session' || traexValue['cwdMode'] === 'exact' ? { cwdMode: traexValue['cwdMode'] } : {}),
+        ...(traexValue['agyMode'] === 'default' || traexValue['agyMode'] === 'plan' ? { mode: traexValue['agyMode'] } : {}),
+        ...(typeof traexValue['agyDisableTelemetry'] === 'boolean' ? { disableTelemetry: traexValue['agyDisableTelemetry'] } : {}),
       }),
       defaultModel: Object.freeze({
         ...(defaultModelEntry === undefined ? {} : { entry: defaultModelEntry.ns }),
@@ -1318,6 +1323,7 @@ export class OwnerConsoleService extends TypertRemoteService {
 
   /** Safe read-only binary + auth probe for TraeX or Antigravity (zero LLM prompt calls). */
   async probeCodingTool(tool: CodingToolId, command: string, force: boolean): Promise<CodingToolProbe> {
+    if (force) this.catalogReader.invalidate()
     const snapshot = await this.status()
     const routeId = tool === 'traex' ? 'traex-agent' : 'agy-agent'
     const current = tool === 'traex' ? snapshot.traex : snapshot.agy

@@ -31,7 +31,7 @@ import {
   zSessionConfigOption,
   zSetSessionConfigOptionResponse,
 } from '@agentclientprotocol/sdk/dist/schema/zod.gen.js'
-import type { AgySessionMode } from './config.js'
+import type { AgySessionMode, TraexSessionMode } from './config.js'
 import { version } from './version.js'
 
 export type AcpBackend = 'traex' | 'agy'
@@ -50,6 +50,7 @@ export interface TraexAcpInvocation {
   readonly images?: readonly TraexAcpPromptImage[]
   readonly model?: string
   readonly reasoningEffort?: string
+  readonly traexMode?: TraexSessionMode
   readonly agyMode?: AgySessionMode
   /** Internal transport mode used by the prompt-free catalog discovery wrapper. */
   readonly operation?: 'prompt' | 'catalog'
@@ -462,9 +463,11 @@ export async function* runTraexAcpText(
   }
 
   const queue = new TextQueue()
-  const rpcGuard = new AcpJsonRpcGuard(backend)
   let client: ClientSideConnection | undefined
   let sessionId: string | undefined
+  const rpcGuard = new AcpJsonRpcGuard(backend, createdId => {
+    if (sessionId === undefined) sessionId = createdId
+  })
   let outputBytes = 0
   let sawAssistantText = false
   let promptActive = false
@@ -862,23 +865,24 @@ export async function* runTraexAcpText(
         }
       }
 
-      if (backend === 'agy' && invocation.agyMode !== undefined && invocation.agyMode !== 'default') {
+      const requestedMode = backend === 'agy' ? invocation.agyMode : invocation.traexMode
+      if (requestedMode !== undefined && requestedMode !== 'default') {
         const modeOption = validateModeCatalog(activeConfigOptions)
-        if (modeOption === undefined || !selectValues(modeOption).includes(invocation.agyMode)) {
+        if (modeOption === undefined || !selectValues(modeOption).includes(requestedMode)) {
           throw new TraexAcpError('protocol', failureMessage('protocol', backend))
         }
-        if (modeOption.currentValue !== invocation.agyMode) {
+        if (modeOption.currentValue !== requestedMode) {
           const updated = await awaitRpc(client.setSessionConfigOption({
             sessionId,
             configId: modeOption.id,
-            value: invocation.agyMode,
+            value: requestedMode,
           }))
           activeModelOption = validateModelCatalog(updated.configOptions)
           activeConfigOptions = updated.configOptions
           const selectedMode = validateModeCatalog(activeConfigOptions)
           if (activeModelOption.currentValue !== (invocation.model ?? initialModelOption.currentValue)
             || selectedMode?.id !== modeOption.id
-            || selectedMode.currentValue !== invocation.agyMode) {
+            || selectedMode.currentValue !== requestedMode) {
             throw new TraexAcpError('protocol', failureMessage('protocol', backend))
           }
           throwIfFatal(fatal)
@@ -1066,7 +1070,9 @@ function validate(
   if (invocation.operation === 'catalog'
     && (invocation.prompt.length !== 0 || (invocation.images?.length ?? 0) > 0
       || invocation.model !== undefined
-      || invocation.reasoningEffort !== undefined || invocation.agyMode !== undefined)) {
+      || invocation.reasoningEffort !== undefined
+      || invocation.traexMode !== undefined
+      || invocation.agyMode !== undefined)) {
     throw new TraexAcpError('protocol')
   }
   if (invocation.images !== undefined) {
@@ -1150,7 +1156,7 @@ function validateReasoningCatalog(
 ): Extract<SessionConfigOption, { type: 'select' }> | undefined {
   return validateSelectCatalog(
     options,
-    option => option.category === 'thought_level' || option.id === 'reasoning_effort',
+    option => option.category === 'thought_level' || option.id === 'reasoning_effort' || option.id === 'thought_level',
     false,
   )
 }
@@ -1306,7 +1312,10 @@ class AcpJsonRpcGuard {
   private readonly pendingClientRequests = new Map<string, string>()
   private readonly pendingAgentRequests = new Map<string, string>()
 
-  constructor(private readonly backend: AcpBackend = 'traex') {}
+  constructor(
+    private readonly backend: AcpBackend = 'traex',
+    private readonly onSessionCreated?: (sessionId: string) => void,
+  ) {}
 
   acceptIncoming(envelope: JsonObject): void {
     if (envelope.jsonrpc !== '2.0') throw new TraexAcpError('protocol')
@@ -1331,6 +1340,12 @@ class AcpJsonRpcGuard {
     if (method === undefined) throw new TraexAcpError('protocol')
     if (hasResult) {
       if (!validClientResponse(method, envelope.result, this.backend)) throw new TraexAcpError('protocol')
+      if (method === 'session/new') {
+        const created = jsonObject(envelope.result)?.sessionId
+        if (typeof created === 'string' && created.length > 0) {
+          this.onSessionCreated?.(created)
+        }
+      }
     } else if (!validJsonRpcError(envelope.error)) {
       throw new TraexAcpError('protocol')
     }

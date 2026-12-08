@@ -28,6 +28,7 @@ import {
   type AcpCwdMode,
   type AgySessionMode,
   type TraexAcpProviderConfig,
+  type TraexSessionMode,
 } from './config.js'
 import type { BuiltAcpPrompt, ImageAttachmentRef } from './prompt.js'
 import type { LiveSessionLookup } from './session-cwd.js'
@@ -72,6 +73,7 @@ export type {
   TraexAcpPromptImage,
   TraexReadinessProbeOptions,
   TraexAcpProviderConfig,
+  TraexSessionMode,
 }
 
 function registerConfigurableRoutes(ctx: Context, llm: LlmRuntime): (() => void) | undefined {

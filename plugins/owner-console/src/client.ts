@@ -458,6 +458,27 @@ export async function apply(ctx: ClientContext): Promise<() => Promise<void>> {
             }
             // Only attempt ACP activation if the target local ACP route is currently disabled; never mutate global default model on rejection.
             if (provider === 'traex-agent' || provider === 'agy-agent') {
+              const isColdEffortError = payload.reasoningEffort !== undefined
+                && !firstError.ok
+                && (
+                  firstError.error?.code === 'UNSUPPORTED_REASONING_EFFORT'
+                  || /UNSUPPORTED_REASONING_EFFORT|does not support reasoning effort/iu.test(firstError.error?.message ?? '')
+                )
+              if (isColdEffortError && typeof remote.modelCatalog === 'function') {
+                try {
+                  const warmed = await remote.modelCatalog(true)
+                  if (warmed.ok) {
+                    const retried = await sessionRemote.selectModel(payload)
+                    if (retried.ok) {
+                      notifyConsoleRefresh(remote)
+                      return retried
+                    }
+                    firstError = retried
+                  }
+                } catch {
+                  // Keep original error if catalog warm fails.
+                }
+              }
               let isDisabled = false
               if (typeof remote.status === 'function') {
                 try {

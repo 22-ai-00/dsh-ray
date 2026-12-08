@@ -340,4 +340,141 @@ describe('doctor repair card, models provider card and easy feishu UI', () => {
     }
     expect(container.querySelector('[data-doctor-isolation-windows-note]')?.textContent).toContain('Job Object')
   })
+
+  it('supports ACP session parameters, custom model ID, effort hint, diagnostic banner, refresh models, and probe->catalog sync in ModelsProviderSetupCard', async () => {
+    const base = makeRemote()
+    const status: OwnerConsoleStatus = {
+      ...makeStatus(),
+      traex: {
+        entry: 'dsh-ray-traex-acp-provider',
+        installed: true,
+        enabled: true,
+        command: '/Users/owner/.local/bin/traex',
+        cwdMode: 'session',
+        mode: 'default',
+      },
+      agy: {
+        entry: 'dsh-ray-traex-acp-provider',
+        installed: true,
+        enabled: true,
+        command: '/Users/owner/.local/bin/agy',
+        cwdMode: 'session',
+        mode: 'default',
+        disableTelemetry: true,
+      },
+      defaultModel: { entry: 'agent-default-model', available: true, provider: 'traex-agent', model: 'default' },
+    }
+    const modelCatalog = vi.fn(async () => ({
+      ok: true as const,
+      value: {
+        protocol: 'owner-console/model-catalog/v1' as const,
+        fetchedAt: 123,
+        defaultSelection: { provider: 'traex-agent', model: 'default' },
+        providers: [
+          {
+            id: 'traex-agent',
+            name: 'TraeX ACP',
+            kind: 'acp' as const,
+            active: true,
+            models: [
+              { id: 'default', name: 'TraeX active model (Seed-Code-UltraFast)', efforts: [] },
+              {
+                id: 'deepseek-v4.1-flash',
+                name: 'DeepSeek-V4.1-Flash',
+                efforts: [{ id: 'low', name: 'Low' }, { id: 'max', name: 'Max' }],
+                defaultEffort: 'max',
+              },
+            ],
+          },
+          {
+            id: 'agy-agent',
+            name: 'Antigravity ACP',
+            kind: 'acp' as const,
+            active: true,
+            diagnostic: '未能从本地 ACP 获取完整模型与思考等级目录',
+            models: [{ id: 'default', name: 'Antigravity active model', efforts: [] }],
+          },
+        ],
+      },
+    }))
+    const remote: ConsoleRemote = {
+      ...base.remote,
+      status: vi.fn(async () => ({ ok: true as const, value: status })),
+      modelCatalog,
+    }
+    const navigation = { openConversation: vi.fn(), openPlugins: vi.fn() }
+
+    await act(async () => {
+      root.render(createElement(ModelsProviderSetupCard, { remote, navigation }))
+    })
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 15)) })
+
+    // Default TraeX model has no efforts while deepseek-v4.1-flash does -> guidance hint shown.
+    expect(container.querySelector('[data-models-effort-hint="traex"]')?.textContent).toContain('支持推理的模型')
+    // Degraded Antigravity catalog shows diagnostic banner and does not claim "当前模型无可选 Effort".
+    expect(container.querySelector('[data-models-catalog-diagnostic="agy"]')?.textContent).toContain('未能从本地 ACP')
+    const agyBox = container.querySelector('[data-models-provider-tool="agy"]') as HTMLDivElement
+    const agyEffortSel = agyBox.querySelector('[data-model-route-select="effort"]') as HTMLSelectElement
+    expect(agyEffortSel.options[0]?.textContent).toBe('默认（跟随模型/工具）')
+
+    // ACP parameters (traexMode, cwdMode, agyMode, agyDisableTelemetry) dispatch configureBundle.
+    const traexBox = container.querySelector('[data-models-provider-tool="traex"]') as HTMLDivElement
+    const traexModeSel = traexBox.querySelector('[data-acp-param="mode"]') as HTMLSelectElement
+    await act(async () => {
+      traexModeSel.value = 'plan'
+      traexModeSel.dispatchEvent(new Event('change', { bubbles: true }))
+    })
+    await act(async () => { await Promise.resolve() })
+    expect(base.remote.configureBundle).toHaveBeenCalledWith('dsh-ray-traex-acp-provider', { traexMode: 'plan' })
+
+    const traexCwdSel = traexBox.querySelector('[data-acp-param="cwdMode"]') as HTMLSelectElement
+    await act(async () => {
+      traexCwdSel.value = 'exact'
+      traexCwdSel.dispatchEvent(new Event('change', { bubbles: true }))
+    })
+    await act(async () => { await Promise.resolve() })
+    expect(base.remote.configureBundle).toHaveBeenCalledWith('dsh-ray-traex-acp-provider', { cwdMode: 'exact' })
+
+    const agyTelemetrySel = agyBox.querySelector('[data-acp-param="disableTelemetry"]') as HTMLSelectElement
+    await act(async () => {
+      agyTelemetrySel.value = 'false'
+      agyTelemetrySel.dispatchEvent(new Event('change', { bubbles: true }))
+    })
+    await act(async () => { await Promise.resolve() })
+    expect(base.remote.configureBundle).toHaveBeenCalledWith('dsh-ray-traex-acp-provider', { agyDisableTelemetry: false })
+
+    // Refresh models button calls modelCatalog(true).
+    modelCatalog.mockClear()
+    const refreshBtn = traexBox.querySelector('[data-models-refresh-catalog="traex"]') as HTMLButtonElement
+    await act(async () => { refreshBtn.click() })
+    await act(async () => { await Promise.resolve() })
+    expect(modelCatalog).toHaveBeenCalledWith(true)
+
+    // Re-probe ("重新探测") also refreshes modelCatalog(true).
+    modelCatalog.mockClear()
+    const reprobeBtn = [...traexBox.querySelectorAll('button')].find(b => b.textContent === '重新探测') as HTMLButtonElement
+    await act(async () => { reprobeBtn.click() })
+    await act(async () => { await Promise.resolve() })
+    expect(modelCatalog).toHaveBeenCalledWith(true)
+
+    // Custom model ID entry applies cleanly.
+    const traexModelSel = traexBox.querySelector('[data-model-route-select="model"]') as HTMLSelectElement
+    await act(async () => {
+      traexModelSel.value = '__custom__'
+      traexModelSel.dispatchEvent(new Event('change', { bubbles: true }))
+    })
+    const customInput = traexBox.querySelector('[data-models-custom-input="traex"]') as HTMLInputElement
+    expect(customInput).not.toBeNull()
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!
+      setter.call(customInput, 'custom-traex-model')
+      customInput.dispatchEvent(new Event('input', { bubbles: true }))
+    })
+    const applyCustomBtn = [...traexBox.querySelectorAll('button')].find(b => b.textContent === '应用模型 ID') as HTMLButtonElement
+    await act(async () => { applyCustomBtn.click() })
+    const saveBtn = [...traexBox.querySelectorAll('button')].find(b => b.textContent === '更新默认模型') as HTMLButtonElement
+    await act(async () => { saveBtn.click() })
+    await act(async () => { await Promise.resolve() })
+    expect(base.setDefaultModelRoute).toHaveBeenCalledWith('traex-agent', 'custom-traex-model', '')
+  })
 })
