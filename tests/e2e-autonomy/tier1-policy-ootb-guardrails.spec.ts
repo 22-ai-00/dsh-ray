@@ -1520,6 +1520,7 @@ describe('Tier 1 — F10: Streamlined Env/Provider/Console/CLI/Installer Default
       prober,
       issueIds: [],
       platform: 'linux',
+      env: {},
     })
     expect(repairRes.applied).toBe(true)
     const repairedRows = parseDocument(
