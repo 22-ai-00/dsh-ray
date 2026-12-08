@@ -1,6 +1,6 @@
 {
   "name": "@dsh-ray/task-acceptance-contract",
-  "version": "0.3.9",
+  "version": "0.3.10",
   "description": "Strict immutable acceptance and verification wire contracts for DSH assistant plugins.",
   "license": "MIT",
   "type": "module",

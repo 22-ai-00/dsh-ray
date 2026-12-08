@@ -1,6 +1,6 @@
 {
   "name": "@dsh-ray/credentials-keychain",
-  "version": "0.3.9",
+  "version": "0.3.10",
   "description": "An audited OS-keychain credential-handle service for trusted DeepSeek Harness plugins.",
   "license": "MIT",
   "type": "module",

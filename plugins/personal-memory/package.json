@@ -1,6 +1,6 @@
 {
   "name": "@dsh-ray/personal-memory",
-  "version": "0.3.9",
+  "version": "0.3.10",
   "description": "Scoped, bounded, approval-gated long-term memory for DeepSeek Harness agents.",
   "license": "MIT",
   "type": "module",

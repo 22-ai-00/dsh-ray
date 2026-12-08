@@ -1,6 +1,6 @@
 {
   "name": "@dsh-ray/event-triggers",
-  "version": "0.3.9",
+  "version": "0.3.10",
   "description": "Durable bounded file, HTTP/JSON, and HMAC webhook triggers for DSH automations.",
   "license": "MIT",
   "type": "module",
