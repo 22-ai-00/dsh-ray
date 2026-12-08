@@ -4890,53 +4890,319 @@ async function processAncestorIds() {
   return identifiers
 }
 
+function isProcessGoneError(error) {
+  return error?.code === 'ENOENT' || error?.code === 'ESRCH'
+}
+
+function parseAllFourStatusIds(status, fieldName) {
+  const match = new RegExp(`^${fieldName}:[ \\t]+(\\d+)[ \\t]+(\\d+)[ \\t]+(\\d+)[ \\t]+(\\d+)\\b`, 'mu').exec(status)
+  if (!match) return null
+  return [match[1], match[2], match[3], match[4]]
+}
+
+function parseProcCgroupPath(cgroupRaw) {
+  const cgroupLines = cgroupRaw.split('\n').map(line => line.trim()).filter(Boolean)
+  let selectedCgroupPath
+  let v2FallbackPath
+  for (const line of cgroupLines) {
+    const firstColon = line.indexOf(':')
+    if (firstColon === -1) continue
+    const secondColon = line.indexOf(':', firstColon + 1)
+    if (secondColon === -1) continue
+    const hierarchyId = line.slice(0, firstColon)
+    const controllers = line.slice(firstColon + 1, secondColon).split(',')
+    const cgroupPath = line.slice(secondColon + 1).trim()
+    if (controllers.includes('name=systemd')) {
+      selectedCgroupPath = cgroupPath
+      break
+    }
+    if (hierarchyId === '0' && controllers.length === 1 && controllers[0] === '') {
+      v2FallbackPath = cgroupPath
+    }
+  }
+  const path = selectedCgroupPath ?? v2FallbackPath
+  if (!path || !path.startsWith('/') || /\s/u.test(path)) return null
+  if (path === '/') return { path: '/', segments: [''] }
+  const segments = path.split('/')
+  if (segments.includes('..') || segments.slice(1).includes('')) return null
+  return { path, segments }
+}
+
+function posixPathContains(parent, child) {
+  const normParent = parent === '/' ? '/' : parent.replace(/\/+$/u, '')
+  const normChild = child === '/' ? '/' : child.replace(/\/+$/u, '')
+  if (normParent === '/') return normChild.startsWith('/')
+  return normChild === normParent || normChild.startsWith(`${normParent}/`)
+}
+
+function posixPathsOverlap(a, b) {
+  return posixPathContains(a, b) || posixPathContains(b, a)
+}
+
+function decodeLinuxDeviceId(dev) {
+  const major = ((dev >> 8n) & 0xfffn) | ((dev >> 32n) & 0xfffff000n)
+  const minor = (dev & 0xffn) | ((dev >> 12n) & 0xffffff00n)
+  return `${major}:${minor}`
+}
+
+function parseCmdlineArgv(rawCmdline) {
+  let cmdEnd = rawCmdline.length
+  while (cmdEnd > 0 && rawCmdline.codePointAt(cmdEnd - 1) === 0) cmdEnd -= 1
+  if (cmdEnd === 0) return null
+  return rawCmdline.slice(0, cmdEnd).split('\0')
+}
+
+function unescapeMountinfoField(raw) {
+  return raw.replace(/\\([0-7]{3})/gu, (_, oct) => String.fromCharCode(Number.parseInt(oct, 8)))
+}
+
+function parseMountinfo(raw) {
+  if (typeof raw !== 'string') return null
+  const lines = raw.split('\n').filter(line => line.length > 0)
+  if (lines.length === 0) return null
+  const mounts = []
+  for (const line of lines) {
+    const fields = line.split(' ')
+    const sepIdx = fields.indexOf('-', 6)
+    if (sepIdx < 6 || fields.length !== sepIdx + 4) return null
+    const majorMinor = fields[2]
+    if (!/^\d+:\d+$/u.test(majorMinor)) return null
+    const fsType = unescapeMountinfoField(fields[sepIdx + 1])
+    const mountSource = unescapeMountinfoField(fields[sepIdx + 2])
+    const superOptions = unescapeMountinfoField(fields[sepIdx + 3])
+    if (!fsType) return null
+    const root = unescapeMountinfoField(fields[3])
+    const mountPoint = unescapeMountinfoField(fields[4])
+    const validNsfsRoot = fsType === 'nsfs' && /^[a-z]+:\[\d+\]$/u.test(root)
+    if ((!root.startsWith('/') && !validNsfsRoot) || !mountPoint.startsWith('/')) return null
+    mounts.push({ majorMinor, root, mountPoint, fsType, mountSource, superOptions })
+  }
+  return mounts
+}
+
+function parseOverlayOptionPaths(superOptions) {
+  if (typeof superOptions !== 'string' || superOptions === '') return null
+  const options = []
+  let current = ''
+  let escaped = false
+  for (let i = 0; i < superOptions.length; i += 1) {
+    const ch = superOptions[i]
+    if (escaped) {
+      current += `\\${ch}`
+      escaped = false
+    } else if (ch === '\\') {
+      escaped = true
+    } else if (ch === ',') {
+      options.push(current)
+      current = ''
+    } else {
+      current += ch
+    }
+  }
+  if (escaped) return null
+  options.push(current)
+
+  const paths = []
+  const multiPathKeys = new Set(['lowerdir', 'lowerdir+', 'datadir', 'datadir+'])
+  const singlePathKeys = new Set(['upperdir', 'workdir'])
+  for (const opt of options) {
+    const eqIdx = opt.indexOf('=')
+    if (eqIdx === -1) continue
+    const key = opt.slice(0, eqIdx)
+    const rawVal = opt.slice(eqIdx + 1)
+    if (multiPathKeys.has(key)) {
+      let item = ''
+      let itemEscaped = false
+      const items = []
+      for (let i = 0; i < rawVal.length; i += 1) {
+        const ch = rawVal[i]
+        if (itemEscaped) {
+          item += ch
+          itemEscaped = false
+        } else if (ch === '\\') {
+          itemEscaped = true
+        } else if (ch === ':') {
+          items.push(item)
+          item = ''
+        } else {
+          item += ch
+        }
+      }
+      if (itemEscaped) return null
+      items.push(item)
+      for (const p of items) {
+        if (!p || !p.startsWith('/') || p.includes('\0') || p.split('/').includes('..')) return null
+        paths.push(resolve(p))
+      }
+    } else if (singlePathKeys.has(key)) {
+      let unescaped = ''
+      let itemEscaped = false
+      for (let i = 0; i < rawVal.length; i += 1) {
+        const ch = rawVal[i]
+        if (itemEscaped) {
+          unescaped += ch
+          itemEscaped = false
+        } else if (ch === '\\') {
+          itemEscaped = true
+        } else {
+          unescaped += ch
+        }
+      }
+      if (itemEscaped || !unescaped || !unescaped.startsWith('/') || unescaped.includes('\0') || unescaped.split('/').includes('..')) {
+        return null
+      }
+      paths.push(resolve(unescaped))
+    }
+  }
+  return paths.length > 0 ? paths : null
+}
+
+async function verifyRootOwnedDirectoryChain(targetDir, maxSymlinks = 8) {
+  const normalized = resolve(targetDir)
+  if (!normalized.startsWith('/')) return null
+  try {
+    const rootStat = await lstat('/')
+    if (!rootStat.isDirectory() || rootStat.uid !== 0 || (rootStat.mode & 0o022) !== 0) return null
+  } catch {
+    return null
+  }
+  let current = '/'
+  const queue = normalized === '/' ? [] : normalized.slice(1).split('/').filter(Boolean)
+  let symlinksLeft = maxSymlinks
+  while (queue.length > 0) {
+    const segment = queue.shift()
+    const nextPath = current === '/' ? `/${segment}` : `${current}/${segment}`
+    let entryStat
+    try { entryStat = await lstat(nextPath) }
+    catch { return null }
+    if (entryStat.isSymbolicLink()) {
+      if (entryStat.uid !== 0) return null
+      symlinksLeft -= 1
+      if (symlinksLeft < 0) return null
+      let linkTarget
+      try { linkTarget = await readlink(nextPath) }
+      catch { return null }
+      const targetAbs = isAbsolute(linkTarget) ? resolve(linkTarget) : resolve(current, linkTarget)
+      const targetSegments = targetAbs === '/' ? [] : targetAbs.slice(1).split('/').filter(Boolean)
+      queue.unshift(...targetSegments)
+      current = '/'
+      continue
+    }
+    if (!entryStat.isDirectory() || entryStat.uid !== 0 || (entryStat.mode & 0o022) !== 0) {
+      return null
+    }
+    current = nextPath
+  }
+  return current
+}
+
+const TRUSTED_CONTAINER_STORAGE_ROOTS = [
+  { prefix: '/var/lib/docker/overlay2', anchor: '/var/lib/docker', suffix: 'overlay2' },
+  { prefix: '/var/lib/containerd', anchor: '/var/lib/containerd', suffix: '' },
+  { prefix: '/var/lib/containers/storage', anchor: '/var/lib/containers', suffix: 'storage' },
+  { prefix: '/run/containerd', anchor: '/run/containerd', suffix: '' },
+]
+
+async function isTrustedContainerStoragePath(overlayPath, rootsCanonical, cache, verifyTrustedStorageRoot) {
+  if (verifyTrustedStorageRoot) {
+    try { return Boolean(await verifyTrustedStorageRoot(overlayPath, rootsCanonical)) }
+    catch { return false }
+  }
+  for (const entry of TRUSTED_CONTAINER_STORAGE_ROOTS) {
+    if (!posixPathContains(entry.prefix, overlayPath)) continue
+    let cachedPrefix = cache?.trustedStorageRoots?.get(entry.prefix)
+    if (cachedPrefix === undefined) {
+      const verifiedAnchor = await verifyRootOwnedDirectoryChain(entry.anchor)
+      cachedPrefix = verifiedAnchor === null
+        ? null
+        : (entry.suffix ? join(verifiedAnchor, entry.suffix) : verifiedAnchor)
+      if (cache) {
+        cache.trustedStorageRoots ??= new Map()
+        cache.trustedStorageRoots.set(entry.prefix, cachedPrefix)
+      }
+    }
+    if (cachedPrefix === null) return false
+    return !rootsCanonical.some(root => posixPathsOverlap(cachedPrefix, root))
+  }
+  return false
+}
+
+async function globPatternCouldOverlapRoot(pattern, canonicalRoot, canonicalizePath = canonicalMissingAllowed) {
+  if (!pattern || pattern.startsWith('!')) return false
+  if (!pattern.startsWith('/') || pattern.includes('\0') || pattern.split('/').includes('..')) return true
+  const wildcardIndex = pattern.search(/[*?]/u)
+  if (wildcardIndex === -1) {
+    const canonical = await canonicalizePath(pattern).catch(() => resolve(pattern))
+    return posixPathsOverlap(canonical, canonicalRoot)
+  }
+  const literalPrefix = pattern.slice(0, wildcardIndex)
+  if (literalPrefix === '' || literalPrefix === '/') return true
+  const dirPrefix = literalPrefix.endsWith('/') ? (literalPrefix.slice(0, -1) || '/') : dirname(literalPrefix)
+  const canonicalDirPrefix = await canonicalizePath(dirPrefix).catch(() => resolve(dirPrefix))
+  if (!posixPathsOverlap(canonicalDirPrefix, canonicalRoot)) return false
+  if (posixPathContains(canonicalDirPrefix, canonicalRoot) && canonicalRoot !== canonicalDirPrefix && !literalPrefix.endsWith('/')) {
+    const segmentPrefix = basename(literalPrefix)
+    const nextSegment = relative(canonicalDirPrefix, canonicalRoot).split('/')[0] ?? ''
+    if (!nextSegment.startsWith(segmentPrefix)) return false
+  }
+  return true
+}
+
 /**
  * 严格证明一个同 UID 进程是 root sshd 直接派生的认证会话。
- * sshd 在认证成功后会把子会话进程设为 non-dumpable，导致即使同 UID 也读不到
- * environ/cwd/root/fd/maps（EACCES/EPERM）。只有当子进程 comm=sshd、父进程 Uid=0 且父 comm=sshd
- * 同时成立时，才认定这是内核安全策略导致的不可读，而非未知进程隐藏 DSH_HOME 引用。
+ * sshd（或 OpenSSH >= 9.8 拆分后的 sshd-session）在认证成功后会把子会话进程设为
+ * non-dumpable，导致即使同 UID 也读不到 environ/cwd/root/fd/maps（EACCES/EPERM）。
+ * 只有当 pid > 1、子进程 Uid 四个字段全等于当前用户、comm 为 sshd 或 sshd-session、
+ * 父进程 Uid 四个字段全为 0 且父 comm 与子 comm 一致时，才认定这是内核安全策略
+ * 导致的不可读，而非未知进程隐藏 DSH_HOME 引用。
  * 任意一步读取失败或条件不满足都返回 false（fail-closed）；本函数不抛异常、不调用 fail()。
  */
-async function isStrictlyRootSshdAuthSession(pid, childStatus) {
+async function isStrictlyRootSshdAuthSession(pid, childStatus, procRoot = '/proc') {
+  if (!Number.isSafeInteger(pid) || pid <= 1) return false
+  const expectedUid = String(currentUid())
+  const childUids = parseAllFourStatusIds(childStatus, 'Uid')
+  if (!childUids || childUids.some(value => value !== expectedUid)) return false
   let comm
-  try { comm = (await readFile(`/proc/${pid}/comm`, 'utf8')).trim() }
+  try { comm = (await readFile(join(procRoot, String(pid), 'comm'), 'utf8')).trim() }
   catch { return false }
-  if (comm !== 'sshd') return false
+  if (comm !== 'sshd' && comm !== 'sshd-session') return false
   const parent = Number(/^PPid:\s+(\d+)/mu.exec(childStatus)?.[1])
   if (!Number.isSafeInteger(parent) || parent <= 0) return false
   let parentStatus
-  try { parentStatus = await readFile(`/proc/${parent}/status`, 'utf8') }
+  try { parentStatus = await readFile(join(procRoot, String(parent), 'status'), 'utf8') }
   catch { return false }
-  if (/^Uid:\s+(\d+)/mu.exec(parentStatus)?.[1] !== '0') return false
+  const parentUids = parseAllFourStatusIds(parentStatus, 'Uid')
+  if (!parentUids || parentUids.some(value => value !== '0')) return false
   let parentComm
-  try { parentComm = (await readFile(`/proc/${parent}/comm`, 'utf8')).trim() }
+  try { parentComm = (await readFile(join(procRoot, String(parent), 'comm'), 'utf8')).trim() }
   catch { return false }
-  return parentComm === 'sshd'
+  return parentComm === comm
 }
 
 /**
  * 严格证明一个同 UID 进程是 systemd --user 的 PAM 会话辅助进程 (sd-pam)。
  * pam_systemd 在建立用户登录会话时 fork 出该进程并设为 non-dumpable，导致同 UID
- * 也读不到 environ/cwd/root/fd/maps（EACCES/EPERM）。只有当 comm 精确为 (sd-pam)、
- * 父进程 comm=systemd 且父进程 Uid 与当前用户一致时，才认定这是 systemd 用户会话
- * 管理进程，而非未知进程隐藏 DSH_HOME 引用。任意一步读取失败或条件不满足都返回
- * false（fail-closed）；本函数不抛异常、不调用 fail()。
+ * 也读不到 environ/cwd/root/fd/maps（EACCES/EPERM）。只有当 pid > 1、子进程 Uid
+ * 四个字段全等于当前用户、comm 精确为 (sd-pam)，且父进程通过完整
+ * isStrictlySystemdUserManager 证明时，才认定这是 systemd 用户会话管理进程，
+ * 而非未知进程隐藏 DSH_HOME 引用。任意一步读取失败或条件不满足都返回 false
+ * （fail-closed）；本函数不抛异常、不调用 fail()。
  */
-async function isStrictlySystemdUserPamHelper(pid, childStatus) {
+async function isStrictlySystemdUserPamHelper(pid, childStatus, procRoot = '/proc') {
+  if (!Number.isSafeInteger(pid) || pid <= 1) return false
+  const expectedUid = String(currentUid())
+  const childUids = parseAllFourStatusIds(childStatus, 'Uid')
+  if (!childUids || childUids.some(value => value !== expectedUid)) return false
   let comm
-  try { comm = (await readFile(`/proc/${pid}/comm`, 'utf8')).trim() }
+  try { comm = (await readFile(join(procRoot, String(pid), 'comm'), 'utf8')).trim() }
   catch { return false }
   if (comm !== '(sd-pam)') return false
   const parent = Number(/^PPid:\s+(\d+)/mu.exec(childStatus)?.[1])
-  if (!Number.isSafeInteger(parent) || parent <= 0) return false
+  if (!Number.isSafeInteger(parent) || parent <= 1) return false
   let parentStatus
-  try { parentStatus = await readFile(`/proc/${parent}/status`, 'utf8') }
+  try { parentStatus = await readFile(join(procRoot, String(parent), 'status'), 'utf8') }
   catch { return false }
-  if (/^Uid:\s+(\d+)/mu.exec(parentStatus)?.[1] !== String(currentUid())) return false
-  let parentComm
-  try { parentComm = (await readFile(`/proc/${parent}/comm`, 'utf8')).trim() }
-  catch { return false }
-  return parentComm === 'systemd'
+  return await isStrictlySystemdUserManager(parent, parentStatus, procRoot)
 }
 
 /**
@@ -4957,12 +5223,8 @@ async function isStrictlySystemdUserPamHelper(pid, childStatus) {
 async function isStrictlySystemdUserManager(pid, childStatus, procRoot = '/proc') {
   if (!Number.isSafeInteger(pid) || pid <= 1) return false
   const expectedUid = String(currentUid())
-  const uidMatch = /^Uid:\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)/mu.exec(childStatus)
-  if (!uidMatch
-    || uidMatch[1] !== expectedUid
-    || uidMatch[2] !== expectedUid
-    || uidMatch[3] !== expectedUid
-    || uidMatch[4] !== expectedUid) {
+  const uidFields = parseAllFourStatusIds(childStatus, 'Uid')
+  if (!uidFields || uidFields.some(value => value !== expectedUid)) {
     return false
   }
   let comm
@@ -4974,12 +5236,8 @@ async function isStrictlySystemdUserManager(pid, childStatus, procRoot = '/proc'
   let initStatus
   try { initStatus = await readFile(join(procRoot, '1', 'status'), 'utf8') }
   catch { return false }
-  const initUidMatch = /^Uid:\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)/mu.exec(initStatus)
-  if (!initUidMatch
-    || initUidMatch[1] !== '0'
-    || initUidMatch[2] !== '0'
-    || initUidMatch[3] !== '0'
-    || initUidMatch[4] !== '0') {
+  const initUidFields = parseAllFourStatusIds(initStatus, 'Uid')
+  if (!initUidFields || initUidFields.some(value => value !== '0')) {
     return false
   }
   let initComm
@@ -4990,11 +5248,8 @@ async function isStrictlySystemdUserManager(pid, childStatus, procRoot = '/proc'
   let rawCmdline
   try { rawCmdline = await readFile(join(procRoot, String(pid), 'cmdline'), 'utf8') }
   catch { return false }
-  let cmdEnd = rawCmdline.length
-  while (cmdEnd > 0 && rawCmdline.codePointAt(cmdEnd - 1) === 0) cmdEnd -= 1
-  if (cmdEnd === 0) return false
-  const argv = rawCmdline.slice(0, cmdEnd).split('\0')
-  if (argv.length < 2) return false
+  const argv = parseCmdlineArgv(rawCmdline)
+  if (!argv || argv.length < 2) return false
   if (argv[0] !== '/usr/lib/systemd/systemd' && argv[0] !== '/lib/systemd/systemd') return false
   if (argv[1] !== '--user') return false
   for (let i = 2; i < argv.length; i += 1) {
@@ -5009,29 +5264,9 @@ async function isStrictlySystemdUserManager(pid, childStatus, procRoot = '/proc'
   let cgroupRaw
   try { cgroupRaw = await readFile(join(procRoot, String(pid), 'cgroup'), 'utf8') }
   catch { return false }
-  const cgroupLines = cgroupRaw.split('\n').map(line => line.trim()).filter(Boolean)
-  let selectedCgroupPath
-  let v2FallbackPath
-  for (const line of cgroupLines) {
-    const firstColon = line.indexOf(':')
-    if (firstColon === -1) continue
-    const secondColon = line.indexOf(':', firstColon + 1)
-    if (secondColon === -1) continue
-    const hierarchyId = line.slice(0, firstColon)
-    const controllers = line.slice(firstColon + 1, secondColon).split(',')
-    const cgroupPath = line.slice(secondColon + 1).trim()
-    if (controllers.includes('name=systemd')) {
-      selectedCgroupPath = cgroupPath
-      break
-    }
-    if (hierarchyId === '0' && controllers.length === 1 && controllers[0] === '') {
-      v2FallbackPath = cgroupPath
-    }
-  }
-  const cgroupPath = selectedCgroupPath ?? v2FallbackPath
-  if (!cgroupPath || !cgroupPath.startsWith('/') || /\s/u.test(cgroupPath)) return false
-  const segments = cgroupPath.split('/')
-  if (segments.includes('..') || segments.slice(1).includes('')) return false
+  const parsedCgroup = parseProcCgroupPath(cgroupRaw)
+  if (!parsedCgroup) return false
+  const { segments } = parsedCgroup
   const unitName = `user@${expectedUid}.service`
   const isDirectUnit = segments.at(-1) === unitName
   const isInitScope = segments.length >= 3 && segments.at(-2) === unitName && segments.at(-1) === 'init.scope'
@@ -5039,33 +5274,472 @@ async function isStrictlySystemdUserManager(pid, childStatus, procRoot = '/proc'
   return segments.filter(seg => seg === unitName).length === 1
 }
 
+async function verifyTrustedSetgidSshAgentBinary(candidate, privGid) {
+  let resolved
+  try { resolved = await realpath(candidate) }
+  catch { return false }
+  if (resolved !== '/usr/bin/ssh-agent' && resolved !== '/bin/ssh-agent') return false
+  const resolvedParent = await verifyRootOwnedDirectoryChain(dirname(candidate))
+  if (resolvedParent === null || dirname(resolved) !== resolvedParent) return false
+  let candStat
+  try { candStat = await lstat(candidate) }
+  catch { return false }
+  if (candStat.isSymbolicLink() && candStat.uid !== 0) return false
+  let binStat
+  try { binStat = await lstat(resolved) }
+  catch { return false }
+  return binStat.isFile()
+    && binStat.uid === 0
+    && (binStat.mode & 0o022) === 0
+    && (binStat.mode & 0o2000) !== 0
+    && String(binStat.gid) === privGid
+}
+
+/**
+ * 严格证明一个同 UID 进程是 Debian/Ubuntu 等发行版下以 setgid 安装（且内核主动设为
+ * non-dumpable）的真实 OpenSSH ssh-agent 进程。
+ * 仅依据内核不可伪造的 Gid（egid/sgid != rgid 且不在调用者进程组集合中）及对应 root 拥有、
+ * 不可组/他人写的 setgid 系统可执行文件予以证明；并按 POSIX getopt 语义严格解析 cmdline
+ * （含粘连短选项、组合开关及位置子命令），确保 -a / -P / 位置参数均不涉及目标 DSH_HOME。
+ * 任意一步失败都返回 false（fail-closed）；本函数不抛异常、不调用 fail()。
+ */
+async function isStrictlySshAgent(pid, childStatus, roots, options = {}) {
+  const {
+    procRoot = '/proc',
+    callerGids,
+    candidateBinaries = ['/usr/bin/ssh-agent', '/bin/ssh-agent'],
+    verifyBinary,
+    canonicalizePath = canonicalMissingAllowed,
+  } = options
+  if (!Number.isSafeInteger(pid) || pid <= 1) return false
+  const expectedUid = String(currentUid())
+  const uidFields = parseAllFourStatusIds(childStatus, 'Uid')
+  if (!uidFields || uidFields.some(value => value !== expectedUid)) return false
+  let comm
+  try { comm = (await readFile(join(procRoot, String(pid), 'comm'), 'utf8')).trim() }
+  catch { return false }
+  if (comm !== 'ssh-agent') return false
+
+  const gidFields = parseAllFourStatusIds(childStatus, 'Gid')
+  if (!gidFields) return false
+  const [rgid, egid, sgid] = gidFields
+  if (egid === rgid && sgid === rgid) return false
+  if (egid !== rgid && sgid !== rgid && egid !== sgid) return false
+  const privGid = egid !== rgid ? egid : sgid
+
+  let callerGidSet
+  if (callerGids !== undefined) {
+    callerGidSet = new Set(Array.from(callerGids, String))
+  } else {
+    if (typeof process.getgid !== 'function' || typeof process.getegid !== 'function' || typeof process.getgroups !== 'function') {
+      return false
+    }
+    callerGidSet = new Set([process.getgid(), process.getegid(), ...process.getgroups()].map(String))
+  }
+  if (callerGidSet.has(privGid)) return false
+
+  let verifiedBinary = false
+  for (const candidate of candidateBinaries) {
+    if (verifyBinary) {
+      try {
+        if (await verifyBinary(candidate, privGid)) {
+          verifiedBinary = true
+          break
+        }
+      } catch {
+        // continue
+      }
+      continue
+    }
+    if (await verifyTrustedSetgidSshAgentBinary(candidate, privGid)) {
+      verifiedBinary = true
+      break
+    }
+  }
+  if (!verifiedBinary) return false
+
+  let rawCmdline
+  try { rawCmdline = await readFile(join(procRoot, String(pid), 'cmdline'), 'utf8') }
+  catch { return false }
+  const argv = parseCmdlineArgv(rawCmdline)
+  if (!argv || argv.length < 1) return false
+  if (argv[0] !== 'ssh-agent' && argv[0] !== '/usr/bin/ssh-agent' && argv[0] !== '/bin/ssh-agent') return false
+
+  const rootsCanonical = []
+  for (const root of roots) {
+    try { rootsCanonical.push(await canonicalizePath(root)) }
+    catch { rootsCanonical.push(resolve(root)) }
+  }
+
+  const noArgFlags = new Set(['c', 'D', 'd', 'k', 's'])
+  const argFlags = new Set(['a', 'E', 'O', 'P', 't'])
+  let index = 1
+  while (index < argv.length) {
+    const token = argv[index]
+    if (token === '') return false
+    if (token === '--') {
+      index += 1
+      break
+    }
+    if (!token.startsWith('-') || token === '-') break
+    for (let pos = 1; pos < token.length; pos += 1) {
+      const flag = token[pos]
+      if (noArgFlags.has(flag)) continue
+      if (argFlags.has(flag)) {
+        let value
+        if (pos + 1 < token.length) {
+          value = token.slice(pos + 1)
+        } else {
+          index += 1
+          if (index >= argv.length) return false
+          value = argv[index]
+        }
+        if (flag === 'a') {
+          if (!value || !isAbsolute(value) || value.includes('\0')) return false
+          const canonicalSock = await canonicalizePath(value).catch(() => resolve(value))
+          if (rootsCanonical.some(root => posixPathsOverlap(canonicalSock, root))) return false
+        } else if (flag === 'P') {
+          if (!value || value.includes('\0')) return false
+          for (const pattern of value.split(',')) {
+            for (const root of rootsCanonical) {
+              if (await globPatternCouldOverlapRoot(pattern, root, canonicalizePath)) return false
+            }
+          }
+        }
+        break
+      }
+      return false
+    }
+    index += 1
+  }
+  for (; index < argv.length; index += 1) {
+    const arg = argv[index]
+    if (!arg || arg.includes('\0')) continue
+    if (isAbsolute(arg)) {
+      const canonicalArg = await canonicalizePath(arg).catch(() => resolve(arg))
+      if (rootsCanonical.some(root => posixPathsOverlap(canonicalArg, root))) return false
+    }
+  }
+  return true
+}
+
+const DISALLOWED_CONTAINER_CAPS = (1n << 2n) | (1n << 19n) | (1n << 21n)
+const CONTAINER_RUNTIME_HOST_COMMS = new Set([
+  'containerd-shim',
+  'conmon',
+  'docker-containe',
+  'lxc-start',
+  'runc',
+  'crun',
+])
+const SAFE_LOCAL_BLOCK_FSTYPES = new Set([
+  'ext2', 'ext3', 'ext4', 'xfs', 'btrfs', 'zfs', 'f2fs', 'jfs', 'reiserfs',
+  'bcachefs', 'vfat', 'exfat', 'ntfs', 'ntfs3', 'iso9660', 'udf', 'erofs', 'squashfs',
+])
+const SAFE_HOST_HOME_FSTYPES = new Set([...SAFE_LOCAL_BLOCK_FSTYPES, 'tmpfs'])
+const SAFE_VIRTUAL_FSTYPES = new Set([
+  'proc', 'sysfs', 'tmpfs', 'devtmpfs', 'devpts', 'cgroup', 'cgroup2', 'mqueue',
+  'hugetlbfs', 'ramfs', 'securityfs', 'debugfs', 'tracefs', 'pstore', 'bpf',
+  'binfmt_misc', 'configfs', 'fusectl', 'nsfs', 'autofs', 'rpc_pipefs', 'efivarfs',
+  'selinuxfs', 'sockfs', 'pipefs', 'anon_inodefs',
+])
+
+function parseNspidField(status) {
+  const match = /^NSpid:[ \t]+([0-9]+(?:[ \t]+[0-9]+)*)[ \t]*$/mu.exec(status)
+  if (!match) return null
+  const pids = match[1].split(/[ \t]+/u).map(Number)
+  if (pids.length === 0 || pids.some(value => !Number.isSafeInteger(value) || value <= 0)) return null
+  return pids
+}
+
+function parseHexCapMask(status, fieldName) {
+  const match = new RegExp(`^${fieldName}:\\s+([0-9a-fA-F]{16})\\b`, 'mu').exec(status)
+  if (!match) return null
+  try { return BigInt(`0x${match[1]}`) }
+  catch { return null }
+}
+
+function extractRootManagedContainerCgroup(segments) {
+  if (!Array.isArray(segments) || segments.length < 3 || segments[1] === 'user.slice') return null
+  if (segments[1] === 'system.slice' && /^docker-[0-9a-f]{64}\.scope$/u.test(segments[2])) {
+    return `/${segments[1]}/${segments[2]}`
+  }
+  if (segments[1] === 'docker' && /^[0-9a-f]{64}$/u.test(segments[2])) {
+    return `/${segments[1]}/${segments[2]}`
+  }
+  if ((segments[1] === 'machine.slice' || segments[1] === 'system.slice')
+    && /^libpod-[0-9a-f]{64}\.scope$/u.test(segments[2])) {
+    return `/${segments[1]}/${segments[2]}`
+  }
+  if (segments[1] === 'kubepods.slice') {
+    for (let i = 2; i < segments.length; i += 1) {
+      if (segments[i] === 'user.slice') return null
+      if (/^(?:docker|cri-containerd|crio)-[0-9a-f]{64}\.scope$/u.test(segments[i])) {
+        return segments.slice(0, i + 1).join('/')
+      }
+    }
+  }
+  if (segments[1] === 'kubepods') {
+    for (let i = 2; i < segments.length; i += 1) {
+      if (segments[i] === 'user.slice') return null
+      if (/^[0-9a-f]{64}$/u.test(segments[i])) {
+        return segments.slice(0, i + 1).join('/')
+      }
+    }
+  }
+  return null
+}
+
+async function resolveExistingPathDeviceId(targetPath) {
+  let cursor = resolve(targetPath)
+  for (;;) {
+    try {
+      const st = await stat(cursor, { bigint: true })
+      return decodeLinuxDeviceId(st.dev)
+    } catch (error) {
+      if (error?.code !== 'ENOENT') return null
+      const parent = dirname(cursor)
+      if (parent === cursor) return null
+      cursor = parent
+    }
+  }
+}
+
+async function resolveHostRootTargets(roots, procRoot, cache, resolveRootDevice, canonicalizePath) {
+  const cacheKey = JSON.stringify([procRoot, ...roots])
+  if (cache?.rootTargetsByKey?.has(cacheKey)) {
+    return cache.rootTargetsByKey.get(cacheKey)
+  }
+  const failTargets = () => {
+    if (cache) {
+      cache.rootTargetsByKey ??= new Map()
+      cache.rootTargetsByKey.set(cacheKey, null)
+    }
+    return null
+  }
+  let selfMountRaw
+  try { selfMountRaw = await readFile(join(procRoot, 'self', 'mountinfo'), 'utf8') }
+  catch { return failTargets() }
+  const selfMounts = parseMountinfo(selfMountRaw)
+  if (!selfMounts) return failTargets()
+
+  const targets = []
+  const seenKeys = new Set()
+  for (const root of roots) {
+    let canonicalRoot
+    try { canonicalRoot = await canonicalizePath(root) }
+    catch { return failTargets() }
+    let hostMount = null
+    for (const candidate of selfMounts) {
+      if (!posixPathContains(candidate.mountPoint, canonicalRoot)) continue
+      if (!hostMount || candidate.mountPoint.length >= hostMount.mountPoint.length) {
+        hostMount = candidate
+      }
+    }
+    if (!hostMount || !SAFE_HOST_HOME_FSTYPES.has(hostMount.fsType)) return failTargets()
+    const actualDev = resolveRootDevice
+      ? await resolveRootDevice(canonicalRoot)
+      : await resolveExistingPathDeviceId(canonicalRoot)
+    if (!actualDev || actualDev !== hostMount.majorMinor) return failTargets()
+    const rel = relative(hostMount.mountPoint, canonicalRoot)
+    const targetFsPath = rel === '' ? hostMount.root : resolve('/', hostMount.root, rel)
+    const blockDeviceSource = hostMount.mountSource.startsWith('/dev/') ? hostMount.mountSource : null
+    const primaryKey = `${canonicalRoot}|${hostMount.majorMinor}|${targetFsPath}`
+    if (!seenKeys.has(primaryKey)) {
+      seenKeys.add(primaryKey)
+      targets.push({
+        canonicalRoot,
+        majorMinor: hostMount.majorMinor,
+        targetFsPath,
+        blockDeviceSource,
+      })
+    }
+    for (const sub of selfMounts) {
+      if (sub.mountPoint === hostMount.mountPoint || !posixPathContains(canonicalRoot, sub.mountPoint)) continue
+      if (!SAFE_HOST_HOME_FSTYPES.has(sub.fsType)) return failTargets()
+      const subKey = `${sub.mountPoint}|${sub.majorMinor}|${sub.root}`
+      if (!seenKeys.has(subKey)) {
+        seenKeys.add(subKey)
+        targets.push({
+          canonicalRoot: sub.mountPoint,
+          majorMinor: sub.majorMinor,
+          targetFsPath: sub.root,
+          blockDeviceSource: sub.mountSource.startsWith('/dev/') ? sub.mountSource : null,
+        })
+      }
+    }
+  }
+  const result = targets.length > 0 ? targets : null
+  if (cache) {
+    cache.rootTargetsByKey ??= new Map()
+    cache.rootTargetsByKey.set(cacheKey, result)
+  }
+  return result
+}
+
+/**
+ * 严格证明一个同 UID 进程属于受 root 容器运行时托管、且其挂载命名空间与 DSH_HOME 零交集的
+ * 隔离容器进程（例如宿主机 GID 不一致或受 AppArmor/SELinux 隔离的非 root Docker/Podman/K8s 容器）。
+ * 只有当 Uid、非特权能力位、PID 命名空间深度、root 容器 cgroup、含宿主机 root 运行时祖先的进程链、
+ * 以及 /proc/<pid>/mountinfo 中全部挂载与 overlay 层路径与目标 DSH_HOME 零交集同时成立时，
+ * 才返回 true；任意一步失败或遇到未知文件系统/不可校验路径均 fail-closed 返回 false。
+ */
+async function isStrictlyIsolatedContainerProcess(pid, childStatus, roots, options = {}) {
+  const {
+    procRoot = '/proc',
+    cache,
+    resolveRootDevice,
+    canonicalizePath = canonicalMissingAllowed,
+    verifyTrustedStorageRoot,
+    realpathPath = realpath,
+  } = options
+  if (!Number.isSafeInteger(pid) || pid <= 1) return false
+  const expectedUid = String(currentUid())
+  const uidFields = parseAllFourStatusIds(childStatus, 'Uid')
+  if (!uidFields || uidFields.some(value => value !== expectedUid)) return false
+
+  const capEff = parseHexCapMask(childStatus, 'CapEff')
+  const capPrm = parseHexCapMask(childStatus, 'CapPrm')
+  if (capEff === null || capPrm === null) return false
+  if ((capEff & DISALLOWED_CONTAINER_CAPS) !== 0n || (capPrm & DISALLOWED_CONTAINER_CAPS) !== 0n) return false
+
+  let selfNsDepth = cache?.selfNsDepth
+  if (selfNsDepth === undefined) {
+    let selfStatus
+    try { selfStatus = await readFile(join(procRoot, 'self', 'status'), 'utf8') }
+    catch { return false }
+    const selfNsPids = parseNspidField(selfStatus)
+    selfNsDepth = selfNsPids ? selfNsPids.length : null
+    if (cache) cache.selfNsDepth = selfNsDepth
+  }
+  if (!selfNsDepth || selfNsDepth < 1) return false
+
+  const targetNsPids = parseNspidField(childStatus)
+  if (!targetNsPids || targetNsPids.length <= selfNsDepth || targetNsPids[selfNsDepth - 1] !== pid) return false
+
+  let cgroupRaw
+  try { cgroupRaw = await readFile(join(procRoot, String(pid), 'cgroup'), 'utf8') }
+  catch { return false }
+  const parsedCgroup = parseProcCgroupPath(cgroupRaw)
+  if (!parsedCgroup) return false
+  const containerRootCgroup = extractRootManagedContainerCgroup(parsedCgroup.segments)
+  if (!containerRootCgroup) return false
+
+  let curPid = Number(/^PPid:\s+(\d+)/mu.exec(childStatus)?.[1])
+  const visited = new Set([pid])
+  let verifiedHostAncestor = false
+  for (let hop = 0; hop < 64; hop += 1) {
+    if (!Number.isSafeInteger(curPid) || curPid <= 0 || visited.has(curPid)) return false
+    visited.add(curPid)
+    let curStatus
+    try { curStatus = await readFile(join(procRoot, String(curPid), 'status'), 'utf8') }
+    catch { return false }
+    const curNsPids = parseNspidField(curStatus)
+    if (!curNsPids || curNsPids.length < selfNsDepth) return false
+    let curCgroupRaw
+    try { curCgroupRaw = await readFile(join(procRoot, String(curPid), 'cgroup'), 'utf8') }
+    catch { return false }
+    const curCgroup = parseProcCgroupPath(curCgroupRaw)
+    if (!curCgroup) return false
+
+    if (curNsPids.length > selfNsDepth) {
+      if (!posixPathContains(containerRootCgroup, curCgroup.path)) return false
+      curPid = Number(/^PPid:\s+(\d+)/mu.exec(curStatus)?.[1])
+      continue
+    }
+
+    const curUids = parseAllFourStatusIds(curStatus, 'Uid')
+    if (!curUids || curUids.some(value => value !== '0')) return false
+    let curComm
+    try { curComm = (await readFile(join(procRoot, String(curPid), 'comm'), 'utf8')).trim() }
+    catch { return false }
+    if (!CONTAINER_RUNTIME_HOST_COMMS.has(curComm)) return false
+    if (posixPathContains('/user.slice', curCgroup.path)) return false
+    verifiedHostAncestor = true
+    break
+  }
+  if (!verifiedHostAncestor) return false
+
+  const rootTargets = await resolveHostRootTargets(roots, procRoot, cache, resolveRootDevice, canonicalizePath)
+  if (!rootTargets) return false
+  const rootsCanonical = [...new Set(rootTargets.map(target => target.canonicalRoot))]
+
+  let targetMountRaw
+  try { targetMountRaw = await readFile(join(procRoot, String(pid), 'mountinfo'), 'utf8') }
+  catch { return false }
+  const targetMounts = parseMountinfo(targetMountRaw)
+  if (!targetMounts) return false
+
+  for (const mount of targetMounts) {
+    const matchedTargets = rootTargets.filter(target =>
+      mount.majorMinor === target.majorMinor
+      || (target.blockDeviceSource !== null && mount.mountSource === target.blockDeviceSource))
+    if (matchedTargets.length > 0) {
+      if (!mount.root.startsWith('/') || matchedTargets.some(target => posixPathsOverlap(mount.root, target.targetFsPath))) {
+        return false
+      }
+      continue
+    }
+    if (mount.fsType === 'overlay') {
+      const overlayPaths = parseOverlayOptionPaths(mount.superOptions)
+      if (!overlayPaths) return false
+      for (const overlayPath of overlayPaths) {
+        if (rootTargets.some(target => posixPathsOverlap(overlayPath, target.canonicalRoot))) return false
+        if (await isTrustedContainerStoragePath(overlayPath, rootsCanonical, cache, verifyTrustedStorageRoot)) continue
+        let realOverlayPath
+        try { realOverlayPath = await realpathPath(overlayPath) }
+        catch { return false }
+        if (rootTargets.some(target => posixPathsOverlap(realOverlayPath, target.canonicalRoot))) return false
+      }
+      continue
+    }
+    if (SAFE_VIRTUAL_FSTYPES.has(mount.fsType) || SAFE_LOCAL_BLOCK_FSTYPES.has(mount.fsType)) continue
+    return false
+  }
+  return true
+}
+
 async function assertNoUnmanagedHomeProcesses(homePath, equivalentHomePaths = []) {
   const roots = [homePath, ...equivalentHomePaths]
   const weakReferenceExempt = await processAncestorIds()
+  const containerProofCache = {}
   const proc = await opendir('/proc')
   for await (const entry of proc) {
     if (!/^\d+$/u.test(entry.name) || Number(entry.name) === process.pid) continue
+    const pid = Number(entry.name)
     const processPath = join('/proc', entry.name)
     let status
     try { status = await readFile(join(processPath, 'status'), 'utf8') }
-    catch (error) { if (error?.code === 'ENOENT') continue; fail(`无法检查当前用户进程 ${entry.name} 的状态。`) }
+    catch (error) { if (isProcessGoneError(error)) continue; fail(`无法检查当前用户进程 ${entry.name} 的状态。`) }
     const uid = /^Uid:\s+(\d+)/mu.exec(status)?.[1]
     if (uid !== String(currentUid())) continue
     if (/^State:\s+Z\b/mu.test(status)) continue
+    let cachedProcessLabel
+    const processLabel = async () => {
+      if (cachedProcessLabel !== undefined) return cachedProcessLabel
+      try {
+        const rawComm = (await readFile(join(processPath, 'comm'), 'utf8')).trim().replace(/\p{Cc}/gu, '')
+        cachedProcessLabel = rawComm ? `${entry.name} (${rawComm})` : entry.name
+      } catch {
+        cachedProcessLabel = entry.name
+      }
+      return cachedProcessLabel
+    }
     // 仅在 environ/cwd/root/fd/maps 遇到 EACCES/EPERM 时惰性证明该进程是否为已知的会话
-    // 基础设施不可读进程（root sshd 认证会话、systemd --user 的 (sd-pam) 或 systemd --user 管理器自身）；
-    // 证明结果按进程缓存。其余同 UID 不可读进程仍 fail-closed。
+    // 基础设施或挂载隔离容器不可读进程；证明结果按进程缓存。其余同 UID 不可读进程仍 fail-closed。
     let provenSessionInfra
     const proveSessionInfra = async () => {
       if (provenSessionInfra === undefined) {
-        provenSessionInfra = await isStrictlyRootSshdAuthSession(Number(entry.name), status)
-          || await isStrictlySystemdUserPamHelper(Number(entry.name), status)
-          || await isStrictlySystemdUserManager(Number(entry.name), status)
+        provenSessionInfra = await isStrictlyRootSshdAuthSession(pid, status)
+          || await isStrictlySystemdUserPamHelper(pid, status)
+          || await isStrictlySystemdUserManager(pid, status)
+          || await isStrictlySshAgent(pid, status, roots)
+          || await isStrictlyIsolatedContainerProcess(pid, status, roots, { cache: containerProofCache })
       }
       return provenSessionInfra
     }
     let referenced = false
-    if (!weakReferenceExempt.has(Number(entry.name))) {
+    if (!weakReferenceExempt.has(pid)) {
       try {
         const command = (await readFile(join(processPath, 'cmdline'))).toString().split('\0').filter(Boolean)
         for (const value of command) {
@@ -5074,7 +5748,7 @@ async function assertNoUnmanagedHomeProcesses(homePath, equivalentHomePaths = []
           referenced ||= roots.some(root => inside(root, canonical))
         }
       } catch (error) {
-        if (error?.code !== 'ENOENT') fail(`无法检查当前用户进程 ${entry.name} 的命令行。`)
+        if (!isProcessGoneError(error)) fail(`无法检查当前用户进程 ${entry.name} 的命令行。`)
       }
       try {
         const environment = await readFile(join(processPath, 'environ'))
@@ -5087,13 +5761,13 @@ async function assertNoUnmanagedHomeProcesses(homePath, equivalentHomePaths = []
           }
         }
       } catch (error) {
-        if (error?.code === 'ENOENT') {
+        if (isProcessGoneError(error)) {
           // 进程已退出，保持现有行为
         } else if ((error?.code === 'EACCES' || error?.code === 'EPERM') && await proveSessionInfra()) {
-          // 已证明是已知的会话基础设施不可读进程（root sshd 认证会话、(sd-pam) 或 systemd --user）：
+          // 已证明是已知的会话基础设施或挂载隔离容器进程：
           // 内核策略导致同 UID 无能力进程读不到 environ，不构成 DSH_HOME 被引用的证据。
         } else {
-          fail(`无法确认当前用户进程 ${entry.name} 的环境。`)
+          fail(`无法确认当前用户进程 ${await processLabel()} 的环境。`)
         }
       }
     }
@@ -5103,11 +5777,11 @@ async function assertNoUnmanagedHomeProcesses(homePath, equivalentHomePaths = []
         referenced ||= roots.some(root => inside(root, canonical))
       }
       catch (error) {
-        if (error?.code === 'ENOENT') continue
-        // 已知会话基础设施进程（root sshd、(sd-pam)、systemd --user）的 cwd/root 同 environ/fd/maps 一样被内核拒绝；
+        if (isProcessGoneError(error)) continue
+        // 已知会话基础设施或隔离容器进程的 cwd/root 同 environ/fd/maps 一样被内核拒绝；
         // 仅在严格证明后才跳过不可读证据，可读的 cwd/root 引用仍会在上面被检测。
         if ((error?.code === 'EACCES' || error?.code === 'EPERM') && await proveSessionInfra()) continue
-        fail(`无法确认当前用户进程 ${entry.name} 的 ${name}。`)
+        fail(`无法确认当前用户进程 ${await processLabel()} 的 ${name}。`)
       }
     }
     for (const directory of ['fd']) {
@@ -5119,15 +5793,15 @@ async function assertNoUnmanagedHomeProcesses(homePath, equivalentHomePaths = []
             referenced ||= roots.some(root => inside(root, canonical))
           }
           catch (error) {
-            if (error?.code === 'ENOENT') continue
+            if (isProcessGoneError(error)) continue
             if ((error?.code === 'EACCES' || error?.code === 'EPERM') && await proveSessionInfra()) continue
-            fail(`无法确认当前用户进程 ${entry.name} 的 ${directory} 引用。`)
+            fail(`无法确认当前用户进程 ${await processLabel()} 的 ${directory} 引用。`)
           }
         }
       } catch (error) {
-        if (error?.code === 'ENOENT') continue
+        if (isProcessGoneError(error)) continue
         if ((error?.code === 'EACCES' || error?.code === 'EPERM') && await proveSessionInfra()) continue
-        fail(`无法枚举当前用户进程 ${entry.name} 的 ${directory}。`)
+        fail(`无法枚举当前用户进程 ${await processLabel()} 的 ${directory}。`)
       }
     }
     try {
@@ -5139,12 +5813,12 @@ async function assertNoUnmanagedHomeProcesses(homePath, equivalentHomePaths = []
         referenced ||= roots.some(root => inside(root, canonical))
       }
     } catch (error) {
-      if (error?.code === 'ENOENT') {
+      if (isProcessGoneError(error)) {
         // 进程已退出，保持现有行为
       } else if ((error?.code === 'EACCES' || error?.code === 'EPERM') && await proveSessionInfra()) {
-        // 已证明的会话基础设施进程：maps 不可读不构成 DSH_HOME 被引用的证据。
+        // 已证明的会话基础设施或隔离容器进程：maps 不可读不构成 DSH_HOME 被引用的证据。
       } else {
-        fail(`无法确认当前用户进程 ${entry.name} 的内存映射。`)
+        fail(`无法确认当前用户进程 ${await processLabel()} 的内存映射。`)
       }
     }
     if (referenced) fail(`检测到 systemd inventory 之外的当前用户进程仍引用 DSH_HOME；拒绝继续：PID ${entry.name}`)
@@ -10182,7 +10856,8 @@ export const lifecycleProfileTest = Object.freeze({
   publishReadinessRecoveryReceipt, assertReadinessRecoveryAdmissionGate,
   canonicalJointCandidateHome,
   assertSnapshotTreeSafe, captureOwnerRepairObserverSocket, discardCopiedOwnerObserverSocket,
-  isStrictlySystemdUserManager,
+  isStrictlyRootSshdAuthSession, isStrictlySystemdUserPamHelper, isStrictlySystemdUserManager,
+  isStrictlySshAgent, isStrictlyIsolatedContainerProcess, assertNoUnmanagedHomeProcesses,
   compactSupervisedSnapshot, validSupervisedLifecycle, validSupervisedManifestPhase, sameHomeOwnershipEvidence,
   validManifestTopLevel, validV3OperationShape, validV3ServiceAcceptance, writeManifest, loadManifest,
   validSupervisedCapabilityProof, assertHostRsiRuntimeSuccessor, hostSandboxRun, MANIFEST_MAX_BYTES,

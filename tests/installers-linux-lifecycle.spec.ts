@@ -4274,6 +4274,553 @@ describe('one-click installers', () => {
     }
   }, 15_000)
 
+  test('isStrictlyRootSshdAuthSession validates sshd and OpenSSH >= 9.8 sshd-session strictly', async () => {
+    const uid = process.getuid!()
+    const uidLine = `Uid:\t${uid}\t${uid}\t${uid}\t${uid}`
+
+    const setupFakeProc = async (overrides: {
+      pid?: number
+      comm?: string
+      ppid?: number
+      childUid?: string
+      parentComm?: string
+      parentUid?: string
+    } = {}) => {
+      const procRoot = await temporaryDshHome()
+      const pid = overrides.pid ?? 54826
+      const ppid = overrides.ppid ?? 54795
+      await mkdir(join(procRoot, String(pid)), { recursive: true })
+      await mkdir(join(procRoot, String(ppid)), { recursive: true })
+      const childStatus = [
+        `Name:\t${overrides.comm ?? 'sshd-session'}`,
+        `PPid:\t${ppid}`,
+        overrides.childUid ?? uidLine,
+      ].join('\n') + '\n'
+      await writeFile(join(procRoot, String(pid), 'status'), childStatus)
+      await writeFile(join(procRoot, String(pid), 'comm'), `${overrides.comm ?? 'sshd-session'}\n`)
+      await writeFile(
+        join(procRoot, String(ppid), 'status'),
+        `Name:\t${overrides.parentComm ?? overrides.comm ?? 'sshd-session'}\nUid:\t${overrides.parentUid ?? '0\t0\t0\t0'}\n`,
+      )
+      await writeFile(join(procRoot, String(ppid), 'comm'), `${overrides.parentComm ?? overrides.comm ?? 'sshd-session'}\n`)
+      return { procRoot, pid, childStatus }
+    }
+
+    for (const good of [
+      { comm: 'sshd', parentComm: 'sshd' },
+      { comm: 'sshd-session', parentComm: 'sshd-session' },
+    ]) {
+      const f = await setupFakeProc(good)
+      expect(await lifecycleProfileTest.isStrictlyRootSshdAuthSession(f.pid, f.childStatus, f.procRoot)).toBe(true)
+    }
+
+    for (const bad of [
+      { pid: 1 },
+      { comm: 'sshd', parentComm: 'sshd-session' },
+      { comm: 'sshd-session', parentComm: 'sshd' },
+      { comm: 'python3', parentComm: 'sshd' },
+      { comm: 'sshd', parentComm: 'bash' },
+      { parentUid: uidLine },
+      { parentUid: `0\t${uid}\t${uid}\t${uid}` },
+      { childUid: `Uid:\t${uid}\t0\t0\t0` },
+    ]) {
+      const f = await setupFakeProc(bad)
+      expect(
+        await lifecycleProfileTest.isStrictlyRootSshdAuthSession(f.pid, f.childStatus, f.procRoot),
+        JSON.stringify(bad),
+      ).toBe(false)
+    }
+  })
+
+  test('isStrictlySystemdUserPamHelper validates (sd-pam) parent via full isStrictlySystemdUserManager proof', async () => {
+    const uid = process.getuid!()
+    const uidLine = `Uid:\t${uid}\t${uid}\t${uid}\t${uid}`
+
+    const setupFakeProc = async (overrides: {
+      pid?: number
+      comm?: string
+      ppid?: number
+      childUid?: string
+      parentPpid?: number
+      parentCmdline?: string
+      parentCgroup?: string
+    } = {}) => {
+      const procRoot = await temporaryDshHome()
+      const pid = overrides.pid ?? 1821
+      const ppid = overrides.ppid ?? 1818
+      await mkdir(join(procRoot, '1'), { recursive: true })
+      await mkdir(join(procRoot, String(ppid)), { recursive: true })
+      await mkdir(join(procRoot, String(pid)), { recursive: true })
+      await writeFile(join(procRoot, '1', 'comm'), 'systemd\n')
+      await writeFile(join(procRoot, '1', 'status'), 'Name:\tsystemd\nUid:\t0\t0\t0\t0\n')
+      await writeFile(
+        join(procRoot, String(ppid), 'status'),
+        `Name:\tsystemd\nPPid:\t${overrides.parentPpid ?? 1}\n${uidLine}\n`,
+      )
+      await writeFile(join(procRoot, String(ppid), 'comm'), 'systemd\n')
+      await writeFile(
+        join(procRoot, String(ppid), 'cmdline'),
+        overrides.parentCmdline ?? '/usr/lib/systemd/systemd\0--user\0',
+      )
+      await writeFile(
+        join(procRoot, String(ppid), 'cgroup'),
+        overrides.parentCgroup ?? `0::/user.slice/user-${uid}.slice/user@${uid}.service/init.scope\n`,
+      )
+      const childStatus = [
+        `Name:\t${overrides.comm ?? '(sd-pam)'}`,
+        `PPid:\t${ppid}`,
+        overrides.childUid ?? uidLine,
+      ].join('\n') + '\n'
+      await writeFile(join(procRoot, String(pid), 'status'), childStatus)
+      await writeFile(join(procRoot, String(pid), 'comm'), `${overrides.comm ?? '(sd-pam)'}\n`)
+      return { procRoot, pid, childStatus }
+    }
+
+    const valid = await setupFakeProc()
+    expect(await lifecycleProfileTest.isStrictlySystemdUserPamHelper(valid.pid, valid.childStatus, valid.procRoot)).toBe(true)
+
+    for (const bad of [
+      { comm: 'systemd' },
+      { childUid: `Uid:\t${uid}\t0\t0\t0` },
+      { parentPpid: 999 },
+      { parentCmdline: '/usr/bin/python3\0-c\0pass\0' },
+      { parentCgroup: `0::/user.slice/user-${uid}.slice/user@${uid}.service/app.slice/spoof.service\n` },
+    ]) {
+      const f = await setupFakeProc(bad)
+      expect(
+        await lifecycleProfileTest.isStrictlySystemdUserPamHelper(f.pid, f.childStatus, f.procRoot),
+        JSON.stringify(bad),
+      ).toBe(false)
+    }
+  })
+
+  test('isStrictlySshAgent requires unforgeable setgid proof and getopt-safe cmdline', async () => {
+    const uid = process.getuid!()
+    const hostGid = process.getgid!()
+    const privGid = hostGid + 500
+    const roots = ['/home/alice/.dsh']
+
+    const setupFakeAgent = async (overrides: {
+      pid?: number
+      comm?: string
+      uidLine?: string
+      gidLine?: string
+      cmdline?: string
+      callerGids?: number[]
+      verifyBinary?: (candidate: string, gid: string) => Promise<boolean>
+    } = {}) => {
+      const procRoot = await temporaryDshHome()
+      const pid = overrides.pid ?? 573080
+      await mkdir(join(procRoot, String(pid)), { recursive: true })
+      const status = [
+        `Name:\t${overrides.comm ?? 'ssh-agent'}`,
+        `PPid:\t1818`,
+        overrides.uidLine ?? `Uid:\t${uid}\t${uid}\t${uid}\t${uid}`,
+        overrides.gidLine ?? `Gid:\t${hostGid}\t${hostGid}\t${privGid}\t${hostGid}`,
+      ].join('\n') + '\n'
+      await writeFile(join(procRoot, String(pid), 'status'), status)
+      await writeFile(join(procRoot, String(pid), 'comm'), `${overrides.comm ?? 'ssh-agent'}\n`)
+      await writeFile(join(procRoot, String(pid), 'cmdline'), overrides.cmdline ?? '/usr/bin/ssh-agent\0-D\0')
+      return {
+        procRoot,
+        pid,
+        status,
+        options: {
+          procRoot,
+          callerGids: overrides.callerGids ?? [hostGid],
+          verifyBinary: overrides.verifyBinary ?? (async (candidate: string, gid: string) =>
+            candidate === '/usr/bin/ssh-agent' && gid === String(privGid)),
+          canonicalizePath: async (value: string) => value,
+        },
+      }
+    }
+
+    for (const good of [
+      { cmdline: '/usr/bin/ssh-agent\0-D\0' },
+      { cmdline: 'ssh-agent\0-s\0' },
+      { cmdline: '/bin/ssh-agent\0-Ds\0' },
+      { cmdline: '/usr/bin/ssh-agent\0-a\0/run/user/1000/openssh_agent\0' },
+      { cmdline: '/usr/bin/ssh-agent\0-a/run/user/1000/openssh_agent\0' },
+      { cmdline: '/usr/bin/ssh-agent\0-Da/run/user/1000/openssh_agent\0' },
+      { cmdline: '/usr/bin/ssh-agent\0-P\0/usr/lib*/*,/usr/local/lib*/*\0' },
+      { cmdline: '/usr/bin/ssh-agent\0x-session-manager\0' },
+      { cmdline: 'ssh-agent\0--\0bash\0-l\0' },
+    ]) {
+      const f = await setupFakeAgent(good)
+      expect(
+        await lifecycleProfileTest.isStrictlySshAgent(f.pid, f.status, roots, f.options),
+        JSON.stringify(good),
+      ).toBe(true)
+    }
+
+    for (const bad of [
+      { gidLine: `Gid:\t${hostGid}\t${hostGid}\t${hostGid}\t${hostGid}` },
+      { callerGids: [hostGid, privGid] },
+      { verifyBinary: async () => false },
+      { comm: 'python3' },
+      { cmdline: '/home/alice/.dsh/ssh-agent\0-D\0' },
+      { cmdline: '/usr/bin/ssh-agent\0-a/home/alice/.dsh/agent.sock\0' },
+      { cmdline: '/usr/bin/ssh-agent\0-Da/home/alice/.dsh/agent.sock\0' },
+      { cmdline: '/usr/bin/ssh-agent\0-a\0/home/alice/.dsh/agent.sock\0' },
+      { cmdline: '/usr/bin/ssh-agent\0-a\0./agent.sock\0' },
+      { cmdline: '/usr/bin/ssh-agent\0-P\0*\0' },
+      { cmdline: '/usr/bin/ssh-agent\0-P\0/*\0' },
+      { cmdline: '/usr/bin/ssh-agent\0-P\0/home/alice/*\0' },
+      { cmdline: '/usr/bin/ssh-agent\0-P\0/home/alice/.dsh/*\0' },
+      { cmdline: '/usr/bin/ssh-agent\0-P\0./lib.so\0' },
+      { cmdline: '/usr/bin/ssh-agent\0-Z\0' },
+      { cmdline: '/usr/bin/ssh-agent\0-a\0' },
+      { cmdline: '/usr/bin/ssh-agent\0--\0/home/alice/.dsh/hook.sh\0' },
+    ]) {
+      const f = await setupFakeAgent(bad)
+      expect(
+        await lifecycleProfileTest.isStrictlySshAgent(f.pid, f.status, roots, f.options),
+        JSON.stringify(bad),
+      ).toBe(false)
+    }
+  })
+
+  test('isStrictlyIsolatedContainerProcess proves zero mount overlap and fails closed on host exposure or spoofing', async () => {
+    const uid = process.getuid!()
+    const uidLine = `Uid:\t${uid}\t${uid}\t${uid}\t${uid}`
+    const containerId = '5d7a60913a8d0519c131ba4e900e41a1e4d836ca4ac786b0ca2c6405613e4882'
+    const defaultOverlayOpts = `rw,lowerdir=/var/lib/docker/overlay2/l/ABC:/var/lib/docker/overlay2/l/DEF,upperdir=/var/lib/docker/overlay2/layer/diff,workdir=/var/lib/docker/overlay2/layer/work`
+
+    const setupFakeContainer = async (overrides: {
+      pid?: number
+      roots?: string[]
+      selfNspid?: string
+      childUid?: string
+      capEff?: string
+      capPrm?: string
+      childNspid?: string
+      childCgroup?: string
+      extraHops?: Array<{ pid: number; ppid: number; uid: string; comm: string; nspid: string; cgroup: string }>
+      hostComm?: string
+      hostUid?: string
+      hostNspid?: string
+      hostCgroup?: string
+      selfMountinfo?: string
+      targetMountinfo?: string | null
+      resolveRootDevice?: (root: string) => Promise<string | null>
+      verifyTrustedStorageRoot?: (p: string, roots: string[]) => Promise<boolean>
+      realpathPath?: (p: string) => Promise<string>
+    } = {}) => {
+      const procRoot = await temporaryDshHome()
+      const pid = overrides.pid ?? 778668
+      const hostPid = 778608
+      const firstParentPid = overrides.extraHops?.[0]?.pid ?? hostPid
+
+      await mkdir(join(procRoot, 'self'), { recursive: true })
+      await mkdir(join(procRoot, String(pid)), { recursive: true })
+      await mkdir(join(procRoot, String(hostPid)), { recursive: true })
+
+      await writeFile(join(procRoot, 'self', 'status'), `Name:\tnode\n${uidLine}\nNSpid:\t${overrides.selfNspid ?? '85084'}\n`)
+      await writeFile(
+        join(procRoot, 'self', 'mountinfo'),
+        overrides.selfMountinfo ?? [
+          '29 1 8:1 / / rw,relatime shared:1 - ext4 /dev/sda1 rw',
+          '58 29 0:58 / /home/alice/gdrive rw,nosuid - fuse.rclone gdrive: rw',
+          '202 28 0:4 net:[4026531840] /run/docker/netns/default rw shared:378 - nsfs nsfs rw',
+        ].join('\n') + '\n',
+      )
+
+      const childStatus = [
+        'Name:\tnode',
+        `PPid:\t${firstParentPid}`,
+        overrides.childUid ?? uidLine,
+        `NSpid:\t${overrides.childNspid ?? `${pid}\t1`}`,
+        `CapPrm:\t${overrides.capPrm ?? '0000000000000000'}`,
+        `CapEff:\t${overrides.capEff ?? '0000000000000000'}`,
+      ].join('\n') + '\n'
+      await writeFile(join(procRoot, String(pid), 'status'), childStatus)
+      await writeFile(
+        join(procRoot, String(pid), 'cgroup'),
+        overrides.childCgroup ?? `0::/system.slice/docker-${containerId}.scope\n`,
+      )
+      if (overrides.targetMountinfo !== null) {
+        await writeFile(
+          join(procRoot, String(pid), 'mountinfo'),
+          overrides.targetMountinfo ?? [
+            `680 639 0:67 / / rw,relatime - overlay overlay ${defaultOverlayOpts}`,
+            '681 680 0:82 / /proc rw,nosuid,nodev,noexec - proc proc rw',
+            '683 680 0:83 / /dev rw,nosuid - tmpfs tmpfs rw',
+            `697 680 8:1 /var/lib/docker/containers/${containerId}/hosts /etc/hosts rw - ext4 /dev/sda1 rw`,
+          ].join('\n') + '\n',
+        )
+      }
+
+      if (overrides.extraHops) {
+        for (const hop of overrides.extraHops) {
+          await mkdir(join(procRoot, String(hop.pid)), { recursive: true })
+          await writeFile(
+            join(procRoot, String(hop.pid), 'status'),
+            `Name:\t${hop.comm}\nPPid:\t${hop.ppid}\n${hop.uid}\nNSpid:\t${hop.nspid}\n`,
+          )
+          await writeFile(join(procRoot, String(hop.pid), 'comm'), `${hop.comm}\n`)
+          await writeFile(join(procRoot, String(hop.pid), 'cgroup'), `${hop.cgroup}\n`)
+        }
+      }
+
+      await writeFile(
+        join(procRoot, String(hostPid), 'status'),
+        `Name:\t${overrides.hostComm ?? 'containerd-shim'}\nPPid:\t1\n${overrides.hostUid ?? 'Uid:\t0\t0\t0\t0'}\nNSpid:\t${overrides.hostNspid ?? String(hostPid)}\n`,
+      )
+      await writeFile(join(procRoot, String(hostPid), 'comm'), `${overrides.hostComm ?? 'containerd-shim'}\n`)
+      await writeFile(join(procRoot, String(hostPid), 'cgroup'), overrides.hostCgroup ?? '0::/system.slice/containerd.service\n')
+
+      return {
+        procRoot,
+        pid,
+        childStatus,
+        roots: overrides.roots ?? ['/home/alice/.dsh'],
+        options: {
+          procRoot,
+          cache: {},
+          canonicalizePath: async (p: string) => p,
+          resolveRootDevice: overrides.resolveRootDevice ?? (async () => '8:1'),
+          verifyTrustedStorageRoot: overrides.verifyTrustedStorageRoot ?? (async (p: string) =>
+            p.startsWith('/var/lib/docker/overlay2/')
+            || p.startsWith('/var/lib/containerd/')
+            || p.startsWith('/var/lib/containers/storage/')),
+          realpathPath: overrides.realpathPath ?? (async () => {
+            throw Object.assign(new Error('EACCES'), { code: 'EACCES' })
+          }),
+        },
+      }
+    }
+
+    // Positive cases
+    for (const good of [
+      {},
+      {
+        extraHops: [{
+          pid: 778650,
+          ppid: 778608,
+          uid: 'Uid:\t0\t0\t0\t0',
+          comm: 'tini',
+          nspid: '778650\t1',
+          cgroup: `0::/system.slice/docker-${containerId}.scope`,
+        }],
+        childNspid: '778668\t12',
+        childCgroup: `0::/system.slice/docker-${containerId}.scope/user.slice\n`,
+      },
+      {
+        selfNspid: '100\t85084',
+        hostNspid: '90\t778608',
+        childNspid: '200\t778668\t1',
+      },
+      {
+        selfMountinfo: '29 1 0:30 /@home /home rw - btrfs /dev/sda2 rw,subvol=/@home\n',
+        resolveRootDevice: async () => '0:30',
+        targetMountinfo: [
+          `680 639 0:67 / / rw - overlay overlay ${defaultOverlayOpts}`,
+          '697 680 0:30 /@var/lib/docker/hosts /etc/hosts rw - btrfs /dev/sda2 rw',
+        ].join('\n') + '\n',
+      },
+      {
+        roots: ['/tmp/dsh-test'],
+        selfMountinfo: '29 1 0:28 / /tmp rw - tmpfs tmpfs rw\n',
+        resolveRootDevice: async () => '0:28',
+        targetMountinfo: [
+          `680 639 0:67 / / rw - overlay overlay ${defaultOverlayOpts}`,
+          '683 680 0:83 / /dev rw - tmpfs tmpfs rw',
+          '684 680 0:87 / /dev/shm rw - tmpfs tmpfs rw',
+        ].join('\n') + '\n',
+      },
+      {
+        childCgroup: `0::/machine.slice/libpod-${containerId}.scope/container\n`,
+        hostComm: 'conmon',
+        hostCgroup: `0::/machine.slice/libpod-${containerId}.scope\n`,
+      },
+      {
+        childCgroup: `0::/kubepods.slice/kubepods-burstable.slice/kubepods-burstable-pod123.slice/cri-containerd-${containerId}.scope\n`,
+        hostComm: 'containerd-shim',
+        hostCgroup: '0::/system.slice/containerd.service\n',
+      },
+      {
+        targetMountinfo: [
+          `680 639 0:67 / / rw,relatime - overlay overlay ${defaultOverlayOpts}`,
+          '701 680 0:4 net:[4026532314] /run/netns/c0 rw - nsfs nsfs rw',
+        ].join('\n') + '\n',
+      },
+    ]) {
+      const f = await setupFakeContainer(good)
+      expect(
+        await lifecycleProfileTest.isStrictlyIsolatedContainerProcess(f.pid, f.childStatus, f.roots, f.options),
+        JSON.stringify(good),
+      ).toBe(true)
+    }
+
+    // Negative cases
+    for (const bad of [
+      { targetMountinfo: '697 680 8:1 / /host rw - ext4 /dev/sda1 rw\n' },
+      { targetMountinfo: '697 680 8:1 /home/alice /host-home rw - ext4 /dev/sda1 rw\n' },
+      { targetMountinfo: '697 680 8:1 /home/alice/.dsh /dsh rw - ext4 /dev/sda1 rw\n' },
+      { targetMountinfo: '697 680 8:1 /home/alice/.dsh/profiles /profiles rw - ext4 /dev/sda1 rw\n' },
+      {
+        selfMountinfo: '29 1 0:30 /@home /home rw - btrfs /dev/sda2 rw,subvol=/@home\n',
+        resolveRootDevice: async () => '0:30',
+        targetMountinfo: '697 680 0:30 /@home/alice/.dsh /dsh rw - btrfs /dev/sda2 rw\n',
+      },
+      {
+        selfMountinfo: [
+          '29 1 8:1 / / rw - ext4 /dev/sda1 rw',
+          '35 29 8:2 /data-root /home/alice/.dsh/data rw - ext4 /dev/sdb1 rw',
+        ].join('\n') + '\n',
+        targetMountinfo: '697 680 8:2 /data-root /container-data rw - ext4 /dev/sdb1 rw\n',
+      },
+      {
+        targetMountinfo: '680 639 0:67 / / rw - overlay overlay rw,lowerdir=/home/alice/.dsh/layer:/var/lib/docker/overlay2/l/A,upperdir=/var/lib/docker/overlay2/u,workdir=/var/lib/docker/overlay2/w\n',
+      },
+      {
+        targetMountinfo: '680 639 0:67 / / rw - overlay overlay rw,lowerdir=/tmp/untrusted-lower,upperdir=/var/lib/docker/overlay2/u,workdir=/var/lib/docker/overlay2/w\n',
+      },
+      {
+        verifyTrustedStorageRoot: async () => false,
+        realpathPath: async (p: string) => p.replace('/tmp/alias', '/home/alice/.dsh'),
+        targetMountinfo: '680 639 0:67 / / rw - overlay overlay rw,lowerdir=/tmp/alias/l,upperdir=/tmp/ok/u,workdir=/tmp/ok/w\n',
+      },
+      { capEff: '0000000000200000' },
+      { capPrm: '0000000000000004' },
+      { childCgroup: `0::/user.slice/user-${uid}.slice/docker-${containerId}.scope\n` },
+      { hostUid: `Uid:\t${uid}\t${uid}\t${uid}\t${uid}` },
+      { hostComm: 'python3' },
+      { hostCgroup: `0::/user.slice/user-${uid}.slice/user@${uid}.service/app.slice/docker.service\n` },
+      { targetMountinfo: '697 680 0:99 / /remote rw - fuse.rclone gdrive: rw\n' },
+      { targetMountinfo: '697 680 0:99 / /nfs rw - nfs4 server:/export rw\n' },
+      { targetMountinfo: '697 680 0:99 / /host9p rw - 9p hostshare rw\n' },
+      { targetMountinfo: '697 680 8:1 net:[123] /bad rw - ext4 /dev/sda1 rw\n' },
+      {
+        selfMountinfo: '29 1 0:67 / / rw - overlay overlay rw,lowerdir=/ro,upperdir=/rw,workdir=/w\n',
+        resolveRootDevice: async () => '0:67',
+      },
+      { targetMountinfo: '' },
+      { targetMountinfo: 'malformed mountinfo line\n' },
+      { targetMountinfo: null },
+    ]) {
+      const f = await setupFakeContainer(bad)
+      expect(
+        await lifecycleProfileTest.isStrictlyIsolatedContainerProcess(f.pid, f.childStatus, f.roots, f.options),
+        JSON.stringify(bad),
+      ).toBe(false)
+    }
+  })
+
+  const withOpaquePythonProcess = async (
+    pythonLines: readonly string[],
+    cwd: string,
+    run: (pid: number) => Promise<void>,
+  ) => {
+    const opaque = spawn('/usr/bin/python3', ['-c', [
+      'import ctypes, time',
+      'libc = ctypes.CDLL(None)',
+      ...pythonLines,
+      "print('ready', flush=True)",
+      'time.sleep(30)',
+    ].join(';')], { cwd, stdio: ['ignore', 'pipe', 'ignore'] })
+    await new Promise<void>((resolveReady, rejectReady) => {
+      opaque.once('error', rejectReady)
+      opaque.stdout.once('data', () => resolveReady())
+    })
+    try {
+      await run(opaque.pid!)
+    } finally {
+      opaque.kill('SIGKILL')
+    }
+  }
+
+  test('a proven setgid ssh-agent with unreadable environ/cwd/fd/maps does not block the service upgrade', async () => {
+    const f = await lifecycleFixture({ systemd: { units: [{ profile: 'web', active: true }] } })
+    await withOpaquePythonProcess(
+      ['libc.prctl(4, 0, 0, 0, 0)', 'libc.prctl(15, b"ssh-agent", 0, 0, 0)'],
+      f.root,
+      async pid => {
+        const result = runServiceLifecycle(
+          ['web', f.dshHome, '0', f.lifecycleTarget], f.dshHome, f.fakeBin,
+          { systemdProcPids: [pid], sshAgentProofPids: [pid] },
+        )
+
+        expect(result.status, result.stderr).toBe(0)
+        expect((await readLifecycleSystemdState(f.systemdState)).units['dsh-profile-web.service'])
+          .toMatchObject({ activeState: 'active', subState: 'running' })
+      },
+    )
+  }, 15_000)
+
+  test('an unproven spoofed ssh-agent still fails closed and reports comm in error', async () => {
+    const f = await lifecycleFixture({ systemd: { units: [{ profile: 'web', active: true }] } })
+    await withOpaquePythonProcess(
+      ['libc.prctl(4, 0, 0, 0, 0)', 'libc.prctl(15, b"ssh-agent", 0, 0, 0)'],
+      f.root,
+      async pid => {
+        const result = runServiceLifecycle(
+          ['web', f.dshHome, '0', f.lifecycleTarget], f.dshHome, f.fakeBin,
+          { systemdProcPids: [pid] },
+        )
+
+        expect(result.status).not.toBe(0)
+        expect(result.stderr).toMatch(/无法确认当前用户进程 \d+ \(ssh-agent\) 的环境/u)
+      },
+    )
+  }, 15_000)
+
+  test('a proven ssh-agent with a readable cwd inside DSH_HOME still blocks the upgrade', async () => {
+    const f = await lifecycleFixture({ systemd: { units: [{ profile: 'web', active: true }] } })
+    await withOpaquePythonProcess(
+      ['libc.prctl(15, b"ssh-agent", 0, 0, 0)'],
+      f.dshHome,
+      async pid => {
+        const result = runServiceLifecycle(
+          ['web', f.dshHome, '0', f.lifecycleTarget], f.dshHome, f.fakeBin,
+          { systemdProcPids: [pid], sshAgentProofPids: [pid] },
+        )
+
+        expect(result.status).not.toBe(0)
+        expect(result.stderr).toMatch(/拒绝继续/u)
+        expect((await readLifecycleSystemdState(f.systemdState)).units['dsh-profile-web.service'])
+          .toMatchObject({ activeState: 'active', starts: 1 })
+      },
+    )
+  }, 15_000)
+
+  test('a proven isolated container process with unreadable environ/cwd/fd/maps does not block the service upgrade', async () => {
+    const f = await lifecycleFixture({ systemd: { units: [{ profile: 'web', active: true }] } })
+    await withOpaquePythonProcess(
+      ['libc.prctl(4, 0, 0, 0, 0)', 'libc.prctl(15, b"node", 0, 0, 0)'],
+      f.root,
+      async pid => {
+        const result = runServiceLifecycle(
+          ['web', f.dshHome, '0', f.lifecycleTarget], f.dshHome, f.fakeBin,
+          { systemdProcPids: [pid], isolatedContainerProofPids: [pid] },
+        )
+
+        expect(result.status, result.stderr).toBe(0)
+        expect((await readLifecycleSystemdState(f.systemdState)).units['dsh-profile-web.service'])
+          .toMatchObject({ activeState: 'active', subState: 'running' })
+      },
+    )
+  }, 15_000)
+
+  test('a proven isolated container process with a readable cwd inside DSH_HOME still blocks the upgrade', async () => {
+    const f = await lifecycleFixture({ systemd: { units: [{ profile: 'web', active: true }] } })
+    await withOpaquePythonProcess(
+      ['libc.prctl(15, b"node", 0, 0, 0)'],
+      f.dshHome,
+      async pid => {
+        const result = runServiceLifecycle(
+          ['web', f.dshHome, '0', f.lifecycleTarget], f.dshHome, f.fakeBin,
+          { systemdProcPids: [pid], isolatedContainerProofPids: [pid] },
+        )
+
+        expect(result.status).not.toBe(0)
+        expect(result.stderr).toMatch(/拒绝继续/u)
+        expect((await readLifecycleSystemdState(f.systemdState)).units['dsh-profile-web.service'])
+          .toMatchObject({ activeState: 'active', starts: 1 })
+      },
+    )
+  }, 15_000)
+
   test.each([
     ['cwd', 'import time; print("ready", flush=True); time.sleep(30)'],
     ['fd', 'import os,time; handle=os.open(".", os.O_RDONLY|os.O_DIRECTORY); os.chdir(".."); print("ready", flush=True); time.sleep(30)'],
