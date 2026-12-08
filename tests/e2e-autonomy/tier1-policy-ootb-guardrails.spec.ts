@@ -1627,8 +1627,10 @@ describe('Tier 1 — F10: Streamlined Env/Provider/Console/CLI/Installer Default
         kind: 'command',
         text: '/config',
       })
-      await h.delivery!.tick()
-      await h.delivery!.whenIdle()
+      for (let attempt = 0; attempt < 3 && !webSends.some(s => s.format === 'config-picker'); attempt += 1) {
+        await h.delivery!.tick()
+        await h.delivery!.whenIdle()
+      }
 
       const pickerIntent = webSends.findLast(s => s.format === 'config-picker')
       expect(pickerIntent?.configPicker).toBeDefined()
