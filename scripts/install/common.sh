@@ -5101,6 +5101,19 @@ dsh_ray_install() {
     dsh_ray_fail 2 'DSH_HOME 必须是绝对路径。'
     return $?
   fi
+  if [[ -n "$ray_home" ]]; then
+    local lower_ray_home
+    lower_ray_home="$(printf '%s' "$ray_home" | tr '[:upper:]' '[:lower:]')"
+    if [[ "$lower_ray_home" == 'false' || "$lower_ray_home" == 'disabled' || "$lower_ray_home" == 'off' ]]; then
+      ray_home_disabled='1'
+    elif [[ "$ray_home" != /* ]]; then
+      dsh_ray_fail 2 '--ray-home / RAY_HOME 必须是绝对路径（或 disabled/false/off）。'
+      return $?
+    fi
+    if [[ "$ray_home_explicit" == '1' || -n "${RAY_HOME:-}" ]]; then
+      export RAY_HOME="$ray_home"
+    fi
+  fi
   # Capture profile freshness before `dsh plugin add` creates the profile. Only a
   # brand-new managed supervised install auto-applies the learning assembly after
   # the owner setup; an existing profile keeps its explicit plugin configuration.
@@ -5324,19 +5337,6 @@ dsh_ray_install() {
     if [[ "$onboarding_mode" == 'guided' ]]; then
       guided='1'
       printf '安装向导：按推荐配置继续；显式参数仍然优先。\n'
-    fi
-  fi
-  if [[ -n "$ray_home" ]]; then
-    local lower_ray_home
-    lower_ray_home="$(printf '%s' "$ray_home" | tr '[:upper:]' '[:lower:]')"
-    if [[ "$lower_ray_home" == 'false' || "$lower_ray_home" == 'disabled' || "$lower_ray_home" == 'off' ]]; then
-      ray_home_disabled='1'
-    elif [[ "$ray_home" != /* ]]; then
-      dsh_ray_fail 2 '--ray-home / RAY_HOME 必须是绝对路径（或 disabled/false/off）。'
-      return $?
-    fi
-    if [[ "$ray_home_explicit" == '1' || -n "${RAY_HOME:-}" ]]; then
-      export RAY_HOME="$ray_home"
     fi
   fi
   local effective_ray_home=''

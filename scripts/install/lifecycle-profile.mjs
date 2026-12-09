@@ -7,7 +7,7 @@ import { chmod, lstat, mkdir, mkdtemp, open, opendir, readFile, readdir, readlin
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { isDeepStrictEqual } from 'node:util'
-import { assertLifecycleLocalSourceReplayMetadata, assertLifecycleNpmMetadataSafe, classifyLifecycleScenario, lifecycleWorkspacePaths, preNormalizeLifecycleNpmWorkspace, prepareLifecycleNpmMetadata, readRsiCoordinatorReceipt, validateRsiCoordinatorPair } from './lifecycle-config.mjs'
+import { assertLifecycleLocalSourceReplayMetadata, assertLifecycleNpmMetadataSafe, classifyLifecycleScenario, hasSupervisedGrowthRunbook, lifecycleWorkspacePaths, preNormalizeLifecycleNpmWorkspace, prepareLifecycleNpmMetadata, readRsiCoordinatorReceipt, resolveLifecycleRayHome, validateRsiCoordinatorPair } from './lifecycle-config.mjs'
 import { candidateHostUnitSource, classifyHostUnitBytes, finiteHostUnitStartLimit, hostLocalSourcePlanMode, hostOwnerSourceRepairSelection, parseHostUpdatePlan } from './host-lifecycle.mjs'
 
 const SCRIPT_PATH = fileURLToPath(import.meta.url)
@@ -371,8 +371,10 @@ process.stdout.write(JSON.stringify(result))
 const SUPERVISED_OPERATOR_PROGRAM = String.raw`
 import { createHash, randomUUID } from 'node:crypto'
 import { spawnSync } from 'node:child_process'
+import { lstatSync } from 'node:fs'
 import { readFile, writeFile, rename } from 'node:fs/promises'
-import { dirname, isAbsolute, join, relative, sep } from 'node:path'
+import { homedir } from 'node:os'
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 
 import { createRequire as __dshCreateRequire, register as __dshRegisterModule } from 'node:module'
 import { readFileSync as __dshReadFileSync, realpathSync as __dshRealpathSync } from 'node:fs'
@@ -584,14 +586,169 @@ const resolveStageConfig = async (persisted, stage) => {
   lark.assertSupervisedGrowthPreviewDerivation({ persistedConfig: persisted, previewConfig: effectiveConfig })
   return { effectiveConfig, overlayDigest: digest(derived) }
 }
-const relativeDatabasePath = path => {
-  if (!isAbsolute(path) || !(path === home || path.startsWith(home + sep))) throw new Error('supervised database path escapes DSH_HOME')
-  const value = relative(home, path)
-  if (value === '' || value.split(/[\\/]/u).includes('..')) throw new Error('invalid supervised database path')
-  return value
+const relativeDatabasePath = (path, rayHome) => {
+  const canonicalAllowMissingLeaf = targetPath => {
+    let cursor = resolve(targetPath)
+    const suffix = []
+    for (;;) {
+      try {
+        lstatSync(cursor)
+        return suffix.length === 0 ? __dshRealpathSync(cursor) : join(__dshRealpathSync(cursor), ...suffix)
+      } catch (error) {
+        if (error?.code !== 'ENOENT') throw error
+        const parent = dirname(cursor)
+        if (parent === cursor) return resolve(targetPath)
+        suffix.unshift(basename(cursor))
+        cursor = parent
+      }
+    }
+  }
+  const canonHome = canonicalAllowMissingLeaf(home)
+  const canonPath = canonicalAllowMissingLeaf(path)
+  if (isAbsolute(canonPath) && (canonPath === canonHome || canonPath.startsWith(canonHome + sep))) {
+    const value = relative(canonHome, canonPath)
+    if (value === '' || value.startsWith('rayHome:') || value.split(/[\\/]/u).includes('..')) throw new Error('invalid supervised database path')
+    return value
+  }
+  if (rayHome !== undefined) {
+    const canonRay = canonicalAllowMissingLeaf(rayHome)
+    if (isAbsolute(canonPath) && (canonPath === canonRay || canonPath.startsWith(canonRay + sep))) {
+      const value = relative(canonRay, canonPath)
+      if (value === '' || value.split(/[\\/]/u).includes('..')) throw new Error('invalid supervised database path')
+      return 'rayHome:' + value
+    }
+  }
+  throw new Error('supervised database path escapes DSH_HOME')
+}
+let cachedYamlModule
+let cachedYamlAttempted = false
+const loadOperatorYaml = async () => {
+  if (cachedYamlAttempted) return cachedYamlModule
+  cachedYamlAttempted = true
+  try { cachedYamlModule = await load('yaml'); return cachedYamlModule } catch {}
+  try { cachedYamlModule = await import('yaml'); return cachedYamlModule } catch {}
+  return undefined
+}
+const isDisabledRayHomeValue = value => value === false || (typeof value === 'string' && ['false', 'disabled', 'off'].includes(value.trim().toLowerCase()))
+const resolveOperatorRayHomeFromYaml = (rows, yaml) => {
+  const parseNode = node => {
+    if (node === undefined) return undefined
+    if (yaml.isAlias(node) || !yaml.isScalar(node) || node.tag === 'tag:yaml.org,2002:js' || node.tag === '!!js' || node.tag === '!js') {
+      throw new Error('supervised-growth setup: rayHome must be an absolute path or disabled')
+    }
+    const value = node.value
+    if (value === undefined || value === null) {
+      throw new Error('supervised-growth setup: rayHome must be an absolute path or disabled')
+    }
+    if (isDisabledRayHomeValue(value)) return false
+    if (typeof value !== 'string' || value.trim() === '' || !isAbsolute(value.trim())) {
+      throw new Error('supervised-growth setup: rayHome must be an absolute path or disabled')
+    }
+    return value.trim()
+  }
+  let configured
+  for (const item of rows.items) {
+    if (!yaml.isMap(item) || item.get('disabled') === true) continue
+    const id = item.get('id'), name = item.get('name'), cfg = item.get('config', true)
+    if (!yaml.isMap(cfg)) continue
+    if (id === 'dsh-ray-assistant-policy' || name === '@dsh-ray/assistant-policy') {
+      if (cfg.has('rayHome')) { configured = parseNode(cfg.get('rayHome', true)); break }
+    }
+    if (id === 'dsh-ray-personal-assistant' || name === '@dsh-ray/personal-assistant') {
+      const pol = cfg.get('assistantPolicy', true)
+      if (yaml.isMap(pol) && pol.has('rayHome')) { configured = parseNode(pol.get('rayHome', true)); break }
+      if (cfg.has('rayHome')) { configured = parseNode(cfg.get('rayHome', true)); break }
+    }
+  }
+  if (configured === false) return undefined
+  if (typeof configured === 'string') return resolve(configured)
+  const envRay = process.env.RAY_HOME
+  if (isDisabledRayHomeValue(envRay)) return undefined
+  if (typeof envRay === 'string' && envRay.trim() !== '') {
+    if (!isAbsolute(envRay.trim())) throw new Error('supervised-growth setup: RAY_HOME must be an absolute path: ' + envRay)
+    return resolve(envRay.trim())
+  }
+  const envHome = process.env.HOME
+  return resolve(envHome && isAbsolute(envHome) ? envHome : homedir(), '.ray')
+}
+const resolveOperatorRayHome = async effectiveConfig => {
+  const yaml = await loadOperatorYaml()
+  if (yaml !== undefined) {
+    try {
+      const doc = yaml.parseDocument(effectiveConfig, {
+        customTags: [{ tag: 'tag:yaml.org,2002:js', resolve: value => value }],
+        uniqueKeys: true,
+      })
+      if (doc.errors.length === 0 && yaml.isSeq(doc.contents)) {
+        return resolveOperatorRayHomeFromYaml(doc.contents, yaml)
+      }
+    } catch (error) {
+      if (error instanceof Error && error.message.startsWith('supervised-growth setup:')) throw error
+    }
+  }
+  const envRay = process.env.RAY_HOME
+  if (isDisabledRayHomeValue(envRay)) return undefined
+  if (typeof envRay === 'string' && envRay.trim() !== '') {
+    if (!isAbsolute(envRay.trim())) throw new Error('supervised-growth setup: RAY_HOME must be an absolute path: ' + envRay)
+    return resolve(envRay.trim())
+  }
+  const envHome = process.env.HOME
+  return resolve(envHome && isAbsolute(envHome) ? envHome : homedir(), '.ray')
+}
+const resolveOperatorDatabasePaths = async effectiveConfig => {
+  try {
+    return lark.supervisedGrowthDatabasePaths(effectiveConfig, home)
+  } catch (error) {
+    if (!(error instanceof Error) || !error.message.includes('must be an absolute path or dshHomePath expression')) {
+      throw error
+    }
+    const yaml = await loadOperatorYaml()
+    if (yaml === undefined) throw error
+    const doc = yaml.parseDocument(effectiveConfig, {
+      customTags: [{ tag: 'tag:yaml.org,2002:js', resolve: value => value }],
+      uniqueKeys: true,
+    })
+    if (doc.errors.length > 0 || !yaml.isSeq(doc.contents)) throw error
+    const rows = doc.contents
+    const requireCfg = id => {
+      const found = rows.items.find(item => yaml.isMap(item) && item.get('id') === id)
+      if (found === undefined || found.get('disabled') === true) throw error
+      const cfg = found.get('config', true)
+      if (!yaml.isMap(cfg)) throw error
+      return cfg
+    }
+    const delivery = requireCfg('dsh-ray-assistant-delivery')
+    const personal = requireCfg('dsh-ray-personal-assistant')
+    const recovery = requireCfg('dsh-ray-assistant-recovery')
+    const automations = personal.get('assistantAutomations', true)
+    if (!yaml.isMap(automations)) throw error
+    const rayHome = resolveOperatorRayHomeFromYaml(rows, yaml)
+    const resolveField = (rawValue, fieldLabel, slug, filename) => {
+      if (rawValue === undefined) {
+        return rayHome !== undefined ? join(rayHome, 'state', slug, filename) : join(home, slug, filename)
+      }
+      if (typeof rawValue === 'string') {
+        const matched = /^dshHomePath\((['"])([^'"\\]+)\1\)$/u.exec(rawValue)
+        if (matched !== null) {
+          const rel = matched[2]
+          if (rel.split(/[\\/]/u).some(segment => segment === '' || segment === '.' || segment === '..')) {
+            throw new Error('supervised-growth setup: ' + fieldLabel + ' has an unsafe dshHomePath expression')
+          }
+          return join(home, rel)
+        }
+        if (isAbsolute(rawValue)) return rawValue
+      }
+      throw new Error('supervised-growth setup: ' + fieldLabel + ' must be an absolute path or dshHomePath expression')
+    }
+    return {
+      deliveryDatabasePath: resolveField(delivery.get('databasePath'), 'assistant-delivery databasePath', 'assistant-delivery', 'state.sqlite'),
+      automationsDatabasePath: resolveField(automations.get('databasePath'), 'assistant-automations databasePath', 'assistant-automations', 'state.sqlite'),
+      recoveryDatabasePath: resolveField(recovery.get('databasePath'), 'assistant-recovery databasePath', 'assistant-recovery', 'recovery.sqlite'),
+    }
+  }
 }
 const observe = async effectiveConfig => {
-  const paths = lark.supervisedGrowthDatabasePaths(effectiveConfig, home)
+  const paths = await resolveOperatorDatabasePaths(effectiveConfig)
   const query = lark.supervisedGrowthBindingQuery(effectiveConfig, home)
   const deliveryProof = delivery.inspectActiveLarkOwnerBindingsLocally({ databasePath: paths.deliveryDatabasePath, ...query })
   if (deliveryProof.bindings.length !== 1) throw new Error('supervised lifecycle requires exactly one active owner Lark DM binding')
@@ -605,7 +762,7 @@ const observe = async effectiveConfig => {
   return { effectiveConfig, paths, deliveryProof, recoveryProof, automationsProof, binding: deliveryProof.bindings[0], semanticDigest: jsonDigest(semantic) }
 }
 const attest = async (effectiveConfig, stage) => {
-  const paths = lark.supervisedGrowthDatabasePaths(effectiveConfig, home)
+  const paths = await resolveOperatorDatabasePaths(effectiveConfig)
   return await lark.captureSupervisedGrowthLifecycleAttestation({
     profile, stage, externalProviderExemptions: stage === 'preview' ? ['larkChannel'] : [],
     effectiveConfig, recoveryDatabasePath: paths.recoveryDatabasePath,
@@ -613,7 +770,7 @@ const attest = async (effectiveConfig, stage) => {
   })
 }
 const plan = async (stage, effectiveConfig, patchSource, ownerBindingDigest, overlayDigest) => {
-  const paths = lark.supervisedGrowthDatabasePaths(effectiveConfig, home)
+  const paths = await resolveOperatorDatabasePaths(effectiveConfig)
   const expected = await lark.expectedSupervisedGrowthRecoveryBootstrap(effectiveConfig, paths.recoveryDatabasePath)
   const managedProjection = await lark.expectedSupervisedGrowthManagedAutomationDigest({
     stage, effectiveConfig, recoveryDatabasePath: paths.recoveryDatabasePath,
@@ -642,13 +799,14 @@ if (action === 'snapshot' || action === 'attest-active' || action === 'attest-pr
   const { effectiveConfig } = await resolveStageConfig(persistedConfig,
     action === 'attest-preview' ? 'preview' : 'active')
   const observed = await observe(effectiveConfig)
+  const rayHome = await resolveOperatorRayHome(effectiveConfig)
   const stage = action === 'attest-preview' ? 'preview' : 'active'
   const managedProjection = await lark.expectedSupervisedGrowthManagedAutomationDigest({
     stage, effectiveConfig, recoveryDatabasePath: observed.paths.recoveryDatabasePath,
   })
   output = {
     effectiveConfigDigest: digest(effectiveConfig), semanticDigest: observed.semanticDigest,
-    databasePaths: Object.fromEntries(Object.entries(observed.paths).map(([key, value]) => [key.replace('DatabasePath', ''), relativeDatabasePath(value)])),
+    databasePaths: Object.fromEntries(Object.entries(observed.paths).map(([key, value]) => [key.replace('DatabasePath', ''), relativeDatabasePath(value, rayHome)])),
     delivery: observed.deliveryProof, recovery: observed.recoveryProof, automations: observed.automationsProof,
     managedProjection, ownerBindingDigest: jsonDigest(observed.binding),
     ...(action === 'snapshot' ? {} : { attestation: await attest(effectiveConfig, stage) }),
@@ -1599,9 +1757,9 @@ async function loadManifest(physicalTransactionRoot, expected, validationTransac
     ? manifest?.version === MANIFEST_VERSION
     : LIFECYCLE_SCENARIOS.has(manifest.expectedScenario)
       && (isServiceManifestVersion(manifest.version)
-        ? (manifest.version === LOCAL_SOURCE_MANIFEST_VERSION
+        ? (manifest.version === LOCAL_SOURCE_MANIFEST_VERSION || manifest.version === SERVICE_MANIFEST_VERSION
           ? ['lark', 'supervised'].includes(manifest.expectedScenario)
-          : manifest.expectedScenario === (manifest.version === SUPERVISED_SERVICE_MANIFEST_VERSION ? 'supervised' : 'lark'))
+          : manifest.expectedScenario === 'supervised')
         : manifest.expectedScenario === 'web' || manifest.expectedScenario === 'autonomy')
   const validStagedScenario = manifest?.stagedScenario === undefined
     || (LIFECYCLE_SCENARIOS.has(manifest.stagedScenario) || manifest.stagedScenario === 'unsupported')
@@ -1610,8 +1768,8 @@ async function loadManifest(physicalTransactionRoot, expected, validationTransac
         : manifest.stagedScenario === manifest.expectedScenario)
       && (!isServiceManifestVersion(manifest.version) || (manifest.operation === 'uninstall'
         ? manifest.stagedScenario === 'unsupported'
-        : manifest.stagedScenario === (manifest.version === LOCAL_SOURCE_MANIFEST_VERSION
-          ? manifest.expectedScenario : manifest.version === SUPERVISED_SERVICE_MANIFEST_VERSION ? 'supervised' : 'lark')))
+        : manifest.stagedScenario === (manifest.version === LOCAL_SOURCE_MANIFEST_VERSION || manifest.version === SERVICE_MANIFEST_VERSION
+          ? manifest.expectedScenario : 'supervised')))
   const validCleanProfileDigest = manifest?.cleanProfileDigest === undefined
     || isServiceManifestVersion(manifest.version) && manifest.operation === 'uninstall'
       && /^[0-9a-f]{64}$/u.test(manifest.cleanProfileDigest)
@@ -1913,9 +2071,19 @@ function validRecoveryBootstrap(value) {
 }
 
 function validDatabasePaths(paths) {
+  const validRel = value => typeof value === 'string' && value !== '' && value !== '.'
+    && !isAbsolute(value) && !value.includes('\\') && !value.includes('\0')
+    && !value.split('/').includes('..') && !value.split('/').includes('.') && !value.split('/').includes('')
   return exactKeys(paths, ['delivery', 'automations', 'recovery'])
-    && ['delivery', 'automations', 'recovery'].every(key => typeof paths[key] === 'string'
-      && paths[key] !== '' && paths[key] !== '.' && !isAbsolute(paths[key]) && !paths[key].split('/').includes('..'))
+    && ['delivery', 'automations', 'recovery'].every(key => {
+      const value = paths[key]
+      if (typeof value !== 'string') return false
+      if (value.startsWith('rayHome:')) {
+        const inner = value.slice('rayHome:'.length)
+        return !inner.startsWith('rayHome:') && validRel(inner)
+      }
+      return validRel(value)
+    })
 }
 
 const scannerBindingDigest = value => sha256(canonicalJson(JSON.parse(JSON.stringify(value))))
@@ -2014,7 +2182,7 @@ async function writeScannerArtifact(physicalTransactionRoot, manifest, kind, val
   return reference
 }
 
-async function readScannerRetirementEvidence(physicalTransactionRoot, manifest) {
+async function readScannerRetirementEvidence(physicalTransactionRoot, manifest, dshExecutable) {
   assertScannerRetirementBinding(manifest)
   const journal = manifest.supervisedLifecycle.scannerRetirement
   if (journal === undefined) return undefined
@@ -2039,11 +2207,20 @@ async function readScannerRetirementEvidence(physicalTransactionRoot, manifest) 
     return { source, captured }
   }
   const plan = capture?.plan
+  const rawAutomationsRel = source.source.databasePaths.automations
+  let expectedAutomationsDb
+  if (rawAutomationsRel.startsWith('rayHome:')) {
+    const rayInfo = await resolveLifecycleRayHome(source.effectiveConfig, { dshHome: manifest.homePath, dshExecutable })
+    if (rayInfo === undefined) fail('scanner retirement rayHome database path has no resolved RAY_HOME')
+    expectedAutomationsDb = join(rayInfo.rayHome, rawAutomationsRel.slice('rayHome:'.length))
+  } else {
+    expectedAutomationsDb = join(manifest.homePath, rawAutomationsRel)
+  }
   if (!exactKeys(capture, ['status', 'plan']) || capture.status !== 'prepared' || plan?.planDigest !== journal.planDigest
     || plan.dshHome !== manifest.homePath || plan.profile !== manifest.profile
     || !isDeepStrictEqual(plan.owner, source.ownerSource.owner)
     || plan.effectiveConfigDigest !== source.source.effectiveConfigDigest
-    || plan.automationsDatabasePath !== join(manifest.homePath, source.source.databasePaths.automations)
+    || plan.automationsDatabasePath !== expectedAutomationsDb
     || plan.before?.storageDigest !== source.source.automationsProof.storageDigest
     || plan.ownerProof?.storageDigest !== source.source.deliveryProof.storageDigest
     || unmanagedAutomationDigest(plan.before.records) !== source.source.unmanagedAutomationsDigest) fail('scanner retirement plan source differs')
@@ -2149,6 +2326,7 @@ function validSupervisedLifecycle(value, operation = 'upgrade') {
       ? value.scannerRetirement.unmanagedAutomationsDigest : value.source.unmanagedAutomationsDigest)
     && JSON.stringify(acceptance.databasePaths) === JSON.stringify(value.databasePaths)
   )
+  const recoveryInRayHome = typeof value.databasePaths?.recovery === 'string' && value.databasePaths.recovery.startsWith('rayHome:')
   return phaseOrder.includes(value.phase) && requiredByPhase[value.phase].every(key => value[key] !== undefined)
     && optionalStateKeys.every(key => value[key] === undefined || allowedByPhase[value.phase].includes(key))
     && proofPathsMatch
@@ -2156,7 +2334,7 @@ function validSupervisedLifecycle(value, operation = 'upgrade') {
     && acceptanceMatches(value.postSwapAcceptance, value.activePlan)
     && (!['post-swap-pending', 'post-swap-accepted'].includes(value.phase) || value.startAttempt.kind === 'accept-active')
     && (value.phase !== 'source-attested' || value.startAttempt === undefined || value.startAttempt.kind === 'restore-source')
-    && (value.startAttempt?.kind !== 'accept-active' || value.startAttempt.baselineGeneration >= value.previewAcceptance.generation)
+    && (value.startAttempt?.kind !== 'accept-active' || value.startAttempt.baselineGeneration >= (recoveryInRayHome ? value.source.recoveryProof.bootstrap.generation : value.previewAcceptance.generation))
     && (value.previewAcceptance === undefined || value.previewAcceptance.generation > value.source.recoveryProof.bootstrap.generation)
     && (value.postSwapAcceptance === undefined || value.postSwapAcceptance.generation > value.startAttempt.baselineGeneration)
 }
@@ -4391,13 +4569,13 @@ async function removeCommittedTransaction({ physicalTransactionRoot, transaction
       fail(`service-aware canonical home 身份已变化；拒绝删除原始备份：${manifest.homePath}`)
     }
     await removeCommittedTransactionBound({
-      physicalTransactionRoot, transactionRoot, manifest, backupHome, liveDescriptor,
+      physicalTransactionRoot, transactionRoot, manifest, backupHome, liveDescriptor, dshExecutable,
     })
   } finally { closeSync(liveDescriptor) }
 }
 
 async function removeCommittedTransactionBound({
-  physicalTransactionRoot, transactionRoot, manifest: initialManifest, backupHome, liveDescriptor,
+  physicalTransactionRoot, transactionRoot, manifest: initialManifest, backupHome, liveDescriptor, dshExecutable = '',
 }) {
   let manifest = initialManifest
   const liveHome = `/proc/self/fd/${liveDescriptor}`
@@ -4532,7 +4710,7 @@ async function removeCommittedTransactionBound({
     }
     const scannerArtifacts = manifest.supervisedLifecycle?.scannerRetirement === undefined ? []
       : ['sourceArtifact', 'captureArtifact', 'completionArtifact'].map(key => manifest.supervisedLifecycle.scannerRetirement[key]?.file).filter(Boolean)
-    const allowedCleanupEntries = new Set(['manifest.json', 'service-mask-staging', 'service-enablement', ...scannerArtifacts,
+    const allowedCleanupEntries = new Set(['manifest.json', 'staged-ray', 'service-mask-staging', 'service-enablement', ...scannerArtifacts,
       ...(manifest.version === HOST_UPDATE_MANIFEST_VERSION ? ['host-preparation'] : [])])
     const unknownEntries = entries.filter(entry => !allowedCleanupEntries.has(entry))
     if (unknownEntries.length > 0) fail(`service-aware cleanup 包含未知事务条目：${unknownEntries.join(', ')}`)
@@ -4543,6 +4721,8 @@ async function removeCommittedTransactionBound({
         if (manifest.hostMigration.preparation?.preparationRoot !== join(transactionRoot, entry)) {
           fail('Host preparation cleanup is not bound to this transaction')
         }
+        await assertNoMounts(join(cleanupFdPath, entry))
+      } else if (entry === 'staged-ray') {
         await assertNoMounts(join(cleanupFdPath, entry))
       }
       await rm(join(cleanupFdPath, entry), { recursive: true })
@@ -4555,7 +4735,7 @@ async function removeCommittedTransactionBound({
     if (scannerArtifacts.length > 0) {
       // Keep the evidence together. Deleting its files one by one would leave a
       // still-canonical journal unrecoverable if cleanup crashed between files.
-      await readScannerRetirementEvidence(physicalTransactionRoot, manifest)
+      await readScannerRetirementEvidence(physicalTransactionRoot, manifest, dshExecutable)
       assertLockParentStable(manifest.homePath)
       await moveBoundDirectoryNoReplace(physicalTransactionRoot, anchoredSibling(`${transactionRoot}.completed-${manifest.id}`),
         expectedTransactionIdentity, { path: physicalTransactionRoot, identity: expectedTransactionIdentity })
@@ -4581,7 +4761,7 @@ async function recoverServiceTransaction({
   homeStat, backupStat, homeIsOriginal, homeIsStaged, backupIsOriginal, serviceContext, dshExecutable,
 }) {
   if (manifest.supervisedLifecycle?.scannerRetirement !== undefined) {
-    await readScannerRetirementEvidence(physicalTransactionRoot, manifest)
+    await readScannerRetirementEvidence(physicalTransactionRoot, manifest, dshExecutable)
     if (homeIsStaged) await assertScannerRetirementPersistent({ manifest, physicalTransactionRoot, dshExecutable })
     if (homeIsOriginal || homeStat === undefined && backupIsOriginal) {
       await assertScannerOriginalRestorePossible(manifest, physicalTransactionRoot)
@@ -6011,9 +6191,10 @@ async function readLifecycleConfig({ dshExecutable, profile, homePath }) {
   }
 }
 
-async function assertLockedLifecycleScenario({ dshExecutable, profile, homePath, expectedScenario, serviceAware, operation = 'upgrade', configSource }) {
-  const scenario = configSource === undefined ? (await readLifecycleConfig({ dshExecutable, profile, homePath })).scenario
-    : await classifyLifecycleScenario(configSource, { dshExecutable })
+async function readLockedLifecycleScenario({ dshExecutable, profile, homePath, expectedScenario, serviceAware, operation = 'upgrade', configSource }) {
+  const loaded = configSource === undefined ? await readLifecycleConfig({ dshExecutable, profile, homePath })
+    : { source: configSource, scenario: await classifyLifecycleScenario(configSource, { dshExecutable }) }
+  const { scenario } = loaded
   if (scenario === 'unsupported' && expectedScenario !== 'unsupported') {
     fail('实际 effective/composed profile 无法安全归类为 web、autonomy 或已启用 Lark；拒绝 lifecycle 操作。')
   }
@@ -6027,7 +6208,11 @@ async function assertLockedLifecycleScenario({ dshExecutable, profile, homePath,
   if (!serviceAware && (scenario === 'lark' || scenario === 'supervised')) {
     fail('检测到实际 effective/composed profile 含 active Lark/supervised channel；必须使用 service-aware lifecycle。')
   }
-  return scenario
+  return loaded
+}
+
+async function assertLockedLifecycleScenario(options) {
+  return (await readLockedLifecycleScenario(options)).scenario
 }
 
 async function restoreOriginalActiveSet({
@@ -6050,7 +6235,7 @@ async function restoreOriginalActiveSet({
   return accepted
 }
 
-function sandboxArgs({ bwrapExecutable, homePath, validatorPath, command, extraEnvironment = {}, pnpmStoreFd, pnpmStorePath, pnpmCacheFd, workspaceFds = [], localPackageFds = [] }) {
+function sandboxArgs({ bwrapExecutable, homePath, validatorPath, command, extraEnvironment = {}, pnpmStoreFd, pnpmStorePath, pnpmCacheFd, rayHomeFd, rayHomePath, sandboxRayHomeEnv, workspaceFds = [], localPackageFds = [] }) {
   const cwd = process.cwd()
   // `/tmp` and `/run` are hidden by fresh tmpfs mounts inside bwrap, so avoid
   // `--chdir` into an unmounted caller directory under those trees.
@@ -6071,11 +6256,15 @@ function sandboxArgs({ bwrapExecutable, homePath, validatorPath, command, extraE
     '--setenv', 'HOME', process.env.HOME ?? dirname(homePath),
     '--setenv', 'TMPDIR', '/tmp',
     '--setenv', 'DSH_HOME', homePath,
+    ...(sandboxRayHomeEnv === undefined ? [] : ['--setenv', 'RAY_HOME', sandboxRayHomeEnv]),
   ]
   if (pnpmStoreFd !== undefined && pnpmStorePath !== undefined) {
     args.push('--dir', dirname(pnpmStorePath), '--ro-bind-fd', String(pnpmStoreFd), pnpmStorePath)
   }
   if (pnpmCacheFd !== undefined) args.push('--ro-bind-fd', String(pnpmCacheFd), '/run/dsh-ray-pnpm-cache')
+  if (rayHomeFd !== undefined && rayHomePath !== undefined) {
+    args.push('--dir', rayHomePath, '--bind-fd', String(rayHomeFd), rayHomePath)
+  }
   for (const workspace of workspaceFds) args.push('--dir', dirname(workspace.path), '--ro-bind-fd', String(workspace.fd), workspace.path)
   for (const resource of localPackageFds) args.push('--dir', dirname(resource.path), '--bind-fd', String(resource.fd), resource.path)
   for (const [name, value] of Object.entries(extraEnvironment)) args.push('--setenv', name, value)
@@ -6092,6 +6281,7 @@ async function openSandboxResources(context, pnpmStore, npmPreparation, bindWork
   let validator
   let store
   let cache
+  let rayHome
   const workspaces = []
   try {
     validator = await open(VALIDATOR_PATH, constants.O_RDONLY | constants.O_NOFOLLOW)
@@ -6115,6 +6305,12 @@ async function openSandboxResources(context, pnpmStore, npmPreparation, bindWork
       cache = await open(npmPreparation.cachePath, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW)
       if (!sameIdentity(await cache.stat(), npmPreparation.cacheIdentity)) fail('npm cohort verification cache identity changed before sandbox')
     }
+    if (context.stageRayHome !== undefined && context.rayHomePath !== undefined) {
+      rayHome = await open(context.stageRayHome, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW)
+      if (context.stageRayHomeIdentity !== undefined && !sameIdentity(await rayHome.stat(), context.stageRayHomeIdentity)) {
+        fail(`staged RAY_HOME identity changed before sandbox: ${context.stageRayHome}`)
+      }
+    }
     if (bindWorkspaces) {
       for (const workspace of context.activationWorkspaces ?? []) {
         const handle = await open(workspace.path, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW)
@@ -6122,12 +6318,13 @@ async function openSandboxResources(context, pnpmStore, npmPreparation, bindWork
         if (!sameIdentity(await handle.stat(), workspace.identity) || !sameIdentity(await lstat(workspace.path), workspace.identity)) fail('lifecycle activation workspace identity changed')
       }
     }
-    return { stage, validator, store, cache, workspaces }
+    return { stage, validator, store, cache, rayHome, workspaces }
   } catch (error) {
     await stage.close()
     await validator?.close()
     await store?.close()
     await cache?.close()
+    await rayHome?.close()
     for (const workspace of workspaces) await workspace.handle.close()
     throw error
   }
@@ -6150,30 +6347,42 @@ async function sandboxRun(context, command, options = {}) {
       if (!sameIdentity(await handle.stat(), resource.identity)) fail('local package cache identity changed')
     }
   } catch (error) {
-    await resources.validator.close(); await resources.stage.close(); await resources.store?.close(); await resources.cache?.close()
+    await resources.validator.close(); await resources.stage.close(); await resources.store?.close(); await resources.cache?.close(); await resources.rayHome?.close()
     for (const root of readonlyRoots) await root.handle.close()
     for (const root of localPackageRoots) await root.handle.close()
     throw error
   }
-  const extraFd = 5 + Number(resources.store !== undefined) + Number(resources.cache !== undefined)
+  let nextFd = 5
+  const pnpmStoreFd = resources.store === undefined ? undefined : nextFd++
+  const pnpmCacheFd = resources.cache === undefined ? undefined : nextFd++
+  const rayHomeFd = resources.rayHome === undefined ? undefined : nextFd++
   const invocation = sandboxArgs({
     ...context, validatorPath: SANDBOX_VALIDATOR_PATH, command, extraEnvironment: options.extraEnvironment,
-    ...(resources.store === undefined ? {} : { pnpmStoreFd: 5, pnpmStorePath: options.pnpmStore.storePath }),
-    ...(resources.cache === undefined ? {} : { pnpmCacheFd: resources.store === undefined ? 5 : 6 }),
-    workspaceFds: readonlyRoots.map((root, index) => ({ path: root.path, fd: extraFd + index })),
-    localPackageFds: localPackageRoots.map((root, index) => ({ path: root.path, fd: extraFd + readonlyRoots.length + index })),
+    ...(pnpmStoreFd === undefined ? {} : { pnpmStoreFd, pnpmStorePath: options.pnpmStore.storePath }),
+    ...(pnpmCacheFd === undefined ? {} : { pnpmCacheFd }),
+    ...(rayHomeFd === undefined ? {} : { rayHomeFd, rayHomePath: context.rayHomePath }),
+    workspaceFds: readonlyRoots.map((root, index) => ({ path: root.path, fd: nextFd + index })),
+    localPackageFds: localPackageRoots.map((root, index) => ({ path: root.path, fd: nextFd + readonlyRoots.length + index })),
   })
   try {
     return await run(invocation.executable, invocation.args, {
       capture: options.capture,
       timeoutMs: options.timeoutMs, rejectTruncated: options.rejectTruncated,
-      passFds: [resources.stage.fd, resources.validator.fd, ...(resources.store === undefined ? [] : [resources.store.fd]), ...(resources.cache === undefined ? [] : [resources.cache.fd]), ...readonlyRoots.map(root => root.handle.fd), ...localPackageRoots.map(root => root.handle.fd)],
+      passFds: [
+        resources.stage.fd, resources.validator.fd,
+        ...(resources.store === undefined ? [] : [resources.store.fd]),
+        ...(resources.cache === undefined ? [] : [resources.cache.fd]),
+        ...(resources.rayHome === undefined ? [] : [resources.rayHome.fd]),
+        ...readonlyRoots.map(root => root.handle.fd),
+        ...localPackageRoots.map(root => root.handle.fd),
+      ],
     })
   } finally {
     await resources.validator.close()
     await resources.stage.close()
     await resources.store?.close()
     await resources.cache?.close()
+    await resources.rayHome?.close()
     for (const root of readonlyRoots) await root.handle.close()
     for (const root of localPackageRoots) {
       await root.handle.close()
@@ -6250,14 +6459,25 @@ function sameDatabaseLocation(left, right) {
   return left?.device === right?.device && left?.inode === right?.inode
 }
 
-function assertPostSwapDatabaseLocations(preview, active) {
+function assertPostSwapDatabaseLocations(preview, active, source) {
   if (JSON.stringify(preview.databasePaths) !== JSON.stringify(active.databasePaths)) {
     fail('post-swap supervised database paths 与 preview 不一致。')
   }
-  if (!sameDatabaseLocation(preview.deliveryProof.database, active.deliveryProof.database)
-    || !sameDatabaseLocation(preview.recoveryProof.database, active.recoveryProof.database)
-    || !sameDatabaseLocation(preview.automationsProof.database, active.automationsProof.database)) {
-    fail('post-swap supervised DB 身份与 preview 验收的 staged DB 不一致。')
+  const fields = [
+    ['delivery', 'deliveryProof'],
+    ['recovery', 'recoveryProof'],
+    ['automations', 'automationsProof'],
+  ]
+  for (const [field, proofField] of fields) {
+    if (preview.databasePaths[field]?.startsWith('rayHome:')) {
+      if (source === undefined || !sameDatabaseLocation(source[proofField].database, active[proofField].database)) {
+        fail('post-swap supervised rayHome DB 身份与原 active DB 不一致。')
+      }
+      continue
+    }
+    if (!sameDatabaseLocation(preview[proofField].database, active[proofField].database)) {
+      fail('post-swap supervised DB 身份与 preview 验收的 staged DB 不一致。')
+    }
   }
 }
 
@@ -6284,7 +6504,7 @@ function assertSupervisedOwnerBindingStable(source, current) {
 
 function assertHostRsiRuntimeSuccessor(source, current, attestation) {
   assertSupervisedOwnerBindingStable(source, current)
-  assertPostSwapDatabaseLocations(source, current)
+  assertPostSwapDatabaseLocations(source, current, source)
   if (current.effectiveConfigDigest !== source.effectiveConfigDigest
     || current.recoveryProof.bootstrap.generation <= source.recoveryProof.bootstrap.generation
     || attestation?.stage !== 'active'
@@ -6407,12 +6627,13 @@ async function captureScannerRetirementSource({ manifest, physicalTransactionRoo
     homePath: manifest.homePath, profile: manifest.profile, originalIdentity: manifest.originalIdentity, stagedIdentity: manifest.stagedIdentity,
     sourceDigest: scannerBindingDigest(manifest.supervisedLifecycle.source), sourceArtifact }
   const next = { ...manifest, supervisedLifecycle: { ...manifest.supervisedLifecycle, scannerRetirement } }
-  await readScannerRetirementEvidence(physicalTransactionRoot, next)
+  await readScannerRetirementEvidence(physicalTransactionRoot, next, sandbox.dshExecutable)
   return writeManifest(physicalTransactionRoot, next, 'prepared')
 }
 
 async function runScannerRetirementOperator({ manifest, physicalTransactionRoot, sandbox, dshExecutable = '', action }) {
-  const evidence = await readScannerRetirementEvidence(physicalTransactionRoot, manifest)
+  const effectiveDsh = sandbox?.dshExecutable ?? dshExecutable
+  const evidence = await readScannerRetirementEvidence(physicalTransactionRoot, manifest, effectiveDsh)
   const journal = manifest.supervisedLifecycle?.scannerRetirement
   if (evidence === undefined || !['capture', 'apply', 'verify'].includes(action)
     || action === 'capture' && journal.phase !== 'source-bound'
@@ -6425,14 +6646,14 @@ async function runScannerRetirementOperator({ manifest, physicalTransactionRoot,
   const referenceArgs = [journal.sourceArtifact, journal.captureArtifact, journal.completionArtifact].flatMap(reference =>
     reference === undefined ? ['', ''] : [join(manifest.transactionPath, reference.file), reference.digest])
   const command = [process.execPath, '--input-type=module', '--eval', SCANNER_RETIREMENT_OPERATOR_PROGRAM,
-    action, manifest.homePath, manifest.profile, sandbox?.dshExecutable ?? dshExecutable,
+    action, manifest.homePath, manifest.profile, effectiveDsh,
     ...referenceArgs]
   const options = { capture: true, rejectTruncated: true, timeoutMs: SCANNER_RETIREMENT_TIMEOUT_MS }
   const result = sandbox === undefined
     ? await run(command[0], command.slice(1), { ...options, env: { ...process.env, DSH_HOME: manifest.homePath } })
     : await sandboxRun(sandbox, command, { ...options, readonlyRoots: [manifest.transactionPath] })
   await assertCriticalDirectory(sandbox?.stageHome ?? manifest.homePath, manifest.stagedIdentity)
-  await readScannerRetirementEvidence(physicalTransactionRoot, manifest)
+  await readScannerRetirementEvidence(physicalTransactionRoot, manifest, effectiveDsh)
   return parseJsonOutput(result.stdout, `scanner-retirement-${action}`)
 }
 
@@ -6444,7 +6665,7 @@ async function prepareScannerRetirement({ manifest, physicalTransactionRoot, san
     ...manifest.supervisedLifecycle.scannerRetirement, captureArtifact,
     ...(captured.capture?.status === 'no-op' ? { phase: 'unchanged' } : { phase: 'prepared', planDigest: captured.capture?.plan?.planDigest }),
   } } }
-  await readScannerRetirementEvidence(physicalTransactionRoot, next)
+  await readScannerRetirementEvidence(physicalTransactionRoot, next, sandbox.dshExecutable)
   // Persist original tuples before the first formal Policy/Automations write.
   next = await writeManifest(physicalTransactionRoot, next, 'prepared')
   if (captured.capture.status === 'no-op') return next
@@ -6461,11 +6682,12 @@ async function prepareScannerRetirement({ manifest, physicalTransactionRoot, san
 async function assertScannerRetirementPersistent({ manifest, physicalTransactionRoot, sandbox, dshExecutable = '' }) {
   const journal = manifest.supervisedLifecycle?.scannerRetirement
   if (journal === undefined) return
-  const evidence = await readScannerRetirementEvidence(physicalTransactionRoot, manifest)
+  const effectiveDsh = sandbox?.dshExecutable ?? dshExecutable
+  const evidence = await readScannerRetirementEvidence(physicalTransactionRoot, manifest, effectiveDsh)
   if (journal.phase === 'unchanged') return
   if (journal.phase !== 'completed' || evidence.completion === undefined) fail('scanner retirement completion is missing')
   const current = await runScannerRetirementOperator({
-    manifest, physicalTransactionRoot, sandbox, dshExecutable: sandbox?.dshExecutable ?? dshExecutable, action: 'verify',
+    manifest, physicalTransactionRoot, sandbox, dshExecutable: effectiveDsh, action: 'verify',
   })
   if (unmanagedAutomationDigest(current.records) !== journal.unmanagedAutomationsDigest) fail('scanner retirement unmanaged inventory drifted')
 }
@@ -6519,20 +6741,21 @@ async function startSandboxHost(context) {
   try {
     stagedOverlay = await readFile(overlay.stagePath)
   } catch {
-    await resources.validator.close(); await resources.stage.close()
+    await resources.validator.close(); await resources.stage.close(); await resources.rayHome?.close()
     fail('supervised preview runtime overlay 在 Host 启动前缺失。')
   }
   if (sha256(stagedOverlay) !== context.supervisedPlan.runtimeOverlayDigest) {
-    await resources.validator.close(); await resources.stage.close()
+    await resources.validator.close(); await resources.stage.close(); await resources.rayHome?.close()
     fail('supervised preview runtime overlay digest 不匹配。')
   }
   const invocation = sandboxArgs({
     ...context, validatorPath: SANDBOX_VALIDATOR_PATH,
+    ...(resources.rayHome === undefined ? {} : { rayHomeFd: 5, rayHomePath: context.rayHomePath }),
     command: [context.dshExecutable, '--profile', context.profile, '--patch', overlay.logicalPath,
       '--host', '127.0.0.1', '--no-open', '--port', '0'],
   })
   const child = spawn(invocation.executable, invocation.args, {
-    env: process.env, stdio: ['ignore', 'pipe', 'pipe', resources.stage.fd, resources.validator.fd],
+    env: process.env, stdio: ['ignore', 'pipe', 'pipe', resources.stage.fd, resources.validator.fd, ...(resources.rayHome === undefined ? [] : [resources.rayHome.fd])],
   })
   let stdout = ''; let stderr = ''; let closed = false; let closeCode
   child.stdout.on('data', chunk => { if (stdout.length < 1024 * 1024) stdout += String(chunk) })
@@ -6544,7 +6767,7 @@ async function startSandboxHost(context) {
     while (!closed && Date.now() < deadline) await delay(25)
     if (!closed) child.kill('SIGKILL')
     while (!closed) await delay(25)
-    await resources.validator.close(); await resources.stage.close()
+    await resources.validator.close(); await resources.stage.close(); await resources.rayHome?.close()
   }
   const readyDeadline = Date.now() + 30_000
   while (!hasHostReadyMarker(stdout, stderr)) {
@@ -6616,7 +6839,7 @@ async function awaitSupervisedDirectSuccessor(context, baseline, stage, timeoutM
           }))
       }
       if (context.previewAcceptance !== undefined) {
-        assertPostSwapDatabaseLocations(context.previewAcceptance, proof)
+        assertPostSwapDatabaseLocations(context.previewAcceptance, proof, context.supervisedSource)
       }
       return { snapshot, proof }
     } catch (error) { lastError = error }
@@ -6640,7 +6863,7 @@ async function validateComposedConfig(context, label) {
     ].join(';')
     await sandboxRun(context, [
       process.execPath, '--input-type=module', '--eval', validationProgram,
-      SANDBOX_VALIDATOR_PATH, logicalPath, context.homePath, context.dshExecutable, process.env.RAY_HOME ?? '',
+      SANDBOX_VALIDATOR_PATH, logicalPath, context.homePath, context.dshExecutable, context.sandboxRayHomeEnv ?? process.env.RAY_HOME ?? '',
     ])
   } finally {
     await rm(physicalPath, { force: true })
@@ -6648,6 +6871,9 @@ async function validateComposedConfig(context, label) {
   const scenario = await classifyLifecycleScenario(dumped.stdout, { dshExecutable: context.dshExecutable })
   if (scenario !== context.expectedScenario) {
     fail(`隔离副本 ${label} 的 lifecycle scenario ${scenario} 与预期 ${context.expectedScenario} 不一致；拒绝提交。`)
+  }
+  if (context.forbidSupervisedRunbook && await hasSupervisedGrowthRunbook(dumped.stdout, { dshExecutable: context.dshExecutable })) {
+    fail(`隔离副本 ${label} 意外引入了 supervised-growth runbook；拒绝提交。`)
   }
   const activationWorkspaces = []
   for (const path of await lifecycleWorkspacePaths(dumped.stdout, { dshExecutable: context.dshExecutable })) {
@@ -6664,16 +6890,19 @@ async function validateComposedConfig(context, label) {
 
 async function activateInSandbox(context) {
   const resources = await openSandboxResources(context, undefined, undefined, true)
+  const rayHomeFd = resources.rayHome === undefined ? undefined : 5
+  const workspaceFdStart = 5 + Number(rayHomeFd !== undefined)
   const invocation = sandboxArgs({
     ...context,
     validatorPath: SANDBOX_VALIDATOR_PATH,
+    ...(rayHomeFd === undefined ? {} : { rayHomeFd, rayHomePath: context.rayHomePath }),
     command: [context.dshExecutable, '--profile', context.profile, ...(context.runtimePatch ? ['--patch', context.runtimePatch] : []), '--host', '127.0.0.1', '--no-open', '--port', '0'],
-    workspaceFds: resources.workspaces.map((workspace, index) => ({ path: workspace.path, fd: 5 + index })),
+    workspaceFds: resources.workspaces.map((workspace, index) => ({ path: workspace.path, fd: workspaceFdStart + index })),
   })
   try { await new Promise((resolveActivation, rejectActivation) => {
     const child = spawn(invocation.executable, invocation.args, {
       env: process.env,
-      stdio: ['ignore', 'pipe', 'pipe', resources.stage.fd, resources.validator.fd, ...resources.workspaces.map(workspace => workspace.handle.fd)],
+      stdio: ['ignore', 'pipe', 'pipe', resources.stage.fd, resources.validator.fd, ...(resources.rayHome === undefined ? [] : [resources.rayHome.fd]), ...resources.workspaces.map(workspace => workspace.handle.fd)],
     })
     let stdout = ''
     let stderr = ''
@@ -6719,6 +6948,7 @@ async function activateInSandbox(context) {
   }) } finally {
     await resources.validator.close()
     await resources.stage.close()
+    await resources.rayHome?.close()
     for (const workspace of resources.workspaces) await workspace.handle.close()
   }
 }
@@ -7213,10 +7443,12 @@ async function performNpmServiceUpgrade({
     homePath, physicalHomePath, profile, transactionRoot, physicalTransactionRoot,
     serviceContext: { systemctlExecutable, journalctlExecutable }, dshExecutable,
   })
-  await assertLockedLifecycleScenario({ dshExecutable, profile, homePath, expectedScenario, serviceAware: true })
+  const locked = await readLockedLifecycleScenario({ dshExecutable, profile, homePath, expectedScenario, serviceAware: true })
   if (recovery !== undefined) fail('已恢复上次生命周期事务；本次未访问 npm registry，请重试 upgrade。')
-  if (expectedScenario === 'supervised') await assertSupervisedLifecycleCapability(homePath, profile, dshExecutable)
   const pair = expectedScenario === 'supervised' ? await captureRsiCoordinator({ homePath, profile, dshExecutable }) : undefined
+  const supervisedRunbook = expectedScenario === 'supervised'
+    && (pair !== undefined || await hasSupervisedGrowthRunbook(locked.source, { dshExecutable }))
+  if (supervisedRunbook) await assertSupervisedLifecycleCapability(homePath, profile, dshExecutable)
   await assertRsiPairUpgradeSource(homePath, profile, pair)
   const current = await readProfile(physicalHomePath, profile)
   const expectedManaged = managedNames(current.manifest)
@@ -7277,6 +7509,20 @@ async function copyHome(homePath, stageHome, ownerObserverSocket) {
   await mkdir(stageHome, { mode: 0o700 })
   await run('/bin/cp', ['-a', '--no-preserve=links', '--reflink=auto', '--', `${homePath}${sep}.`, stageHome], { passFds: [3, 4, 5] })
   if (ownerObserverSocket) await discardCopiedOwnerObserverSocket(homePath, stageHome, ownerObserverSocket)
+}
+
+async function copyRayHome(rayHomePath, stageRayHome) {
+  await mkdir(stageRayHome, { mode: 0o700 })
+  const rayStat = await lstat(rayHomePath).catch(error => {
+    if (error?.code === 'ENOENT') return undefined
+    throw error
+  })
+  if (rayStat === undefined) return
+  if (!rayStat.isDirectory() || rayStat.isSymbolicLink() || rayStat.uid !== currentUid() || isGroupOrOtherWritable(rayStat)) {
+    fail(`RAY_HOME 身份或权限不安全：${rayHomePath}`)
+  }
+  await run('/bin/cp', ['-a', '--no-preserve=links', '--reflink=auto', '--', `${rayHomePath}${sep}.`, stageRayHome], { passFds: [3, 4, 5] })
+  await chmod(stageRayHome, 0o700)
 }
 
 function cleanWebProfileSources(profile) {
@@ -8268,7 +8514,6 @@ async function performLifecycle({
   skipRecovery = false, transactionPrechecked = false, serviceContext, pnpmStore, npmPreparation, coordinatorNpmPreparation, localSourceMaintenance, localSourceConfigs, localSourcePreparation,
 }) {
   if (!['upgrade', 'uninstall'].includes(operation) || !PROFILE_NAME.test(profile) || !isAbsolute(homePath) || resolve(homePath) !== homePath) fail('invalid lifecycle invocation', 2)
-  const supervisedOwner = expectedScenario === 'supervised' && localSourceMaintenance === undefined
   if (localSourceMaintenance !== undefined && (operation !== 'upgrade' || serviceContext === undefined)) fail('local source maintenance requires a service upgrade')
   assertExpectedScenario(expectedScenario, serviceContext !== undefined, operation)
   const { transactionPath: transactionRoot, physicalHomePath, physicalTransactionRoot } = lifecyclePaths(homePath)
@@ -8282,7 +8527,7 @@ async function performLifecycle({
     })
     if (typeof recovery === 'string' && (recovery.startsWith('service-') || recovery.startsWith('host-'))) return
   }
-  await assertLockedLifecycleScenario({
+  const lockedLifecycle = await readLockedLifecycleScenario({
     dshExecutable, profile, homePath, expectedScenario, serviceAware: serviceContext !== undefined, operation, configSource: localSourceConfigs?.[profile],
   })
   const homeLstat = await lstat(physicalHomePath).catch(() => undefined)
@@ -8293,8 +8538,10 @@ async function performLifecycle({
   await assertNoMounts(physicalHomePath)
   const packageSymlinkWhitelist = await assertSnapshotTreeSafe(physicalHomePath, homePath, true)
 
-  const rsiCoordinator = supervisedOwner
+  const rsiCoordinator = expectedScenario === 'supervised' && localSourceMaintenance === undefined
     ? await captureRsiCoordinator({ homePath, profile, dshExecutable }) : undefined
+  const supervisedOwner = expectedScenario === 'supervised' && localSourceMaintenance === undefined
+    && (rsiCoordinator !== undefined || await hasSupervisedGrowthRunbook(lockedLifecycle.source, { dshExecutable }))
   if (localSourceMaintenance === undefined) await assertRsiPairUpgradeSource(homePath, profile, rsiCoordinator)
   else {
     if (rsiCoordinator !== undefined) fail('pre-owner update cannot split an owner/coordinator pair')
@@ -8534,6 +8781,7 @@ async function performLifecycle({
   let swapped = false
   let commitUncertain = false
   let committedCleanup = false
+  let stageRayHome
   try {
     if (serviceContext !== undefined) {
       await assertMaskedAndQuiescent({
@@ -8550,8 +8798,36 @@ async function performLifecycle({
     const stagedCanonical = await realpath(stagedProfile.profilePath)
     if (!inside(await realpath(stageHome), stagedCanonical)) fail('staged profile 通过符号链接逃逸 DSH_HOME；拒绝继续。')
 
+    const rayHomeInfo = localSourceMaintenance === undefined
+      ? await resolveLifecycleRayHome(lockedLifecycle.source, { dshHome: homePath, dshExecutable })
+      : undefined
+    let sandboxRayHomeProps = localSourceMaintenance === undefined && process.env.RAY_HOME !== undefined
+      ? { sandboxRayHomeEnv: process.env.RAY_HOME }
+      : {}
+    if (rayHomeInfo !== undefined && !rayHomeInfo.insideDshHome) {
+      const existingRayStat = await lstat(rayHomeInfo.rayHome).catch(error => {
+        if (error?.code === 'ENOENT') return undefined
+        throw error
+      })
+      const canBindAtOriginal = existingRayStat !== undefined || sandboxHiddenStorePath(rayHomeInfo.rayHome)
+      if (canBindAtOriginal || !rayHomeInfo.fromConfig) {
+        stageRayHome = join(physicalTransactionRoot, 'staged-ray')
+        await copyRayHome(rayHomeInfo.rayHome, stageRayHome)
+        const stageRayHomeStat = await stat(stageRayHome)
+        const mountRayHome = canBindAtOriginal ? rayHomeInfo.rayHome : '/tmp/.dsh-ray-sandbox-ray'
+        sandboxRayHomeProps = {
+          stageRayHome,
+          stageRayHomeIdentity: identity(stageRayHomeStat),
+          rayHomePath: mountRayHome,
+          sandboxRayHomeEnv: rayHomeInfo.fromConfig ? process.env.RAY_HOME : mountRayHome,
+        }
+      }
+    }
+
     const sandbox = {
       bwrapExecutable, stageHome, homePath, dshExecutable, profile, expectedScenario, transactionId: manifest.id,
+      ...sandboxRayHomeProps,
+      forbidSupervisedRunbook: expectedScenario === 'supervised' && !supervisedOwner && operation === 'upgrade',
     }
     await validateComposedConfig(sandbox, 'before')
     if (supervisedOwner) {
@@ -8787,6 +9063,10 @@ async function performLifecycle({
     // Verify while the logical Home mount point still exists. No candidate
     // writer runs between this fence and the two bound directory renames.
     await assertScannerRetirementPersistent({ manifest, physicalTransactionRoot, sandbox })
+    if (stageRayHome !== undefined) {
+      await rm(stageRayHome, { recursive: true, force: true })
+      stageRayHome = undefined
+    }
     await moveBoundDirectoryNoReplace(physicalHomePath, backupHome, manifest.originalIdentity,
       { path: physicalTransactionRoot, identity: manifest.transactionIdentity })
     assertLockParentStable(homePath)
@@ -8981,6 +9261,10 @@ async function performLifecycle({
       ? 'profile 生命周期事务完成：uninstall；旧 profile 已归档，事务未主动清除 live profile 外状态。\n'
       : 'profile 生命周期事务完成：upgrade；配置与持久状态已从离线副本保留。\n')
   } catch (error) {
+    if (stageRayHome !== undefined) {
+      await rm(stageRayHome, { recursive: true, force: true }).catch(() => {})
+      stageRayHome = undefined
+    }
     const persisted = await loadManifest(physicalTransactionRoot, { homePath, profile, transactionPath: transactionRoot }).catch(() => undefined)
     const liveAfterFailure = await existingIdentity(physicalHomePath)
     const backupAfterFailure = await existingIdentity(backupHome)
@@ -10859,6 +11143,7 @@ export const lifecycleProfileTest = Object.freeze({
   isStrictlyRootSshdAuthSession, isStrictlySystemdUserPamHelper, isStrictlySystemdUserManager,
   isStrictlySshAgent, isStrictlyIsolatedContainerProcess, assertNoUnmanagedHomeProcesses,
   compactSupervisedSnapshot, validSupervisedLifecycle, validSupervisedManifestPhase, sameHomeOwnershipEvidence,
+  validDatabasePaths, assertPostSwapDatabaseLocations,
   validManifestTopLevel, validV3OperationShape, validV3ServiceAcceptance, writeManifest, loadManifest,
   validSupervisedCapabilityProof, assertHostRsiRuntimeSuccessor, hostSandboxRun, MANIFEST_MAX_BYTES,
   HOST_PEER_RESOLVER_SNIPPET, SUPERVISED_PROFILE_RESOLVER_SNIPPET, SUPERVISED_CAPABILITY_PROGRAM, SUPERVISED_OPERATOR_PROGRAM,

@@ -543,6 +543,125 @@ export async function classifyLifecycleScenario(source, { dshExecutable } = {}) 
   return 'unsupported'
 }
 
+export async function hasSupervisedGrowthRunbook(source, { dshExecutable } = {}) {
+  const yaml = await yamlModule(dshExecutable)
+  const document = yaml.parseDocument(source, {
+    customTags: [{ tag: 'tag:yaml.org,2002:js', resolve: value => value }],
+    uniqueKeys: true,
+  })
+  if (document.errors.length > 0 || document.warnings.length > 0 || !yaml.isSeq(document.contents)) {
+    throw new Error('lifecycle configuration is not structurally valid YAML')
+  }
+  for (const item of document.contents.items) {
+    if (!yaml.isMap(item)) throw new Error('lifecycle scenario configuration rows must be mappings')
+    if (item.get('disabled') === true) continue
+    const id = item.get('id'), name = item.get('name')
+    if (id === 'dsh-ray-assistant-recovery' || name === '@dsh-ray/assistant-recovery') {
+      const config = item.get('config', true)
+      if (config === undefined || !yaml.isMap(config)) return true
+      const jobs = config.get('jobs', true)
+      if (jobs !== undefined) {
+        if (!yaml.isSeq(jobs)) return true
+        if (jobs.items.some(job => !yaml.isMap(job) || job.get('id') === 'supervised-growth')) return true
+      }
+    }
+    if (id === 'dsh-ray-assistant-heartbeat' || name === '@dsh-ray/assistant-heartbeat') {
+      const config = item.get('config', true)
+      const heartbeats = yaml.isMap(config) ? config.get('heartbeats', true) : undefined
+      if (yaml.isSeq(heartbeats) && heartbeats.items.some(hb => yaml.isMap(hb) && hb.get('id') === 'supervised-growth-analyst')) {
+        return true
+      }
+    }
+    if (id === 'dsh-ray-assistant-delivery' || name === '@dsh-ray/assistant-delivery') {
+      const config = item.get('config', true)
+      const ownerRoutes = yaml.isMap(config) ? config.get('ownerRoutes', true) : undefined
+      if (yaml.isSeq(ownerRoutes) && ownerRoutes.items.some(route => yaml.isMap(route) && route.get('id') === 'supervised-growth-owner')) {
+        return true
+      }
+    }
+    if (id === 'dsh-ray-personal-assistant' || name === '@dsh-ray/personal-assistant') {
+      const config = item.get('config', true)
+      const policy = yaml.isMap(config) ? config.get('assistantPolicy', true) : undefined
+      const rules = yaml.isMap(policy) ? policy.get('rules', true) : undefined
+      if (yaml.isSeq(rules) && rules.items.some(rule => yaml.isMap(rule)
+        && typeof rule.get('id') === 'string' && rule.get('id').startsWith('supervised-growth-'))) {
+        return true
+      }
+    }
+    if (id === 'dsh-ray-assistant-policy' || name === '@dsh-ray/assistant-policy') {
+      const config = item.get('config', true)
+      const rules = yaml.isMap(config) ? config.get('rules', true) : undefined
+      if (yaml.isSeq(rules) && rules.items.some(rule => yaml.isMap(rule)
+        && typeof rule.get('id') === 'string' && rule.get('id').startsWith('supervised-growth-'))) {
+        return true
+      }
+    }
+  }
+  return false
+}
+
+function findDeclaredRayHomeNode(rows, yaml) {
+  for (const item of rows.items) {
+    if (!yaml.isMap(item) || item.get('disabled') === true) continue
+    const id = item.get('id'), name = item.get('name')
+    const config = item.get('config', true)
+    if (!yaml.isMap(config)) continue
+    if (id === 'dsh-ray-assistant-policy' || name === '@dsh-ray/assistant-policy') {
+      if (config.has('rayHome')) {
+        return { rowId: typeof id === 'string' ? id : String(name), field: 'rayHome', node: config.get('rayHome', true) }
+      }
+    }
+    if (id === 'dsh-ray-personal-assistant' || name === '@dsh-ray/personal-assistant') {
+      const policyCfg = config.get('assistantPolicy', true)
+      if (yaml.isMap(policyCfg) && policyCfg.has('rayHome')) {
+        return { rowId: typeof id === 'string' ? id : String(name), field: 'assistantPolicy.rayHome', node: policyCfg.get('rayHome', true) }
+      }
+      if (config.has('rayHome')) {
+        return { rowId: typeof id === 'string' ? id : String(name), field: 'rayHome', node: config.get('rayHome', true) }
+      }
+    }
+  }
+  return undefined
+}
+
+export async function resolveLifecycleRayHome(source, { dshHome, rayHome, dshExecutable, env = process.env } = {}) {
+  const yaml = await yamlModule(dshExecutable)
+  const document = yaml.parseDocument(source, {
+    customTags: [{ tag: 'tag:yaml.org,2002:js', resolve: value => value }],
+    uniqueKeys: true,
+  })
+  if (document.errors.length > 0 || document.warnings.length > 0 || !yaml.isSeq(document.contents)) {
+    throw new Error('lifecycle configuration is not structurally valid YAML')
+  }
+  const canonicalHome = await canonicalPath(dshHome)
+  const declared = findDeclaredRayHomeNode(document.contents, yaml)
+  let resolvedRayHome
+  let fromConfig = false
+  if (declared !== undefined) {
+    if (yaml.isAlias(declared.node) || declared.node?.tag === 'tag:yaml.org,2002:js' || declared.node?.tag === '!!js' || declared.node?.tag === '!js'
+      || !yaml.isScalar(declared.node)) {
+      fail(declared.rowId, declared.field, 'must be a literal absolute path or disabled')
+    }
+    const val = declared.node.value
+    if (isDisabledRayHome(val)) return undefined
+    if (typeof val !== 'string' || !isAbsolute(val.trim())) {
+      fail(declared.rowId, declared.field, 'must be an absolute path or disabled')
+    }
+    const trimmed = val.trim()
+    await assertNoSymlinkPath(trimmed, `${declared.rowId}.${declared.field}`)
+    resolvedRayHome = await canonicalPath(trimmed)
+    fromConfig = true
+  } else {
+    resolvedRayHome = await resolveAllowedRayHome({ rayHome, env })
+  }
+  if (resolvedRayHome === undefined) return undefined
+  if (resolvedRayHome === sep) throw new Error('RAY_HOME must not be filesystem root')
+  if (resolvedRayHome !== canonicalHome && inside(resolvedRayHome, canonicalHome)) {
+    throw new Error('RAY_HOME must not contain DSH_HOME')
+  }
+  return { rayHome: resolvedRayHome, insideDshHome: inside(canonicalHome, resolvedRayHome), fromConfig }
+}
+
 if (process.argv[1] !== undefined && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const rawArgs = process.argv.slice(2)
   let cliRayHome = process.env.RAY_HOME

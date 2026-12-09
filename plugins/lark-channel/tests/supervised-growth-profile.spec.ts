@@ -411,6 +411,108 @@ describe('supervised-growth Recovery profile patch', () => {
     })
   })
 
+  test('resolves omitted databasePath values via Ray Home or legacy DSH_HOME fallback while validating explicit values', () => {
+    const omitted = fixture
+      .replace('      databasePath: /Users/test/.dsh/assistant-automations/state.sqlite\n', '')
+      .replace('    databasePath: /Users/test/.dsh/assistant-delivery/state.sqlite\n', '')
+      .replace('    databasePath: /Users/test/.dsh/assistant-recovery/recovery.sqlite\n', '')
+
+    expect(supervisedGrowthDatabasePaths(omitted, '/Users/test/.dsh', { HOME: '/Users/test' })).toEqual({
+      deliveryDatabasePath: '/Users/test/.ray/state/assistant-delivery/state.sqlite',
+      automationsDatabasePath: '/Users/test/.ray/state/assistant-automations/state.sqlite',
+      recoveryDatabasePath: '/Users/test/.ray/state/assistant-recovery/recovery.sqlite',
+    })
+
+    expect(
+      supervisedGrowthDatabasePaths(omitted, '/Users/test/.dsh', { HOME: '/Users/test', RAY_HOME: '/data/custom-ray' }),
+    ).toEqual({
+      deliveryDatabasePath: '/data/custom-ray/state/assistant-delivery/state.sqlite',
+      automationsDatabasePath: '/data/custom-ray/state/assistant-automations/state.sqlite',
+      recoveryDatabasePath: '/data/custom-ray/state/assistant-recovery/recovery.sqlite',
+    })
+
+    const policyConfigRay = omitted.replace(
+      '    assistantPolicy:\n',
+      '    assistantPolicy:\n      rayHome: /opt/policy-ray\n',
+    )
+    expect(
+      supervisedGrowthDatabasePaths(policyConfigRay, '/Users/test/.dsh', { HOME: '/Users/test', RAY_HOME: '/data/ignored' }),
+    ).toEqual({
+      deliveryDatabasePath: '/opt/policy-ray/state/assistant-delivery/state.sqlite',
+      automationsDatabasePath: '/opt/policy-ray/state/assistant-automations/state.sqlite',
+      recoveryDatabasePath: '/opt/policy-ray/state/assistant-recovery/recovery.sqlite',
+    })
+
+    const standalonePolicyRay = `${omitted}\n- id: dsh-ray-assistant-policy\n  config:\n    rayHome: /opt/standalone-ray\n`
+    expect(
+      supervisedGrowthDatabasePaths(standalonePolicyRay, '/Users/test/.dsh', { HOME: '/Users/test', RAY_HOME: '/data/ignored' }),
+    ).toEqual({
+      deliveryDatabasePath: '/opt/standalone-ray/state/assistant-delivery/state.sqlite',
+      automationsDatabasePath: '/opt/standalone-ray/state/assistant-automations/state.sqlite',
+      recoveryDatabasePath: '/opt/standalone-ray/state/assistant-recovery/recovery.sqlite',
+    })
+
+    expect(
+      supervisedGrowthDatabasePaths(omitted, '/Users/test/.dsh', { HOME: '/Users/test', RAY_HOME: 'false' }),
+    ).toEqual({
+      deliveryDatabasePath: '/Users/test/.dsh/assistant-delivery/state.sqlite',
+      automationsDatabasePath: '/Users/test/.dsh/assistant-automations/state.sqlite',
+      recoveryDatabasePath: '/Users/test/.dsh/assistant-recovery/recovery.sqlite',
+    })
+
+    const disabledInConfig = omitted.replace(
+      '    assistantPolicy:\n',
+      '    assistantPolicy:\n      rayHome: false\n',
+    )
+    expect(
+      supervisedGrowthDatabasePaths(disabledInConfig, '/Users/test/.dsh', { HOME: '/Users/test', RAY_HOME: '/data/custom-ray' }),
+    ).toEqual({
+      deliveryDatabasePath: '/Users/test/.dsh/assistant-delivery/state.sqlite',
+      automationsDatabasePath: '/Users/test/.dsh/assistant-automations/state.sqlite',
+      recoveryDatabasePath: '/Users/test/.dsh/assistant-recovery/recovery.sqlite',
+    })
+
+    const mixedExplicitRecovery = omitted.replace(
+      '    jobs: []',
+      "    databasePath: !!js dshHomePath('custom-recovery/recovery.sqlite')\n    jobs: []",
+    )
+    expect(
+      supervisedGrowthDatabasePaths(mixedExplicitRecovery, '/Users/test/.dsh', { HOME: '/Users/test', RAY_HOME: '/data/custom-ray' }),
+    ).toEqual({
+      deliveryDatabasePath: '/data/custom-ray/state/assistant-delivery/state.sqlite',
+      automationsDatabasePath: '/data/custom-ray/state/assistant-automations/state.sqlite',
+      recoveryDatabasePath: '/Users/test/.dsh/custom-recovery/recovery.sqlite',
+    })
+
+    const invalidExplicit = omitted.replace(
+      '    agentProvider: deepseek-official',
+      '    databasePath: relative.sqlite\n    agentProvider: deepseek-official',
+    )
+    expect(() =>
+      supervisedGrowthDatabasePaths(invalidExplicit, '/Users/test/.dsh', { HOME: '/Users/test' }),
+    ).toThrow(/assistant-delivery databasePath must be an absolute path or dshHomePath expression/)
+
+    const invalidConfigRay = omitted.replace(
+      '    assistantPolicy:\n',
+      '    assistantPolicy:\n      rayHome: relative-ray\n',
+    )
+    expect(() =>
+      supervisedGrowthDatabasePaths(invalidConfigRay, '/Users/test/.dsh', { HOME: '/Users/test' }),
+    ).toThrow(/rayHome must be an absolute path or disabled/)
+
+    const taggedJsRay = omitted.replace(
+      '    assistantPolicy:\n',
+      "    assistantPolicy:\n      rayHome: !!js dshHomePath('ray')\n",
+    )
+    expect(() =>
+      supervisedGrowthDatabasePaths(taggedJsRay, '/Users/test/.dsh', { HOME: '/Users/test' }),
+    ).toThrow(/rayHome must be an absolute path or disabled/)
+
+    expect(() =>
+      supervisedGrowthDatabasePaths(omitted, '/Users/test/.dsh', { HOME: '/Users/test', RAY_HOME: 'relative-ray' }),
+    ).toThrow(/RAY_HOME must be an absolute path/)
+  })
+
   test.each([
     'assistant-evolution', 'assistant-evaluation', 'assistant-growth-experiments', 'preference-learning',
     'assistant-health', 'assistant-recovery',

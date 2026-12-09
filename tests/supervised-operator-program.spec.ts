@@ -372,3 +372,156 @@ export const inspectRecoveryOperatorSnapshot = () => ({
     expect(lifecycleProfileTest.validSupervisedCapabilityProof(proof)).toBe(false)
   })
 })
+
+describe('supervised operator program（Ray Home 缺省 databasePath 回退与路径边界）', () => {
+  test('旧版 lark-channel 缺省 databasePath 时从 YAML + !!js 与 RAY_HOME 回退，并在 RAY_HOME=false 或逃逸时正确处理', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'dsh-sup-op-ray-'))
+    try {
+      const home = join(root, 'dsh-home')
+      const rayHome = join(root, 'ray-home')
+      const profile = 'web'
+      const profileDir = join(home, 'profiles', profile)
+      const modulesDir = join(profileDir, 'node_modules', '@dsh-ray')
+      await mkdir(modulesDir, { recursive: true, mode: 0o700 })
+      await mkdir(rayHome, { recursive: true, mode: 0o700 })
+      await writeFile(join(profileDir, 'package.json'), JSON.stringify({
+        name: 'fixture-profile',
+        private: true,
+        dependencies: {
+          '@dsh-ray/lark-channel': '0.3.8',
+          '@dsh-ray/assistant-delivery': '0.3.8',
+          '@dsh-ray/assistant-recovery': '0.3.8',
+          '@dsh-ray/assistant-automations': '0.3.8',
+        },
+      }, null, 2))
+      const mkPkg = async (dir, code) => {
+        const pkgDir = join(modulesDir, dir)
+        await mkdir(pkgDir, { recursive: true })
+        await writeFile(join(pkgDir, 'package.json'), JSON.stringify({
+          name: `@dsh-ray/${dir}`, version: '0.3.8', type: 'module', main: 'index.mjs',
+        }, null, 2))
+        await writeFile(join(pkgDir, 'index.mjs'), code)
+      }
+      await mkPkg('lark-channel', `
+import { isAbsolute, join } from 'node:path'
+export const supervisedGrowthDatabasePaths = (_effectiveConfig, dshHome) => {
+  if (process.env.LEGACY_THROW_EXPLICIT === '1') {
+    throw new Error('supervised-growth setup: assistant-delivery databasePath must be an absolute path or dshHomePath expression')
+  }
+  if (process.env.LEGACY_THROW_ESCAPE === '1') {
+    return {
+      deliveryDatabasePath: join('/tmp', 'outside-escape', 'delivery.sqlite'),
+      automationsDatabasePath: join(dshHome, 'assistant-automations', 'state.sqlite'),
+      recoveryDatabasePath: join(dshHome, 'assistant-recovery', 'recovery.sqlite'),
+    }
+  }
+  throw new Error('supervised-growth setup: assistant-delivery databasePath must be an absolute path or dshHomePath expression')
+}
+export const supervisedGrowthBindingQuery = () => ({})
+export const configureSupervisedGrowthProfilePatch = () => ''
+export const assertEffectiveSupervisedGrowthConfig = () => {}
+export const buildSupervisedGrowthPreviewOverlay = c => c
+export const assertSupervisedGrowthPreviewDerivation = () => {}
+export const expectedSupervisedGrowthRecoveryBootstrap = async () => ({ attestationSetDigest: '${'a'.repeat(64)}' })
+export const expectedSupervisedGrowthManagedAutomationDigest = async () => ({ protocol: 'dsh-ray/supervised-growth-managed-automations/v1', records: [], digest: '${'b'.repeat(64)}' })
+export const captureSupervisedGrowthLifecycleAttestation = async () => ({})
+`)
+      const dbMeta = path => ({ size: 0, mtimeMs: 0, device: '1', inode: '1', digest: createHash('sha256').update(path).digest('hex') })
+      await mkPkg('assistant-delivery', `
+import { createHash } from 'node:crypto'
+export const inspectActiveLarkOwnerBindingsLocally = ({ databasePath }) => ({
+  protocol: 'assistant-delivery/active-lark-owner-bindings-snapshot/v1',
+  scope: {},
+  database: { device: '1', inode: '1', path: databasePath, digest: createHash('sha256').update(databasePath).digest('hex') },
+  storageDigest: '${'c'.repeat(64)}',
+  bindings: [{ id: 'binding-1' }],
+})
+`)
+      await mkPkg('assistant-recovery', `
+import { createHash } from 'node:crypto'
+export const RECOVERY_CATALOG_DIGEST = '${'d'.repeat(64)}'
+export const inspectRecoveryOperatorSnapshot = databasePath => ({
+  protocol: 'assistant-recovery/operator-snapshot/v1',
+  database: { device: '1', inode: '1', path: databasePath, digest: createHash('sha256').update(databasePath).digest('hex') },
+  bootstrap: { status: 'succeeded', generation: 1, attestationValid: true, attestations: [] },
+})
+`)
+      await mkPkg('assistant-automations', `
+import { createHash } from 'node:crypto'
+export const inspectAutomationsOperatorSnapshot = databasePath => ({
+  protocol: 'assistant-automations-operator-snapshot/v1',
+  database: { device: '1', inode: '1', path: databasePath, digest: createHash('sha256').update(databasePath).digest('hex') },
+  inFlightCount: 0,
+  inventoryDigest: '${'e'.repeat(64)}',
+  records: [],
+})
+export const automationDefinitionDigest = () => '${'f'.repeat(64)}'
+`)
+      void dbMeta
+      const dsh = join(root, 'fake-dsh.cjs')
+      await writeFile(dsh, `#!/usr/bin/env node\nconst fs = require('node:fs');\nprocess.stdout.write(fs.readFileSync(process.env.DSH_YAML_CONFIG, 'utf8'));\n`)
+      await chmod(dsh, 0o755)
+      const yamlBase = [
+        '- id: dsh-ray-assistant-delivery',
+        "  name: '@dsh-ray/assistant-delivery'",
+        '  config:',
+        "    defaultWorkspace: !!js dshHomePath('assistant-workspace')",
+        '- id: dsh-ray-personal-assistant',
+        "  name: '@dsh-ray/personal-assistant'",
+        '  config:',
+        '    assistantAutomations:',
+        '      schedulerEnabled: false',
+        '- id: dsh-ray-assistant-recovery',
+        "  name: '@dsh-ray/assistant-recovery'",
+        '  config:',
+        '    jobs: []',
+      ].join('\n') + '\n'
+      const yamlPath = join(home, 'config.yml')
+      await writeFile(yamlPath, yamlBase)
+      const operatorProgram = extractOperatorProgram(lifecycleSource)
+      const runOp = (extraEnv = {}) => spawnSync(process.execPath, [
+        '--input-type=module', '--eval', operatorProgram, 'snapshot', home, profile, dsh,
+      ], {
+        encoding: 'utf8',
+        env: { ...process.env, DSH_HOME: home, DSH_YAML_CONFIG: yamlPath, ...extraEnv },
+      })
+
+      const withRay = runOp({ RAY_HOME: rayHome })
+      expect(withRay.status, withRay.stderr).toBe(0)
+      const withRayOut = JSON.parse(withRay.stdout)
+      expect(withRayOut.databasePaths).toEqual({
+        delivery: 'rayHome:state/assistant-delivery/state.sqlite',
+        automations: 'rayHome:state/assistant-automations/state.sqlite',
+        recovery: 'rayHome:state/assistant-recovery/recovery.sqlite',
+      })
+      expect(withRayOut.delivery.database.path).toBe(join(rayHome, 'state', 'assistant-delivery', 'state.sqlite'))
+
+      const disabledRay = runOp({ RAY_HOME: 'false' })
+      expect(disabledRay.status, disabledRay.stderr).toBe(0)
+      const disabledOut = JSON.parse(disabledRay.stdout)
+      expect(disabledOut.databasePaths).toEqual({
+        delivery: 'assistant-delivery/state.sqlite',
+        automations: 'assistant-automations/state.sqlite',
+        recovery: 'assistant-recovery/recovery.sqlite',
+      })
+      expect(disabledOut.delivery.database.path).toBe(join(home, 'assistant-delivery', 'state.sqlite'))
+
+      const escapeRes = runOp({ RAY_HOME: rayHome, LEGACY_THROW_ESCAPE: '1' })
+      expect(escapeRes.status).not.toBe(0)
+      expect(escapeRes.stderr).toContain('supervised database path escapes DSH_HOME')
+
+      const badExplicitPath = join(home, 'bad-explicit.yml')
+      await writeFile(badExplicitPath, yamlBase.replace("    defaultWorkspace: !!js dshHomePath('assistant-workspace')", "    defaultWorkspace: !!js dshHomePath('assistant-workspace')\n    databasePath: relative/bad.sqlite"))
+      const badExplicit = spawnSync(process.execPath, [
+        '--input-type=module', '--eval', operatorProgram, 'snapshot', home, profile, dsh,
+      ], {
+        encoding: 'utf8',
+        env: { ...process.env, DSH_HOME: home, DSH_YAML_CONFIG: badExplicitPath, RAY_HOME: rayHome },
+      })
+      expect(badExplicit.status).not.toBe(0)
+      expect(badExplicit.stderr).toContain('assistant-delivery databasePath must be an absolute path or dshHomePath expression')
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+})

@@ -6,7 +6,7 @@ import { createHash } from 'node:crypto'
 import { afterEach, describe, expect, test } from 'vitest'
 import { parse, stringify } from 'yaml'
 import { createSystemdUserUnit } from '../plugins/lark-channel/src/systemd.ts'
-import { classifyLifecycleScenario } from '../scripts/install/lifecycle-config.mjs'
+import { classifyLifecycleScenario, hasSupervisedGrowthRunbook, resolveLifecycleRayHome } from '../scripts/install/lifecycle-config.mjs'
 import { lifecycleProfileTest } from '../scripts/install/lifecycle-profile.mjs'
 import { createInstallerFixtures } from './helpers/installer-fixtures.ts'
 
@@ -5404,5 +5404,362 @@ describe('one-click installers', () => {
     expect(existsSync(join(f2.profileDirectory, 'upgraded'))).toBe(true)
     expect(existsSync(join(f2.profileDirectory, 'node_modules', '@dsh-ray', 'personal-assistant'))).toBe(true)
   }, 20_000)
+
+  test('hasSupervisedGrowthRunbook distinguishes modern v0.3+ supervised profiles from active supervised-growth runbooks', async () => {
+    const modernConfig = [
+      '- id: dsh-ray-lark-channel',
+      "  name: '@dsh-ray/lark-channel'",
+      '  config:',
+      '    enabled: true',
+      '- id: dsh-ray-assistant-delivery',
+      "  name: '@dsh-ray/assistant-delivery'",
+      '  config:',
+      "    defaultWorkspace: !!js dshHomePath('assistant-workspace')",
+      '    ownerRoutes: []',
+      '- id: dsh-ray-personal-assistant',
+      "  name: '@dsh-ray/personal-assistant'",
+      '  config:',
+      '    assistantPolicy:',
+      '      rules:',
+      "        - id: 'dsh-ray-foreground-capability-*'",
+      '    assistantAutomations:',
+      '      schedulerEnabled: false',
+      '- id: dsh-ray-assistant-heartbeat',
+      "  name: '@dsh-ray/assistant-heartbeat'",
+      '  config:',
+      '    heartbeats: []',
+      '- id: dsh-ray-assistant-recovery',
+      "  name: '@dsh-ray/assistant-recovery'",
+      '  config:',
+      '    jobs: []',
+      '    maxStepDurationMs: 10000',
+    ].join('\n') + '\n'
+    expect(await hasSupervisedGrowthRunbook(modernConfig)).toBe(false)
+
+    const omittedRecoveryConfig = [
+      '- id: dsh-ray-lark-channel',
+      "  name: '@dsh-ray/lark-channel'",
+      '  config: { enabled: true }',
+      '- id: dsh-ray-assistant-recovery',
+      "  name: '@dsh-ray/assistant-recovery'",
+    ].join('\n') + '\n'
+    expect(await hasSupervisedGrowthRunbook(omittedRecoveryConfig)).toBe(true)
+
+    const withRecoveryJob = modernConfig.replace('    jobs: []', '    jobs:\n      - id: supervised-growth')
+    expect(await hasSupervisedGrowthRunbook(withRecoveryJob)).toBe(true)
+
+    const withHeartbeat = modernConfig.replace('    heartbeats: []', '    heartbeats:\n      - id: supervised-growth-analyst')
+    expect(await hasSupervisedGrowthRunbook(withHeartbeat)).toBe(true)
+
+    const withOwnerRoute = modernConfig.replace('    ownerRoutes: []', '    ownerRoutes:\n      - id: supervised-growth-owner')
+    expect(await hasSupervisedGrowthRunbook(withOwnerRoute)).toBe(true)
+
+    const withPolicyRule = modernConfig.replace(
+      "- id: 'dsh-ray-foreground-capability-*'",
+      "- id: 'supervised-growth-operator'",
+    )
+    expect(await hasSupervisedGrowthRunbook(withPolicyRule)).toBe(true)
+  })
+
+  test('resolveLifecycleRayHome resolves config/env precedence, insideDshHome, disabled values, and rejects unsafe paths', async () => {
+    const root = await temporaryDshHome()
+    const dshHome = join(root, 'dsh-home')
+    const envRay = join(root, 'env-ray')
+    const cfgRay = join(root, 'cfg-ray')
+    const insideRay = join(dshHome, 'ray-home')
+    const symlinkRay = join(root, 'symlink-ray')
+    await mkdir(dshHome, { recursive: true })
+    await mkdir(envRay, { recursive: true })
+    await mkdir(cfgRay, { recursive: true })
+    await mkdir(insideRay, { recursive: true })
+    await symlink(envRay, symlinkRay)
+
+    const baseYaml = "- id: dsh-ray-lark-channel\n  name: '@dsh-ray/lark-channel'\n  config: { enabled: true }\n"
+    expect(await resolveLifecycleRayHome(baseYaml, { dshHome, env: { HOME: root, RAY_HOME: envRay } })).toEqual({
+      rayHome: await realpath(envRay),
+      insideDshHome: false,
+      fromConfig: false,
+    })
+    expect(await resolveLifecycleRayHome(baseYaml, { dshHome, env: { HOME: root, RAY_HOME: 'false' } })).toBeUndefined()
+    expect(await resolveLifecycleRayHome(baseYaml, { dshHome, env: { HOME: root, RAY_HOME: insideRay } })).toEqual({
+      rayHome: await realpath(insideRay),
+      insideDshHome: true,
+      fromConfig: false,
+    })
+
+    const cfgYaml = [
+      '- id: dsh-ray-personal-assistant',
+      "  name: '@dsh-ray/personal-assistant'",
+      '  config:',
+      '    assistantPolicy:',
+      `      rayHome: ${cfgRay}`,
+    ].join('\n') + '\n'
+    expect(await resolveLifecycleRayHome(cfgYaml, { dshHome, env: { HOME: root, RAY_HOME: 'false' } })).toEqual({
+      rayHome: await realpath(cfgRay),
+      insideDshHome: false,
+      fromConfig: true,
+    })
+
+    const cfgDisabledYaml = cfgYaml.replace(`rayHome: ${cfgRay}`, 'rayHome: disabled')
+    expect(await resolveLifecycleRayHome(cfgDisabledYaml, { dshHome, env: { HOME: root, RAY_HOME: envRay } })).toBeUndefined()
+
+    const symlinkYaml = cfgYaml.replace(`rayHome: ${cfgRay}`, `rayHome: ${symlinkRay}`)
+    await expect(resolveLifecycleRayHome(symlinkYaml, { dshHome, env: { HOME: root } })).rejects.toThrow(/symlink/iu)
+    await expect(resolveLifecycleRayHome(cfgYaml.replace(`rayHome: ${cfgRay}`, 'rayHome: /'), { dshHome, env: { HOME: root } })).rejects.toThrow()
+    await expect(resolveLifecycleRayHome(cfgYaml.replace(`rayHome: ${cfgRay}`, `rayHome: ${root}`), { dshHome, env: { HOME: root } })).rejects.toThrow(/must not contain DSH_HOME/u)
+  })
+
+  test('modern v0.3+ supervised profile without runbook upgrades via service-upgrade and npm --ray-home without mutating live RAY_HOME', async () => {
+    const f = await lifecycleFixture({
+      effectiveScenario: 'supervised',
+      systemd: { units: [{ profile: 'web', active: true }] },
+    })
+    const rayHome = join(f.root, 'ray-home')
+    const stateDir = join(rayHome, 'state', 'assistant-delivery')
+    const defaultRayHome = join(f.root, 'systemd-home', '.ray')
+    const defaultStateDir = join(defaultRayHome, 'state', 'assistant-delivery')
+    await mkdir(stateDir, { recursive: true, mode: 0o700 })
+    await mkdir(defaultStateDir, { recursive: true, mode: 0o700 })
+    const liveMarker = join(stateDir, 'live-marker.txt')
+    const defaultLiveMarker = join(defaultStateDir, 'live-marker.txt')
+    await writeFile(liveMarker, 'live-ray-state', { mode: 0o600 })
+    await writeFile(defaultLiveMarker, 'default-ray-state', { mode: 0o600 })
+
+    // Plant a legacy 0.3.8-style throwing lark-channel in node_modules to verify
+    // modern supervised profiles without the runbook do not invoke supervised-growth setup.
+    const larkDir = join(f.profileDirectory, 'node_modules', '@dsh-ray', 'lark-channel')
+    await mkdir(larkDir, { recursive: true })
+    await writeFile(join(larkDir, 'package.json'), JSON.stringify({
+      name: '@dsh-ray/lark-channel', version: '0.3.8', type: 'module', main: 'index.js',
+    }, null, 2))
+    await writeFile(join(larkDir, 'index.js'), `
+export const supervisedGrowthDatabasePaths = () => {
+  throw new Error('supervised-growth setup: assistant-delivery databasePath must be an absolute path or dshHomePath expression')
+}
+`)
+
+    const modernDump = [
+      { id: 'dsh-ray-lark-channel', name: '@dsh-ray/lark-channel', config: { enabled: true } },
+      { id: 'dsh-ray-assistant-delivery', name: '@dsh-ray/assistant-delivery', config: { ownerRoutes: [] } },
+      {
+        id: 'dsh-ray-personal-assistant',
+        name: '@dsh-ray/personal-assistant',
+        config: { assistantAutomations: { schedulerEnabled: false } },
+      },
+      { id: 'dsh-ray-assistant-recovery', name: '@dsh-ray/assistant-recovery', config: { jobs: [] } },
+    ]
+    await writeFile(join(f.dshHome, '.lifecycle-dump-config'), stringify(modernDump))
+
+    const dshPath = await realpath(join(f.fakeBin, 'dsh'))
+    const dshContent = await readFile(dshPath, 'utf8')
+    await writeFile(
+      dshPath,
+      dshContent.replace(
+        'mkdir -p "$DSH_HOME/profiles/web"',
+        'if [[ -n "${RAY_HOME:-}" && "$RAY_HOME" != "false" ]]; then mkdir -p "$RAY_HOME/state" && printf "%s" "sandbox-only" > "$RAY_HOME/state/sandbox-write.txt"; fi\n  mkdir -p "$DSH_HOME/profiles/web"',
+      ),
+    )
+
+    const directRes = runServiceLifecycle(['web', f.dshHome, '0', f.lifecycleTarget], f.dshHome, f.fakeBin, {
+      expectedScenario: 'supervised',
+    })
+    expect(directRes.status, directRes.stderr).toBe(0)
+    expect(await readFile(defaultLiveMarker, 'utf8')).toBe('default-ray-state')
+    await expect(stat(join(defaultRayHome, 'state', 'sandbox-write.txt'))).rejects.toMatchObject({ code: 'ENOENT' })
+    await expect(stat(`${f.dshHome}.dsh-ray-transaction`)).rejects.toMatchObject({ code: 'ENOENT' })
+
+    const defaultInvocations = await readJsonLines(f.bwrapLog)
+    const canonicalDefaultRayHome = await realpath(defaultRayHome)
+    expect(defaultInvocations.length).toBeGreaterThan(0)
+    for (const args of defaultInvocations) {
+      const rayEnvIdx = args.findIndex((value, index) => value === 'RAY_HOME' && args[index - 1] === '--setenv')
+      expect(rayEnvIdx).toBeGreaterThan(-1)
+      expect(args[rayEnvIdx + 1]).toBe(canonicalDefaultRayHome)
+      expect(args).toEqual(expect.arrayContaining(['--dir', canonicalDefaultRayHome]))
+      const bindIdx = args.findIndex((value, index) => value === canonicalDefaultRayHome && args[index - 2] === '--bind-fd')
+      expect(bindIdx).toBeGreaterThan(-1)
+    }
+
+    const version = '1.4.0'
+    const badRayArg = runInstaller(npmInstaller, [
+      '--operation', 'upgrade', '--scenario', 'supervised', '--confirm-dsh-home-stopped',
+      '--plugin-version', version, '--ray-home', 'relative/ray', '--yes',
+    ], f.dshHome, 'Linux', lifecycleEnvironment(f.dshHome, f.fakeBin, { npmVersion: version }))
+    expect(badRayArg.status).toBe(2)
+
+    await writeFile(f.bwrapLog, '')
+    const npmRes = runInstaller(npmInstaller, [
+      '--operation', 'upgrade', '--scenario', 'supervised', '--confirm-dsh-home-stopped',
+      '--plugin-version', version, '--ray-home', rayHome, '--yes',
+    ], f.dshHome, 'Linux', lifecycleEnvironment(f.dshHome, f.fakeBin, { npmVersion: version }))
+    expect(npmRes.status, npmRes.stderr).toBe(0)
+    expect(await readFile(liveMarker, 'utf8')).toBe('live-ray-state')
+    await expect(stat(join(rayHome, 'state', 'sandbox-write.txt'))).rejects.toMatchObject({ code: 'ENOENT' })
+    await expect(stat(`${f.dshHome}.dsh-ray-transaction`)).rejects.toMatchObject({ code: 'ENOENT' })
+    const npmInvocations = await readJsonLines(f.bwrapLog)
+    const canonicalRayHome = await realpath(rayHome)
+    expect(npmInvocations.length).toBeGreaterThan(0)
+    for (const args of npmInvocations) {
+      const rayEnvIdx = args.findIndex((value, index) => value === 'RAY_HOME' && args[index - 1] === '--setenv')
+      expect(rayEnvIdx).toBeGreaterThan(-1)
+      expect(args[rayEnvIdx + 1]).toBe(canonicalRayHome)
+      expect(args).toEqual(expect.arrayContaining(['--dir', canonicalRayHome]))
+      const bindIdx = args.findIndex((value, index) => value === canonicalRayHome && args[index - 2] === '--bind-fd')
+      expect(bindIdx).toBeGreaterThan(-1)
+    }
+  }, 20_000)
+
+  test('validDatabasePaths, validSupervisedLifecycle, and assertPostSwapDatabaseLocations support rayHome: DB paths', () => {
+    const hex64 = (ch: string) => ch.repeat(64)
+    const paths = {
+      delivery: 'rayHome:state/assistant-delivery/state.sqlite',
+      automations: 'rayHome:state/assistant-automations/state.sqlite',
+      recovery: 'rayHome:state/assistant-recovery/recovery.sqlite',
+    }
+    expect(lifecycleProfileTest.validDatabasePaths(paths)).toBe(true)
+    expect(lifecycleProfileTest.validDatabasePaths({ ...paths, delivery: 'rayHome:../escape.sqlite' })).toBe(false)
+    expect(lifecycleProfileTest.validDatabasePaths({ ...paths, delivery: 'rayHome:rayHome:nested.sqlite' })).toBe(false)
+
+    const mkProof = (protocol, schemaVersion, inode, extra = {}) => ({
+      protocol,
+      schemaVersion,
+      database: { device: '10', inode, size: 4096, digest: hex64('b') },
+      snapshotDigest: hex64('c'),
+      ...extra,
+    })
+    const mkAcceptance = (generation, inode, extra = {}) => ({
+      generation,
+      deliveryProof: mkProof('assistant-delivery/active-lark-owner-bindings-snapshot/v1', 28, inode, { storageDigest: hex64('d') }),
+      recoveryProof: mkProof('assistant-recovery/operator-snapshot/v1', 5, inode, {
+        bootstrap: {
+          status: 'succeeded',
+          generation,
+          attestationValid: true,
+          attestationSetDigest: hex64('e'),
+          attestations: [{
+            automationId: 'a1',
+            activationState: extra.state ?? 'active',
+            activationNonce: '12345678-1234-4123-8234-123456789abc',
+            activationPlanDigest: hex64('f'),
+          }],
+        },
+      }),
+      automationsProof: mkProof('assistant-automations-operator-snapshot/v1', 16, inode, {
+        storageDigest: hex64('1'),
+        inventoryDigest: hex64('2'),
+      }),
+      ownerBindingDigest: hex64('3'),
+      unmanagedAutomationsDigest: hex64('4'),
+      databasePaths: paths,
+      ...(extra.omitAttestation ? {} : { attestationDigest: hex64('5') }),
+      ...(extra.invocationId === undefined ? {} : { invocationId: extra.invocationId }),
+    })
+
+    const source = {
+      effectiveConfigDigest: hex64('6'),
+      semanticDigest: hex64('7'),
+      databasePaths: paths,
+      ownerBindingDigest: hex64('3'),
+      deliveryProof: mkProof('assistant-delivery/active-lark-owner-bindings-snapshot/v1', 28, '101', { storageDigest: hex64('d') }),
+      recoveryProof: mkProof('assistant-recovery/operator-snapshot/v1', 5, '101', {
+        bootstrap: {
+          status: 'succeeded',
+          generation: 5,
+          attestationValid: true,
+          attestationSetDigest: hex64('e'),
+          attestations: [{
+            automationId: 'a1',
+            activationState: 'active',
+            activationNonce: '00000000-0000-4000-8000-000000000001',
+            activationPlanDigest: hex64('f'),
+          }],
+        },
+      }),
+      automationsProof: mkProof('assistant-automations-operator-snapshot/v1', 16, '101', {
+        storageDigest: hex64('1'),
+        inventoryDigest: hex64('2'),
+      }),
+      unmanagedAutomationsDigest: hex64('4'),
+      activePlan: {
+        effectiveConfigDigest: hex64('6'),
+        attestationSetDigest: hex64('e'),
+        managedInventoryDigest: hex64('8'),
+        attestationDigest: hex64('5'),
+        activationNonceDigest: hex64('9'),
+        catalogDigest: hex64('a'),
+      },
+    }
+    const preview = mkAcceptance(6, '202', { state: 'preview' })
+    const activeSameAsSource = mkAcceptance(6, '101', { state: 'active', invocationId: 'inv-1' })
+    const activeWrongInode = mkAcceptance(6, '202', { state: 'active', invocationId: 'inv-1' })
+
+    expect(() => lifecycleProfileTest.assertPostSwapDatabaseLocations(preview, activeSameAsSource, source)).not.toThrow()
+    expect(() => lifecycleProfileTest.assertPostSwapDatabaseLocations(preview, activeWrongInode, source)).toThrow(/rayHome DB/)
+    expect(() => lifecycleProfileTest.assertPostSwapDatabaseLocations(preview, activeSameAsSource)).toThrow(/rayHome DB/)
+
+    const plan = {
+      patchDigest: hex64('1'),
+      effectiveConfigDigest: hex64('6'),
+      attestationSetDigest: hex64('e'),
+      managedInventoryDigest: hex64('8'),
+      ownerBindingDigest: hex64('3'),
+    }
+    const manifestLifecycle = {
+      protocol: 'dsh-ray/supervised-lifecycle/v1',
+      phase: 'post-swap-accepted',
+      activationNonce: '12345678-1234-4123-8234-123456789abc',
+      catalogDigest: hex64('a'),
+      databasePaths: paths,
+      source,
+      previewPlan: { ...plan, externalProviderExemptions: ['larkChannel'], runtimeOverlayDigest: hex64('b') },
+      previewAcceptance: preview,
+      activePlan: { ...plan, externalProviderExemptions: [] },
+      startAttempt: { kind: 'accept-active', baselineGeneration: 5 },
+      postSwapAcceptance: activeSameAsSource,
+    }
+    expect(lifecycleProfileTest.validSupervisedLifecycle(manifestLifecycle, 'upgrade')).toBe(true)
+  })
+
+  test.skipIf(!realBwrapUsable)('real bwrap sandboxRun mounts stageRayHome writable and preserves RAY_HOME without mutating live RAY_HOME', async () => {
+    const root = await temporaryDshHome('/tmp')
+    const logicalHome = join(root, 'logical-home')
+    const stageHome = join(root, 'stage-home')
+    const liveRayHome = join(root, 'live-ray')
+    const stageRayHome = join(root, 'stage-ray')
+    await mkdir(stageHome, { mode: 0o700 })
+    await mkdir(liveRayHome, { mode: 0o700 })
+    await mkdir(stageRayHome, { mode: 0o700 })
+    await writeFile(join(liveRayHome, 'marker.txt'), 'live-untouched', { mode: 0o600 })
+    await writeFile(join(stageRayHome, 'marker.txt'), 'staged-initial', { mode: 0o600 })
+    const stageRayStat = await stat(stageRayHome)
+
+    const result = await lifecycleProfileTest.sandboxRun({
+      bwrapExecutable: '/usr/bin/bwrap',
+      stageHome,
+      homePath: logicalHome,
+      stageRayHome,
+      stageRayHomeIdentity: {
+        dev: String(stageRayStat.dev),
+        ino: String(stageRayStat.ino),
+        uid: stageRayStat.uid,
+        mode: stageRayStat.mode,
+      },
+      rayHomePath: liveRayHome,
+      sandboxRayHomeEnv: liveRayHome,
+    }, [
+      process.execPath, '-e', [
+        'const fs = require("node:fs")',
+        'const path = require("node:path")',
+        'if (process.env.RAY_HOME !== process.argv[1]) throw new Error("RAY_HOME mismatch: " + process.env.RAY_HOME)',
+        'fs.writeFileSync(path.join(process.env.RAY_HOME, "sandbox-created.txt"), "from-bwrap")',
+        'process.stdout.write(process.env.RAY_HOME)',
+      ].join(';'), liveRayHome,
+    ], { capture: true })
+
+    expect(result.stdout).toBe(liveRayHome)
+    expect(await readFile(join(liveRayHome, 'marker.txt'), 'utf8')).toBe('live-untouched')
+    await expect(stat(join(liveRayHome, 'sandbox-created.txt'))).rejects.toMatchObject({ code: 'ENOENT' })
+    expect(await readFile(join(stageRayHome, 'sandbox-created.txt'), 'utf8')).toBe('from-bwrap')
+  })
   })
 })

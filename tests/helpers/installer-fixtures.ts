@@ -1324,9 +1324,11 @@ let validatorFd
 let validatorPath
 let validatorMode
 const readonlyBindings = {}
+const writableBindings = {}
 for (let index = 0; index < separator; index += 1) {
   if (args[index] === '--setenv') { environment[args[index + 1]] = args[index + 2]; index += 2; continue }
   if (args[index] === '--bind') { stageHome = args[index + 1]; logicalHome = args[index + 2]; index += 2; continue }
+  if (args[index] === '--bind-fd' && args[index + 1] !== '3') { writableBindings[args[index + 2]] = realpathSync('/proc/self/fd/' + args[index + 1]); index += 2; continue }
   if (args[index] === '--bind-fd') { stageHome = realpathSync('/proc/self/fd/' + args[index + 1]); logicalHome = args[index + 2]; index += 2; continue }
   if (args[index] === '--perms') { validatorMode = args[index + 1]; index += 1; continue }
   if (args[index] === '--ro-bind-data') { validatorFd = args[index + 1]; validatorPath = args[index + 2]; index += 2; continue }
@@ -1349,6 +1351,10 @@ if (controls.LIFECYCLE_REQUIRE_PNPM_STORE_FD === '1' && (args.slice(separator + 
 }
 for (const [key, value] of Object.entries(environment)) {
   if (value === logicalHome || value.startsWith(logicalHome + '/')) environment[key] = stageHome + value.slice(logicalHome.length)
+  else {
+    const destination = Object.keys(writableBindings).find(path => value === path || value.startsWith(path + '/') || (() => { try { return realpathSync(value) === path } catch { return false } })())
+    if (destination) environment[key] = writableBindings[destination] + (value === destination || !value.startsWith(destination + '/') ? '' : value.slice(destination.length))
+  }
 }
 Object.assign(environment, controls)
 for (const key of ['LIFECYCLE_ACTIVATION_MARKER']) {
@@ -1594,14 +1600,8 @@ if (!validatorFd && args.includes('--clearenv')) {
  if(result.stdout)process.stdout.write(result.stdout);if(result.stderr)process.stderr.write(result.stderr);if(result.error)throw result.error;process.exit(result.status??99);
 }
 `
-    await writeFile(bwrapPath, bwrapSource.replace('const readonlyBindings = {}', 'const readonlyBindings = {}\nconst writableBindings = {}')
-      .replace("if (args[index] === '--bind-fd') { stageHome", "if (args[index] === '--bind-fd' && args[index + 1] !== '3') { writableBindings[args[index + 2]] = realpathSync('/proc/self/fd/' + args[index + 1]); index += 2; continue }\n  if (args[index] === '--bind-fd') { stageHome")
+    await writeFile(bwrapPath, bwrapSource
       .replace("if (controls.LIFECYCLE_BWRAP_LOG)", candidateNamespace + "\nif (controls.LIFECYCLE_BWRAP_LOG)")
-      .replace('Object.assign(environment, controls)', `for(const [key,value] of Object.entries(environment)) {
- const destination = Object.keys(writableBindings).find(path => value === path || (() => { try { return realpathSync(value) === path } catch { return false } })())
- if(destination) environment[key] = writableBindings[destination]
-}
-Object.assign(environment, controls)`)
       .replace('const result = spawnSync(command[0], command.slice(1), {', `
 if (command.includes(${JSON.stringify(join(f.fixtureInstallDirectory, 'local-source-maintenance.mjs'))})) {
  const fs = require('node:fs')

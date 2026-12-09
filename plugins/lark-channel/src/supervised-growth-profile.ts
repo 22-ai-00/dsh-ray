@@ -1,6 +1,13 @@
 import { isAbsolute, join, win32 } from 'node:path'
 import {
+  defaultRayPluginStatePath,
+  isExplicitlyDisabledRayHome,
+  resolveConfiguredRayHome,
+} from '@dsh-ray/assistant-growth-contract'
+import {
+  isAlias,
   isMap,
+  isScalar,
   isSeq,
   parseDocument,
   type Document,
@@ -224,6 +231,83 @@ function dshDataPath(value: unknown, dshHome: string, field: string): string {
     throw new Error(`supervised-growth setup: ${field} must be an absolute path or dshHomePath expression`)
   }
   return value
+}
+
+function parseRayHomeNode(node: Node | undefined): string | false | undefined {
+  if (node === undefined) return undefined
+  if (isAlias(node) || !isScalar(node) || node.tag === 'tag:yaml.org,2002:js' || node.tag === '!!js' || node.tag === '!js') {
+    throw new Error('supervised-growth setup: rayHome must be an absolute path or disabled')
+  }
+  const value = node.value
+  if (value === undefined || value === null) {
+    throw new Error('supervised-growth setup: rayHome must be an absolute path or disabled')
+  }
+  if (isExplicitlyDisabledRayHome(value)) return false
+  if (typeof value !== 'string' || value.trim() === '' || (!isAbsolute(value.trim()) && !win32.isAbsolute(value.trim()))) {
+    throw new Error('supervised-growth setup: rayHome must be an absolute path or disabled')
+  }
+  return value.trim()
+}
+
+function resolveEffectiveRayHome(rows: YAMLSeq, env: NodeJS.ProcessEnv = process.env): string | undefined {
+  let configRayHome: string | false | undefined
+  for (const item of rows.items) {
+    if (!isMap(item) || item.get('disabled') === true) continue
+    const id = item.get('id')
+    const name = item.get('name')
+    const cfg = item.get('config', true) as Node | undefined
+    if (!isMap(cfg)) continue
+    if (id === 'dsh-ray-assistant-policy' || name === '@dsh-ray/assistant-policy') {
+      if (cfg.has('rayHome')) {
+        configRayHome = parseRayHomeNode(cfg.get('rayHome', true) as Node | undefined)
+        break
+      }
+    }
+    if (id === 'dsh-ray-personal-assistant' || name === '@dsh-ray/personal-assistant') {
+      const nestedPolicy = cfg.get('assistantPolicy', true) as Node | undefined
+      if (isMap(nestedPolicy) && nestedPolicy.has('rayHome')) {
+        configRayHome = parseRayHomeNode(nestedPolicy.get('rayHome', true) as Node | undefined)
+        break
+      }
+      if (cfg.has('rayHome')) {
+        configRayHome = parseRayHomeNode(cfg.get('rayHome', true) as Node | undefined)
+        break
+      }
+    }
+  }
+  if (typeof configRayHome === 'string' && !isAbsolute(configRayHome) && win32.isAbsolute(configRayHome)) {
+    return win32.normalize(configRayHome)
+  }
+  if (configRayHome === undefined) {
+    const envRayHome = env['RAY_HOME']
+    if (typeof envRayHome === 'string' && envRayHome.trim() !== '' && !isExplicitlyDisabledRayHome(envRayHome)) {
+      const trimmed = envRayHome.trim()
+      if (!isAbsolute(trimmed) && win32.isAbsolute(trimmed)) {
+        return win32.normalize(trimmed)
+      }
+    }
+  }
+  try {
+    return resolveConfiguredRayHome(configRayHome, env)
+  } catch (error) {
+    throw new Error(`supervised-growth setup: ${error instanceof Error ? error.message : String(error)}`, { cause: error })
+  }
+}
+
+function defaultSupervisedDatabasePath(
+  rows: YAMLSeq,
+  dshHome: string,
+  pluginSlug: string,
+  filename: string,
+  env: NodeJS.ProcessEnv = process.env,
+): string {
+  const rayHome = resolveEffectiveRayHome(rows, env)
+  if (rayHome !== undefined) {
+    return !isAbsolute(rayHome) && win32.isAbsolute(rayHome)
+      ? win32.join(rayHome, 'state', pluginSlug, filename)
+      : defaultRayPluginStatePath(rayHome, pluginSlug, filename)
+  }
+  return dshChildPath(dshHome, pluginSlug, filename)
 }
 
 function dshChildPath(dshHome: string, ...segments: string[]): string {
@@ -895,7 +979,11 @@ export function supervisedGrowthBindingQuery(effectiveConfig: string, dshHome: s
 }
 
 /** Resolve the actual local databases from DSH's effective configuration. */
-export function supervisedGrowthDatabasePaths(effectiveConfig: string, dshHome: string): {
+export function supervisedGrowthDatabasePaths(
+  effectiveConfig: string,
+  dshHome: string,
+  env: NodeJS.ProcessEnv = process.env,
+): {
   deliveryDatabasePath: string
   automationsDatabasePath: string
   recoveryDatabasePath: string
@@ -905,10 +993,19 @@ export function supervisedGrowthDatabasePaths(effectiveConfig: string, dshHome: 
   const personal = rowConfig(requireEnabledRow(rows, 'dsh-ray-personal-assistant'), 'dsh-ray-personal-assistant')
   const recovery = rowConfig(requireEnabledRow(rows, 'dsh-ray-assistant-recovery'), 'dsh-ray-assistant-recovery')
   const automations = asMap(personal.get('assistantAutomations', true) as Node, 'assistantAutomations config')
+  const rawDelivery = delivery.get('databasePath')
+  const rawAutomations = automations.get('databasePath')
+  const rawRecovery = recovery.get('databasePath')
   return {
-    deliveryDatabasePath: dshDataPath(delivery.get('databasePath'), dshHome, 'assistant-delivery databasePath'),
-    automationsDatabasePath: dshDataPath(automations.get('databasePath'), dshHome, 'assistant-automations databasePath'),
-    recoveryDatabasePath: dshDataPath(recovery.get('databasePath'), dshHome, 'assistant-recovery databasePath'),
+    deliveryDatabasePath: rawDelivery === undefined
+      ? defaultSupervisedDatabasePath(rows, dshHome, 'assistant-delivery', 'state.sqlite', env)
+      : dshDataPath(rawDelivery, dshHome, 'assistant-delivery databasePath'),
+    automationsDatabasePath: rawAutomations === undefined
+      ? defaultSupervisedDatabasePath(rows, dshHome, 'assistant-automations', 'state.sqlite', env)
+      : dshDataPath(rawAutomations, dshHome, 'assistant-automations databasePath'),
+    recoveryDatabasePath: rawRecovery === undefined
+      ? defaultSupervisedDatabasePath(rows, dshHome, 'assistant-recovery', 'recovery.sqlite', env)
+      : dshDataPath(rawRecovery, dshHome, 'assistant-recovery databasePath'),
   }
 }
 
