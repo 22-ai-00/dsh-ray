@@ -253,7 +253,7 @@ jobs:
   verify-npm:
     needs: publish
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 15
     permissions:
       contents: read
     env:
@@ -288,7 +288,7 @@ jobs:
           node-version-file: .node-version
 
       - name: Verify all published packages on npm
-        run: node ./scripts/verify-npm-release.mjs --tag "${RELEASE_TAG}" --verify-tarball
+        run: node ./scripts/verify-npm-release.mjs --tag "${RELEASE_TAG}" --verify-tarball --retries 15 --retry-delay-ms 3000 --max-retry-delay-ms 20000
 
   record:
     needs: [publish, verify-npm]

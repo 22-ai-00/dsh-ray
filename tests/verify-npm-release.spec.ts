@@ -465,6 +465,7 @@ describe('verify-npm-release', () => {
     })
     expect(missingTarball.ok).toBe(false)
     expect(missingTarball.status).toBe(404)
+    expect(missingTarball.attempts).toBe(3)
 
     const missingVersion = await verifyPackageOnRegistry({ name: '@fixture/only-0-1-83' }, opts)
     expect(missingVersion.ok).toBe(false)
@@ -597,6 +598,11 @@ describe('verify-npm-release', () => {
     const badArgRun = await runVerifyCli(['--unknown-flag'])
     expect(badArgRun.status).toBe(1)
     expect(badArgRun.stderr).toContain('Unknown CLI argument')
+    expect(parseCliArgs([])).toMatchObject({
+      retries: 15,
+      retryDelayMs: 3000,
+      maxRetryDelayMs: 20000,
+    })
     expect(() => parseCliArgs(['--retries', '-1'])).toThrow(/integer >= 0/)
   })
 })

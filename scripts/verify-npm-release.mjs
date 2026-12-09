@@ -7,9 +7,9 @@ import { fileURLToPath } from 'node:url'
 
 const DEFAULT_REGISTRY = 'https://registry.npmjs.org'
 const DEFAULT_DIST_TAG = 'latest'
-const DEFAULT_RETRIES = 5
-const DEFAULT_RETRY_DELAY_MS = 2000
-const DEFAULT_MAX_RETRY_DELAY_MS = 15000
+const DEFAULT_RETRIES = 15
+const DEFAULT_RETRY_DELAY_MS = 3000
+const DEFAULT_MAX_RETRY_DELAY_MS = 20000
 const DEFAULT_TIMEOUT_MS = 15000
 const DEFAULT_CONCURRENCY = 8
 
@@ -621,7 +621,7 @@ export async function verifyPackageOnRegistry(pkg, options = {}) {
           distTag,
           tarball: tarballUrl,
           status: tarballProbe.status ?? status,
-          attempts: attempt + 1,
+          attempts: Math.max(attempt + 1, tarballProbe.attempts),
           reason: `${tarballProbe.reason} (${tarballUrl})`,
         }
       }
