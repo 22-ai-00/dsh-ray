@@ -23,7 +23,7 @@ function stripBullet(line: string): string {
 }
 
 function tryBuildHelpCard(text: string): LarkCommandCard | undefined {
-  if (!text.startsWith(`${DELIVERY_HELP_HEADER}\n- /new`)) return undefined
+  if (!text.startsWith(`${DELIVERY_HELP_HEADER}\n- /`)) return undefined
   const presetMarker = `\n\n${DELIVERY_HELP_PRESET_HEADER}\n`
   const presetIndex = text.indexOf(presetMarker)
   const deliveryText = (presetIndex >= 0 ? text.slice(0, presetIndex) : text)
@@ -52,6 +52,7 @@ function tryBuildHelpCard(text: string): LarkCommandCard | undefined {
       unknownDeliveryLines.push(line)
     }
   }
+  if (matchedNames.size === 0) return undefined
 
   const categorySpecs: ReadonlyArray<{ category: DeliveryCommandCategory; tone: 'blue' | 'grey' }> = [
     { category: 'session', tone: 'blue' },
@@ -97,13 +98,12 @@ function tryBuildHelpCard(text: string): LarkCommandCard | undefined {
 }
 
 function tryBuildStatusCard(text: string): LarkCommandCard | undefined {
-  if (text.startsWith('当前会话\n- 第 ')) {
+  if (text.startsWith('当前会话\n- 状态：')) {
     const lines = text.split('\n').map(line => line.trim())
-    const generation = stripBullet(lines[1] ?? '')
-    const statusLine = stripBullet(lines[2] ?? '')
-    const messagesLine = stripBullet(lines[3] ?? '')
-    const turnsLine = stripBullet(lines[4] ?? '')
-    const modelLine = stripBullet(lines[5] ?? '')
+    const statusLine = stripBullet(lines[1] ?? '')
+    const messagesLine = stripBullet(lines[2] ?? '')
+    const turnsLine = stripBullet(lines[3] ?? '')
+    const modelLine = stripBullet(lines[4] ?? '')
     const statusValue = statusLine.replace(/^状态：/u, '') || statusLine
     const messagesCount = messagesLine.replace(/^上下文消息：/u, '')
     const turnsCount = turnsLine.replace(/^已记录轮次：/u, '')
@@ -114,10 +114,10 @@ function tryBuildStatusCard(text: string): LarkCommandCard | undefined {
       : []
 
     return {
-      summary: '查看当前会话代数、状态、轮次与模型',
+      summary: '查看当前运行状态、上下文、轮次与模型',
       template: 'blue',
       title: '当前会话状态',
-      subtitle: generation,
+      subtitle: '持续生命流 · 上下文自动衔接',
       iconToken: 'chat_outlined',
       metrics: [
         { label: '运行状态', value: statusValue },
@@ -137,7 +137,7 @@ function tryBuildStatusCard(text: string): LarkCommandCard | undefined {
             }]
           : []),
       ],
-      footer: '/new 会开始空白新 session 并保留旧会话；/stop 只停止当前任务，不清空上下文。',
+      footer: '对话记忆与上下文会自动持续整理衔接；/stop 只停止当前任务，不清空上下文。',
     }
   }
 

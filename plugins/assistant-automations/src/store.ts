@@ -4607,4 +4607,317 @@ export class AutomationStore {
       created: true,
     }
   }
+
+  /**
+   * Bounded retention for completed terminal `scheduled` automation history.
+   * Preserves:
+   * - All `manual` and `external` occurrences (caller idempotency keys)
+   * - The newest `retainPerAutomation` scheduled occurrences per automation
+   * - Anything newer than `minAgeMs` or at/after `next_run_at` (cannot re-materialize)
+   * - Any non-terminal or `unknown` occurrence/task/run
+   * - Any run with pending or enqueued owner delivery (`delivery_status IN ('pending', 'enqueued')`)
+   * - Any run with pending evidence or pending evaluation outbox (unless stale unattached system-owner outbox pruning is explicitly enabled past `unattachedOutboxMinAgeMs`)
+   * - Any row referenced by task acceptance, growth artifacts, circuit probes, or incidents
+   */
+  pruneCompletedScheduledHistory(input: {
+    now: number
+    retainPerAutomation: number
+    minAgeMs: number
+    batchLimit: number
+    pruneStaleUnattachedEvidence?: boolean
+    pruneStaleUnattachedEvaluations?: boolean
+    unattachedOutboxMinAgeMs?: number
+    maxScanPerAutomation?: number
+    cursors?: ReadonlyMap<string, Readonly<{ scheduledAt: number; id: string }>>
+  }): Readonly<{
+    prunedOccurrences: number
+    artifactRefs: readonly string[]
+    nextCursors: ReadonlyMap<string, Readonly<{ scheduledAt: number; id: string }>>
+  }> {
+    if (!Number.isSafeInteger(input.now)) {
+      throw new AutomationStoreError('invalid-definition', 'now must be a safe integer')
+    }
+    if (!Number.isSafeInteger(input.retainPerAutomation) || input.retainPerAutomation < 0 || input.retainPerAutomation > 100_000) {
+      throw new AutomationStoreError('invalid-definition', 'retainPerAutomation must be between 0 and 100000')
+    }
+    if (!Number.isSafeInteger(input.minAgeMs) || input.minAgeMs < 0) {
+      throw new AutomationStoreError('invalid-definition', 'minAgeMs must be a non-negative safe integer')
+    }
+    if (!Number.isSafeInteger(input.batchLimit) || input.batchLimit <= 0 || input.batchLimit > 1_000) {
+      throw new AutomationStoreError('invalid-definition', 'batchLimit must be between 1 and 1000')
+    }
+    const unattachedOutboxMinAgeMs = input.unattachedOutboxMinAgeMs ?? 86_400_000
+    if (!Number.isSafeInteger(unattachedOutboxMinAgeMs) || unattachedOutboxMinAgeMs < 0) {
+      throw new AutomationStoreError('invalid-definition', 'unattachedOutboxMinAgeMs must be a non-negative safe integer')
+    }
+    const maxScanPerAutomation = input.maxScanPerAutomation
+    if (
+      maxScanPerAutomation !== undefined
+      && (!Number.isSafeInteger(maxScanPerAutomation) || maxScanPerAutomation <= 0 || maxScanPerAutomation > 100_000)
+    ) {
+      throw new AutomationStoreError('invalid-definition', 'maxScanPerAutomation must be between 1 and 100000')
+    }
+
+    const ageCutoff = input.now - input.minAgeMs
+    const unattachedCutoff = input.now - unattachedOutboxMinAgeMs
+    return this.transaction(() => {
+      const definitions = this.database.prepare(`
+        SELECT id, next_run_at, system_owner
+        FROM automation_definitions
+        ORDER BY id
+      `).all() as unknown as Array<{ id: string; next_run_at: number | null; system_owner: string | null }>
+
+      const boundaryStmt = this.database.prepare(`
+        SELECT scheduled_at, id
+        FROM automation_occurrences
+        WHERE automation_id = ? AND trigger_kind = 'scheduled'
+        ORDER BY scheduled_at DESC, id DESC
+        LIMIT 1 OFFSET ?
+      `)
+      const eligibilityFilter = `
+        WHERE o.updated_at < ?
+          AND o.status IN ('succeeded', 'failed', 'timed_out', 'cancelled', 'skipped')
+          AND (
+            (o.status = 'skipped' AND t.id IS NULL AND r.id IS NULL)
+            OR (
+              t.id IS NOT NULL
+              AND r.id IS NOT NULL
+              AND t.status IN ('succeeded', 'failed', 'timed_out', 'cancelled')
+              AND r.status IN ('succeeded', 'failed', 'timed_out', 'cancelled')
+              AND r.updated_at < ?
+              AND (r.delivery_status IS NULL OR r.delivery_status = 'suppressed')
+              AND (
+                r.evidence_status != 'pending'
+                OR (? = 1 AND r.delivery_status IS NULL AND r.created_at <= ?)
+              )
+              AND NOT EXISTS (
+                SELECT 1 FROM automation_evaluation_outbox AS e
+                WHERE e.run_id = r.id
+                  AND e.status = 'pending'
+                  AND NOT (? = 1 AND r.delivery_status IS NULL AND r.created_at <= ?)
+              )
+              AND NOT EXISTS (
+                SELECT 1 FROM automation_task_acceptance AS a WHERE a.task_id = t.id
+              )
+              AND NOT EXISTS (
+                SELECT 1 FROM automation_growth_artifacts AS g
+                WHERE g.shadow_task_id = t.id
+                   OR g.canary_task_id = t.id
+                   OR g.canary_run_id = r.id
+              )
+              AND NOT EXISTS (
+                SELECT 1 FROM automation_circuits AS c
+                WHERE c.automation_id = o.automation_id AND c.probe_task_id = t.id
+              )
+              AND NOT EXISTS (
+                SELECT 1 FROM automation_incidents AS i WHERE i.run_id = r.id
+              )
+            )
+          )
+        LIMIT ?
+      `
+      const buildSelectSql = (useTupleBound: boolean, boundedScan: boolean): string => `
+        WITH window_occs AS (
+          SELECT id, automation_id, scheduled_at, updated_at, status
+          FROM automation_occurrences
+          WHERE automation_id = ?
+            AND trigger_kind = 'scheduled'
+            AND ${useTupleBound ? '(scheduled_at, id) < (?, ?)' : 'scheduled_at < ?'}
+          ORDER BY scheduled_at DESC, id DESC
+          ${boundedScan ? 'LIMIT ?' : ''}
+        )
+        SELECT o.id AS occurrence_id, o.scheduled_at AS scheduled_at, t.id AS task_id, r.id AS run_id, r.artifact_ref AS artifact_ref
+        FROM window_occs AS o
+        LEFT JOIN automation_tasks AS t ON t.occurrence_id = o.id
+        LEFT JOIN automation_runs AS r ON r.occurrence_id = o.id
+        ${eligibilityFilter}
+      `
+      const selectTupleUnbounded = this.database.prepare(buildSelectSql(true, false))
+      const selectTimeUnbounded = this.database.prepare(buildSelectSql(false, false))
+      const selectTupleBounded = maxScanPerAutomation === undefined ? undefined : this.database.prepare(buildSelectSql(true, true))
+      const selectTimeBounded = maxScanPerAutomation === undefined ? undefined : this.database.prepare(buildSelectSql(false, true))
+      const tailTupleStmt = maxScanPerAutomation === undefined
+        ? undefined
+        : this.database.prepare(`
+            SELECT scheduled_at, id
+            FROM automation_occurrences
+            WHERE automation_id = ?
+              AND trigger_kind = 'scheduled'
+              AND (scheduled_at, id) < (?, ?)
+            ORDER BY scheduled_at DESC, id DESC
+            LIMIT 1 OFFSET ?
+          `)
+      const tailTimeStmt = maxScanPerAutomation === undefined
+        ? undefined
+        : this.database.prepare(`
+            SELECT scheduled_at, id
+            FROM automation_occurrences
+            WHERE automation_id = ?
+              AND trigger_kind = 'scheduled'
+              AND scheduled_at < ?
+            ORDER BY scheduled_at DESC, id DESC
+            LIMIT 1 OFFSET ?
+          `)
+
+      const delEvalStmt = this.database.prepare('DELETE FROM automation_evaluation_outbox WHERE run_id = ?')
+      const delRunStmt = this.database.prepare('DELETE FROM automation_runs WHERE id = ?')
+      const delAttemptStmt = this.database.prepare('DELETE FROM automation_attempts WHERE task_id = ?')
+      const delTaskStmt = this.database.prepare('DELETE FROM automation_tasks WHERE id = ?')
+      const delOccStmt = this.database.prepare('DELETE FROM automation_occurrences WHERE id = ?')
+
+      const nextCursors = new Map<string, Readonly<{ scheduledAt: number; id: string }>>()
+      if (input.cursors !== undefined) {
+        for (const [key, value] of input.cursors.entries()) {
+          nextCursors.set(key, value)
+        }
+      }
+
+      const tightenUpper = (
+        current: { scheduledAt: number; id: string | null },
+        candidate: { scheduledAt: number; id: string },
+      ): { scheduledAt: number; id: string | null } => {
+        if (candidate.scheduledAt < current.scheduledAt) {
+          return { scheduledAt: candidate.scheduledAt, id: candidate.id }
+        }
+        if (candidate.scheduledAt === current.scheduledAt) {
+          if (current.id === null || candidate.id < current.id) {
+            return { scheduledAt: candidate.scheduledAt, id: candidate.id }
+          }
+        }
+        return current
+      }
+
+      let remaining = input.batchLimit
+      let prunedOccurrences = 0
+      const artifactRefs: string[] = []
+
+      for (const def of definitions) {
+        if (remaining <= 0) break
+        const effectiveCutoff = def.next_run_at === null
+          ? ageCutoff
+          : Math.min(ageCutoff, def.next_run_at)
+        let upper: { scheduledAt: number; id: string | null } = { scheduledAt: effectiveCutoff, id: null }
+        if (input.retainPerAutomation > 0) {
+          const boundary = boundaryStmt.get(def.id, input.retainPerAutomation - 1) as
+            | { scheduled_at: number; id: string }
+            | undefined
+          if (boundary === undefined) {
+            nextCursors.delete(def.id)
+            continue
+          }
+          upper = tightenUpper(upper, { scheduledAt: boundary.scheduled_at, id: boundary.id })
+        }
+        const savedCursor = input.cursors?.get(def.id)
+        if (savedCursor !== undefined) {
+          upper = tightenUpper(upper, savedCursor)
+        }
+
+        const allowUnattachedEvidence = input.pruneStaleUnattachedEvidence === true && def.system_owner !== null ? 1 : 0
+        const allowUnattachedEvaluations = input.pruneStaleUnattachedEvaluations === true && def.system_owner !== null ? 1 : 0
+
+        type CandidateRow = {
+          occurrence_id: string
+          scheduled_at: number
+          task_id: string | null
+          run_id: string | null
+          artifact_ref: string | null
+        }
+        const candidates = (
+          maxScanPerAutomation !== undefined
+            ? (upper.id !== null
+                ? selectTupleBounded!.all(
+                    def.id,
+                    upper.scheduledAt,
+                    upper.id,
+                    maxScanPerAutomation,
+                    ageCutoff,
+                    ageCutoff,
+                    allowUnattachedEvidence,
+                    unattachedCutoff,
+                    allowUnattachedEvaluations,
+                    unattachedCutoff,
+                    remaining,
+                  )
+                : selectTimeBounded!.all(
+                    def.id,
+                    upper.scheduledAt,
+                    maxScanPerAutomation,
+                    ageCutoff,
+                    ageCutoff,
+                    allowUnattachedEvidence,
+                    unattachedCutoff,
+                    allowUnattachedEvaluations,
+                    unattachedCutoff,
+                    remaining,
+                  ))
+            : (upper.id !== null
+                ? selectTupleUnbounded.all(
+                    def.id,
+                    upper.scheduledAt,
+                    upper.id,
+                    ageCutoff,
+                    ageCutoff,
+                    allowUnattachedEvidence,
+                    unattachedCutoff,
+                    allowUnattachedEvaluations,
+                    unattachedCutoff,
+                    remaining,
+                  )
+                : selectTimeUnbounded.all(
+                    def.id,
+                    upper.scheduledAt,
+                    ageCutoff,
+                    ageCutoff,
+                    allowUnattachedEvidence,
+                    unattachedCutoff,
+                    allowUnattachedEvaluations,
+                    unattachedCutoff,
+                    remaining,
+                  ))
+        ) as unknown as CandidateRow[]
+
+        let tailAfterWindow: { scheduled_at: number; id: string } | undefined
+        if (maxScanPerAutomation !== undefined && candidates.length < remaining) {
+          tailAfterWindow = (
+            upper.id !== null
+              ? tailTupleStmt!.get(def.id, upper.scheduledAt, upper.id, maxScanPerAutomation - 1)
+              : tailTimeStmt!.get(def.id, upper.scheduledAt, maxScanPerAutomation - 1)
+          ) as { scheduled_at: number; id: string } | undefined
+        }
+
+        const hitBatchCap = candidates.length >= remaining
+        for (const row of candidates) {
+          if (row.run_id !== null) {
+            delEvalStmt.run(row.run_id)
+            delRunStmt.run(row.run_id)
+          }
+          if (row.task_id !== null) {
+            delAttemptStmt.run(row.task_id)
+            delTaskStmt.run(row.task_id)
+          }
+          delOccStmt.run(row.occurrence_id)
+          if (typeof row.artifact_ref === 'string' && row.artifact_ref !== '') {
+            artifactRefs.push(row.artifact_ref)
+          }
+          prunedOccurrences += 1
+          remaining -= 1
+        }
+
+        if (maxScanPerAutomation !== undefined) {
+          if (hitBatchCap) {
+            const lastDeleted = candidates[candidates.length - 1]
+            if (lastDeleted !== undefined) {
+              nextCursors.set(def.id, Object.freeze({ scheduledAt: lastDeleted.scheduled_at, id: lastDeleted.occurrence_id }))
+            }
+          } else if (tailAfterWindow !== undefined) {
+            nextCursors.set(def.id, Object.freeze({ scheduledAt: tailAfterWindow.scheduled_at, id: tailAfterWindow.id }))
+          } else {
+            nextCursors.delete(def.id)
+          }
+        }
+      }
+
+      return Object.freeze({ prunedOccurrences, artifactRefs: Object.freeze(artifactRefs), nextCursors })
+    })
+  }
 }

@@ -222,8 +222,8 @@ function updateEvents(
     progressEvent('RUN_ERROR', { message: '已结束本次等待。', code: 'TASK_STOPPED' }),
   ]
   if (update.code === 'new-session') return [
-    ...textEvents(`failed-${sequence}-${step}`, '已开启新会话，结束本次等待。'),
-    progressEvent('RUN_ERROR', { message: '已开启新会话，结束本次等待。', code: 'TASK_STOPPED' }),
+    ...textEvents(`failed-${sequence}-${step}`, '当前任务已结束，停止本次等待。'),
+    progressEvent('RUN_ERROR', { message: '当前任务已结束，停止本次等待。', code: 'TASK_STOPPED' }),
   ]
   if (update.code === 'CONTENT_REFUSED' || update.code === 'ACP_REFUSAL') return [
     ...textEvents(`failed-${sequence}-${step}`, '模型提供方拒绝了本次请求。'),
@@ -242,7 +242,7 @@ function updateEvents(
     || update.code === 'ACP_OUTPUT_LIMIT'
     || update.code === 'CONTEXT_WINDOW_EXCEEDED'
   ) return [
-    ...textEvents(`failed-${sequence}-${step}`, '任务未完成：上下文或提示词体积超出上限，不会自动重跑。可使用 /compact 或 /new 后重试。'),
+    ...textEvents(`failed-${sequence}-${step}`, '任务未完成：上下文或提示词体积超出上限，不会自动重跑。可使用 /compact 整理上下文或用 /model 切换更大上下文模型后重试。'),
     progressEvent('RUN_ERROR', { message: '上下文或提示词体积超出上限。', code: 'PROMPT_LIMIT' }),
   ]
   if (update.code === 'agent-turn-rate-limited') return [

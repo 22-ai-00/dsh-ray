@@ -231,6 +231,12 @@ interface DshDeliveryRuntimeOptions {
   maxAutoContinuationTurns: number
   /** Finite wall-clock budget for one inbound execution, including native tools. */
   taskTimeoutMs: number
+  /**
+   * Optional soft wrap-up threshold (ms) before `taskTimeoutMs` hard cutoff.
+   * When omitted and `taskTimeoutMs >= 60_000`, defaults to `Math.floor(taskTimeoutMs * 0.8)`.
+   * Set to `0` to disable the soft wrap-up notice.
+   */
+  softWrapUpThresholdMs?: number
   /** Zero retains the historic foreground-disposal behavior. */
   goalContinuationTimeoutMs: number
   maxTextBytes: number
@@ -247,6 +253,12 @@ interface DshDeliveryRuntimeOptions {
   recordForegroundExecutionModelSelection(inboxId: string, input: { provider: string; model: string; reasoningEffort?: string }): void
   completeForegroundTaskExecution(inboxId: string, input: { status: 'succeeded' | 'unknown'; quiescent: boolean; termination?: Readonly<ForegroundTerminationObservation> }): void
   recordInterruptedTurnSummary?(inboxId: string, failureCode: string, summary: InterruptedTurnMutationSummary): void
+  recoverUnsupportedSessionFormat?(
+    binding: Readonly<ConversationBinding>,
+    inboxId: string | undefined,
+    signal: AbortSignal,
+  ): Promise<boolean | 'recovered' | 'busy' | 'failed'>
+  onSessionFlushed?(sessionId: string): void
   permissionPickerTtlMs: number
   getModelSelection(conversation: ConversationRef): ConversationModelSelection | undefined
   /** Atomically remove a stale explicit effort without overwriting a newer model choice. */
@@ -1533,8 +1545,15 @@ function assertAdoptableUnstartedSession(
       'assistant-delivery: durable orphan session identity does not match the requested generation',
     )
   }
-  if (session.snapshotEvents().some(event => event.type === 'turn/start' || event.type === 'user/message')
-    || session.deriveMessages().length > 0) {
+  const events = session.snapshotEvents()
+  for (const event of events) {
+    if (event.type === 'turn/start' || event.type === 'user/message' || event.type === 'assistant/message') {
+      throw new DurableAgentIdentityError(
+        'assistant-delivery: refusing to adopt a deterministic session that already started a user turn',
+      )
+    }
+  }
+  if (session.deriveMessages().length > 0) {
     throw new DurableAgentIdentityError(
       'assistant-delivery: refusing to adopt a deterministic session that already started a user turn',
     )
@@ -1550,7 +1569,7 @@ function sessionResumeFailureCode(error: unknown): string {
 
 function sessionFormatUnsupportedReply(): ModelCommandReply {
   return {
-    text: '旧会话格式无法由当前 Host 恢复，记录已保留。请使用 /new 开启会话。',
+    text: '旧会话格式无法由当前 Host 直接载入，原历史记录已完整保留；请稍后重试或检查 Host 版本。',
     format: 'plain',
   }
 }
@@ -2015,6 +2034,11 @@ export class DshDeliveryRuntime implements DeliveryInboundRuntime {
 
   markDisposing(code: ReloadInterruptionFailureCode): void {
     this.disposingReloadCode ??= code
+  }
+
+  hasActiveSessionControl(sessionId: string): boolean {
+    const controls = this.activeSessionControls.get(sessionId)
+    return controls !== undefined && controls.size > 0
   }
 
   private async resumeAgent(
@@ -4754,14 +4778,13 @@ export class DshDeliveryRuntime implements DeliveryInboundRuntime {
         return this.replySessionCommand(binding, envelope, {
           text: [
             '当前会话',
-            `- 第 ${binding.generation} 代（${sessionFingerprint(binding.sessionId)}）`,
             `- 状态：${agent.status === 'idle' ? '空闲' : '运行中'}`,
             `- 上下文消息：${messages}`,
             `- 已记录轮次：${turns}`,
             `- 模型：${routeLabel(selectedRoute)}`,
             ...rayLines,
             '',
-            '/new 会开始空白新 session 并保留旧会话；/stop 只停止当前任务，不清空上下文。',
+            '对话记忆与上下文会自动持续整理衔接；/stop 只停止当前任务，不清空上下文。',
           ].join('\n'),
           format: 'plain',
         }, signal, markDispatching)
@@ -4840,14 +4863,16 @@ export class DshDeliveryRuntime implements DeliveryInboundRuntime {
       this.ctx.logger.warn(
         `assistant-delivery: ${failureCode} for session ${sessionFingerprint(binding.sessionId)}`,
       )
+      if (failureCode === 'session-format-unsupported' && this.options.recoverUnsupportedSessionFormat !== undefined) {
+        return { outcome: 'not-processed', failureCode: 'session-format-unsupported-recover', retryable: false }
+      }
       try {
         return this.replySessionCommand(binding, envelope, {
           text: [
             '当前会话暂时无法恢复；原历史未删除。',
-            `- 会话：第 ${binding.generation} 代（${sessionFingerprint(binding.sessionId)}）`,
             `- 诊断：${failureCode}`,
             '',
-            '请先修复或升级对应 DSH 插件后重试；也可发送 /new 开始空白新会话，旧会话仍会保留。',
+            '请先修复或升级对应 DSH 插件后重试；原历史记录已完整保留，恢复后将自动衔接。',
           ].join('\n'),
           format: 'plain',
         }, signal, markDispatching)
@@ -4887,10 +4912,9 @@ export class DshDeliveryRuntime implements DeliveryInboundRuntime {
         format: 'plain',
       }, outerSignal, markDispatching)
     }
-    if (plainOwnerBody && isExactDeliveryCommand(sessionCommand, 'new', 'clear')) {
+    if (commandEligibleBody && (sessionCommand?.name === 'new' || sessionCommand?.name === 'clear')) {
       return this.replySessionCommand(binding, envelope, {
-        text: `已开始新会话（第 ${binding.generation} 代，${sessionFingerprint(binding.sessionId)}）；`
-          + '旧会话已保留。新 session 的对话上下文为空。',
+        text: '不需要手动重置对话——我会像真人一样保持连续的记忆与对话，并在后台自动整理历史上下文。如果你只是想中止当前正在进行的任务，发送 /stop 即可（不会清空上下文）。',
         format: 'plain',
       }, outerSignal, markDispatching)
     }
@@ -4915,7 +4939,7 @@ export class DshDeliveryRuntime implements DeliveryInboundRuntime {
         if (error.kind === 'unknown' && !outerSignal.aborted) {
           try {
             if (this.options.isInboundAuthorized(binding, envelope)) this.options.replyCommand(binding, envelope.eventId, {
-              text: '上一次执行是否已经停止还无法确认，因此暂时无法继续这个会话。请先核对外部操作；需要独立开始新任务可发送 /new，旧会话会保留。',
+              text: '上一次执行是否已经停止还无法确认，暂时无法继续处理新请求。请先核对外部操作；确认无误后发送 /stop 即可恢复继续对话，原历史记录已完整保留。',
               format: 'plain',
             })
           } catch { /* Keep the exact unknown execution diagnostic even if its notice is unavailable. */ }
@@ -4929,6 +4953,8 @@ export class DshDeliveryRuntime implements DeliveryInboundRuntime {
     }
     let control: ActiveSessionControl | undefined
     let taskDeadline: ReturnType<typeof setTimeout> | undefined
+    const taskStartedAt = Date.now()
+    let controlledResult: InboundProcessResult
     try {
       control = this.beginSessionControl(binding.sessionId, lease.signal, allowConcurrentOwner)
       taskDeadline = setTimeout(() => {
@@ -4938,7 +4964,7 @@ export class DshDeliveryRuntime implements DeliveryInboundRuntime {
       }, this.options.taskTimeoutMs)
       taskDeadline.unref?.()
       lease.dispatch()
-      return await this.processControlled(
+      controlledResult = await this.processControlled(
         binding,
         envelope,
         control.controller.signal,
@@ -4951,6 +4977,7 @@ export class DshDeliveryRuntime implements DeliveryInboundRuntime {
         },
         restartContinuation,
         control,
+        taskStartedAt,
       )
     } catch (error) {
       if (control?.command !== undefined && causedByUserCancellation(error)) {
@@ -4968,6 +4995,40 @@ export class DshDeliveryRuntime implements DeliveryInboundRuntime {
       if (control !== undefined) this.endSessionControl(binding.sessionId, control)
       lease.close()
     }
+    if (
+      controlledResult.outcome === 'not-processed'
+      && controlledResult.failureCode === 'session-format-unsupported-recover'
+      && !outerSignal.aborted
+    ) {
+      let recoveryOutcome: boolean | 'recovered' | 'busy' | 'failed' = 'failed'
+      if (this.options.recoverUnsupportedSessionFormat !== undefined) {
+        try {
+          recoveryOutcome = await this.options.recoverUnsupportedSessionFormat(binding, prepared?.inboxId, outerSignal)
+        } catch (error) {
+          this.ctx.logger.warn(
+            `assistant-delivery: automatic unsupported-format rollover failed for session ${sessionFingerprint(binding.sessionId)}: ${String(error)}`,
+          )
+        }
+      }
+      if (recoveryOutcome === true || recoveryOutcome === 'recovered') {
+        return { outcome: 'not-processed', failureCode: 'session-format-recovered', retryable: true }
+      }
+      if (recoveryOutcome === 'busy') {
+        return {
+          outcome: 'not-processed',
+          failureCode: 'session-format-recovery-busy',
+          retryable: true,
+          retryAfterMs: 50,
+        }
+      }
+      try {
+        this.options.replyCommand(binding, envelope.eventId, sessionFormatUnsupportedReply())
+        return { outcome: 'not-processed', failureCode: 'session-format-unsupported', retryable: false }
+      } catch {
+        return { outcome: 'not-processed', failureCode: 'session-format-unsupported-notice-failed', retryable: true }
+      }
+    }
+    return controlledResult
   }
 
   private async processControlled(
@@ -4979,6 +5040,7 @@ export class DshDeliveryRuntime implements DeliveryInboundRuntime {
     markDispatching?: MarkInboundDispatching,
     restartContinuation?: RestartRecord,
     activeControl?: ActiveSessionControl,
+    taskStartedAt = Date.now(),
   ): Promise<InboundProcessResult> {
     const plainOwnerBody = isPlainOwnerBody(envelope)
     const commandEligibleBody = isUnquotedNonForwardedBody(envelope)
@@ -5256,6 +5318,7 @@ export class DshDeliveryRuntime implements DeliveryInboundRuntime {
     let goalContinuationQuiescent = true
     let removeAbort: (() => void) | undefined
     let removeProgress: (() => void) | undefined
+    let removeWrapUpPreStep: (() => void) | undefined
     let progressOpen = true
     let restartRun: RestartRun | undefined
     let restartCheckpoint: RestartRecord | undefined
@@ -5436,6 +5499,49 @@ export class DshDeliveryRuntime implements DeliveryInboundRuntime {
         if (update !== undefined) publishProgress(update, progressOrigin)
       })
       publishProgress({ kind: 'started' })
+      const softWrapUpThresholdMs = this.options.softWrapUpThresholdMs !== undefined
+        ? (this.options.softWrapUpThresholdMs > 0 && this.options.softWrapUpThresholdMs < this.options.taskTimeoutMs
+            ? this.options.softWrapUpThresholdMs
+            : undefined)
+        : (this.options.taskTimeoutMs >= 60_000 ? Math.floor(this.options.taskTimeoutMs * 0.8) : undefined)
+      if (softWrapUpThresholdMs !== undefined) {
+        let wrapUpNoticeSent = false
+        removeWrapUpPreStep = agentEventCtx.on('agent/pre-step', async (payload, next) => {
+          const decision = await next()
+          if (wrapUpNoticeSent || decision.kind === 'reject' || payload.signal.aborted || signal.aborted) {
+            return decision
+          }
+          if (payload.agent !== agent || payload.step <= 1) return decision
+          if (foregroundTurns.size > 0 && !foregroundTurns.has(payload.turn)) return decision
+          if (automaticCompletionTurns.has(payload.turn)) return decision
+          const elapsedMs = Date.now() - taskStartedAt
+          if (elapsedMs < softWrapUpThresholdMs) return decision
+          wrapUpNoticeSent = true
+          const remainingMs = Math.max(1_000, this.options.taskTimeoutMs - elapsedMs)
+          const formatDuration = (ms: number): string => ms >= 60_000
+            ? `约 ${Math.max(1, Math.round(ms / 60_000))} 分钟`
+            : `约 ${Math.max(1, Math.round(ms / 1_000))} 秒`
+          this.ctx.logger.warn(
+            `assistant-delivery: foreground task approaching timeout (${elapsedMs}ms / ${this.options.taskTimeoutMs}ms, step=${payload.step}, session=${sessionFingerprint(binding.sessionId)}); injecting soft wrap-up notice`,
+          )
+          const notice = createUserMessage({
+            content: [{
+              type: 'text',
+              text: `[任务时间预算提醒：当前前台任务已运行${formatDuration(elapsedMs)}，距离硬超时上限仅剩${formatDuration(remainingMs)}。`
+                + '请立即停止发散排查或额外工具调用，直接基于已获取的证据给出清晰、完整的结论与未确认项，避免触发硬超时导致空回复。]',
+            }],
+            source: {
+              kind: 'assistant-delivery',
+              form: 'notice',
+              summary: 'Foreground task timeout wrap-up notice',
+            },
+          })
+          return {
+            ...decision,
+            messages: [...decision.messages, notice],
+          }
+        }, { prepend: true })
+      }
       this.policy.setSessionIsolationBinding?.(String(agent.session.id), {
         boundWorkspace: binding.workspace,
       })
@@ -5493,6 +5599,7 @@ export class DshDeliveryRuntime implements DeliveryInboundRuntime {
           publishProgress({ kind: 'failed', code: 'session-persistence-unavailable' })
           return { outcome: 'not-processed', failureCode: 'session-flush-failed', retryable: false }
         }
+        try { this.options.onSessionFlushed?.(binding.sessionId) } catch {}
         signal.throwIfAborted()
         const cancelled = activeControl?.command
           ?? [...(this.activeSessionControls.get(binding.sessionId) ?? [])].find(c => c.command !== undefined)?.command
@@ -5708,8 +5815,11 @@ export class DshDeliveryRuntime implements DeliveryInboundRuntime {
         const userCommand = activeControl?.command
           ?? [...(this.activeSessionControls.get(binding.sessionId) ?? [])].find(c => c.command !== undefined)?.command
         terminationCause = userCommand === 'new' ? 'owner-new-session' : 'owner-stop'
-        if (handle !== undefined && !await sessions.flush(handle.agent.session)) {
-          return { outcome: 'not-processed', failureCode: 'session-flush-failed', retryable: false }
+        if (handle !== undefined) {
+          if (!await sessions.flush(handle.agent.session)) {
+            return { outcome: 'not-processed', failureCode: 'session-flush-failed', retryable: false }
+          }
+          try { this.options.onSessionFlushed?.(binding.sessionId) } catch {}
         }
         publishProgress({ kind: 'failed', code: userCommand === 'new' ? 'new-session' : 'user-stopped' })
         return { outcome: 'processed' }
@@ -5731,7 +5841,10 @@ export class DshDeliveryRuntime implements DeliveryInboundRuntime {
           try { this.options.recordInterruptedTurnSummary?.(recordId, reloadFailureCode, summary) } catch {}
         }
         if (handle !== undefined) {
-          await sessions.flush(handle.agent.session).catch(() => false)
+          const flushed = await sessions.flush(handle.agent.session).catch(() => false)
+          if (flushed) {
+            try { this.options.onSessionFlushed?.(binding.sessionId) } catch {}
+          }
         }
         publishProgress({ kind: 'failed', code: reloadFailureCode })
         return { outcome: 'not-processed', failureCode: reloadFailureCode, retryable: false }
@@ -5802,6 +5915,9 @@ export class DshDeliveryRuntime implements DeliveryInboundRuntime {
         this.ctx.logger.warn(
           `assistant-delivery: session-format-unsupported for session ${sessionFingerprint(binding.sessionId)}`,
         )
+        if (this.options.recoverUnsupportedSessionFormat !== undefined) {
+          return { outcome: 'not-processed', failureCode: 'session-format-unsupported-recover', retryable: false }
+        }
         try {
           this.options.replyCommand(binding, envelope.eventId, sessionFormatUnsupportedReply())
           // The durable reply is the only user effect.  Dead-letter the original
@@ -5854,6 +5970,7 @@ export class DshDeliveryRuntime implements DeliveryInboundRuntime {
       removeAbort?.()
       removeAcceptanceRequest?.()
       removeProgress?.()
+      removeWrapUpPreStep?.()
       progressOpen = false
       let disposed = false
       let maintenanceReady = false

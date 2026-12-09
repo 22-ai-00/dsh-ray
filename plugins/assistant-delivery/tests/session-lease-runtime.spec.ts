@@ -81,6 +81,82 @@ describe('Session execution lifecycle fence', () => {
       expect(() => f.lease.assertAgent(f.agent)).toThrow(SessionLeaseUnavailable)
     } finally { done(); f.lease.close() }
   })
+
+  test('emits diagnostic warnings when session lease renewal or validation fails', () => {
+    vi.useFakeTimers()
+    const warnings: string[] = []
+    let validOk = true
+    let renewOk = true
+    const token = { sessionId: 'sess-warn', holderId: 'holder-1', fencingToken: 7, leaseUntil: Date.now() + 30_000 }
+    const port: SessionLeasePort = {
+      leaseMs: 30_000,
+      requiresLease: () => true,
+      claim: () => ({ kind: 'claimed', lease: token }),
+      dispatch: () => true,
+      valid: () => validOk,
+      renew: () => renewOk,
+      finish: () => true,
+      warn: message => warnings.push(message),
+    }
+    const lease = new SessionExecutionLease(token, port, new AbortController().signal, () => {})
+    try {
+      renewOk = false
+      vi.advanceTimersByTime(10_000)
+      expect(lease.signal.aborted).toBe(true)
+      expect(warnings.some(msg => msg.includes('session lease heartbeat renewal returned false'))).toBe(true)
+    } finally {
+      lease.close()
+    }
+
+    const warnings2: string[] = []
+    const port2: SessionLeasePort = { ...port, renew: () => true, valid: () => validOk, warn: m => warnings2.push(m) }
+    const lease2 = new SessionExecutionLease(token, port2, new AbortController().signal, () => {})
+    try {
+      validOk = false
+      expect(() => lease2.assert()).toThrow(SessionLeaseUnavailable)
+      expect(warnings2.some(msg => msg.includes('session lease validation returned false'))).toBe(true)
+    } finally {
+      lease2.close()
+      vi.useRealTimers()
+    }
+  })
+
+  test('proactively renews active session leases via renewActive() and cancels on failure', () => {
+    const warnings: string[] = []
+    let renewCalls = 0
+    let renewOk = true
+    const token = { sessionId: 'sess-proactive', holderId: 'holder-1', fencingToken: 3, leaseUntil: Date.now() + 30_000 }
+    const ctx = {
+      on: () => () => {},
+      inject: () => {},
+      effect: () => {},
+      get: () => undefined,
+    } as unknown as Context
+    const leases = new DeliverySessionLeases(ctx, {
+      leaseMs: 30_000,
+      requiresLease: () => true,
+      claim: () => ({ kind: 'claimed', lease: token }),
+      dispatch: () => true,
+      valid: () => true,
+      renew: () => { renewCalls += 1; return renewOk },
+      finish: () => true,
+      warn: message => warnings.push(message),
+    })
+    const lease = leases.open({ kind: 'bound', binding: { sessionId: 'sess-proactive' } as never }, new AbortController().signal)
+    try {
+      leases.renewActive()
+      expect(renewCalls).toBe(1)
+      expect(lease.signal.aborted).toBe(false)
+
+      renewOk = false
+      leases.renewActive()
+      expect(renewCalls).toBe(2)
+      expect(lease.signal.aborted).toBe(true)
+      expect(warnings.some(msg => msg.includes('session lease proactive renewal returned false'))).toBe(true)
+    } finally {
+      lease.close()
+    }
+  })
 })
 
 describe('Delivery-owned Session execution guard', () => {

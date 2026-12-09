@@ -557,8 +557,11 @@ describe('personal-assistant growth composition', () => {
       SELECT id, principal_json, generation FROM conversation_bindings
       WHERE status = 'active'
     `).get() as { id: string; principal_json: string; generation: number }
-    await transport.message(larkMessage('om-preference-new-binding', '/new'))
-    for (let pass = 0; pass < 3; pass += 1) await runInboundPass(ctx)
+    const rollover = await ctx.assistantDelivery.rolloverBindingForContinuity(
+      { channel: 'lark', account: ACCOUNT, tenant: TENANT, kind: 'dm', chat: 'oc_owner' },
+      { force: true, reason: 'manual-internal' },
+    )
+    expect(rollover.rolledOver).toBe(true)
     const rotatedBinding = deliveryDatabase.prepare(`
       SELECT id, principal_json, generation FROM conversation_bindings
       WHERE status = 'active'
@@ -1639,11 +1642,13 @@ describe('personal-assistant growth composition', () => {
     expect(transport.sent.some(message =>
       JSON.stringify(message.input).includes('已经记录了不同的任务结果'))).toBe(true)
 
-    // A new session changes the binding generation. Neither an unlinked command
+    // A silent continuity rollover changes the binding generation. Neither an unlinked command
     // nor a reply to the old generation may relabel the immutable run.
-    await transport.message(larkMessage('om-feedback-new', '/new'))
-    await runInboundPass(ctx)
-    await runInboundPass(ctx)
+    const feedbackRollover = await ctx.assistantDelivery.rolloverBindingForContinuity(
+      { channel: 'lark', account: ACCOUNT, tenant: TENANT, kind: 'dm', chat: 'oc_owner' },
+      { force: true, reason: 'manual-internal' },
+    )
+    expect(feedbackRollover.rolledOver).toBe(true)
     await transport.message(larkMessage('om-feedback-unlinked', '/feedback achieved'))
     await runInboundPass(ctx)
     await transport.message(larkMessage(

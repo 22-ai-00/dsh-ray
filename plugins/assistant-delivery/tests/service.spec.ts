@@ -1097,7 +1097,7 @@ describe('assistant delivery Cordis service', () => {
     await restarted.ctx.fiber.restart()
   })
 
-  test('recovers a received /new before later work and binds both to the new generation', async () => {
+  test('recovers a received /new non-destructively without rotating generation', async () => {
     const root = await mkdtemp(join(tmpdir(), 'assistant-delivery-received-new-'))
     roots.push(root)
     const first = await mountHarness(root)
@@ -1110,11 +1110,11 @@ describe('assistant delivery Cordis service', () => {
     })
     await first.service.acceptInbound({ ...envelope, eventId: 'evt-generation-seed' })
     const store = runtimeStoreFromService(first.service)
-    const reset = store.acceptInbound({
+    const noopNew = store.acceptInbound({
       ...envelope, eventId: 'evt-received-new', kind: 'command', text: '/new',
     }).record
     const following = store.acceptInbound({
-      ...envelope, eventId: 'evt-received-after-new', text: 'after reset',
+      ...envelope, eventId: 'evt-received-after-new', text: 'after non-destructive new',
     }).record
     await first.ctx.fiber.restart()
 
@@ -1129,20 +1129,21 @@ describe('assistant delivery Cordis service', () => {
         return { outcome: 'processed' }
       },
     })
-    await restarted.service.tick()
-    await restarted.service.whenIdle()
-    await restarted.service.tick()
-    await restarted.service.whenIdle()
+    for (let i = 0; i < 3; i += 1) {
+      await restarted.service.tick()
+      await restarted.service.whenIdle()
+    }
 
     const active = runtimeStoreFromService(restarted.service).getActiveBinding(conversation)!
-    expect(active).toMatchObject({ generation: 2, sessionId: 'delivery-generation-2' })
-    expect(runtimeStoreFromService(restarted.service).getInbox(reset.id))
+    expect(active).toMatchObject({ generation: 1, sessionId: 'delivery-generation-1' })
+    expect(runtimeStoreFromService(restarted.service).getInbox(noopNew.id))
       .toMatchObject({ status: 'processed', bindingId: active.id })
     expect(runtimeStoreFromService(restarted.service).getInbox(following.id))
       .toMatchObject({ status: 'processed', bindingId: active.id })
     expect(processed).toEqual([
-      { generation: 2, eventId: 'evt-received-new' },
-      { generation: 2, eventId: 'evt-received-after-new' },
+      { generation: 1, eventId: 'evt-generation-seed' },
+      { generation: 1, eventId: 'evt-received-new' },
+      { generation: 1, eventId: 'evt-received-after-new' },
     ])
     await restarted.ctx.fiber.restart()
   })
@@ -1196,7 +1197,8 @@ describe('assistant delivery Cordis service', () => {
     await ctx.fiber.restart()
   })
 
-  test.each(['/stop', '/new'])('%s marks a live permission dispatch before asking the runtime to abort', async command => {
+  test('/stop marks a live permission dispatch before asking the runtime to abort', async () => {
+    const command = '/stop'
     const { ctx, service } = await harness()
     const challenge = service.issuePairing('test', principal)
     service.confirmPairing({ challengeId: challenge.challenge.id, principal, code: challenge.code })
@@ -1322,14 +1324,10 @@ describe('assistant delivery Cordis service', () => {
     await ctx.fiber.restart()
   })
 
-  test('/new waits for old-generation drain and fences following messages onto the new binding', async () => {
+  test('silent continuity rollover skips while work is queued, rotates cleanly when idle, and routes subsequent messages to generation 2', async () => {
     const { ctx, service } = await harness()
     const challenge = service.issuePairing('test', principal)
     service.confirmPairing({ challengeId: challenge.challenge.id, principal, code: challenge.code })
-    let releaseDrain!: () => void
-    const drain = new Promise<void>(resolve => { releaseDrain = resolve })
-    let markCancelStarted!: () => void
-    const cancelStarted = new Promise<void>(resolve => { markCancelStarted = resolve })
     const createSession = vi.fn(async ({ generation }: { generation: number }) => ({
       sessionId: `delivery-session-generation-${generation}`,
       workspace: '/work/alpha',
@@ -1338,48 +1336,50 @@ describe('assistant delivery Cordis service', () => {
     }))
     const runtime = {
       createSession,
-      cancelActive: vi.fn(async () => {
-        markCancelStarted()
-        await drain
-        return true
-      }),
+      cancelActive: vi.fn(async () => false),
       process: vi.fn(async () => ({ outcome: 'processed' as const })),
     }
     service.registerInboundRuntime(runtime as DeliveryInboundRuntime)
     await service.acceptInbound({ ...envelope, eventId: 'evt-generation-1', text: 'generation one' })
 
-    const newResult = service.acceptInbound({ ...envelope, eventId: 'evt-new-drain', kind: 'command', text: '/new' })
-    await cancelStarted
-    const duplicateNewResult = service.acceptInbound({
-      ...envelope,
-      eventId: 'evt-new-drain',
-      kind: 'command',
-      text: '/new',
+    // While evt-generation-1 is still queued, continuity rollover refuses to rotate.
+    await expect(service.rolloverBindingForContinuity(conversation, { force: true })).resolves.toMatchObject({
+      rolledOver: false,
+      skippedReason: 'busy-in-store',
     })
-    const followingResult = service.acceptInbound({ ...envelope, eventId: 'evt-after-new', text: 'new generation work' })
-    await Promise.resolve()
     expect(createSession).toHaveBeenCalledTimes(1)
-    expect(runtimeStoreFromService(service).getInboxByProviderEvent('lark', 'bot-1', 'evt-after-new'))
-      .toMatchObject({ status: 'received' })
 
-    releaseDrain()
-    const [rotated, duplicate, following] = await Promise.all([newResult, duplicateNewResult, followingResult])
+    // /new and /clear do NOT rotate or cancel queued work.
+    await service.acceptInbound({ ...envelope, eventId: 'evt-noop-new', kind: 'command', text: '/new' })
+    await service.acceptInbound({ ...envelope, eventId: 'evt-noop-clear', kind: 'command', text: '/clear' })
+    expect(runtime.cancelActive).not.toHaveBeenCalled()
+    expect(runtimeStoreFromService(service).getActiveBinding(conversation)).toMatchObject({ generation: 1 })
+
+    // Drain to idle, then silent continuity rollover rotates cleanly and routes later work to generation 2.
+    for (let i = 0; i < 3; i += 1) {
+      await service.tick()
+      await service.whenIdle()
+    }
+    const rolled = await service.rolloverBindingForContinuity(conversation, { force: true })
+    expect(rolled).toMatchObject({
+      rolledOver: true,
+      previousGeneration: 1,
+      nextGeneration: 2,
+      nextSessionId: 'delivery-session-generation-2',
+    })
     const active = runtimeStoreFromService(service).getActiveBinding(conversation)!
     expect(active).toMatchObject({ generation: 2, sessionId: 'delivery-session-generation-2' })
-    expect(runtimeStoreFromService(service).getInbox(rotated.inboxId)).toMatchObject({
-      status: 'queued', bindingId: active.id,
-    })
+
+    const following = await service.acceptInbound({ ...envelope, eventId: 'evt-after-rollover', text: 'new generation work' })
     expect(runtimeStoreFromService(service).getInbox(following.inboxId)).toMatchObject({
       status: 'queued', bindingId: active.id,
     })
-    expect([rotated.duplicate, duplicate.duplicate].sort()).toEqual([false, true])
-    expect(duplicate.inboxId).toBe(rotated.inboxId)
     expect(createSession).toHaveBeenCalledTimes(2)
     await ctx.fiber.restart()
   })
 
-  test('/new commits rotation and its exact command Inbox atomically across an after-commit crash and reopen', async () => {
-    const root = await mkdtemp(join(tmpdir(), 'assistant-delivery-new-atomic-'))
+  test('silent continuity rollover commits atomically across an after-commit crash and reopen', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'assistant-delivery-rollover-atomic-'))
     roots.push(root)
     const first = await mountHarness(root)
     const challenge = first.service.issuePairing('test', principal)
@@ -1396,21 +1396,21 @@ describe('assistant delivery Cordis service', () => {
       process: async () => ({ outcome: 'processed' }),
     })
     await first.service.acceptInbound({ ...envelope, eventId: 'evt-atomic-seed' })
+    await first.service.tick()
+    await first.service.whenIdle()
 
-    const original = DeliveryStore.prototype.rotateBindingAndQueueCommand
-    const crash = vi.spyOn(DeliveryStore.prototype, 'rotateBindingAndQueueCommand')
+    const original = DeliveryStore.prototype.rotateBindingForContinuity
+    const crash = vi.spyOn(DeliveryStore.prototype, 'rotateBindingForContinuity')
       .mockImplementationOnce(function (this: DeliveryStore, input) {
         original.call(this, input)
         throw new Error('test failpoint: process crashed immediately after the atomic commit')
       })
-    const command = { ...envelope, eventId: 'evt-new-atomic', kind: 'command' as const, text: '/new' }
-    await expect(first.service.acceptInbound(command)).rejects.toThrow(/failpoint/)
+    await expect(first.service.rolloverBindingForContinuity(conversation, { force: true }))
+      .rejects.toThrow(/failpoint/)
     crash.mockRestore()
 
     const committed = runtimeStoreFromService(first.service).getActiveBinding(conversation)!
     expect(committed).toMatchObject({ generation: 2, sessionId: 'delivery-session-atomic-2' })
-    expect(runtimeStoreFromService(first.service).getInboxByProviderEvent('lark', 'bot-1', 'evt-new-atomic'))
-      .toMatchObject({ status: 'queued', bindingId: committed.id })
     await first.ctx.fiber.restart()
 
     const reopened = await mountHarness(root)
@@ -1424,130 +1424,12 @@ describe('assistant delivery Cordis service', () => {
       createSession: replayCreate,
       process: async () => ({ outcome: 'processed' }),
     })
-    const replay = await reopened.service.acceptInbound(command)
-    expect(replay).toMatchObject({ duplicate: true, status: 'queued' })
     expect(runtimeStoreFromService(reopened.service).getActiveBinding(conversation)).toMatchObject({
       generation: 2,
       sessionId: 'delivery-session-atomic-2',
     })
     expect(replayCreate).not.toHaveBeenCalled()
     expect(createSession).toHaveBeenCalledTimes(2)
-    await reopened.ctx.fiber.restart()
-  })
-
-  test('/new uses one exact-command grammar from admission through atomic rotation', async () => {
-    const { ctx, service } = await harness()
-    const challenge = service.issuePairing('test', principal)
-    service.confirmPairing({ challengeId: challenge.challenge.id, principal, code: challenge.code })
-    service.registerInboundRuntime({
-      createSession: async ({ generation }) => ({ sessionId: `delivery-session-grammar-${generation}`,
-        workspace: '/work/alpha', agentPreset: 'primary', policyRef: 'owner-dm' }),
-      cancelActive: async () => false,
-      process: async () => ({ outcome: 'processed' }),
-    })
-    await service.acceptInbound({ ...envelope, eventId: 'evt-grammar-generation-1', text: 'generation one' })
-
-    const reset = await service.acceptInbound({
-      ...envelope,
-      eventId: 'evt-new-shared-grammar',
-      kind: 'command',
-      text: '/new \u00a0',
-    })
-
-    const store = runtimeStoreFromService(service)
-    const active = store.getActiveBinding(conversation)!
-    expect(active).toMatchObject({ generation: 2, sessionId: 'delivery-session-grammar-2' })
-    expect(store.getInbox(reset.inboxId)).toMatchObject({ status: 'queued', bindingId: active.id })
-    await ctx.fiber.restart()
-  })
-
-  test('recovers a durable pre-commit /new after reopen without provider retransmission', async () => {
-    const root = await mkdtemp(join(tmpdir(), 'assistant-delivery-new-precommit-'))
-    roots.push(root)
-    const first = await mountHarness(root)
-    const challenge = first.service.issuePairing('test', principal)
-    first.service.confirmPairing({ challengeId: challenge.challenge.id, principal, code: challenge.code })
-    let markCancelStarted!: () => void
-    const cancelStarted = new Promise<void>(resolve => { markCancelStarted = resolve })
-    const abandonedDrain = new Promise<void>(() => {})
-    first.service.registerInboundRuntime({
-      createSession: async () => ({ sessionId: 'delivery-session-precommit-1', workspace: '/work/alpha',
-        agentPreset: 'primary', policyRef: 'owner-dm' }),
-      cancelActive: async () => {
-        markCancelStarted()
-        await abandonedDrain
-        return false
-      },
-      process: async () => ({ outcome: 'processed' }),
-    })
-    const oldWork = await first.service.acceptInbound({
-      ...envelope,
-      eventId: 'evt-before-precommit-new',
-      text: 'old generation queued work',
-    })
-    const resetEnvelope = {
-      ...envelope,
-      eventId: 'evt-precommit-new',
-      kind: 'command' as const,
-      text: '/new \u00a0',
-    }
-    void first.service.acceptInbound(resetEnvelope)
-    await cancelStarted
-    const strandedEnvelope = {
-      ...envelope,
-      eventId: 'evt-stranded-after-precommit-new',
-      text: 'already received behind the blocked reset',
-    }
-    void first.service.acceptInbound(strandedEnvelope)
-    await Promise.resolve()
-    const firstStore = runtimeStoreFromService(first.service)
-    const reset = firstStore.getInboxByProviderEvent('lark', 'bot-1', resetEnvelope.eventId)!
-    const stranded = firstStore.getInboxByProviderEvent('lark', 'bot-1', strandedEnvelope.eventId)!
-    expect(reset.status).toBe('received')
-    expect(stranded.status).toBe('received')
-    await first.ctx.fiber.restart()
-
-    const reopened = await mountHarness(root)
-    const createSession = vi.fn(async ({ generation }: { generation: number }) => ({
-      sessionId: `delivery-session-precommit-${generation}`,
-      workspace: '/work/alpha',
-      agentPreset: 'primary',
-      policyRef: 'owner-dm',
-    }))
-    const process = vi.fn(async (..._args: Parameters<DeliveryInboundRuntime['process']>) => (
-      { outcome: 'processed' as const }
-    ))
-    reopened.service.registerInboundRuntime({
-      createSession,
-      cancelActive: async () => false,
-      process,
-    })
-    const following = await reopened.service.acceptInbound({
-      ...envelope,
-      eventId: 'evt-after-precommit-new',
-      text: 'must enter the recovered generation',
-    })
-
-    const store = runtimeStoreFromService(reopened.service)
-    const active = store.getActiveBinding(conversation)!
-    expect(active).toMatchObject({ generation: 2, sessionId: 'delivery-session-precommit-2' })
-    expect(store.getInbox(reset.id)).toMatchObject({ status: 'queued', bindingId: active.id })
-    expect(store.getInbox(stranded.id)).toMatchObject({ status: 'queued', bindingId: active.id })
-    expect(store.getInbox(following.inboxId)).toMatchObject({ status: 'queued', bindingId: active.id })
-    expect(store.getInbox(oldWork.inboxId)).toMatchObject({
-      status: 'dead_letter',
-      failureCode: 'new-session-before-dispatch',
-    })
-    expect(createSession).toHaveBeenCalledOnce()
-    for (let index = 0; index < 3; index += 1) {
-      await reopened.service.tick()
-      await reopened.service.whenIdle()
-    }
-    expect(process.mock.calls.map(call => call[1].eventId)).toEqual([
-      'evt-precommit-new',
-      'evt-stranded-after-precommit-new',
-      'evt-after-precommit-new',
-    ])
     await reopened.ctx.fiber.restart()
   })
 
@@ -1663,15 +1545,15 @@ describe('assistant delivery Cordis service', () => {
     await prepareStarted
 
     try {
-      const rotated = await service.acceptInbound({
+      const stopped = await service.acceptInbound({
         ...envelope,
-        eventId: 'evt-new-aborts-prepare',
+        eventId: 'evt-stop-aborts-prepare',
         kind: 'command',
-        text: '/new',
+        text: '/stop',
       })
-      expect(rotated.status).toBe('queued')
+      expect(stopped.status).toBe('queued')
       expect(prepareSignal?.aborted).toBe(true)
-      expect(runtimeStoreFromService(service).getActiveBinding(conversation)).toMatchObject({ generation: 2 })
+      expect(runtimeStoreFromService(service).getActiveBinding(conversation)).toMatchObject({ generation: 1 })
     } finally {
       await ctx.fiber.restart()
       await oldTick

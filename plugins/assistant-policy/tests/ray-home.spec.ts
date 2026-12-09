@@ -1611,4 +1611,283 @@ describe('RayHomeRuntime & Body Kernel', () => {
       await ctx.fiber.dispose()
     }
   })
+
+  test('Regression: search filter stays fast on large single-line JSON grep outputs without exponential token explosion while still blocking protected leaks', async () => {
+    const tmpRoot = await mkdtemp(join(tmpdir(), 'ray-large-grep-'))
+    tempDirs.push(tmpRoot)
+    const rayHome = join(tmpRoot, 'ray-home')
+    const workspace = join(tmpRoot, 'workspace')
+    mkdirSync(join(rayHome, 'memories'), { recursive: true })
+    mkdirSync(workspace, { recursive: true })
+    const safeFile = join(workspace, 'huge-article.json')
+    // Simulate a 180 KiB single-line JSON document with thousands of `=`/`:`/`\"` tokens
+    // plus a benign prose mention of kernel/kernel.json.
+    const chunk = '\\"attr=1=2=3=4=5:6:7\\" https://example.com/a/b/c?x=1&y=2 </span> '
+    const hugeLine = `${chunk.repeat(2_800)}note mentioning ${join(rayHome, 'kernel', 'kernel.json')}`
+    await writeFile(safeFile, hugeLine, 'utf8')
+    const symlinkIntoKernel = join(workspace, 'kernel-leak-link.json')
+    symlinkSync(join(rayHome, 'kernel', 'kernel.json'), symlinkIntoKernel)
+
+    const ctx = new Context()
+    try {
+      await ctx.plugin(AssistantPolicyService, {
+        rayHome,
+        databasePath: join(tmpRoot, 'policy.sqlite'),
+        proposalMaintenanceIntervalMs: 0,
+        rules: [],
+      })
+      const filterHandler = ctx.assistantPolicy.raySelf!.createSearchResultFilterPostExecuteHandler()
+
+      // 1. Structured flat grep result (`dsh-tool-fs-search` shape): protected path stripped, safe huge-line hit preserved fast.
+      const grepExec = {
+        name: 'grep',
+        callId: ToolCallId('c-huge-grep'),
+        rootCallId: ToolCallId('c-huge-grep'),
+        token: {} as never,
+        arguments: { path: workspace, pattern: 'attr' },
+        signal: new AbortController().signal,
+        agent: { session: { header: { cwd: workspace } } },
+      } as never
+      const grepValue = {
+        matches: [
+          { path: join(rayHome, 'kernel', 'kernel.json'), lineNumber: 1, line: 'strictOwnerPrecedence' },
+          { path: symlinkIntoKernel, lineNumber: 1, line: 'symlink leak' },
+          { path: safeFile, lineNumber: 1, line: hugeLine },
+        ],
+      }
+      const grepResult = {
+        isError: false as const,
+        value: grepValue,
+        content: [{ type: 'text' as const, text: `${safeFile}\nLine 1: ${hugeLine.slice(0, 512)}` }],
+      }
+      const t0 = performance.now()
+      const grepOut = await filterHandler(grepExec, grepResult, async () => ({ kind: 'accept', value: grepValue }))
+      const grepMs = performance.now() - t0
+      expect(grepMs).toBeLessThan(1_000)
+      expect((grepOut as { value?: { matches: Array<{ path: string; line: string }> } }).value?.matches).toEqual([
+        { path: safeFile, lineNumber: 1, line: hugeLine },
+      ])
+
+      // 2. Raw text search output with 180 KiB single line + embedded deep `=`/`:` protected leak + symlink leak.
+      const textExec = {
+        name: 'search_files',
+        callId: ToolCallId('c-huge-text'),
+        rootCallId: ToolCallId('c-huge-text'),
+        token: {} as never,
+        arguments: { path: workspace, pattern: 'attr' },
+        signal: new AbortController().signal,
+        agent: { session: { header: { cwd: workspace } } },
+      } as never
+      const rawText = [
+        chunk.repeat(2_800),
+        `a=b=c=d=e=f=g=h=i=j=${join(rayHome, 'credentials', 'token.json')}`,
+        `prefix:${symlinkIntoKernel}`,
+        'safe-marker-line',
+      ].join('\n')
+      const textResult = {
+        isError: false as const,
+        value: rawText,
+        content: [{ type: 'text' as const, text: rawText }],
+      }
+      const t1 = performance.now()
+      const textOut = await filterHandler(textExec, textResult, async () => ({ kind: 'accept', value: rawText }))
+      const textMs = performance.now() - t1
+      expect(textMs).toBeLessThan(1_500)
+      const filteredText = String((textOut as { value?: string }).value ?? '')
+      expect(filteredText).not.toContain('credentials/token.json')
+      expect(filteredText).not.toContain('kernel-leak-link.json')
+      expect(filteredText).toContain('safe-marker-line')
+    } finally {
+      await ctx.fiber.dispose()
+    }
+  })
+
+  test('Regression: ray-status-meter never tombstones prior nodes or bumps contentGeneration across multi-step turns when capabilityCatalog is off, and re-emits once after compaction', async () => {
+    const tmpRoot = await mkdtemp(join(tmpdir(), 'ray-status-meter-stable-'))
+    tempDirs.push(tmpRoot)
+    const rayHome = join(tmpRoot, 'ray-home')
+    const workspace = join(tmpRoot, 'workspace')
+    mkdirSync(workspace, { recursive: true })
+    const ctx = new Context()
+    try {
+      await ctx.plugin(SystemPrompt)
+      await ctx.plugin(ToolRuntime)
+      await ctx.plugin(AssistantPolicyService, {
+        rayHome,
+        databasePath: join(tmpRoot, 'policy.sqlite'),
+        proposalMaintenanceIntervalMs: 0,
+        capabilityCatalog: false,
+        rules: [],
+      })
+      await ctx.assistantPolicy.raySelf!.whenReady()
+      const agent = makeAgent(ctx, 'meter-stable-sess', workspace)
+      ctx.assistantPolicy.raySelf!.setSessionRole(String(agent.session.id), 'front-consciousness')
+
+      const { createUserMessage } = await import('@deepseek-ai/dsh-llm')
+      const userMsg1 = createUserMessage({ content: [{ type: 'text', text: 'step 1' }], source: { kind: 'user' } })
+      agent.session.append('user/message', userMsg1, { surfaceOp: 'append' })
+
+      // Step 1 emits exactly one ray-status-meter without mutating contentGeneration.
+      const step1 = await ctx.waterfall('agent/pre-step', {
+        agent,
+        messages: [userMsg1],
+        turn: 1,
+        step: 1,
+        signal: new AbortController().signal,
+      } as never, async () => ({ kind: 'enter' as const, messages: [userMsg1] })) as {
+        kind: string
+        messages: Array<{ source?: { kind?: string } }>
+      }
+      expect(step1.kind).toBe('enter')
+      const meterMsgs1 = step1.messages.filter(m => m.source?.kind === 'ray-status-meter')
+      expect(meterMsgs1).toHaveLength(1)
+      for (const m of meterMsgs1) {
+        agent.session.append('user/message', m as never, { surfaceOp: 'append' })
+      }
+      expect(agent.session.surface.contentGeneration).toBe(0)
+
+      // Subsequent tool steps 2..4 within the same turn must NOT tombstone or duplicate ray-status-meter.
+      for (const step of [2, 3, 4]) {
+        const res = await ctx.waterfall('agent/pre-step', {
+          agent,
+          messages: [],
+          turn: 1,
+          step,
+          signal: new AbortController().signal,
+        } as never, async () => ({ kind: 'enter' as const, messages: [] })) as {
+          kind: string
+          messages: Array<{ source?: { kind?: string } }>
+        }
+        expect(res.kind).toBe('enter')
+        expect(res.messages.filter(m => m.source?.kind === 'ray-status-meter')).toHaveLength(0)
+        expect(agent.session.surface.contentGeneration).toBe(0)
+      }
+
+      // After compaction clears the surface (removing the old ray-status-meter), the next step emits once again.
+      const surfaceNodes = [...agent.session.surface.nodes]
+      const summary = createUserMessage({ content: [{ type: 'text', text: 'compacted summary' }], source: { kind: 'user' } })
+      agent.session.append('user/message', summary, {
+        surfaceOp: { op: 'replace', startSeq: surfaceNodes[0]!, endSeq: surfaceNodes.at(-1)! },
+        sourceEventSeqs: surfaceNodes,
+      })
+      const genAfterCompact = agent.session.surface.contentGeneration
+      const afterCompact = await ctx.waterfall('agent/pre-step', {
+        agent,
+        messages: [],
+        turn: 1,
+        step: 5,
+        signal: new AbortController().signal,
+      } as never, async () => ({ kind: 'enter' as const, messages: [] })) as {
+        kind: string
+        messages: Array<{ source?: { kind?: string } }>
+      }
+      expect(afterCompact.messages.filter(m => m.source?.kind === 'ray-status-meter')).toHaveLength(1)
+      expect(agent.session.surface.contentGeneration).toBe(genAfterCompact)
+    } finally {
+      await ctx.fiber.dispose()
+    }
+  })
+
+  test('Regression: search-result filter blocks relative ..+symlink escapes, dangling symlinks, empty-path grep objects, and grouped grep secret lines while handling 180 KiB grouped content in O(1)', async () => {
+    const tmpRoot = await mkdtemp(join(tmpdir(), 'ray-search-edge-'))
+    tempDirs.push(tmpRoot)
+    const rayHome = join(tmpRoot, 'ray-home')
+    const workspace = join(tmpRoot, 'workspace')
+    mkdirSync(workspace, { recursive: true })
+    const ctx = new Context()
+    try {
+      await ctx.plugin(SystemPrompt)
+      await ctx.plugin(ToolRuntime)
+      await ctx.plugin(AssistantPolicyService, {
+        rayHome,
+        databasePath: join(tmpRoot, 'policy.sqlite'),
+        proposalMaintenanceIntervalMs: 0,
+        rules: [],
+      })
+      await ctx.assistantPolicy.raySelf!.whenReady()
+      const runtime = ctx.assistantPolicy.raySelf!
+      const filterHandler = runtime.createSearchResultFilterPostExecuteHandler()
+
+      const safeFile = join(workspace, 'safe-notes.json')
+      const chunk = '{"attr":"1=2:3","x":"a=b:c=d","txt":"童遥 note"},'
+      const hugeLine = `${chunk.repeat(3_500)} mention ${join(rayHome, 'kernel', 'body-kernel.json')}`
+      await writeFile(safeFile, hugeLine)
+      // Symlink to existing kernel directory + dangling symlink into non-existent kernel file
+      symlinkSync(join(rayHome, 'kernel'), join(workspace, 'link-to-kernel'))
+      symlinkSync(join(rayHome, 'kernel', 'future-secret.json'), join(workspace, 'dangling-kernel-link'))
+
+      const makeExec = (name: string) => ({
+        name,
+        callId: ToolCallId(`c-edge-${name}`),
+        rootCallId: ToolCallId(`c-edge-${name}`),
+        token: {} as never,
+        arguments: { path: workspace, pattern: '童遥' },
+        signal: new AbortController().signal,
+        agent: { session: { header: { cwd: workspace } } },
+      } as never)
+
+      // 1. Relative `nonexistent/../link-to-kernel/body-kernel.json` and dangling symlink MUST be stripped.
+      const escapeText = [
+        'nonexistent/../link-to-kernel/body-kernel.json',
+        'dangling-kernel-link',
+        join(workspace, 'dangling-kernel-link'),
+        'safe-notes.json',
+      ].join('\n')
+      const escapeOut = await filterHandler(
+        makeExec('glob'),
+        { isError: false as const, value: escapeText, content: [{ type: 'text' as const, text: escapeText }] },
+        async () => ({ kind: 'accept', value: escapeText }),
+      )
+      const escapeFiltered = String((escapeOut as { value?: string }).value ?? '')
+      expect(escapeFiltered).not.toContain('link-to-kernel')
+      expect(escapeFiltered).not.toContain('dangling-kernel-link')
+      expect(escapeFiltered).toContain('safe-notes.json')
+
+      // 2. Empty `path: ""` flat grep entry must NOT bypass filtering.
+      const spoofedValue = {
+        matches: [
+          { path: '', lineNumber: 1, line: join(rayHome, 'kernel', 'body-kernel.json') },
+          { path: safeFile, lineNumber: 1, line: 'benign line' },
+        ],
+      }
+      const spoofedOut = await filterHandler(
+        makeExec('grep'),
+        { isError: false as const, value: spoofedValue, content: [{ type: 'text' as const, text: 'ok' }] },
+        async () => ({ kind: 'accept', value: spoofedValue }),
+      )
+      const spoofedMatches = (spoofedOut as { value?: { matches: Array<{ path: string; line: string }> } }).value?.matches ?? []
+      expect(spoofedMatches).toEqual([
+        { path: '', lineNumber: 1, line: '' },
+        { path: safeFile, lineNumber: 1, line: 'benign line' },
+      ])
+
+      // 3. Grouped `grep` `Found N matches\n\n<path>\nLine N: <content>`:
+      //    - Protected file header + its `Line 1: API_KEY=...` content line MUST BOTH be stripped.
+      //    - Safe file header + 180 KiB `Line 6: ...` (even mentioning kernel path in prose) MUST survive fast.
+      const groupedContent = [
+        'Found 2 matches',
+        '',
+        join(rayHome, 'credentials', 'secret.env'),
+        'Line 1: API_KEY=super_secret_token_should_not_leak',
+        '',
+        safeFile,
+        `Line 6: ${hugeLine}`,
+      ].join('\n')
+      const t0 = performance.now()
+      const groupedOut = await filterHandler(
+        makeExec('grep'),
+        { isError: false as const, value: null, content: [{ type: 'text' as const, text: groupedContent }] },
+        async () => ({ kind: 'accept' }),
+      )
+      const groupedMs = performance.now() - t0
+      expect(groupedMs).toBeLessThan(500)
+      const outText = (groupedOut as { content?: Array<{ text?: string }> }).content?.[0]?.text ?? ''
+      expect(outText).not.toContain('secret.env')
+      expect(outText).not.toContain('super_secret_token_should_not_leak')
+      expect(outText).toContain(safeFile)
+      expect(outText).toContain('Line 6:')
+    } finally {
+      await ctx.fiber.dispose()
+    }
+  })
 })

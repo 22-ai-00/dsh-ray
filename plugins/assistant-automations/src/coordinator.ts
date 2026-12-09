@@ -166,6 +166,13 @@ export interface AutomationCoordinatorOptions {
   hostExecutors?: HostAutomationExecutorRegistry
   incidentAlerts?: AutomationIncidentAlertMode
   onIncidentSuppressed?: (incident: AutomationIncident) => void
+  /** Bounded retention for completed scheduled occurrences/runs and `occ-*.json` artifacts. */
+  retainCompletedRunsPerAutomation?: number
+  completedRunMinAgeMs?: number
+  unattachedOutboxMinAgeMs?: number
+  /** Interval between retention sweeps (`0` disables periodic retention). Default 10 minutes. */
+  retentionIntervalMs?: number
+  retentionBatchLimit?: number
 }
 
 export type AutomationIncidentAlertMode = 'deliver' | 'silent'
@@ -232,6 +239,15 @@ export class AutomationCoordinator {
   private readonly hostExecutors: HostAutomationExecutorRegistry
   private readonly incidentAlerts: AutomationIncidentAlertMode
   private readonly onIncidentSuppressed: ((incident: AutomationIncident) => void) | undefined
+  private readonly retainCompletedRunsPerAutomation: number
+  private readonly completedRunMinAgeMs: number
+  private readonly unattachedOutboxMinAgeMs: number
+  private readonly retentionIntervalMs: number
+  private readonly retentionBatchLimit: number
+  private nextRetentionAt = 0
+  private retentionCursors = new Map<string, Readonly<{ scheduledAt: number; id: string }>>()
+  private unattachedEvidenceSince: number | undefined
+  private unattachedEvaluationSince: number | undefined
   private readonly active = new Map<string, { controller: AbortController; promise: Promise<void> }>()
   private readonly activeEvaluations = new Map<string, Promise<void>>()
   private delivery: AutomationDeliveryDispatcher | undefined
@@ -264,6 +280,11 @@ export class AutomationCoordinator {
     this.hostExecutors = options.hostExecutors ?? new HostAutomationExecutorRegistry()
     this.incidentAlerts = options.incidentAlerts ?? 'deliver'
     this.onIncidentSuppressed = options.onIncidentSuppressed
+    this.retainCompletedRunsPerAutomation = options.retainCompletedRunsPerAutomation ?? 200
+    this.completedRunMinAgeMs = options.completedRunMinAgeMs ?? 3_600_000
+    this.unattachedOutboxMinAgeMs = options.unattachedOutboxMinAgeMs ?? 86_400_000
+    this.retentionIntervalMs = options.retentionIntervalMs ?? 600_000
+    this.retentionBatchLimit = options.retentionBatchLimit ?? 200
   }
 
   start(): void {
@@ -331,6 +352,57 @@ export class AutomationCoordinator {
       this.launch(claimed)
     }
     this.dispatchPendingIncidentAlerts()
+    this.runBoundedRetention(now)
+  }
+
+  private runBoundedRetention(now: number): void {
+    if (this.retentionIntervalMs <= 0 || now < this.nextRetentionAt) return
+    const unattachedGraceMs = Math.min(this.unattachedOutboxMinAgeMs, 60_000)
+    if (this.outcomeRecorder === undefined) {
+      this.unattachedEvidenceSince ??= now
+    } else {
+      this.unattachedEvidenceSince = undefined
+    }
+    if (this.evaluationRecorder === undefined) {
+      this.unattachedEvaluationSince ??= now
+    } else {
+      this.unattachedEvaluationSince = undefined
+    }
+    const pruneStaleUnattachedEvidence = this.outcomeRecorder === undefined
+      && this.unattachedEvidenceSince !== undefined
+      && (now - this.unattachedEvidenceSince) >= unattachedGraceMs
+    const pruneStaleUnattachedEvaluations = this.evaluationRecorder === undefined
+      && this.unattachedEvaluationSince !== undefined
+      && (now - this.unattachedEvaluationSince) >= unattachedGraceMs
+    try {
+      const pruned = this.store.pruneCompletedScheduledHistory({
+        now,
+        retainPerAutomation: this.retainCompletedRunsPerAutomation,
+        minAgeMs: Math.max(this.completedRunMinAgeMs, this.misfireGraceMs * 2),
+        batchLimit: this.retentionBatchLimit,
+        pruneStaleUnattachedEvidence,
+        pruneStaleUnattachedEvaluations,
+        unattachedOutboxMinAgeMs: this.unattachedOutboxMinAgeMs,
+        maxScanPerAutomation: Math.max(this.retentionBatchLimit * 4, 500),
+        cursors: this.retentionCursors,
+      })
+      this.retentionCursors = new Map(pruned.nextCursors)
+      for (const ref of pruned.artifactRefs) {
+        try {
+          this.artifacts.remove(ref)
+        } catch {
+          // Best-effort artifact file cleanup; never disturb the scheduler loop.
+        }
+      }
+      // If a backlog filled the batch cap, continue draining at a bounded cadence
+      // until caught up, then return to the normal 10-minute sweep interval.
+      const nextDelayMs = pruned.prunedOccurrences >= this.retentionBatchLimit
+        ? Math.min(this.retentionIntervalMs, Math.max(1_000, this.tickIntervalMs))
+        : this.retentionIntervalMs
+      this.nextRetentionAt = now + nextDelayMs
+    } catch {
+      this.nextRetentionAt = now + this.retentionIntervalMs
+    }
   }
 
   setDeliveryDispatcher(delivery: AutomationDeliveryDispatcher | undefined): void {
@@ -346,11 +418,13 @@ export class AutomationCoordinator {
    */
   setOutcomeRecorder(recorder: AutomationOutcomeRecorder | undefined): void {
     this.outcomeRecorder = recorder
+    this.unattachedEvidenceSince = recorder === undefined ? this.now() : undefined
   }
 
   /** Attach the optional unified Evaluation sink without coupling it to Evolution. */
   setEvaluationRecorder(recorder: AutomationEvaluationRecorder | undefined): void {
     this.evaluationRecorder = recorder
+    this.unattachedEvaluationSince = recorder === undefined ? this.now() : undefined
     if (recorder !== undefined && !this.stopped) this.dispatchPendingEvaluations()
   }
 

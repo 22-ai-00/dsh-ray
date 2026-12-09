@@ -14,10 +14,9 @@ import {
 } from '../src/command-catalog.js'
 
 describe('Delivery canonical command catalog', () => {
-  test('defines all 15 active M2 Delivery commands including /config without dead shortcuts', () => {
+  test('defines all 14 active M2 Delivery commands including /config without /new, /clear, or dead shortcuts', () => {
     const names = DELIVERY_COMMAND_CATALOG.map(entry => entry.name)
     expect(names).toEqual([
-      'new',
       'stop',
       'status',
       'model',
@@ -47,7 +46,7 @@ describe('Delivery canonical command catalog', () => {
       }
     }
 
-    for (const dead of ['sessions', 'cd', 'ws', 'get', 'goal', 'plan']) {
+    for (const dead of ['new', 'clear', 'sessions', 'cd', 'ws', 'get', 'goal', 'plan']) {
       expect(seenTokens.has(dead)).toBe(false)
       expect(findDeliveryCommandDescriptor(dead)).toBeUndefined()
     }
@@ -55,8 +54,9 @@ describe('Delivery canonical command catalog', () => {
   })
 
   test('resolves primary names and aliases case-insensitively with optional leading slash', () => {
-    expect(findDeliveryCommandDescriptor('new')?.name).toBe('new')
-    expect(findDeliveryCommandDescriptor('/CLEAR')?.name).toBe('new')
+    expect(findDeliveryCommandDescriptor('new')).toBeUndefined()
+    expect(findDeliveryCommandDescriptor('/CLEAR')).toBeUndefined()
+    expect(findDeliveryCommandDescriptor('stop')?.name).toBe('stop')
     expect(findDeliveryCommandDescriptor('session')?.name).toBe('status')
     expect(findDeliveryCommandDescriptor('/permissions')?.name).toBe('permission')
     expect(findDeliveryCommandDescriptor('UPGRADE')?.name).toBe('update')
@@ -68,7 +68,9 @@ describe('Delivery canonical command catalog', () => {
 
   test('renders plain /help and card markdown lines consistently from canonical entries', () => {
     const plainWithoutNative = formatDeliverySessionHelp([])
-    expect(plainWithoutNative.startsWith(`${DELIVERY_HELP_HEADER}\n- /new`)).toBe(true)
+    expect(plainWithoutNative.startsWith(`${DELIVERY_HELP_HEADER}\n- /stop`)).toBe(true)
+    expect(plainWithoutNative).not.toContain('/new')
+    expect(plainWithoutNative).not.toContain('/clear')
     expect(plainWithoutNative).not.toContain(DELIVERY_HELP_PRESET_HEADER)
     for (const entry of DELIVERY_COMMAND_CATALOG) {
       expect(plainWithoutNative).toContain(`- ${formatDeliveryCommandPlainUsage(entry)}：${entry.helpDescription}`)
@@ -87,13 +89,13 @@ describe('Delivery canonical command catalog', () => {
 
   test('produces deduplicated Lark slash command specs and includes compact only when active', () => {
     const baseSpecs = listLarkSlashCommandSpecs()
-    expect(baseSpecs).toHaveLength(15)
-    expect(baseSpecs.find(spec => spec.name === 'new')?.description).toBe('开始空白新会话，旧会话保留')
+    expect(baseSpecs).toHaveLength(14)
+    expect(baseSpecs.find(spec => spec.name === 'stop')?.description).toBe('停止当前任务，保留会话与上下文')
     expect(baseSpecs.some(spec => spec.name === 'config')).toBe(true)
     expect(baseSpecs.some(spec => spec.name === 'workflow')).toBe(true)
     expect(baseSpecs.some(spec => spec.name === 'veto')).toBe(true)
     expect(baseSpecs.some(spec => spec.name === 'tickets')).toBe(true)
-    expect(baseSpecs.some(spec => ['clear', 'session', 'permissions', 'upgrade', 'compact', 'sessions', 'plan'].includes(spec.name))).toBe(false)
+    expect(baseSpecs.some(spec => ['new', 'clear', 'session', 'permissions', 'upgrade', 'compact', 'sessions', 'plan'].includes(spec.name))).toBe(false)
 
     const withCompact = listLarkSlashCommandSpecs({
       activeNativeCommandNames: ['compact', 'plan'],

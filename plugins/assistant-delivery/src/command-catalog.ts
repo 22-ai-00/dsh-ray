@@ -41,17 +41,6 @@ export const DELIVERY_COMMAND_CATEGORIES: Readonly<Record<DeliveryCommandCategor
  */
 export const DELIVERY_COMMAND_CATALOG: readonly DeliveryCommandDescriptor[] = Object.freeze([
   Object.freeze({
-    name: 'new',
-    aliases: Object.freeze(['clear']),
-    category: 'session',
-    helpDescription: '开始空白新会话，旧会话保留',
-    shortcutDescription: '开始空白新会话，旧会话保留',
-    ownerOnly: false,
-    dmOnly: false,
-    zeroArgs: true,
-    allowAttachments: true,
-  }),
-  Object.freeze({
     name: 'stop',
     aliases: Object.freeze([]),
     category: 'session',

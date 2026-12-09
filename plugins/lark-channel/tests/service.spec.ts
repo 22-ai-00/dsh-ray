@@ -424,7 +424,7 @@ describe('Lark Cordis service', () => {
     }
     ctx.provide('assistantDelivery', {
       listSlashCommands: () => [
-        { name: 'new', description: '开始空白新会话，旧会话保留' },
+        { name: 'stop', description: '停止当前任务，保留会话与上下文' },
         { name: 'help', description: '显示当前实际可用命令' },
       ],
       registerAdapter: async (adapter: DeliveryAdapter) => {

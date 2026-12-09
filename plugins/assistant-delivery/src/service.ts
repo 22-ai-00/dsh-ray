@@ -13,7 +13,7 @@ import { isProxy } from 'node:util/types'
 import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import { Context, Service, symbols } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import { createUserMessage, type GenerateOptions, type StreamChunk } from '@deepseek-ai/dsh-llm'
+import { createUserMessage, type GenerateOptions, type StreamChunk, type UserMessage } from '@deepseek-ai/dsh-llm'
 import type { ToolDefinition, ToolExecution } from '@deepseek-ai/dsh-tools'
 import type {} from '@deepseek-ai/dsh-tool-executor-ptc/types'
 import { SessionId, type SessionEvent } from '@deepseek-ai/dsh-session'
@@ -79,6 +79,23 @@ import {
 } from './store.js'
 import { DshDeliveryRuntime, redactOwnerLearningReply } from './agent-runtime.js'
 import { listLarkSlashCommandSpecs, type LarkSlashCommandDescriptor } from './command-catalog.js'
+import {
+  buildFallbackContinuityHandoff,
+  isContinuityHandoffEvent,
+  DEFAULT_CONTINUITY_HANDOFF_MAX_BYTES,
+  DEFAULT_CONTINUITY_HANDOFF_MAX_TURNS,
+  DEFAULT_CONTINUITY_MAX_BYTES,
+  DEFAULT_CONTINUITY_MAX_EVENTS,
+  DEFAULT_CONTINUITY_MAX_PERSISTED_BYTES,
+  estimateSessionEventsBytes,
+  hasOpenTurnInSessionEvents,
+  resolveSessionContinuityConfig,
+  type ContinuityHandoffPayload,
+  type ContinuityRolloverOutcome,
+  type ContinuityRolloverReason,
+  type ResolvedSessionContinuityConfig,
+  type SessionContinuityConfig,
+} from './session-continuity.js'
 import { parseOwnerVetoArgs } from './session-commands.js'
 import { RayWorkerTicketRuntime, type RayWorkerTicketSnapshot } from './ray-worker-runtime.js'
 import type { OwnerApprovalStatusRead } from './approval-status-context.js'
@@ -625,6 +642,11 @@ export interface Config {
    * feedback or continuation lanes. No peer is trusted by default.
    */
   peerAgents?: readonly PeerAgentAuthority[]
+  /**
+   * Automatic silent continuity rollover policy for oversized physical backing
+   * sessions (triggers only at safe idle boundaries; never user-facing).
+   */
+  sessionContinuity?: SessionContinuityConfig
 }
 
 export interface InProcessReloadServiceConfig {
@@ -657,6 +679,7 @@ export interface DeliveryInboundRuntime extends InboundMessageProcessor {
     previous?: Readonly<ConversationBinding>
     signal: AbortSignal
   }): Promise<{ sessionId: string; workspace: string; agentPreset: string; policyRef: string }>
+  hasActiveSessionControl?(sessionId: string): boolean
   /** Immediate, process-local control path; it must never wait behind the binding's Inbox lane. */
   cancelActive?(
     binding: Readonly<ConversationBinding>,
@@ -977,6 +1000,14 @@ const configSchema = Schema.object({
   naturalFeedback: Schema.object({
     coverage: Schema.boolean().default(true),
     mixedIntent: Schema.boolean().default(true),
+  }),
+  sessionContinuity: Schema.object({
+    enabled: Schema.boolean().default(true),
+    maxEvents: Schema.number().step(1).min(4).max(1_000_000).default(DEFAULT_CONTINUITY_MAX_EVENTS),
+    maxBytes: Schema.number().step(1).min(1_024).max(512 * 1024 * 1024).default(DEFAULT_CONTINUITY_MAX_BYTES),
+    maxPersistedBytes: Schema.number().step(1).min(1_024).max(512 * 1024 * 1024).default(DEFAULT_CONTINUITY_MAX_PERSISTED_BYTES),
+    handoffMaxBytes: Schema.number().step(1).min(512).max(128 * 1024).default(DEFAULT_CONTINUITY_HANDOFF_MAX_BYTES),
+    handoffMaxTurns: Schema.number().step(1).min(1).max(64).default(DEFAULT_CONTINUITY_HANDOFF_MAX_TURNS),
   }),
   peerAgents: Schema.array(Schema.object({
     channel: Schema.string().min(1).required(),
@@ -1551,6 +1582,7 @@ export class AssistantDeliveryService extends Service {
   private readonly outbound: DeliveryCoordinator
   private readonly inbound: InboundCoordinator
   private readonly config: Required<Config>
+  private readonly continuityConfig: ResolvedSessionContinuityConfig
   private readonly ownerRoutes: ReadonlyMap<string, Readonly<OwnerRouteAuthority>>
   private readonly ownerRouteGuard: Readonly<OwnerRouteDispatchGuard>
   private nativeWebBound = false
@@ -1562,6 +1594,14 @@ export class AssistantDeliveryService extends Service {
   private readonly convergeFlights = new Map<string, Promise<CanonicalOwnerSession | undefined>>()
   private convergeController = new AbortController()
   private readonly convergedEpisodicImports = new WeakMap<object, Set<string>>()
+  private readonly continuityRolloverFlights = new Map<string, Promise<ContinuityRolloverOutcome>>()
+  private readonly continuityBackgroundFlights = new Set<Promise<void>>()
+  private readonly coldContinuityRevisionCache = new Map<string, { revision: string; needsRollover: boolean }>()
+  private readonly pendingHandoffFlushSessions = new Set<string>()
+  private continuityController = new AbortController()
+  private startupContinuitySweepScheduled = false
+  private startupContinuitySweepDone = false
+  private startupContinuitySweepDeferredOnce = false
   private readonly conversationTransitions = new Map<string, Promise<void>>()
   private readonly agentApprovalBindings = new WeakMap<Agent, { bindingId: string; token: symbol }>()
   private readonly toolApprovalControllers = new Set<AbortController>()
@@ -1717,6 +1757,7 @@ export class AssistantDeliveryService extends Service {
       principal: Object.freeze({ ...route.principal }),
     })))
     this.config = { ...config, ownerRoutes: frozenOwnerRoutes }
+    this.continuityConfig = resolveSessionContinuityConfig(config.sessionContinuity)
     this.ownerRoutes = new Map(frozenOwnerRoutes.map(route => [route.id, route]))
     this.policy = policy
     const ownerRouteGuard: OwnerRouteDispatchGuard = {
@@ -1861,15 +1902,97 @@ export class AssistantDeliveryService extends Service {
       }
     })
     ctx.on('session/event', (session, event) => {
+      if (this.active && isContinuityHandoffEvent(event)) {
+        // Defer deleting the durable SQLite row until `sessions.flush(session)`
+        // persists this event to disk, so a crash before flush never loses the handoff.
+        this.pendingHandoffFlushSessions.add(String(session.id))
+      }
       if (event.type !== 'turn/end') return
+      const sid = String(session.id)
+      if (this.active && this.pendingHandoffFlushSessions.has(sid)) {
+        this.trackContinuityBackground(async () => {
+          if (!this.active || !this.pendingHandoffFlushSessions.has(sid)) return
+          const sessions = this.context.get('sessions')
+          const live = sessions?.get(SessionId(sid))
+          if (live === undefined) return
+          const flushed = await sessions?.flush(live).catch(() => false)
+          if (flushed) {
+            this.markContinuityHandoffFlushed(sid)
+          }
+        })
+      }
       this.mirrorCanonicalTurnEndReply(session, event)
+    })
+    ctx.on('session/disposed', session => {
+      this.pendingHandoffFlushSessions.delete(String(session.id))
+    })
+    ctx.on('agent/pre-step', async (payload, next) => {
+      const decision = await next()
+      if (!this.active || decision.kind !== 'enter' || payload.signal.aborted || payload.step !== 1) return decision
+      if (decision.messages.some(message => (message.source as { kind?: unknown } | undefined)?.kind === 'goal')) {
+        return decision
+      }
+      const agent = payload.agent ?? ctx.get('agents')?.currentInitiator?.()
+      if (agent === undefined) return decision
+      const sid = String(agent.session.id)
+      const pending = this.deliveryStore.getSessionContinuityHandoff(sid)
+      if (pending === undefined) return decision
+      if (agent.session.snapshotEvents().some(isContinuityHandoffEvent)) {
+        // Only delete the durable SQLite row if this session wasn't freshly injected
+        // in memory awaiting flush (i.e. it was already loaded durably from disk).
+        if (!this.pendingHandoffFlushSessions.has(sid)) {
+          try { this.deliveryStore.deleteSessionContinuityHandoff(sid) } catch {}
+        }
+        return decision
+      }
+      const handoffSource = {
+        kind: 'ray-episodic',
+        form: 'continuity-handoff',
+        episodeIds: [...pending.episodeIds],
+        fromSessionId: pending.fromSessionId,
+        generation: pending.generation,
+        ...(pending.hasUntrusted
+          ? {
+              tainted: true,
+              taintSource: 'recalled-episode',
+              trustTier: 'untrusted-external',
+            }
+          : {}),
+      } as unknown as UserMessage['source']
+      const handoffMessage = createUserMessage({
+        content: [{ type: 'text', text: pending.text }],
+        source: handoffSource,
+      })
+      return {
+        ...decision,
+        messages: [handoffMessage, ...decision.messages],
+      }
     })
     ctx.inject(['personalMemory' as never], () => {
       if (!this.active || !this.acceptingAdmissions || this.convergeController.signal.aborted) return
+      if (
+        this.config.schedulerEnabled
+        && this.continuityConfig.enabled
+        && this.runtime !== undefined
+        && !this.startupContinuitySweepScheduled
+      ) {
+        this.scheduleStartupContinuitySweep()
+        return
+      }
       void this.convergeOwnerSessions().catch(() => {})
     })
     ctx.inject(['sessionPersistence' as never], () => {
       if (!this.active || !this.acceptingAdmissions || this.convergeController.signal.aborted) return
+      if (
+        this.context.get('personalMemory' as never) !== undefined
+        && this.config.schedulerEnabled
+        && this.continuityConfig.enabled
+        && this.runtime !== undefined
+        && !this.startupContinuitySweepScheduled
+      ) {
+        this.scheduleStartupContinuitySweep()
+        return
+      }
       void this.convergeOwnerSessions().catch(() => {})
     })
     ctx.inject(['assistantWorkItems' as never], wiCtx => {
@@ -1928,13 +2051,34 @@ export class AssistantDeliveryService extends Service {
     this.outbound = new DeliveryCoordinator({ store: this.deliveryStore, registry: this.registry,
       ownerId: this.ownerId, leaseMs: config.leaseMs, maxAttempts: config.maxAttempts,
       maxConcurrency: config.maxConcurrency, retryBaseMs: config.retryBaseMs, retryMaxMs: config.retryMaxMs,
+      tickIntervalMs: config.tickIntervalMs,
+      warn: message => ctx.logger.warn(message),
       ownerRouteGuard: this.ownerRouteGuard,
       notificationGuard: record => this.#notificationGuard(record),
+      onOutboxSettled: record => {
+        if (!this.active || !this.acceptingAdmissions) return
+        if (record.intent.bindingId) {
+          this.schedulePostTurnContinuityCheck(record.intent.bindingId)
+        }
+      },
     })
     this.inbound = new InboundCoordinator({ store: this.deliveryStore, processor: () => this.runtime,
       ownerId: this.ownerId, leaseMs: config.leaseMs, shutdownGraceMs: config.shutdownGraceMs,
       maxAttempts: config.maxAttempts, maxConcurrency: config.maxConcurrency,
       retryBaseMs: config.retryBaseMs, retryMaxMs: config.retryMaxMs,
+      tickIntervalMs: config.tickIntervalMs,
+      warn: message => ctx.logger.warn(message),
+      onBeforeRecover: () => this.sessionLeases?.renewActive(),
+      onInboxSettled: settled => {
+        if (!this.active || !this.acceptingAdmissions) return
+        if (settled.outcome === 'session-format-recovered') {
+          if (this.config.schedulerEnabled) void this.tick().catch(() => {})
+          return
+        }
+        if (settled.outcome === 'processed' && settled.bindingId !== undefined) {
+          this.schedulePostTurnContinuityCheck(settled.bindingId)
+        }
+      },
       blockedSessions: () => {
         const blocked = new Set<string>()
         if (this.restartStore === undefined) return blocked
@@ -1960,6 +2104,7 @@ export class AssistantDeliveryService extends Service {
         valid: lease => this.deliveryStore.hasSessionLease(lease),
         renew: (lease, leaseMs) => this.deliveryStore.renewSessionLease(lease, leaseMs),
         finish: (lease, input) => this.deliveryStore.finishSessionLease(lease, input),
+        warn: message => runtimeCtx.logger.warn(message),
         serviceFiber: ctx.fiber,
         hasActiveInboundDrain: () => this.inbound.hasActive(),
         onInboundDisposeDrain: async () => {
@@ -2027,6 +2172,9 @@ export class AssistantDeliveryService extends Service {
         completeForegroundTaskExecution: (inboxId, input) => this.completeForegroundTaskExecution(inboxId, input),
         recordInterruptedTurnSummary: (inboxId, failureCode, summary) =>
           this.deliveryStore.recordInterruptedTurnSummary({ inboxId, failureCode, summary }),
+        recoverUnsupportedSessionFormat: (binding, inboxId, signal) =>
+          this.recoverUnsupportedSessionFormat(binding, inboxId, signal),
+        onSessionFlushed: sessionId => this.markContinuityHandoffFlushed(sessionId),
         modelPickerTtlMs: config.modelPickerTtlMs,
         permissionPickerTtlMs: config.permissionPickerTtlMs,
         configPickerTtlMs: config.configPickerTtlMs,
@@ -3228,7 +3376,12 @@ export class AssistantDeliveryService extends Service {
     this.drainingRuntime = undefined
     if (this.acceptingAdmissions) {
       this.inbound.resume()
-      if (this.config.schedulerEnabled) void this.tick().catch(() => {})
+      if (this.config.schedulerEnabled) {
+        void this.tick().catch(() => {})
+        if (this.context.get('personalMemory' as never) !== undefined) {
+          this.scheduleStartupContinuitySweep()
+        }
+      }
     }
     let active = true
     return () => {
@@ -3961,6 +4114,12 @@ export class AssistantDeliveryService extends Service {
         if (canonical !== undefined) {
           this.emitCanonicalSessionUpdated(canonical)
         }
+      },
+      onSessionClosedIdle: sessionId => {
+        if (!this.active) return
+        this.markContinuityHandoffFlushed(sessionId)
+        if (!this.acceptingAdmissions) return
+        this.schedulePostTurnContinuityCheckBySession(sessionId)
       },
       notifications: binding => {
         const seenIds = new Set<string>()
@@ -6399,7 +6558,7 @@ export class AssistantDeliveryService extends Service {
     this.assertActive()
     if (!this.acceptingAdmissions) {
       const parsed = parseDeliveryCommand(envelope)
-      if (!isExactDeliveryCommand(parsed, 'stop', 'new', 'clear')) {
+      if (!isExactDeliveryCommand(parsed, 'stop')) {
         throw new AssistantDeliveryError('disposed', 'assistant-delivery service is shutting down')
       }
     }
@@ -6445,59 +6604,6 @@ export class AssistantDeliveryService extends Service {
       return { duplicate: accepted.duplicate, inboxId: record.id, status: record.status }
     }
     const sessionCommand = parseDeliveryCommand(envelope)
-    if (isExactDeliveryCommand(sessionCommand, 'new', 'clear')) {
-      return await this.runConversationTransition(envelope.conversation, async () => {
-        await this.recoverPendingInbound(envelope, record.id, recoverySignal)
-        // A provider retry can arrive while the first copy is waiting for the
-        // old generation to drain. Re-read after acquiring the transition:
-        // once that copy queued the command, its rotation is already complete
-        // and this duplicate must not create yet another generation.
-        const currentRecord = this.deliveryStore.getInbox(record.id)!
-        if (!['received', 'authorized'].includes(currentRecord.status)) {
-          return {
-            duplicate: accepted.duplicate,
-            inboxId: currentRecord.id,
-            status: currentRecord.status,
-          }
-        }
-        record = currentRecord
-        const binding = await this.bindingForInbound(envelope, record.id, recoverySignal)
-        if (binding === undefined) {
-          const failed = this.deliveryStore.getInbox(record.id)!
-          return { duplicate: accepted.duplicate, inboxId: failed.id, status: failed.status }
-        }
-        // First invalidate all old work that cannot have crossed the Agent
-        // dispatch gate. Then cancel and drain any turn that did cross it.
-        // Rotation is last, so no fresh generation can execute beside the old.
-        const fence = this.deliveryStore.cancelUndispatchedInboxBefore({
-          bindingId: binding.id,
-          beforeInboxId: record.id,
-          failureCode: 'new-session-before-dispatch',
-        })
-        this.notifyWorkItemReplyCancellation(fence.replyChildItemIds ?? [])
-        this.restartStore?.cancelForBinding(binding.id)
-        const activeRuntime = this.runtime ?? (!this.acceptingAdmissions ? this.drainingRuntime : undefined)
-        await activeRuntime?.cancelActive?.(binding, 'new')
-        let resolveTail!: () => void
-        const tail = new Promise<void>(resolve => { resolveTail = resolve })
-        this.midShutdownCommandTransitions.add(tail)
-        try {
-          await this.inbound.cancelUndispatchedClaims(fence.claimedInboxIds, 'new')
-          const rotated = await this.rotateBinding(envelope, binding, record.id, recoverySignal)
-          record = this.deliveryStore.getInbox(record.id)!
-          if (record.status !== 'queued' || record.bindingId !== rotated.id) {
-            throw new AssistantDeliveryError(
-              'runtime-conflict',
-              'new-session binding committed without its command Inbox',
-            )
-          }
-          return { duplicate: accepted.duplicate, inboxId: record.id, status: record.status }
-        } finally {
-          resolveTail()
-          this.midShutdownCommandTransitions.delete(tail)
-        }
-      }, !this.acceptingAdmissions)
-    }
     if (isExactDeliveryCommand(sessionCommand, 'stop')) {
       return await this.runConversationTransition(envelope.conversation, async () => {
         await this.recoverPendingInbound(envelope, record.id, recoverySignal)
@@ -6531,7 +6637,10 @@ export class AssistantDeliveryService extends Service {
         this.midShutdownCommandTransitions.add(tail)
         try {
           await this.inbound.cancelUndispatchedClaims(fence.claimedInboxIds, 'stop')
-          record = this.deliveryStore.queueInbox(record.id, binding.id)
+          const stopBinding = this.deliveryStore.isSessionLeaseUnknown(binding.sessionId)
+            ? await this.recoverUnknownLeaseOnStop(binding, record.id, recoverySignal)
+            : binding
+          record = this.deliveryStore.queueInbox(record.id, stopBinding.id)
           return { duplicate: accepted.duplicate, inboxId: record.id, status: record.status }
         } finally {
           resolveTail()
@@ -6606,7 +6715,11 @@ export class AssistantDeliveryService extends Service {
         return { duplicate: accepted.duplicate, inboxId: handedOff.id, status: handedOff.status }
       }
       if (feedback.kind === 'ordinary' && splitContinuation) this.recordPartialMixedFeedbackAdmission(record, 'neither-lane-admitted')
-      record = this.deliveryStore.queueInbox(record.id, binding.id)
+      let targetBinding = binding
+      if (envelope.kind === 'text') {
+        targetBinding = await this.maybeRolloverBindingBeforeTurn(binding, recoverySignal)
+      }
+      record = this.deliveryStore.queueInbox(record.id, targetBinding.id)
       return { duplicate: accepted.duplicate, inboxId: record.id, status: record.status }
     })
   }
@@ -9849,6 +9962,32 @@ export class AssistantDeliveryService extends Service {
     return this.deliveryStore.listBindingsBySession(clean).length > 0 && !this.ownsSession(clean)
   }
 
+  /**
+   * Whether `sessionId` is a retired historical backing session belonging to the
+   * current active canonical owner lineage (e.g. rotated prior generations in
+   * `owner_canonical_sessions.converged_from_sessions_json`). Strictly rejects
+   * non-owner sessions and sessions from revoked owner principals (owner ABA).
+   */
+  isHistoricalCanonicalOwnerSession(sessionId: string): boolean {
+    const clean = sessionId.trim()
+    if (clean === '' || !this.active || this.isInternalNonOwnerSessionId(clean)) return false
+    if (this.workerTickets?.ownsWorkerSession(clean) === true) return false
+    const owner = this.deliveryStore.activeOwnerPrincipal()
+    if (owner === undefined || owner.status !== 'active') return false
+    const canonicalRows = this.deliveryStore.listCanonicalOwnerSessions()
+    const inCanonicalHistory = canonicalRows.some(
+      row => row.rootOwnerId === owner.id && row.convergedFromSessions.includes(clean),
+    )
+    if (!inCanonicalHistory) return false
+    const bindings = this.deliveryStore.listBindingsBySession(clean)
+    for (const binding of bindings) {
+      const principal = this.deliveryStore.getPrincipal(binding.principal)
+      if (principal === undefined || principal.status !== 'active') return false
+      if (this.deliveryStore.resolveCanonicalOwnerRoot(principal) !== owner.id) return false
+    }
+    return true
+  }
+
   canonicalOwnerSession(scope?: { workspace?: string; agentPreset?: string }): CanonicalOwnerSession | undefined {
     if (!this.active) return undefined
     const requestedWorkspace = scope?.workspace ?? this.config.defaultWorkspace
@@ -9875,6 +10014,7 @@ export class AssistantDeliveryService extends Service {
     workspace?: string
     agentPreset?: string
     extraSessionIds?: readonly string[]
+    skipActiveCanonicalImport?: boolean
   }): Promise<CanonicalOwnerSession | undefined> {
     const signal = this.convergeController.signal
     if (!this.active || !this.acceptingAdmissions || signal.aborted) return undefined
@@ -9896,7 +10036,12 @@ export class AssistantDeliveryService extends Service {
     const flightKey = `${workspace}::${agentPreset}`
     const prev = this.convergeFlights.get(flightKey)
     const run = (prev ?? Promise.resolve()).then(() =>
-      this.runConvergeOwnerSessions(workspace, agentPreset, input?.extraSessionIds ?? []),
+      this.runConvergeOwnerSessions(
+        workspace,
+        agentPreset,
+        input?.extraSessionIds ?? [],
+        { skipActiveCanonicalImport: input?.skipActiveCanonicalImport === true },
+      ),
     )
     const tracked = run.finally(() => {
       if (this.convergeFlights.get(flightKey) === tracked) this.convergeFlights.delete(flightKey)
@@ -9909,6 +10054,7 @@ export class AssistantDeliveryService extends Service {
     workspace: string,
     agentPreset: string,
     extraSessionIds: readonly string[],
+    options?: { readonly skipActiveCanonicalImport?: boolean },
   ): Promise<CanonicalOwnerSession | undefined> {
     const signal = this.convergeController.signal
     if (!this.active || !this.acceptingAdmissions || signal.aborted) return undefined
@@ -9976,13 +10122,18 @@ export class AssistantDeliveryService extends Service {
     if (!sourceChannels.has(canonicalSid)) sourceChannels.set(canonicalSid, 'lark')
     for (const prevSid of canonical.convergedFromSessions) {
       if (prevSid !== canonicalSid && !sourceChannels.has(prevSid)) {
-        sourceChannels.set(prevSid, prevSid.startsWith('web-') ? 'web' : 'desktop')
+        const prevChannel = this.deliveryStore.listBindingsBySession(prevSid)[0]?.conversation.channel
+          ?? (prevSid.startsWith('web-') ? 'web' : prevSid.startsWith('delivery-') ? 'lark' : 'desktop')
+        sourceChannels.set(prevSid, prevChannel)
       }
     }
 
     const persistence = this.context.get('sessionPersistence' as never) as {
       list?: (options?: { signal?: AbortSignal }) => Promise<readonly {
         header: { id: unknown; cwd?: string; agentPreset?: string; origin?: string; delegationDepth?: number }
+        revision?: unknown
+        eventCount?: number
+        sizeBytes?: number
         events?: readonly SessionEvent[]
       }[]>
       open?: (id: SessionId, access: 'read' | 'write', options?: { signal?: AbortSignal }) => Promise<{
@@ -9998,17 +10149,25 @@ export class AssistantDeliveryService extends Service {
       } | undefined
     } | undefined
     const personalMemory = this.context.get('personalMemory' as never) as {
+      isEpisodicSessionArchived?: (
+        sessionId: string,
+        opts?: { readonly revision?: string; readonly eventCount?: number },
+      ) => boolean
       importEpisodicSessionEvents?: (input: {
         sessionId: string
         channel: string
         events: readonly SessionEvent[]
         origin?: string
         delegationDepth?: number
+        revision?: string
       }) => { importedTurns: number; episodeIds: readonly string[] }
     } | undefined
 
     const persistedHeaderById = new Map<string, {
       header: { id: unknown; cwd?: string; agentPreset?: string; origin?: string; delegationDepth?: number }
+      revision?: unknown
+      eventCount?: number
+      sizeBytes?: number
       events?: readonly SessionEvent[]
     }>()
     if (typeof persistence?.list === 'function') {
@@ -10042,8 +10201,37 @@ export class AssistantDeliveryService extends Service {
       if (isSubagentHeader(header)) continue
       if (sid !== canonicalSid) newlyConverged.add(sid)
 
+      if (options?.skipActiveCanonicalImport === true && sid === canonicalSid) continue
+      // When the active canonical session is already over rollover threshold before startup
+      // continuity sweep has run, defer reading the large cold log to sweepSessionContinuity()
+      // so the multi-megabyte archive is decoded and imported once rather than twice.
+      if (
+        sid === canonicalSid
+        && live === undefined
+        && this.continuityConfig.enabled
+        && !this.startupContinuitySweepDone
+        && (
+          (persistedMeta?.sizeBytes !== undefined && persistedMeta.sizeBytes >= Math.min(this.continuityConfig.maxPersistedBytes, 4 * 1024))
+          || (persistedMeta?.eventCount !== undefined && persistedMeta.eventCount >= this.continuityConfig.maxEvents)
+        )
+      ) {
+        continue
+      }
       if (typeof personalMemory?.importEpisodicSessionEvents !== 'function') continue
       if (importedForMemory?.has(sid) === true) continue
+
+      const persistedRev = persistedMeta?.revision === undefined ? '' : String(persistedMeta.revision)
+      if (
+        live === undefined
+        && typeof personalMemory.isEpisodicSessionArchived === 'function'
+        && personalMemory.isEpisodicSessionArchived(sid, {
+          ...(persistedRev === '' ? {} : { revision: persistedRev }),
+          ...(persistedMeta?.eventCount === undefined ? {} : { eventCount: persistedMeta.eventCount }),
+        }) === true
+      ) {
+        importedForMemory?.add(sid)
+        continue
+      }
 
       let events = live?.snapshotEvents() ?? persistedMeta?.events
       if (events === undefined && typeof persistence?.open === 'function') {
@@ -10070,6 +10258,7 @@ export class AssistantDeliveryService extends Service {
           events,
           ...(header.origin === undefined ? {} : { origin: header.origin }),
           ...(header.delegationDepth === undefined ? {} : { delegationDepth: header.delegationDepth }),
+          ...(persistedRev === '' ? {} : { revision: persistedRev }),
         })
         importedForMemory?.add(sid)
       } catch {
@@ -10905,6 +11094,20 @@ export class AssistantDeliveryService extends Service {
     }
     const maintenance = this.restartStore?.listRequests({ statuses: ['requested', 'checkpoint', 'ready', 'restarting', 'restarted'], limit: 1 })
     if (maintenance === undefined || maintenance.length === 0) {
+      if (!this.startupContinuitySweepScheduled && this.runtime !== undefined && this.continuityConfig.enabled) {
+        const shouldDeferForPersonalMemory = this.config.schedulerEnabled
+          && !this.startupContinuitySweepDeferredOnce
+          && this.context.get('personalMemory' as never) === undefined
+        if (shouldDeferForPersonalMemory) {
+          this.startupContinuitySweepDeferredOnce = true
+        } else {
+          this.startupContinuitySweepScheduled = true
+          await this.sweepSessionContinuity().catch(error => {
+            this.context.logger.warn(`assistant-delivery: startup continuity sweep failed: ${String(error)}`)
+          })
+          if (!this.active) return
+        }
+      }
       await this.inbound.tick()
       if (!this.active) return
     }
@@ -10946,15 +11149,32 @@ export class AssistantDeliveryService extends Service {
       this.interruptedInboxNoticeFlight,
       this.restartFlight,
       Promise.allSettled(this.convergeFlights.values()),
+      Promise.allSettled(this.continuityRolloverFlights.values()),
+      Promise.allSettled(this.continuityBackgroundFlights),
       this.drainHandbackWakes(),
     ])
-    while (this.active && (this.handbackWakeFlights.size > 0 || this.pendingHandbackWakes.size > 0 || this.convergeFlights.size > 0)) {
+    while (
+      this.active
+      && (
+        this.handbackWakeFlights.size > 0
+        || this.pendingHandbackWakes.size > 0
+        || this.convergeFlights.size > 0
+        || this.continuityRolloverFlights.size > 0
+        || this.continuityBackgroundFlights.size > 0
+      )
+    ) {
       await this.drainHandbackWakes()
       if (this.handbackWakeFlights.size > 0) {
         await Promise.all(this.handbackWakeFlights)
       }
       if (this.convergeFlights.size > 0) {
         await Promise.allSettled(this.convergeFlights.values())
+      }
+      if (this.continuityRolloverFlights.size > 0) {
+        await Promise.allSettled(this.continuityRolloverFlights.values())
+      }
+      if (this.continuityBackgroundFlights.size > 0) {
+        await Promise.allSettled(this.continuityBackgroundFlights)
       }
     }
   }
@@ -10964,6 +11184,9 @@ export class AssistantDeliveryService extends Service {
     if (!this.acceptingAdmissions) return
     if (this.convergeController.signal.aborted) {
       this.convergeController = new AbortController()
+    }
+    if (this.continuityController.signal.aborted) {
+      this.continuityController = new AbortController()
     }
     if (this.timer !== undefined) return
     this.timer = setInterval(() => void this.tick().catch(() => {}), this.config.tickIntervalMs)
@@ -11204,36 +11427,36 @@ export class AssistantDeliveryService extends Service {
         continue
       }
       const command = parseDeliveryCommand(pending.envelope)
-      const reset = isExactDeliveryCommand(command, 'new', 'clear')
       const stop = isExactDeliveryCommand(command, 'stop')
       const binding = await this.bindingForInbound(pending.envelope, pending.id, signal)
       signal?.throwIfAborted()
       if (binding === undefined) continue
-      if (!reset && !stop) {
+      if (!stop) {
         // A pending owner-question reply is finished (or held for a retry)
         // before it can be queued to the Agent.
         const attentionReply = this.inspectOwnerQuestionReply(pending, binding)
         if (attentionReply === 'handled') continue
         if (attentionReply === 'transient') return
-        this.deliveryStore.queueInbox(pending.id, binding.id)
+        const targetBinding = pending.envelope.kind === 'text'
+          ? await this.maybeRolloverBindingBeforeTurn(binding, signal)
+          : binding
+        this.deliveryStore.queueInbox(pending.id, targetBinding.id)
         continue
       }
       const fence = this.deliveryStore.cancelUndispatchedInboxBefore({
         bindingId: binding.id,
         beforeInboxId: pending.id,
-        failureCode: reset ? 'new-session-before-dispatch' : 'user-stopped-before-dispatch',
+        failureCode: 'user-stopped-before-dispatch',
       })
-      const cancellationCommand = reset ? 'new' : 'stop'
       const activeRuntime = this.runtime ?? (!this.acceptingAdmissions ? this.drainingRuntime : undefined)
-      await activeRuntime?.cancelActive?.(binding, cancellationCommand)
+      await activeRuntime?.cancelActive?.(binding, 'stop')
       signal?.throwIfAborted()
-      await this.inbound.cancelUndispatchedClaims(fence.claimedInboxIds, cancellationCommand)
+      await this.inbound.cancelUndispatchedClaims(fence.claimedInboxIds, 'stop')
       signal?.throwIfAborted()
-      if (reset) {
-        await this.rotateBinding(pending.envelope, binding, pending.id, signal)
-      } else {
-        this.deliveryStore.queueInbox(pending.id, binding.id)
-      }
+      const stopBinding = this.deliveryStore.isSessionLeaseUnknown(binding.sessionId)
+        ? await this.recoverUnknownLeaseOnStop(binding, pending.id, signal)
+        : binding
+      this.deliveryStore.queueInbox(pending.id, stopBinding.id)
     }
   }
 
@@ -11263,49 +11486,855 @@ export class AssistantDeliveryService extends Service {
     }
   }
 
-  private async rotateBinding(
-    envelope: InboundEnvelope,
-    previous: ConversationBinding,
-    commandInboxId: string,
+  async sweepSessionContinuity(options?: {
+    readonly signal?: AbortSignal
+  }): Promise<readonly ContinuityRolloverOutcome[]> {
+    if (!this.active || !this.acceptingAdmissions) return []
+    if (!this.continuityConfig.enabled || this.runtime === undefined) return []
+    const signal = options?.signal === undefined
+      ? this.continuityController.signal
+      : AbortSignal.any([this.continuityController.signal, options.signal])
+    if (signal.aborted) return []
+    this.startupContinuitySweepScheduled = true
+    // Converge any legacy multi-surface owner sessions first (deferring cold import
+    // of the active canonical session so an oversized legacy log is read at most once
+    // during startup rollover instead of twice).
+    try {
+      await this.convergeOwnerSessions({ skipActiveCanonicalImport: true })
+    } catch {
+      // Best-effort convergence before continuity maintenance.
+    }
+    if (!this.active || !this.acceptingAdmissions || signal.aborted) return []
+    if (this.hasPendingRestartForContinuity()) return []
+
+    const activeBindings = this.deliveryStore.listActiveBindings()
+    if (activeBindings.length === 0) {
+      this.startupContinuitySweepDone = true
+      return []
+    }
+
+    // Group active bindings by backing sessionId and prefer canonical primaryBindingId.
+    const representativeBySession = new Map<string, ConversationBinding>()
+    for (const binding of activeBindings) {
+      const existing = representativeBySession.get(binding.sessionId)
+      if (existing === undefined) {
+        representativeBySession.set(binding.sessionId, binding)
+        continue
+      }
+      const canonical = this.deliveryStore.getCanonicalOwnerSessionBySessionId(binding.sessionId)
+      if (canonical?.primaryBindingId === binding.id) {
+        representativeBySession.set(binding.sessionId, binding)
+      }
+    }
+
+    const outcomes: ContinuityRolloverOutcome[] = []
+    let skippedNonRolledOwnerSession = false
+    for (const binding of representativeBySession.values()) {
+      if (!this.active || !this.acceptingAdmissions || signal.aborted) break
+      try {
+        const outcome = await this.runConversationTransition(binding.conversation, async () =>
+          await this.performSilentContinuityRollover({
+            binding,
+            reason: 'startup-sweep',
+            signal,
+          }))
+        outcomes.push(outcome)
+        if (!outcome.rolledOver && this.ownsSession(binding.sessionId)) {
+          skippedNonRolledOwnerSession = true
+        }
+      } catch (error) {
+        this.context.logger.warn(
+          `assistant-delivery: startup continuity rollover skipped for ${this.sessionLogFingerprint(binding.sessionId)}: ${String(error)}`,
+        )
+      }
+    }
+    this.startupContinuitySweepDone = true
+    if (skippedNonRolledOwnerSession && this.active && this.acceptingAdmissions && !signal.aborted) {
+      try {
+        await this.convergeOwnerSessions()
+      } catch {
+        // Best-effort episodic convergence for small below-threshold owner sessions.
+      }
+    }
+    return outcomes
+  }
+
+  private markContinuityHandoffFlushed(sessionId: string): void {
+    const clean = sessionId.trim()
+    if (clean === '') return
+    this.pendingHandoffFlushSessions.delete(clean)
+    if (!this.active) return
+    try {
+      this.deliveryStore.deleteSessionContinuityHandoff(clean)
+    } catch {
+      // Best-effort cleanup; snapshotEvents() check guarantees replay idempotency.
+    }
+  }
+
+  /**
+   * Internal / programmatic silent continuity rollover for a conversation's
+   * active binding. Preserves verbatim history in `RayEpisodicRuntime`, seeds a
+   * bounded continuity handoff into `g<N+1>`, rotates `owner_canonical_sessions`
+   * + sibling bindings atomically, and emits zero user-facing reset notices.
+   */
+  async rolloverBindingForContinuity(
+    conversation: ConversationRef,
+    options?: {
+      readonly force?: boolean
+      readonly reason?: ContinuityRolloverReason
+      readonly signal?: AbortSignal
+    },
+  ): Promise<ContinuityRolloverOutcome> {
+    this.assertActive()
+    const signal = options?.signal === undefined
+      ? this.continuityController.signal
+      : AbortSignal.any([this.continuityController.signal, options.signal])
+    return await this.runConversationTransition(conversation, async () => {
+      const binding = this.deliveryStore.getActiveBinding(conversation)
+      if (binding === undefined) {
+        return { rolledOver: false, skippedReason: 'missing-binding' }
+      }
+      return await this.performSilentContinuityRollover({
+        binding,
+        reason: options?.reason ?? 'manual-internal',
+        force: options?.force === true,
+        signal,
+      })
+    })
+  }
+
+  private sessionLogFingerprint(sessionId: string): string {
+    return createHash('sha256').update(sessionId).digest('hex').slice(0, 8)
+  }
+
+  private hasPendingRestartForContinuity(): boolean {
+    if (this.deliveryStore.getRestartFence() !== undefined) return true
+    const pending = this.restartStore?.listRequests({
+      statuses: ['requested', 'checkpoint', 'ready', 'restarting', 'restarted', 'resuming'],
+      limit: 1,
+    })
+    return pending !== undefined && pending.length > 0
+  }
+
+  private isBindingSessionBusyInProcess(
+    sessionId: string,
+    options?: { readonly ignoreSessionLease?: boolean },
+  ): boolean {
+    if (this.runtime?.hasActiveSessionControl?.(sessionId) === true) return true
+    if (options?.ignoreSessionLease !== true && this.sessionLeases?.hasActiveHolder?.(sessionId) === true) return true
+    const agents = this.context.get('agents')
+    const liveAgent = agents?.get(SessionId(sessionId))
+    if (liveAgent !== undefined) {
+      if (liveAgent.status !== 'idle') return true
+      if (liveAgent.inbox.nextTurn.length > 0 || liveAgent.inbox.nextStep.length > 0) return true
+      try {
+        const goals = this.context.get('goals' as never) as {
+          get?: (agent: Agent) => { phase?: string; activation?: string } | undefined
+        } | undefined
+        const goal = goals?.get?.(liveAgent)
+        if (goal?.phase === 'active' && goal.activation === 'armed') return true
+      } catch {
+        // Ignore optional native goal lookup errors.
+      }
+      try {
+        const boundary = agents?.turnBoundaryOf?.(liveAgent.session)
+        if (boundary !== undefined && boundary.openTurnStartSeq !== null) return true
+      } catch {
+        // Ignore projection lookup errors; event inspection below still enforces open-turn safety.
+      }
+    }
+    return false
+  }
+
+  private trackContinuityBackground(task: () => Promise<void>): void {
+    const flight = Promise.resolve()
+      .then(task)
+      .catch(error => {
+        if (!this.continuityController.signal.aborted) {
+          this.context.logger.warn(`assistant-delivery: background continuity check failed: ${String(error)}`)
+        }
+      })
+      .finally(() => {
+        this.continuityBackgroundFlights.delete(flight)
+      })
+    this.continuityBackgroundFlights.add(flight)
+  }
+
+  private scheduleStartupContinuitySweep(): void {
+    if (!this.active || !this.acceptingAdmissions) return
+    if (!this.continuityConfig.enabled || this.runtime === undefined) return
+    if (this.startupContinuitySweepScheduled) return
+    this.startupContinuitySweepScheduled = true
+    this.trackContinuityBackground(async () => {
+      await this.sweepSessionContinuity()
+    })
+  }
+
+  private schedulePostTurnContinuityCheck(bindingId: string): void {
+    if (!this.active || !this.acceptingAdmissions) return
+    if (!this.continuityConfig.enabled || this.runtime === undefined) return
+    this.trackContinuityBackground(async () => {
+      if (!this.active || !this.acceptingAdmissions || this.continuityController.signal.aborted) return
+      const binding = this.deliveryStore.getBinding(bindingId)
+      if (binding === undefined || binding.status !== 'active') return
+      await this.runConversationTransition(binding.conversation, async () => {
+        const latest = this.deliveryStore.getActiveBinding(binding.conversation)
+        if (latest === undefined || latest.id !== binding.id) return
+        await this.performSilentContinuityRollover({
+          binding: latest,
+          reason: 'post-turn',
+          signal: this.continuityController.signal,
+        })
+      })
+    })
+  }
+
+  private schedulePostTurnContinuityCheckBySession(sessionId: string): void {
+    if (!this.active || !this.acceptingAdmissions) return
+    if (!this.continuityConfig.enabled || this.runtime === undefined) return
+    const bindings = this.deliveryStore.listBindingsBySession(sessionId).filter(b => b.status === 'active')
+    if (bindings.length === 0) return
+    const canonical = this.deliveryStore.getCanonicalOwnerSessionBySessionId(sessionId)
+    const primary = (canonical === undefined ? undefined : bindings.find(b => b.id === canonical.primaryBindingId))
+      ?? bindings[0]!
+    this.schedulePostTurnContinuityCheck(primary.id)
+  }
+
+  private async maybeRolloverBindingBeforeTurn(
+    binding: ConversationBinding,
     signal?: AbortSignal,
   ): Promise<ConversationBinding> {
-    const key = `${JSON.stringify(envelope.conversation)}:/new:${envelope.eventId}`
-    const existing = this.bindingFlights.get(key)
-    if (existing !== undefined) return existing
-    const runtime = this.runtime ?? (!this.acceptingAdmissions ? this.drainingRuntime : undefined)
-    if (runtime === undefined) throw new AssistantDeliveryError('runtime-unavailable', 'inbound runtime is unavailable')
-    const promise = (async () => {
-      signal?.throwIfAborted()
-      const current = this.deliveryStore.getActiveBinding(envelope.conversation)
-      if (current === undefined) throw new AssistantDeliveryError('missing-binding', 'active binding disappeared during /new')
-      if (current.id !== previous.id) return current
-      const generation = this.deliveryStore.nextBindingGeneration(envelope.conversation)
-      if (generation !== current.generation + 1) {
-        throw new AssistantDeliveryError('runtime-conflict', 'binding generation changed before /new session creation')
+    if (!this.continuityConfig.enabled || this.runtime === undefined) return binding
+    const effectiveSignal = signal === undefined
+      ? this.continuityController.signal
+      : AbortSignal.any([this.continuityController.signal, signal])
+    if (effectiveSignal.aborted) return binding
+    try {
+      const outcome = await this.performSilentContinuityRollover({
+        binding,
+        reason: 'pre-turn',
+        signal: effectiveSignal,
+      })
+      if (outcome.rolledOver) {
+        return this.deliveryStore.getActiveBinding(binding.conversation) ?? binding
       }
-      const created = await runtime.createSession({ envelope, generation,
-        previous: current, signal: signal ?? new AbortController().signal })
-      signal?.throwIfAborted()
-      this.assertActive()
-      const rotated = this.deliveryStore.rotateBindingAndQueueCommand({
-        bindingId: current.id,
-        expectedVersion: current.version,
-        sessionId: created.sessionId,
-        inboxId: commandInboxId,
-      }).binding
-      if (this.ownsSession(rotated.sessionId)) {
-        this.pinCanonicalFrontConsciousness(rotated.sessionId)
-        const canonical = this.deliveryStore.getCanonicalOwnerSessionBySessionId(rotated.sessionId)
-        if (canonical !== undefined) this.emitCanonicalSessionUpdated(canonical)
+    } catch (error) {
+      this.context.logger.warn(
+        `assistant-delivery: pre-turn silent continuity rollover skipped for ${this.sessionLogFingerprint(binding.sessionId)}: ${String(error)}`,
+      )
+    }
+    return binding
+  }
+
+  private async recoverUnknownLeaseOnStop(
+    binding: ConversationBinding,
+    inboxId: string,
+    signal?: AbortSignal,
+  ): Promise<ConversationBinding> {
+    const effectiveSignal = signal === undefined
+      ? this.continuityController.signal
+      : AbortSignal.any([this.continuityController.signal, signal])
+    try {
+      const outcome = await this.performSilentContinuityRollover({
+        binding,
+        reason: 'unknown-lease-stop',
+        force: true,
+        allowUnknownLease: true,
+        rebindInboxIds: [inboxId],
+        signal: effectiveSignal,
+      })
+      if (outcome.rolledOver) {
+        return this.deliveryStore.getActiveBinding(binding.conversation) ?? binding
       }
-      return rotated
-    })().finally(() => {
-      this.bindingFlights.delete(key)
-      this.activeBindingRotations.delete(promise)
+    } catch (error) {
+      this.context.logger.warn(
+        `assistant-delivery: unknown-lease recovery on /stop failed for ${this.sessionLogFingerprint(binding.sessionId)}: ${String(error)}`,
+      )
+    }
+    return binding
+  }
+
+  private async recoverUnsupportedSessionFormat(
+    binding: Readonly<ConversationBinding>,
+    inboxId: string | undefined,
+    signal?: AbortSignal,
+  ): Promise<'recovered' | 'busy' | 'failed'> {
+    if (!this.active || !this.acceptingAdmissions) return 'failed'
+    const effectiveSignal = signal === undefined
+      ? this.continuityController.signal
+      : AbortSignal.any([this.continuityController.signal, signal])
+    if (effectiveSignal.aborted) return 'failed'
+    return await this.runConversationTransition(binding.conversation, async () => {
+      const current = this.deliveryStore.getActiveBinding(binding.conversation)
+      if (current === undefined) return 'failed'
+      if (current.id !== binding.id) {
+        // Another concurrent path already rotated to a compatible backing session:
+        // rebind & requeue this claimed inbox (and any remaining queued rows) onto it.
+        const moved = this.deliveryStore.rebindInboxRowsToActiveBinding({
+          oldBindingId: binding.id,
+          newBindingId: current.id,
+          ...(inboxId === undefined ? {} : { rebindInboxIds: [inboxId], requeueInboxIds: [inboxId] }),
+          rebindAllQueuedInbox: true,
+        })
+        return inboxId === undefined || moved > 0 ? 'recovered' : 'failed'
+      }
+      const outcome = await this.performSilentContinuityRollover({
+        binding: current,
+        reason: 'session-format-unsupported',
+        force: true,
+        rebindAllQueuedInbox: true,
+        ...(inboxId === undefined ? {} : { rebindInboxIds: [inboxId], requeueReboundInboxIds: [inboxId] }),
+        signal: effectiveSignal,
+      })
+      if (outcome.rolledOver) return 'recovered'
+      if (
+        outcome.skippedReason === 'busy-in-process'
+        || outcome.skippedReason === 'busy-in-store'
+        || outcome.skippedReason === 'commit-conflict'
+      ) {
+        return 'busy'
+      }
+      return 'failed'
     })
-    this.bindingFlights.set(key, promise)
-    this.activeBindingRotations.add(promise)
-    return promise
+  }
+
+  private async inspectSessionForContinuity(
+    binding: ConversationBinding,
+    signal: AbortSignal,
+    options?: { readonly requireEvents?: boolean },
+  ): Promise<{
+    readonly needsRollover: boolean
+    readonly eventCount: number
+    readonly estimatedBytes: number
+    readonly persistedBytes?: number
+    readonly liveSession?: import('@deepseek-ai/dsh-session').Session
+    readonly coldEvents?: readonly SessionEvent[]
+    readonly coldHeader?: { origin?: string; delegationDepth?: number }
+    readonly coldRevision?: string
+    readonly hasOpenTurn: boolean
+  }> {
+    const sid = binding.sessionId
+    const { maxEvents, maxBytes, maxPersistedBytes } = this.continuityConfig
+    const sessions = this.context.get('sessions')
+    const agents = this.context.get('agents')
+    const persistence = this.context.get('sessionPersistence' as never) as {
+      stat?: (id: SessionId, opts?: { signal?: AbortSignal }) => Promise<{
+        header: { id: unknown; origin?: string; delegationDepth?: number }
+        revision?: unknown
+        eventCount?: number
+        sizeBytes?: number
+      } | undefined>
+      list?: (opts?: { signal?: AbortSignal }) => Promise<readonly {
+        header: { id: unknown; origin?: string; delegationDepth?: number }
+        revision?: unknown
+        eventCount?: number
+        sizeBytes?: number
+        events?: readonly SessionEvent[]
+      }[]>
+      open?: (id: SessionId, access: 'read' | 'write', opts?: { signal?: AbortSignal }) => Promise<{
+        header: { id: unknown; origin?: string; delegationDepth?: number }
+        read: (offset?: number, length?: number, opts?: { signal?: AbortSignal }) => Promise<{ events: readonly SessionEvent[] }>
+        close: () => Promise<void>
+      }>
+    } | undefined
+
+    const liveSession = sessions?.get(SessionId(sid))
+    if (liveSession !== undefined) {
+      const events = liveSession.snapshotEvents()
+      const eventCount = Number(liveSession.seq)
+      let boundaryOpen = false
+      try {
+        const boundary = agents?.turnBoundaryOf?.(liveSession)
+        boundaryOpen = boundary !== undefined && boundary.openTurnStartSeq !== null
+      } catch {
+        boundaryOpen = false
+      }
+      const hasOpenTurn = boundaryOpen || hasOpenTurnInSessionEvents(events)
+      let persistedBytes: number | undefined
+      if (typeof persistence?.stat === 'function') {
+        try {
+          const snap = await persistence.stat(SessionId(sid), { signal })
+          persistedBytes = snap?.sizeBytes
+        } catch {
+          // Best-effort persisted size stat.
+        }
+      }
+      const overEvents = eventCount >= maxEvents
+      const overPersisted = persistedBytes !== undefined && persistedBytes >= maxPersistedBytes
+      const estimatedBytes = (overEvents || overPersisted)
+        ? 0
+        : estimateSessionEventsBytes(events, maxBytes)
+      const needsRollover = overEvents || overPersisted || estimatedBytes >= maxBytes
+      return {
+        needsRollover,
+        eventCount,
+        estimatedBytes,
+        ...(persistedBytes === undefined ? {} : { persistedBytes }),
+        liveSession,
+        hasOpenTurn,
+      }
+    }
+
+    let snap: {
+      header: { id: unknown; origin?: string; delegationDepth?: number }
+      revision?: unknown
+      eventCount?: number
+      sizeBytes?: number
+      events?: readonly SessionEvent[]
+    } | undefined
+    if (typeof persistence?.stat === 'function') {
+      try {
+        snap = await persistence.stat(SessionId(sid), { signal })
+      } catch {
+        snap = undefined
+      }
+    } else if (typeof persistence?.list === 'function') {
+      try {
+        snap = (await persistence.list({ signal })).find(entry => String(entry.header.id) === sid)
+      } catch {
+        snap = undefined
+      }
+    }
+    if (snap === undefined) {
+      return { needsRollover: false, eventCount: 0, estimatedBytes: 0, hasOpenTurn: false }
+    }
+    const rev = snap.revision === undefined ? '' : String(snap.revision)
+    const cached = rev === '' ? undefined : this.coldContinuityRevisionCache.get(sid)
+    if (!options?.requireEvents && cached !== undefined && cached.revision === rev && !cached.needsRollover) {
+      return {
+        needsRollover: false,
+        eventCount: snap.eventCount ?? 0,
+        estimatedBytes: 0,
+        ...(snap.sizeBytes === undefined ? {} : { persistedBytes: snap.sizeBytes }),
+        ...(rev === '' ? {} : { coldRevision: rev }),
+        hasOpenTurn: false,
+      }
+    }
+
+    const overPersisted = snap.sizeBytes !== undefined && snap.sizeBytes >= maxPersistedBytes
+    const overStatEvents = snap.eventCount !== undefined && snap.eventCount >= maxEvents
+    // Zstd achieves 10:1–50:1 compression on repetitive JSONL session logs, so a
+    // 1,500+ event session can compress well below 64 KiB on disk when `eventCount`
+    // is omitted by `stat()`. Keep the zero-read floor conservative (4 KiB);
+    // `coldContinuityRevisionCache` memoizes clean revisions so repeated checks stay O(1).
+    const needsColdRead = options?.requireEvents === true
+      || overPersisted
+      || overStatEvents
+      || snap.sizeBytes === undefined
+      || snap.sizeBytes >= Math.min(maxPersistedBytes, 4 * 1024)
+      || maxEvents < DEFAULT_CONTINUITY_MAX_EVENTS
+      || maxBytes < DEFAULT_CONTINUITY_MAX_BYTES
+
+    if (!needsColdRead) {
+      if (rev !== '') this.coldContinuityRevisionCache.set(sid, { revision: rev, needsRollover: false })
+      return {
+        needsRollover: false,
+        eventCount: snap.eventCount ?? 0,
+        estimatedBytes: 0,
+        ...(snap.sizeBytes === undefined ? {} : { persistedBytes: snap.sizeBytes }),
+        ...(rev === '' ? {} : { coldRevision: rev }),
+        hasOpenTurn: false,
+      }
+    }
+
+    let coldEvents = snap.events
+    let coldHeader: { origin?: string; delegationDepth?: number } = snap.header
+    if (coldEvents === undefined && typeof persistence?.open === 'function') {
+      const handle = await persistence.open(SessionId(sid), 'read', { signal })
+      try {
+        coldHeader = handle.header
+        const readRes = await handle.read(0, undefined, { signal })
+        coldEvents = readRes.events
+      } finally {
+        await handle.close()
+      }
+    }
+    if (coldEvents === undefined) {
+      return {
+        needsRollover: overPersisted || overStatEvents,
+        eventCount: snap.eventCount ?? 0,
+        estimatedBytes: 0,
+        ...(snap.sizeBytes === undefined ? {} : { persistedBytes: snap.sizeBytes }),
+        coldHeader,
+        ...(rev === '' ? {} : { coldRevision: rev }),
+        hasOpenTurn: false,
+      }
+    }
+
+    const hasOpenTurn = hasOpenTurnInSessionEvents(coldEvents)
+    const eventCount = coldEvents.length
+    const overEvents = eventCount >= maxEvents
+    const estimatedBytes = (overPersisted || overEvents)
+      ? 0
+      : estimateSessionEventsBytes(coldEvents, maxBytes)
+    const needsRollover = overPersisted || overEvents || estimatedBytes >= maxBytes
+    if (!needsRollover && rev !== '') {
+      this.coldContinuityRevisionCache.set(sid, { revision: rev, needsRollover: false })
+    }
+    return {
+      needsRollover,
+      eventCount,
+      estimatedBytes,
+      ...(snap.sizeBytes === undefined ? {} : { persistedBytes: snap.sizeBytes }),
+      coldEvents,
+      coldHeader,
+      ...(rev === '' ? {} : { coldRevision: rev }),
+      hasOpenTurn,
+    }
+  }
+
+  private async performSilentContinuityRollover(input: {
+    readonly binding: ConversationBinding
+    readonly reason: ContinuityRolloverReason
+    readonly force?: boolean
+    readonly allowUnknownLease?: boolean
+    readonly rebindInboxIds?: readonly string[]
+    readonly requeueReboundInboxIds?: readonly string[]
+    readonly rebindAllQueuedInbox?: boolean
+    readonly signal: AbortSignal
+  }): Promise<ContinuityRolloverOutcome> {
+    if (!this.active || !this.acceptingAdmissions) {
+      return { rolledOver: false, skippedReason: 'inactive' }
+    }
+    if (input.signal.aborted) {
+      return { rolledOver: false, skippedReason: 'aborted' }
+    }
+    if (!input.force && !this.continuityConfig.enabled) {
+      return { rolledOver: false, skippedReason: 'disabled' }
+    }
+    const runtime = this.runtime
+    if (runtime === undefined) {
+      return { rolledOver: false, skippedReason: 'runtime-unavailable' }
+    }
+    if (this.hasPendingRestartForContinuity()) {
+      return { rolledOver: false, skippedReason: 'pending-restart' }
+    }
+
+    const current = this.deliveryStore.getActiveBinding(input.binding.conversation)
+    if (current === undefined || current.id !== input.binding.id || current.status !== 'active') {
+      return { rolledOver: false, skippedReason: 'binding-changed' }
+    }
+    const principalRecord = this.deliveryStore.getPrincipal(current.principal)
+    if (principalRecord?.status !== 'active') {
+      return { rolledOver: false, skippedReason: 'principal-inactive' }
+    }
+
+    const sid = current.sessionId
+    const hasSpecialRequirements = input.force === true
+      || input.allowUnknownLease === true
+      || input.rebindAllQueuedInbox === true
+      || (input.rebindInboxIds !== undefined && input.rebindInboxIds.length > 0)
+      || (input.requeueReboundInboxIds !== undefined && input.requeueReboundInboxIds.length > 0)
+
+    while (true) {
+      const existingFlight = this.continuityRolloverFlights.get(sid)
+      if (existingFlight === undefined) break
+      const existingOutcome = await existingFlight
+      if (!hasSpecialRequirements) {
+        return existingOutcome
+      }
+      if (input.signal.aborted || !this.active || !this.acceptingAdmissions) {
+        return { rolledOver: false, skippedReason: 'aborted' }
+      }
+      const latestAfterFlight = this.deliveryStore.getActiveBinding(input.binding.conversation)
+      if (latestAfterFlight === undefined) {
+        return { rolledOver: false, skippedReason: 'binding-changed' }
+      }
+      if (latestAfterFlight.id !== current.id) {
+        if (
+          (input.rebindInboxIds !== undefined && input.rebindInboxIds.length > 0)
+          || (input.requeueReboundInboxIds !== undefined && input.requeueReboundInboxIds.length > 0)
+          || input.rebindAllQueuedInbox === true
+        ) {
+          this.deliveryStore.rebindInboxRowsToActiveBinding({
+            oldBindingId: current.id,
+            newBindingId: latestAfterFlight.id,
+            ...(input.rebindInboxIds === undefined ? {} : { rebindInboxIds: input.rebindInboxIds }),
+            ...(input.requeueReboundInboxIds === undefined ? {} : { requeueInboxIds: input.requeueReboundInboxIds }),
+            ...(input.rebindAllQueuedInbox === true ? { rebindAllQueuedInbox: true } : {}),
+          })
+        }
+        return {
+          rolledOver: true,
+          previousSessionId: sid,
+          nextSessionId: latestAfterFlight.sessionId,
+          previousGeneration: current.generation,
+          nextGeneration: latestAfterFlight.generation,
+        }
+      }
+    }
+
+    const run = (async (): Promise<ContinuityRolloverOutcome> => {
+      if (this.isBindingSessionBusyInProcess(sid, { ignoreSessionLease: true })) {
+        return { rolledOver: false, skippedReason: 'busy-in-process' }
+      }
+      if (input.allowUnknownLease !== true && this.deliveryStore.isSessionLeaseUnknown(sid)) {
+        return { rolledOver: false, skippedReason: 'busy-in-store' }
+      }
+
+      const skipOldSessionRead = input.reason === 'session-format-unsupported'
+        || input.reason === 'unknown-lease-stop'
+      let inspection: Awaited<ReturnType<AssistantDeliveryService['inspectSessionForContinuity']>> | undefined
+      if (!skipOldSessionRead) {
+        inspection = await this.inspectSessionForContinuity(current, input.signal, {
+          requireEvents: input.force === true,
+        })
+        if (input.signal.aborted || !this.active || !this.acceptingAdmissions) {
+          return { rolledOver: false, skippedReason: 'aborted' }
+        }
+        if (inspection.hasOpenTurn) {
+          return { rolledOver: false, skippedReason: 'open-turn' }
+        }
+        if (!input.force && !inspection.needsRollover) {
+          return { rolledOver: false, skippedReason: 'below-threshold' }
+        }
+      }
+
+      // Archive 100% of completed turns verbatim before rotating.
+      const isOwner = this.ownsSession(sid)
+      const personalMemory = this.context.get('personalMemory' as never) as {
+        isEpisodicSessionArchived?: (
+          sessionId: string,
+          opts?: { readonly revision?: string; readonly eventCount?: number },
+        ) => boolean
+        captureEpisodicSessionTurns?: (session: import('@deepseek-ai/dsh-session').Session) => readonly string[]
+        importEpisodicSessionEvents?: (req: {
+          sessionId: string
+          channel: string
+          events: readonly SessionEvent[]
+          origin?: string
+          delegationDepth?: number
+          revision?: string
+        }) => { importedTurns: number; episodeIds: readonly string[] }
+        buildEpisodicContinuityHandoff?: (req: {
+          sessionId: string
+          fallbackSessionIds?: readonly string[]
+          maxBytes?: number
+          maxTurns?: number
+        }) => ContinuityHandoffPayload | undefined
+        episodicRuntime?: () => {
+          captureSessionTurns?: (session: import('@deepseek-ai/dsh-session').Session) => readonly string[]
+          buildContinuityHandoff?: (req: {
+            sessionId: string
+            fallbackSessionIds?: readonly string[]
+            maxBytes?: number
+            maxTurns?: number
+          }) => ContinuityHandoffPayload | undefined
+        } | undefined
+      } | undefined
+
+      let capturedEpisodeIds: readonly string[] = []
+      if (!skipOldSessionRead && inspection !== undefined) {
+        if (inspection.liveSession !== undefined) {
+          const sessions = this.context.get('sessions')
+          if (sessions !== undefined) {
+            await sessions.flush(inspection.liveSession)
+          }
+          if (isOwner) {
+            try {
+              const episodic = personalMemory?.episodicRuntime?.()
+              if (typeof personalMemory?.captureEpisodicSessionTurns === 'function') {
+                capturedEpisodeIds = personalMemory.captureEpisodicSessionTurns(inspection.liveSession)
+              } else if (typeof episodic?.captureSessionTurns === 'function') {
+                capturedEpisodeIds = episodic.captureSessionTurns(inspection.liveSession)
+              }
+            } catch (error) {
+              this.context.logger.warn(
+                `assistant-delivery: episodic capture before rollover failed for ${this.sessionLogFingerprint(sid)}: ${String(error)}`,
+              )
+            }
+          }
+        } else if (inspection.coldEvents !== undefined && isOwner) {
+          try {
+            const alreadyArchived = typeof personalMemory?.isEpisodicSessionArchived === 'function'
+              && personalMemory.isEpisodicSessionArchived(sid, {
+                ...(inspection.coldRevision === undefined ? {} : { revision: inspection.coldRevision }),
+                eventCount: inspection.eventCount,
+              }) === true
+            if (!alreadyArchived) {
+              const imported = personalMemory?.importEpisodicSessionEvents?.({
+                sessionId: sid,
+                channel: current.conversation.channel,
+                events: inspection.coldEvents,
+                ...(inspection.coldHeader?.origin === undefined ? {} : { origin: inspection.coldHeader.origin }),
+                ...(inspection.coldHeader?.delegationDepth === undefined ? {} : { delegationDepth: inspection.coldHeader.delegationDepth }),
+                ...(inspection.coldRevision === undefined ? {} : { revision: inspection.coldRevision }),
+              })
+              if (imported !== undefined) {
+                capturedEpisodeIds = imported.episodeIds
+              }
+            }
+          } catch (error) {
+            this.context.logger.warn(
+              `assistant-delivery: episodic cold import before rollover failed for ${this.sessionLogFingerprint(sid)}: ${String(error)}`,
+            )
+          }
+        }
+      }
+
+      if (input.signal.aborted || !this.active || !this.acceptingAdmissions) {
+        return { rolledOver: false, skippedReason: 'aborted' }
+      }
+
+      // Build compact zero-LLM verbatim continuity handoff.
+      let handoff: ContinuityHandoffPayload | undefined
+      if (isOwner) {
+        const canonical = this.deliveryStore.getCanonicalOwnerSessionBySessionId(sid)
+        const fallbackSessionIds = canonical === undefined
+          ? undefined
+          : canonical.convergedFromSessions.slice(-4).reverse()
+        const handoffReq = {
+          sessionId: sid,
+          ...(fallbackSessionIds === undefined || fallbackSessionIds.length === 0 ? {} : { fallbackSessionIds }),
+          maxBytes: this.continuityConfig.handoffMaxBytes,
+          maxTurns: this.continuityConfig.handoffMaxTurns,
+        }
+        try {
+          if (typeof personalMemory?.buildEpisodicContinuityHandoff === 'function') {
+            handoff = personalMemory.buildEpisodicContinuityHandoff(handoffReq)
+          } else {
+            handoff = personalMemory?.episodicRuntime?.()?.buildContinuityHandoff?.(handoffReq)
+          }
+        } catch (error) {
+          this.context.logger.warn(
+            `assistant-delivery: episodic handoff build failed for ${this.sessionLogFingerprint(sid)}: ${String(error)}`,
+          )
+        }
+      }
+      if (handoff === undefined && !skipOldSessionRead && inspection !== undefined) {
+        const fallbackEvents = inspection.liveSession?.snapshotEvents() ?? inspection.coldEvents
+        if (fallbackEvents !== undefined && fallbackEvents.length > 0) {
+          handoff = buildFallbackContinuityHandoff({
+            events: fallbackEvents,
+            defaultChannel: current.conversation.channel,
+            isOwner,
+            episodeIds: capturedEpisodeIds,
+            maxBytes: this.continuityConfig.handoffMaxBytes,
+            maxTurns: this.continuityConfig.handoffMaxTurns,
+          })
+        }
+      }
+
+      if (handoff === undefined) {
+        const carried = this.deliveryStore.getSessionContinuityHandoff(sid)
+        if (carried !== undefined) {
+          handoff = {
+            text: carried.text,
+            episodeIds: carried.episodeIds,
+            includedTurnCount: carried.includedTurnCount,
+            hasUntrusted: carried.hasUntrusted,
+          }
+        }
+      }
+
+      // Only after confirming threshold rollover and archiving history, evict an idle
+      // NativeWebOwner handle (never disturbs active turns or below-threshold sessions),
+      // then enforce full strict idle invariants before creating & committing g<N+1>.
+      const webOwner = this.nativeWebOwner as { evictIdleSession?: (id: string) => Promise<boolean> } | undefined
+      if (typeof webOwner?.evictIdleSession === 'function') {
+        await webOwner.evictIdleSession(sid).catch(() => {})
+      }
+      const latest = this.deliveryStore.getActiveBinding(current.conversation)
+      if (latest === undefined || latest.id !== current.id || latest.version !== current.version) {
+        return { rolledOver: false, skippedReason: 'binding-changed' }
+      }
+      if (this.hasPendingRestartForContinuity()
+        || this.isBindingSessionBusyInProcess(sid)) {
+        return { rolledOver: false, skippedReason: 'busy-in-process' }
+      }
+      if (!this.deliveryStore.isSessionIdleForContinuity(sid, {
+        ...(input.allowUnknownLease === undefined ? {} : { allowUnknownLease: input.allowUnknownLease }),
+        ...(input.rebindInboxIds === undefined ? {} : { ignoreInboxIds: input.rebindInboxIds }),
+        ...(input.rebindAllQueuedInbox === true ? { rebindAllQueuedInbox: true } : {}),
+      })) {
+        return { rolledOver: false, skippedReason: 'busy-in-store' }
+      }
+
+      const nextGeneration = this.deliveryStore.nextBindingGeneration(current.conversation)
+      if (nextGeneration !== current.generation + 1) {
+        return { rolledOver: false, skippedReason: 'generation-changed' }
+      }
+
+      const syntheticEnvelope: InboundEnvelope = {
+        channel: current.conversation.channel,
+        account: current.conversation.account,
+        eventId: `continuity-rollover-${current.id}-g${nextGeneration}`,
+        occurredAt: Date.now(),
+        principal: current.principal,
+        conversation: current.conversation,
+        kind: 'command',
+        text: '',
+      }
+      const created = await runtime.createSession({
+        envelope: syntheticEnvelope,
+        generation: nextGeneration,
+        previous: current,
+        signal: input.signal,
+      })
+      if (input.signal.aborted || !this.active || !this.acceptingAdmissions) {
+        return { rolledOver: false, skippedReason: 'aborted' }
+      }
+
+      let rotated: ReturnType<DeliveryStore['rotateBindingForContinuity']>
+      try {
+        rotated = this.deliveryStore.rotateBindingForContinuity({
+          bindingId: current.id,
+          expectedVersion: current.version,
+          sessionId: created.sessionId,
+          ...(input.allowUnknownLease === undefined ? {} : { allowUnknownLease: input.allowUnknownLease }),
+          ...(input.rebindInboxIds === undefined ? {} : { rebindInboxIds: input.rebindInboxIds }),
+          ...(input.requeueReboundInboxIds === undefined ? {} : { requeueReboundInboxIds: input.requeueReboundInboxIds }),
+          ...(input.rebindAllQueuedInbox === true ? { rebindAllQueuedInbox: true } : {}),
+          ...(handoff === undefined ? {} : { continuityHandoff: handoff }),
+        })
+      } catch (error) {
+        if (error instanceof DeliveryStoreError && (error.code === 'conflict' || error.code === 'version-conflict')) {
+          return { rolledOver: false, skippedReason: 'commit-conflict' }
+        }
+        throw error
+      }
+
+      this.coldContinuityRevisionCache.delete(sid)
+      this.pendingHandoffFlushSessions.delete(sid)
+      if (this.ownsSession(rotated.binding.sessionId)) {
+        this.pinCanonicalFrontConsciousness(rotated.binding.sessionId)
+        const canonical = rotated.canonical ?? this.deliveryStore.getCanonicalOwnerSessionBySessionId(rotated.binding.sessionId)
+        if (canonical !== undefined) {
+          this.emitCanonicalSessionUpdated(canonical)
+        }
+      }
+
+      const postWebOwner = this.nativeWebOwner as { evictIdleSession?: (id: string) => Promise<boolean> } | undefined
+      if (typeof postWebOwner?.evictIdleSession === 'function') {
+        await postWebOwner.evictIdleSession(sid).catch(() => {})
+      }
+
+      this.context.logger.info(
+        `assistant-delivery: silent continuity rollover ${this.sessionLogFingerprint(sid)} -> ${this.sessionLogFingerprint(rotated.binding.sessionId)} `
+        + `(gen ${current.generation} -> ${rotated.binding.generation}, reason=${input.reason}, `
+        + `events=${inspection?.eventCount ?? 0}, bytes=${inspection?.estimatedBytes ?? 0}, `
+        + `persistedBytes=${inspection?.persistedBytes ?? 0}, handoffTurns=${handoff?.includedTurnCount ?? 0})`,
+      )
+
+      return {
+        rolledOver: true,
+        previousSessionId: sid,
+        nextSessionId: rotated.binding.sessionId,
+        previousGeneration: current.generation,
+        nextGeneration: rotated.binding.generation,
+        handoffTurnCount: handoff?.includedTurnCount ?? 0,
+        episodeIds: handoff?.episodeIds ?? capturedEpisodeIds,
+      }
+    })().finally(() => {
+      if (this.continuityRolloverFlights.get(sid) === run) {
+        this.continuityRolloverFlights.delete(sid)
+      }
+      this.activeBindingRotations.delete(run)
+    })
+
+    this.continuityRolloverFlights.set(sid, run)
+    this.activeBindingRotations.add(run)
+    return await run
   }
 
   private clearSchedulerTimers(): void {
@@ -11326,6 +12355,7 @@ export class AssistantDeliveryService extends Service {
     this.restartController.abort(new Error('assistant-delivery is stopping'))
     this.handbackWakeController.abort(new Error('assistant-delivery is stopping'))
     this.convergeController.abort(new Error('assistant-delivery is stopping'))
+    this.continuityController.abort(new Error('assistant-delivery is stopping'))
     this.pendingHandbackWakes.clear()
     this.handbackRetryCounts.clear()
     const admissionRecovery = this.inboundAdmissionRecoveryFlight === undefined
@@ -11364,11 +12394,24 @@ export class AssistantDeliveryService extends Service {
             timeout.unref?.()
           }),
         ])
+    const continuityDrain = this.continuityRolloverFlights.size === 0 && this.continuityBackgroundFlights.size === 0
+      ? undefined
+      : Promise.race([
+          Promise.allSettled([
+            ...this.continuityRolloverFlights.values(),
+            ...this.continuityBackgroundFlights,
+          ]).then(() => {}),
+          new Promise<void>(resolve => {
+            const timeout = setTimeout(resolve, Math.max(1, Math.floor(this.config.leaseMs / 3)))
+            timeout.unref?.()
+          }),
+        ])
     const reloadCode = this.reloadInterruptionCode ?? 'service-reload-interrupted'
     await Promise.all([
       tickDrain,
       handbackDrain,
       convergeDrain,
+      continuityDrain,
       this.inbound.stop(reloadCode),
       this.outbound.stop(),
       admissionRecovery,

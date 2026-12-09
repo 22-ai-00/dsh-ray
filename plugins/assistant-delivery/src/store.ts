@@ -3650,6 +3650,7 @@ export class DeliveryStore {
     agentPreset: string
     nextSessionId: string
     nextPrimaryBindingId?: string
+    rebindAllQueuedInbox?: boolean
   }): OwnerCanonicalSession | undefined {
     const nextSessionId = input.nextSessionId
     const existing = this.getCanonicalOwnerSession({
@@ -3704,6 +3705,16 @@ export class DeliveryStore {
         now,
         now,
       )
+      if (input.rebindAllQueuedInbox === true) {
+        this.database.prepare(`
+          UPDATE inbox_messages
+          SET status = CASE WHEN failure_code = 'session-format-recovery-busy' THEN 'queued' ELSE status END,
+            next_attempt_at = CASE WHEN failure_code = 'session-format-recovery-busy' THEN NULL ELSE next_attempt_at END,
+            failure_code = CASE WHEN failure_code = 'session-format-recovery-busy' THEN NULL ELSE failure_code END,
+            binding_id = ?, updated_at = ?
+          WHERE binding_id = ? AND status IN ('queued', 'retry_wait')
+        `).run(nextSiblingId, now, sibling.id)
+      }
     }
     return this.getCanonicalOwnerSession({
       rootOwnerId: input.rootOwnerId,
@@ -4008,6 +4019,418 @@ export class DeliveryStore {
         binding: this.getBinding(nextBindingId)!,
         inbox: this.getInbox(inboxId)!,
       }
+    })
+  }
+
+  private isSessionIdleForContinuityInTx(
+    sessionId: string,
+    options?: {
+      allowUnknownLease?: boolean
+      ignoreInboxIds?: readonly string[]
+      rebindAllQueuedInbox?: boolean
+    },
+  ): boolean {
+    const restartFence = this.database.prepare(
+      'SELECT 1 FROM delivery_restart_fence LIMIT 1',
+    ).get()
+    if (restartFence !== undefined) return false
+
+    const leaseStates = options?.allowUnknownLease === true
+      ? "('prepared', 'dispatched')"
+      : "('prepared', 'dispatched', 'unknown')"
+    const activeLease = this.database.prepare(
+      `SELECT 1 FROM delivery_session_leases WHERE session_id = ? AND state IN ${leaseStates} LIMIT 1`,
+    ).get(sessionId)
+    if (activeLease !== undefined) return false
+
+    const pendingForeground = this.database.prepare(`
+      SELECT 1
+      FROM delivery_foreground_executions AS exec
+      JOIN conversation_bindings AS b ON b.id = exec.binding_id
+      WHERE b.session_id = ? AND exec.status = 'pending'
+      LIMIT 1
+    `).get(sessionId)
+    if (pendingForeground !== undefined) return false
+
+    const pendingAcceptance = this.database.prepare(`
+      SELECT 1
+      FROM delivery_task_acceptance_executions AS exec
+      JOIN conversation_bindings AS b ON b.id = exec.binding_id
+      WHERE b.session_id = ? AND exec.status = 'pending'
+      LIMIT 1
+    `).get(sessionId)
+    if (pendingAcceptance !== undefined) return false
+
+    const blockingInboxStatuses = options?.rebindAllQueuedInbox === true
+      ? "('claimed')"
+      : "('claimed', 'queued', 'retry_wait')"
+    const ignoreIds = (options?.ignoreInboxIds ?? []).filter(id => id.trim() !== '')
+    if (ignoreIds.length === 0) {
+      const pendingInbox = this.database.prepare(`
+        SELECT 1
+        FROM inbox_messages AS inbox
+        JOIN conversation_bindings AS b ON b.id = inbox.binding_id
+        WHERE b.session_id = ? AND b.status = 'active'
+          AND inbox.status IN ${blockingInboxStatuses}
+        LIMIT 1
+      `).get(sessionId)
+      if (pendingInbox !== undefined) return false
+    } else {
+      const placeholders = ignoreIds.map(() => '?').join(',')
+      const pendingInbox = this.database.prepare(`
+        SELECT 1
+        FROM inbox_messages AS inbox
+        JOIN conversation_bindings AS b ON b.id = inbox.binding_id
+        WHERE b.session_id = ? AND b.status = 'active'
+          AND inbox.status IN ${blockingInboxStatuses}
+          AND inbox.id NOT IN (${placeholders})
+        LIMIT 1
+      `).get(sessionId, ...ignoreIds)
+      if (pendingInbox !== undefined) return false
+    }
+
+    const pendingOutbox = this.database.prepare(`
+      SELECT 1
+      FROM outbox_messages AS o
+      JOIN conversation_bindings AS b ON b.id = o.binding_id
+      WHERE b.session_id = ? AND b.status = 'active'
+        AND o.status IN ('pending', 'retry_wait', 'attempting', 'unknown_after_send')
+      LIMIT 1
+    `).get(sessionId)
+    if (pendingOutbox !== undefined) return false
+
+    return true
+  }
+
+  isSessionIdleForContinuity(
+    sessionId: string,
+    options?: {
+      allowUnknownLease?: boolean
+      ignoreInboxIds?: readonly string[]
+      rebindAllQueuedInbox?: boolean
+    },
+  ): boolean {
+    this.assertOpen()
+    const cleanSid = sessionId.trim()
+    if (cleanSid === '') return false
+    return this.isSessionIdleForContinuityInTx(cleanSid, options)
+  }
+
+  isSessionLeaseUnknown(sessionId: string): boolean {
+    this.assertOpen()
+    const cleanSid = sessionId.trim()
+    if (cleanSid === '') return false
+    const row = this.database.prepare(
+      "SELECT 1 FROM delivery_session_leases WHERE session_id = ? AND state = 'unknown' LIMIT 1",
+    ).get(cleanSid)
+    return row !== undefined
+  }
+
+  private continuityHandoffTableEnsured = false
+
+  private ensureSessionContinuityHandoffsTable(): void {
+    if (this.continuityHandoffTableEnsured) return
+    this.database.exec(`
+      CREATE TABLE IF NOT EXISTS session_continuity_handoffs (
+        session_id TEXT PRIMARY KEY,
+        from_session_id TEXT NOT NULL,
+        generation INTEGER NOT NULL CHECK (generation >= 1),
+        text TEXT NOT NULL,
+        episode_ids_json TEXT NOT NULL,
+        included_turn_count INTEGER NOT NULL CHECK (included_turn_count >= 0),
+        has_untrusted INTEGER NOT NULL CHECK (has_untrusted IN (0, 1)),
+        created_at INTEGER NOT NULL
+      ) STRICT;
+    `)
+    this.continuityHandoffTableEnsured = true
+  }
+
+  getSessionContinuityHandoff(sessionId: string): {
+    readonly sessionId: string
+    readonly fromSessionId: string
+    readonly generation: number
+    readonly text: string
+    readonly episodeIds: readonly string[]
+    readonly includedTurnCount: number
+    readonly hasUntrusted: boolean
+    readonly createdAt: number
+  } | undefined {
+    this.assertOpen()
+    const cleanSid = sessionId.trim()
+    if (cleanSid === '') return undefined
+    if (!this.continuityHandoffTableEnsured) {
+      const exists = this.database.prepare(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'session_continuity_handoffs' LIMIT 1",
+      ).get()
+      if (exists === undefined) return undefined
+      this.continuityHandoffTableEnsured = true
+    }
+    const row = this.database.prepare(`
+      SELECT session_id, from_session_id, generation, text, episode_ids_json,
+        included_turn_count, has_untrusted, created_at
+      FROM session_continuity_handoffs
+      WHERE session_id = ?
+      LIMIT 1
+    `).get(cleanSid) as {
+      session_id: string
+      from_session_id: string
+      generation: number
+      text: string
+      episode_ids_json: string
+      included_turn_count: number
+      has_untrusted: number
+      created_at: number
+    } | undefined
+    if (row === undefined) return undefined
+    let episodeIds: string[] = []
+    try {
+      const parsed = JSON.parse(row.episode_ids_json)
+      if (Array.isArray(parsed)) {
+        episodeIds = parsed.filter((v): v is string => typeof v === 'string')
+      }
+    } catch {
+      episodeIds = []
+    }
+    return {
+      sessionId: row.session_id,
+      fromSessionId: row.from_session_id,
+      generation: row.generation,
+      text: row.text,
+      episodeIds,
+      includedTurnCount: row.included_turn_count,
+      hasUntrusted: row.has_untrusted === 1,
+      createdAt: row.created_at,
+    }
+  }
+
+  deleteSessionContinuityHandoff(sessionId: string): boolean {
+    this.assertOpen()
+    const cleanSid = sessionId.trim()
+    if (cleanSid === '') return false
+    if (!this.continuityHandoffTableEnsured) {
+      const exists = this.database.prepare(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'session_continuity_handoffs' LIMIT 1",
+      ).get()
+      if (exists === undefined) return false
+      this.continuityHandoffTableEnsured = true
+    }
+    const res = this.database.prepare('DELETE FROM session_continuity_handoffs WHERE session_id = ?').run(cleanSid)
+    return Number(res.changes) > 0
+  }
+
+  /**
+   * Atomically rotate an idle conversation binding to its next backing session
+   * for background continuity rollover, synchronizing `owner_canonical_sessions`
+   * and converging sibling active canonical bindings in the same SQLite commit.
+   */
+  rotateBindingForContinuity(input: {
+    bindingId: string
+    expectedVersion: number
+    sessionId: string
+    allowUnknownLease?: boolean
+    rebindInboxIds?: readonly string[]
+    requeueReboundInboxIds?: readonly string[]
+    rebindAllQueuedInbox?: boolean
+    continuityHandoff?: {
+      readonly text: string
+      readonly episodeIds: readonly string[]
+      readonly includedTurnCount: number
+      readonly hasUntrusted: boolean
+    }
+  }): {
+    binding: ConversationBinding
+    previousSessionId: string
+    canonical?: OwnerCanonicalSession
+  } {
+    this.assertOpen()
+    const bindingId = validateBindingText(input.bindingId, 'bindingId', 256)
+    const nextSessionId = validateBindingText(input.sessionId, 'sessionId', 512)
+    if (!Number.isSafeInteger(input.expectedVersion) || input.expectedVersion < 1) {
+      throw new DeliveryStoreError('version-conflict', 'active binding version is invalid')
+    }
+    const now = this.now()
+    const nextBindingId = `binding_${randomUUID()}`
+    const rebindSet = new Set((input.rebindInboxIds ?? []).filter(id => id.trim() !== ''))
+    const requeueSet = new Set((input.requeueReboundInboxIds ?? []).filter(id => id.trim() !== ''))
+    const ignoreInboxIds = [...new Set([...rebindSet, ...requeueSet])]
+    this.ensureSessionContinuityHandoffsTable()
+    return this.transaction(() => {
+      const current = this.getBinding(bindingId)
+      if (current === undefined || current.status !== 'active' || current.version !== input.expectedVersion) {
+        throw new DeliveryStoreError('version-conflict', 'active binding version changed or does not exist')
+      }
+      if (!this.isSessionIdleForContinuityInTx(current.sessionId, {
+        ...(input.allowUnknownLease === undefined ? {} : { allowUnknownLease: input.allowUnknownLease }),
+        ...(ignoreInboxIds.length === 0 ? {} : { ignoreInboxIds }),
+        ...(input.rebindAllQueuedInbox === true ? { rebindAllQueuedInbox: true } : {}),
+      })) {
+        throw new DeliveryStoreError('conflict', 'session is not idle for continuity rollover')
+      }
+      const generation = this.nextBindingGenerationByHash(conversationHash(current.conversation))
+      if (generation !== current.generation + 1) {
+        throw new DeliveryStoreError('version-conflict', 'binding generation changed before continuity rotation')
+      }
+      const principal = this.getPrincipal(current.principal)
+      if (principal?.status !== 'active') {
+        throw new DeliveryStoreError('unauthorized-principal', 'binding principal is not active')
+      }
+      const revoked = this.database.prepare(`
+        UPDATE conversation_bindings SET status = 'revoked', updated_at = ?, version = version + 1
+        WHERE id = ? AND status = 'active' AND version = ?
+      `).run(now, current.id, input.expectedVersion)
+      if (revoked.changes !== 1) {
+        throw new DeliveryStoreError('version-conflict', 'active binding version changed')
+      }
+      this.database.prepare(`
+        INSERT INTO conversation_bindings (
+          id, conversation_hash, conversation_json, principal_id, principal_json, workspace, agent_preset,
+          session_id, generation, policy_ref, status, created_at, updated_at, version
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, 1)
+      `).run(
+        nextBindingId,
+        conversationHash(current.conversation),
+        conversationJson(current.conversation),
+        principal.id,
+        principalJson(current.principal),
+        current.workspace,
+        current.agentPreset,
+        nextSessionId,
+        generation,
+        current.policyRef,
+        now,
+        now,
+      )
+      for (const inboxId of rebindSet) {
+        if (requeueSet.has(inboxId)) {
+          this.database.prepare(`
+            UPDATE inbox_messages
+            SET status = 'queued', binding_id = ?, claimed_by = NULL, fencing_token = NULL,
+              lease_until = NULL, next_attempt_at = NULL, failure_code = NULL, attempt_count = 0, updated_at = ?
+            WHERE id = ? AND binding_id = ? AND status IN ('claimed', 'queued', 'retry_wait')
+          `).run(nextBindingId, now, inboxId, current.id)
+        } else {
+          this.database.prepare(`
+            UPDATE inbox_messages
+            SET binding_id = ?, updated_at = ?
+            WHERE id = ? AND binding_id = ? AND status IN ('queued', 'retry_wait')
+          `).run(nextBindingId, now, inboxId, current.id)
+        }
+      }
+      if (input.rebindAllQueuedInbox === true) {
+        this.database.prepare(`
+          UPDATE inbox_messages
+          SET status = CASE WHEN failure_code = 'session-format-recovery-busy' THEN 'queued' ELSE status END,
+            next_attempt_at = CASE WHEN failure_code = 'session-format-recovery-busy' THEN NULL ELSE next_attempt_at END,
+            failure_code = CASE WHEN failure_code = 'session-format-recovery-busy' THEN NULL ELSE failure_code END,
+            binding_id = ?, updated_at = ?
+          WHERE binding_id = ? AND status IN ('queued', 'retry_wait')
+        `).run(nextBindingId, now, current.id)
+      }
+      let canonical: OwnerCanonicalSession | undefined
+      const rootOwnerId = this.resolveCanonicalOwnerRoot(principal)
+      if (rootOwnerId !== undefined) {
+        const existingCanonical = this.getCanonicalOwnerSession({
+          rootOwnerId,
+          workspace: current.workspace,
+          agentPreset: current.agentPreset,
+        })
+        if (existingCanonical !== undefined && existingCanonical.canonicalSessionId === current.sessionId) {
+          canonical = this.rotateCanonicalOwnerSessionInTx({
+            rootOwnerId,
+            workspace: current.workspace,
+            agentPreset: current.agentPreset,
+            nextSessionId,
+            nextPrimaryBindingId: nextBindingId,
+            ...(input.rebindAllQueuedInbox === true ? { rebindAllQueuedInbox: true } : {}),
+          })
+        }
+      }
+      this.database.prepare('DELETE FROM session_continuity_handoffs WHERE session_id = ?').run(current.sessionId)
+      if (input.continuityHandoff !== undefined && input.continuityHandoff.text.trim() !== '') {
+        this.database.prepare(`
+          INSERT INTO session_continuity_handoffs (
+            session_id, from_session_id, generation, text, episode_ids_json,
+            included_turn_count, has_untrusted, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+          ON CONFLICT(session_id) DO UPDATE SET
+            from_session_id = excluded.from_session_id,
+            generation = excluded.generation,
+            text = excluded.text,
+            episode_ids_json = excluded.episode_ids_json,
+            included_turn_count = excluded.included_turn_count,
+            has_untrusted = excluded.has_untrusted,
+            created_at = excluded.created_at
+        `).run(
+          nextSessionId,
+          current.sessionId,
+          generation,
+          input.continuityHandoff.text,
+          JSON.stringify(input.continuityHandoff.episodeIds),
+          Math.max(0, Math.floor(input.continuityHandoff.includedTurnCount)),
+          input.continuityHandoff.hasUntrusted ? 1 : 0,
+          now,
+        )
+      }
+      return {
+        binding: this.getBinding(nextBindingId)!,
+        previousSessionId: current.sessionId,
+        ...(canonical === undefined ? {} : { canonical }),
+      }
+    })
+  }
+
+  /**
+   * Rebind/requeue inbox rows from an already-revoked binding to its active successor
+   * binding (e.g. when a concurrent continuity rollover rotated while format recovery ran).
+   */
+  rebindInboxRowsToActiveBinding(input: {
+    oldBindingId: string
+    newBindingId: string
+    rebindInboxIds?: readonly string[]
+    requeueInboxIds?: readonly string[]
+    rebindAllQueuedInbox?: boolean
+  }): number {
+    this.assertOpen()
+    const oldBindingId = validateBindingText(input.oldBindingId, 'oldBindingId', 256)
+    const newBindingId = validateBindingText(input.newBindingId, 'newBindingId', 256)
+    const now = this.now()
+    const rebindSet = new Set((input.rebindInboxIds ?? []).filter(id => id.trim() !== ''))
+    const requeueSet = new Set((input.requeueInboxIds ?? []).filter(id => id.trim() !== ''))
+    for (const id of requeueSet) rebindSet.add(id)
+    return this.transaction(() => {
+      const target = this.getBinding(newBindingId)
+      if (target === undefined || target.status !== 'active') return 0
+      let changed = 0
+      for (const inboxId of rebindSet) {
+        if (requeueSet.has(inboxId)) {
+          const res = this.database.prepare(`
+            UPDATE inbox_messages
+            SET status = 'queued', binding_id = ?, claimed_by = NULL, fencing_token = NULL,
+              lease_until = NULL, next_attempt_at = NULL, failure_code = NULL, attempt_count = 0, updated_at = ?
+            WHERE id = ? AND binding_id = ? AND status IN ('claimed', 'queued', 'retry_wait')
+          `).run(newBindingId, now, inboxId, oldBindingId)
+          changed += Number(res.changes)
+        } else {
+          const res = this.database.prepare(`
+            UPDATE inbox_messages
+            SET binding_id = ?, updated_at = ?
+            WHERE id = ? AND binding_id = ? AND status IN ('queued', 'retry_wait')
+          `).run(newBindingId, now, inboxId, oldBindingId)
+          changed += Number(res.changes)
+        }
+      }
+      if (input.rebindAllQueuedInbox === true) {
+        const res = this.database.prepare(`
+          UPDATE inbox_messages
+          SET status = CASE WHEN failure_code = 'session-format-recovery-busy' THEN 'queued' ELSE status END,
+            next_attempt_at = CASE WHEN failure_code = 'session-format-recovery-busy' THEN NULL ELSE next_attempt_at END,
+            failure_code = CASE WHEN failure_code = 'session-format-recovery-busy' THEN NULL ELSE failure_code END,
+            binding_id = ?, updated_at = ?
+          WHERE binding_id = ? AND status IN ('queued', 'retry_wait')
+        `).run(newBindingId, now, oldBindingId)
+        changed += Number(res.changes)
+      }
+      return changed
     })
   }
 
@@ -5234,7 +5657,7 @@ export class DeliveryStore {
       `
       const interruptCommandCandidateExpr = `
         json_extract(candidate.envelope_json, '$.kind') = 'command'
-        AND lower(trim(json_extract(candidate.envelope_json, '$.text'), ' '||char(9)||char(10)||char(13))) IN ('/stop', '/new', '/clear')
+        AND lower(trim(json_extract(candidate.envelope_json, '$.text'), ' '||char(9)||char(10)||char(13))) = '/stop'
       `
       const isDirectOwnerTurnCandidateExpr = `
         candidate_binding.status = 'active'

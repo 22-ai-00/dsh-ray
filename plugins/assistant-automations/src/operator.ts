@@ -6,7 +6,7 @@ import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
 import { tmpdir } from 'node:os'
 import { DatabaseSync } from 'node:sqlite'
 import { pathToFileURL } from 'node:url'
-import { automationSchemaVersion, hasAutomationHostProofColumn } from './sqlite.js'
+import { automationPerformanceIndexes, automationSchemaVersion, hasAutomationHostProofColumn } from './sqlite.js'
 import { assertNoMacProcessConnection, macCleanupPinnedDirectory, macConnectionInodes, macExclusiveWriter } from './operator-macos.js'
 import { normalizeAutomationDefinition } from './store.js'
 import type { AutomationDefinition, AutomationRecord, AutomationStatus } from './types.js'
@@ -923,8 +923,16 @@ function inspectRetirementSchema(database: DatabaseSync, version: AutomationReti
         if (!new RegExp(`^sqlite_autoindex_${entry.table}_[1-9][0-9]*$`, 'u').test(entry.name)) {
           fail('schema-unsupported', 'unreviewed implicit index')
         }
-      } else if (retirementIndexes[entry.name] !== entry.table) fail('schema-unsupported', 'unreviewed index')
-      else seenIndexes.add(entry.name)
+      } else if (retirementIndexes[entry.name] === entry.table) {
+        seenIndexes.add(entry.name)
+      } else {
+        const optional = automationPerformanceIndexes[entry.name]
+        if (optional === undefined
+          || optional.table !== entry.table
+          || normalizedSchemaSql(entry.sql) !== normalizedSchemaSql(optional.sql)) {
+          fail('schema-unsupported', 'unreviewed index')
+        }
+      }
     }
     const addition = additions[entry.name]
     if (entry.type === 'trigger' || addition !== undefined) {

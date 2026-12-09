@@ -29,6 +29,7 @@ export interface SessionLeasePort {
   valid(lease: SessionLease): boolean
   renew(lease: SessionLease, leaseMs: number): boolean
   finish(lease: SessionLease, input: { quiescent: boolean }): boolean
+  warn?(message: string): void
   serviceFiber?: Fiber
   hasActiveInboundDrain?(): boolean
   onInboundDisposeDrain?(): Promise<void>
@@ -129,15 +130,50 @@ export class SessionExecutionLease {
     const abort = () => this.cancel(outer.reason)
     outer.addEventListener('abort', abort, { once: true })
     this.#removeAbort = () => outer.removeEventListener('abort', abort)
+    const heartbeatIntervalMs = Math.max(1, Math.floor(port.leaseMs / 3))
+    let lastHeartbeatAt = Date.now()
     this.#timer = setInterval(() => {
-      try { if (port.renew(token, port.leaseMs)) return } catch {}
+      const now = Date.now()
+      const elapsed = now - lastHeartbeatAt
+      lastHeartbeatAt = now
+      if (elapsed >= Math.max(5_000, heartbeatIntervalMs * 2)) {
+        port.warn?.(
+          `assistant-delivery: session lease heartbeat experienced severe lag (${elapsed}ms vs ${heartbeatIntervalMs}ms interval; session=${token.sessionId}, holder=${token.holderId}, fence=${token.fencingToken})`,
+        )
+      }
+      try {
+        if (port.renew(token, port.leaseMs)) return
+        port.warn?.(
+          `assistant-delivery: session lease heartbeat renewal returned false (session=${token.sessionId}, holder=${token.holderId}, fence=${token.fencingToken}); cancelling active session`,
+        )
+      } catch (error) {
+        port.warn?.(
+          `assistant-delivery: session lease heartbeat renewal threw (session=${token.sessionId}, holder=${token.holderId}, fence=${token.fencingToken}): ${String(error)}`,
+        )
+      }
       this.cancel()
-    }, Math.max(1, Math.floor(port.leaseMs / 3)))
+    }, heartbeatIntervalMs)
     this.#timer.unref?.()
     if (outer.aborted) abort()
   }
   get signal(): AbortSignal { return this.controller.signal }
   get allowsCoHolders(): boolean { return this.#allowsCoHolders }
+  renewNow(): boolean {
+    if (this.root !== undefined) return this.root.renewNow()
+    if (this.#closed || this.#released || this.signal.aborted) return false
+    try {
+      if (this.port.renew(this.token, this.port.leaseMs)) return true
+      this.port.warn?.(
+        `assistant-delivery: session lease proactive renewal returned false (session=${this.token.sessionId}, holder=${this.token.holderId}, fence=${this.token.fencingToken}); cancelling active session`,
+      )
+    } catch (error) {
+      this.port.warn?.(
+        `assistant-delivery: session lease proactive renewal threw (session=${this.token.sessionId}, holder=${this.token.holderId}, fence=${this.token.fencingToken}): ${String(error)}`,
+      )
+    }
+    this.cancel()
+    return false
+  }
   promoteToCoHolders(): void {
     if (this.root !== undefined) {
       this.root.promoteToCoHolders()
@@ -176,7 +212,16 @@ export class SessionExecutionLease {
       return
     }
     if (this.#closed || this.#released || this.signal.aborted) throw new SessionLeaseUnavailable('denied')
-    try { if (this.port.valid(this.token)) return } catch {}
+    try {
+      if (this.port.valid(this.token)) return
+      this.port.warn?.(
+        `assistant-delivery: session lease validation returned false (session=${this.token.sessionId}, holder=${this.token.holderId}, fence=${this.token.fencingToken}); cancelling active session`,
+      )
+    } catch (error) {
+      this.port.warn?.(
+        `assistant-delivery: session lease validation threw (session=${this.token.sessionId}, holder=${this.token.holderId}, fence=${this.token.fencingToken}): ${String(error)}`,
+      )
+    }
     this.cancel()
     throw new SessionLeaseUnavailable('denied')
   }
@@ -485,9 +530,22 @@ export class DeliverySessionLeases {
 
   get leaseMs(): number { return this.port.leaseMs }
 
+  /** Proactively renew all active root session leases (e.g. in lockstep with coordinator tick). */
+  renewActive(): void {
+    for (const lease of Array.from(this.#active.values())) {
+      lease.renewNow()
+    }
+  }
+
   async waitForDrain(sessionId: string): Promise<void> {
     const draining = this.#drainingHandles.get(sessionId)
     if (draining !== undefined) await draining.catch(() => {})
+  }
+
+  hasActiveHolder(sessionId: string): boolean {
+    return this.#active.has(sessionId)
+      || this.#sharedHandles.has(sessionId)
+      || this.#drainingHandles.has(sessionId)
   }
 
   #resolveAgentOwnerScopeHost(owner: Context): Context | undefined {

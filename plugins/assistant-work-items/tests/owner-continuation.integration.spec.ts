@@ -275,8 +275,10 @@ async function fixture(options: { holdSummary?: boolean; holdDispose?: boolean; 
     return itemId
   }
   const newSession = async () => {
+    await ctx.assistantDelivery.tick(); await ctx.assistantDelivery.whenIdle()
     const before = ctx.assistantDelivery.validateOwnerRoute(scope)
-    await ctx.assistantDelivery.acceptInbound({ channel: 'web', account: 'browser', eventId: crypto.randomUUID(), occurredAt: Date.now(), principal, conversation, kind: 'command', text: '/new' })
+    const rolled = await ctx.assistantDelivery.rolloverBindingForContinuity(conversation, { force: true })
+    expect(rolled.rolledOver).toBe(true)
     await ctx.assistantDelivery.tick(); await ctx.assistantDelivery.whenIdle()
     const binding = operator!.getActiveBinding(conversation)!
     expect(binding.sessionId).not.toBe('ordinary-source'); expect(binding.generation).toBeGreaterThan(before.generation)

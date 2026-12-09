@@ -188,18 +188,19 @@ describe('OfficialLarkTransport app_slash_commands CRUD', () => {
 })
 
 describe('reconcileLarkSlashCommands', () => {
-  test('is strictly idempotent across repeated runs and includes /config in M2', async () => {
+  test('is strictly idempotent across repeated runs, excludes /new and /clear, and includes /config in M2', async () => {
     const { transport, items, calls } = createStatefulSlashCommandTransport()
     const desired = getCanonicalLarkSlashCommandSpecs()
-    expect(desired).toHaveLength(15)
+    expect(desired).toHaveLength(14)
     expect(desired.some(item => item.command === 'config')).toBe(true)
+    expect(desired.some(item => item.command === 'new' || item.command === 'clear')).toBe(false)
 
     const first = await reconcileLarkSlashCommands(transport, { desired })
     expect(first.status).toBe('reconciled')
-    expect(first.created).toHaveLength(15)
+    expect(first.created).toHaveLength(14)
     expect(first.updated).toEqual([])
     expect(first.deleted).toEqual([])
-    expect(items.size).toBe(15)
+    expect(items.size).toBe(14)
 
     calls.create.length = 0
     calls.update.length = 0
@@ -210,13 +211,13 @@ describe('reconcileLarkSlashCommands', () => {
     expect(second.created).toEqual([])
     expect(second.updated).toEqual([])
     expect(second.deleted).toEqual([])
-    expect(second.unchanged).toHaveLength(15)
+    expect(second.unchanged).toHaveLength(14)
     expect(calls.create).toEqual([])
     expect(calls.update).toEqual([])
     expect(calls.delete).toEqual([])
   })
 
-  test('deletes the 6 dead preset shortcuts, updates stale descriptions, creates missing active commands, and preserves compact', async () => {
+  test('deletes dead preset shortcuts including stale /new and /clear, updates stale descriptions, creates missing active commands, and preserves compact', async () => {
     const initial: LarkSlashCommandItem[] = [
       ...[...DEAD_PRESET_SLASH_COMMANDS].map((command, idx) => ({
         commandId: `dead_${idx}`,
@@ -225,9 +226,9 @@ describe('reconcileLarkSlashCommands', () => {
         iconKey: 'skill_outlined',
       })),
       {
-        commandId: 'live_new',
-        command: 'new',
-        description: { defaultValue: '开一个新会话，清空上下文' },
+        commandId: 'live_stop',
+        command: 'stop',
+        description: { defaultValue: '旧版停止描述' },
         iconKey: 'skill_outlined',
       },
       {
@@ -248,21 +249,25 @@ describe('reconcileLarkSlashCommands', () => {
     const result = await reconcileLarkSlashCommands(transport)
     expect(result.status).toBe('reconciled')
     expect(new Set(result.deleted)).toEqual(DEAD_PRESET_SLASH_COMMANDS)
-    expect(result.updated).toEqual(['new'])
+    expect(result.deleted).toContain('new')
+    expect(result.deleted).toContain('clear')
+    expect(result.updated).toEqual(['stop'])
     expect(result.unchanged).toEqual(['help'])
     expect(result.preserved).toEqual(['compact'])
-    expect(result.created).toHaveLength(13)
+    expect(result.created).toHaveLength(12)
 
     const liveCommands = new Set([...items.values()].map(item => item.command))
     for (const dead of DEAD_PRESET_SLASH_COMMANDS) {
       expect(liveCommands.has(dead)).toBe(false)
     }
+    expect(liveCommands.has('new')).toBe(false)
+    expect(liveCommands.has('clear')).toBe(false)
     expect(liveCommands.has('compact')).toBe(true)
     expect(liveCommands.has('config')).toBe(true)
     expect(liveCommands.has('workflow')).toBe(true)
     expect(liveCommands.has('veto')).toBe(true)
     expect(liveCommands.has('tickets')).toBe(true)
-    expect(items.get('live_new')?.description.defaultValue).toBe('开始空白新会话，旧会话保留')
+    expect(items.get('live_stop')?.description.defaultValue).toBe('停止当前任务，保留会话与上下文')
   })
 
   test('enforces the 100-command cap and degrades gracefully on unsupported, permission_denied, or offline errors', async () => {

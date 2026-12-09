@@ -122,6 +122,7 @@ export interface AgentAssocState {
   readonly overflowDroppedIds: Set<string>
   lastEvaluatedNonce: number
   lastEvaluatedTurn: number
+  lastEvaluatedTurnKey: string
   lastMetricNonce: number
   lastStepOutcome: StepOutcomeRecord | undefined
   memo: StepMemoEntry | undefined
@@ -147,6 +148,7 @@ export function createAgentAssocState(): AgentAssocState {
     overflowDroppedIds: new Set(),
     lastEvaluatedNonce: -1,
     lastEvaluatedTurn: -1,
+    lastEvaluatedTurnKey: '',
     lastMetricNonce: -1,
     lastStepOutcome: undefined,
     memo: undefined,
@@ -190,6 +192,7 @@ export function wipeStateOnOwnerRotation(
     state.memo = undefined
     state.lastEvaluatedNonce = -1
     state.lastEvaluatedTurn = -1
+    state.lastEvaluatedTurnKey = ''
     state.lastMetricNonce = -1
     state.lastStepOutcome = undefined
     state.recordedTaskIds.clear()

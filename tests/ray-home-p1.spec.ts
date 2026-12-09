@@ -147,7 +147,6 @@ describe('Ray Home P1 end-to-end acceptance', () => {
 
     const card = tryBuildLarkCommandCard([
       '当前会话',
-      '- 第 1 代（lark-ray）',
       '- 状态：空闲',
       '- 上下文消息：2',
       '- 已记录轮次：1',
@@ -160,7 +159,7 @@ describe('Ray Home P1 end-to-end acceptance', () => {
       `- 阶段目标：${desktopSnap.selfModel!.stageGoals[0]!.title}`,
       `- 长期理想：${desktopSnap.selfModel!.ideals[0]!.title}`,
       '',
-      '/new 会开始空白新 session 并保留旧会话；/stop 只停止当前任务，不清空上下文。',
+      '对话记忆与上下文会自动持续整理衔接；/stop 只停止当前任务，不清空上下文。',
     ].join('\n'))
     expect(card).toBeDefined()
     expect(renderLarkMessage({ commandCard: card! }).content).toContain(externalRayHome)

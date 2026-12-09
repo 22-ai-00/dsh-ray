@@ -875,8 +875,8 @@ describe('Cordis hot-reload graceful drain & settlement', () => {
     await h.ctx.fiber.dispose()
   })
 
-  test('Bug 2: /new arriving mid-grace-window cancels active turn and rotates binding without crashing', async () => {
-    const root = await mkdtemp(join(tmpdir(), 'delivery-new-mid-grace-'))
+  test('Bug 2: /stop arriving mid-grace-window cancels active turn cleanly without crashing while /new is rejected during shutdown', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'delivery-stop-mid-grace-'))
     roots.push(root)
     const saved = new Map<string, SavedSession>()
     const streamEntered = Promise.withResolvers<void>()
@@ -888,18 +888,21 @@ describe('Cordis hot-reload graceful drain & settlement', () => {
         if (options.signal?.aborted) resolve()
         else options.signal?.addEventListener('abort', () => resolve(), { once: true })
       })
-      throw new Error('cancelled by /new')
+      throw new Error('cancelled by /stop')
     }, { shutdownGraceMs: 4_000 })
 
     const pairing = h.service.issuePairing('test', principal)
     h.service.confirmPairing({ challengeId: pairing.challenge.id, principal, code: pairing.code })
-    const first = await h.service.acceptInbound(inbound('evt-before-new', '长任务'))
+    const first = await h.service.acceptInbound(inbound('evt-before-stop', '长任务'))
     const running = h.service.tick().then(() => h.service.whenIdle())
     await streamEntered.promise
 
     const disposing = h.deliveryFiber.dispose()
-    const newAccepted = await h.service.acceptInbound({ ...inbound('evt-new-mid-grace', '/new'), kind: 'command' })
-    expect(newAccepted.status).toBe('queued')
+    await new Promise(resolve => setTimeout(resolve, 25))
+    await expect(h.service.acceptInbound({ ...inbound('evt-new-mid-grace', '/new'), kind: 'command' }))
+      .rejects.toThrow(/shutting down/u)
+    const stopAccepted = await h.service.acceptInbound({ ...inbound('evt-stop-mid-grace', '/stop'), kind: 'command' })
+    expect(stopAccepted.status).toBe('queued')
     await Promise.all([disposing, running])
 
     const db = new DatabaseSync(join(root, 'delivery.sqlite'), { readOnly: true })
@@ -907,12 +910,12 @@ describe('Cordis hot-reload graceful drain & settlement', () => {
       expect(db.prepare('SELECT status FROM inbox_messages WHERE id = ?').get(first.inboxId)).toEqual({
         status: 'processed',
       })
-      expect(db.prepare('SELECT status FROM inbox_messages WHERE id = ?').get(newAccepted.inboxId)).toEqual({
+      expect(db.prepare('SELECT status FROM inbox_messages WHERE id = ?').get(stopAccepted.inboxId)).toEqual({
         status: 'queued',
       })
-      expect(db.prepare('SELECT COUNT(*) AS count FROM conversation_bindings').get()).toEqual({ count: 2 })
+      expect(db.prepare('SELECT COUNT(*) AS count FROM conversation_bindings').get()).toEqual({ count: 1 })
       expect(db.prepare('SELECT generation FROM conversation_bindings WHERE status = ?').get('active')).toEqual({
-        generation: 2,
+        generation: 1,
       })
     } finally {
       db.close()

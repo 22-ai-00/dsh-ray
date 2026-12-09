@@ -702,7 +702,12 @@ describe('Tier 2 R3: Multi-Plugin Evolution, Cognitive Loop & Telemetry Integrat
 
       for (const idx of [1, 2]) {
         if (idx === 2) {
-          await harness.delivery.acceptInbound(inboundMsg('ev-t2-f11-01-new', '/new', 'command'))
+          await driveDelivery(harness)
+          const rollover = await harness.delivery.rolloverBindingForContinuity(OWNER_CONVERSATION, {
+            force: true,
+            reason: 'manual-internal',
+          })
+          expect(rollover.rolledOver).toBe(true)
           await driveDelivery(harness)
         }
         await harness.delivery.acceptInbound(inboundMsg(`ev-t2-f11-01-${idx}`, goalObjective))

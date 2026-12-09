@@ -64,6 +64,7 @@ interface OwnerPort {
   acknowledgeNotices(binding: ConversationBinding, ids: readonly string[], status: NativeWebNoticeAckStatus): Readonly<{ acknowledged: number }>
   executeOwnerVeto?(binding: ConversationBinding, envelope: InboundEnvelope, command: ParsedDeliveryCommand): Promise<{ ok: boolean; replyText: string }>
   onCanonicalSessionCreated?(sessionId: string): void
+  onSessionClosedIdle?(sessionId: string): void
 }
 interface ExecutionInput {
   requestId: string
@@ -885,6 +886,24 @@ export class NativeWebOwner implements NativeWebOwnerAccess {
           : { failureCode: failedReloadCode ?? (quiescent ? 'native-input-failed' : 'processor-ambiguous') }) })
     }
     if (this.#entries.get(id) === entry) this.#entries.delete(id)
+    if (quiescent && !this.#disposed) {
+      try { this.port.onSessionClosedIdle?.(id) } catch {}
+    }
+  }
+  async evictIdleSession(sessionId: string): Promise<boolean> {
+    if (this.#disposed) return false
+    const entry = this.#entries.get(sessionId)
+    if (entry === undefined) return false
+    if (entry.closing !== undefined) {
+      await entry.closing.catch(() => {})
+      return true
+    }
+    if (this.#entryHasActiveInputs(entry)) return false
+    if (entry.agent.status !== 'idle') return false
+    if (entry.agent.inbox.nextTurn.length > 0 || entry.agent.inbox.nextStep.length > 0) return false
+    if (this.#awaitingNativeGoal(entry.agent)) return false
+    await this.#close(sessionId, entry)
+    return true
   }
   async dispose(): Promise<void> {
     return await (this.#disposing ??= this.#dispose())

@@ -30,6 +30,12 @@ export { ReplyReplayBlockedError, replyReplayInputDigest, replyReplayBlockContra
 export type { ReplyReplayBlockConfig, ReplyReplayBlockHandle, ReplyReplayBlockSnapshot, ReplyReplayBlockedAttempt } from './reply-replay.js'
 export * from './learning-command.js'
 export * from './command-catalog.js'
+export type {
+  ContinuityHandoffPayload,
+  ContinuityRolloverOutcome,
+  ContinuityRolloverReason,
+  SessionContinuityConfig,
+} from './session-continuity.js'
 export { externalPrincipalId, ownerRouteAuthorityHash } from './canonical.js'
 export { deliverySchemaVersion } from './sqlite.js'
 export {

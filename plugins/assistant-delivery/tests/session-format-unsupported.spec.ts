@@ -20,7 +20,10 @@ function unsupportedError(): Error {
   return error
 }
 
-function runtime(replyCommand: ReturnType<typeof vi.fn>) {
+function runtime(
+  replyCommand: ReturnType<typeof vi.fn>,
+  extra?: { recoverUnsupportedSessionFormat?: ReturnType<typeof vi.fn> },
+) {
   const resume = vi.fn(async () => { throw unsupportedError() })
   const controller = new AbortController()
   const lease = { signal: controller.signal, dispatch: vi.fn(), close: vi.fn(), assert: vi.fn(),
@@ -46,11 +49,12 @@ function runtime(replyCommand: ReturnType<typeof vi.fn>) {
     dispatchWorkflowCommand: async () => 'recorded', dispatchLearningCommand: async () => 'forbidden',
     authorizePermissionReply: () => true, beginModelCommand: () => 1, commitModelCommand: () => ({ applied: false }),
     progress: async () => {}, prepareForegroundTaskAcceptance: () => undefined, completeForegroundTaskAcceptance: async () => {}, replyCommand,
+    ...(extra?.recoverUnsupportedSessionFormat === undefined ? {} : { recoverUnsupportedSessionFormat: extra.recoverUnsupportedSessionFormat }),
   }
-  return { runtime: new DshDeliveryRuntime(ctx, {} as never, options as never), resume, replyCommand, llm }
+  return { runtime: new DshDeliveryRuntime(ctx, {} as never, options as never), resume, replyCommand, llm, lease }
 }
 
-test('dead-letters an unsupported cold session after one owner reply without requesting a model', async () => {
+test('dead-letters an unsupported cold session after one owner reply without requesting a model or mentioning /new', async () => {
   const replyCommand = vi.fn()
   const fixture = runtime(replyCommand)
 
@@ -62,8 +66,9 @@ test('dead-letters an unsupported cold session after one owner reply without req
   expect(fixture.llm.resolveCallConfig).not.toHaveBeenCalled()
   expect(replyCommand).toHaveBeenCalledTimes(1)
   expect(replyCommand).toHaveBeenCalledWith(binding, envelope.eventId, {
-    text: '旧会话格式无法由当前 Host 恢复，记录已保留。请使用 /new 开启会话。', format: 'plain',
+    text: '旧会话格式无法由当前 Host 直接载入，原历史记录已完整保留；请稍后重试或检查 Host 版本。', format: 'plain',
   })
+  expect(replyCommand.mock.calls[0]?.[2]?.text).not.toContain('/new')
 })
 
 test('keeps the unsupported-session diagnostic retryable until the durable reply path succeeds', async () => {
@@ -81,6 +86,26 @@ test('keeps the unsupported-session diagnostic retryable until the durable reply
   expect(fixture.resume).toHaveBeenCalledTimes(2)
   expect(replyCommand).toHaveBeenCalledTimes(2)
   expect(replyCommand.mock.calls[1]).toEqual([binding, envelope.eventId, {
-    text: '旧会话格式无法由当前 Host 恢复，记录已保留。请使用 /new 开启会话。', format: 'plain',
+    text: '旧会话格式无法由当前 Host 直接载入，原历史记录已完整保留；请稍后重试或检查 Host 版本。', format: 'plain',
   }])
+})
+
+test('automatically rolls over an unsupported legacy session silently after closing the old lease', async () => {
+  const replyCommand = vi.fn()
+  const recoverUnsupportedSessionFormat = vi.fn(async () => true)
+  const fixture = runtime(replyCommand, { recoverUnsupportedSessionFormat })
+
+  await expect(fixture.runtime.process(
+    binding,
+    envelope,
+    new AbortController().signal,
+    { inboxId: 'inbox-legacy-1', text: envelope.text, images: [] } as never,
+    vi.fn(),
+  )).resolves.toEqual({
+    outcome: 'not-processed', failureCode: 'session-format-recovered', retryable: true,
+  })
+
+  expect(fixture.lease.close).toHaveBeenCalledTimes(1)
+  expect(recoverUnsupportedSessionFormat).toHaveBeenCalledWith(binding, 'inbox-legacy-1', expect.any(AbortSignal))
+  expect(replyCommand).not.toHaveBeenCalled()
 })

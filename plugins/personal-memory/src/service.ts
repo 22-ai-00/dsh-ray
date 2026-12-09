@@ -24,7 +24,13 @@ import type {
   PolicyDecision,
 } from '@dsh-ray/assistant-policy'
 import { MemoryPromotionCancelledError, MemoryProposalManager } from './proposals.js'
-import { RayEpisodicRuntime, type RayEpisodeRecallResult, type RaySurfacePruneResult } from './ray-episodic-runtime.js'
+import {
+  RayEpisodicRuntime,
+  type RayContinuityHandoff,
+  type RayContinuityHandoffInput,
+  type RayEpisodeRecallResult,
+  type RaySurfacePruneResult,
+} from './ray-episodic-runtime.js'
 import type { Session, SessionEvent, SessionSeq } from '@deepseek-ai/dsh-session'
 import { MemoryLearningService } from './learning-service.js'
 import { validateMemoryLearningAdoptionGrant } from './learning-adoptions.js'
@@ -1553,7 +1559,7 @@ export class PersonalMemoryService extends Service implements MemoryConsolidatio
 
   pruneEpisodicSession(
     session: Session,
-    options?: { retainRecentNodes?: number; minPruneNodes?: number },
+    options?: { retainRecentNodes?: number; minPruneNodes?: number; allowOpenTurnStepPrune?: boolean },
   ): RaySurfacePruneResult & { pointerSeq?: SessionSeq } {
     this.assertActive()
     if (this.episodic === undefined) {
@@ -1568,12 +1574,34 @@ export class PersonalMemoryService extends Service implements MemoryConsolidatio
     events: readonly SessionEvent[]
     origin?: string
     delegationDepth?: number
+    revision?: string
   }): { importedTurns: number; episodeIds: readonly string[] } {
     this.assertActive()
     if (this.episodic === undefined) {
       return { importedTurns: 0, episodeIds: [] }
     }
     return this.episodic.importSessionEvents(input)
+  }
+
+  isEpisodicSessionArchived(
+    sessionId: string,
+    options?: { readonly revision?: string; readonly eventCount?: number },
+  ): boolean {
+    this.assertActive()
+    if (this.episodic === undefined) return false
+    return this.episodic.isSessionArchived(sessionId, options)
+  }
+
+  captureEpisodicSessionTurns(session: Session): readonly string[] {
+    this.assertActive()
+    if (this.episodic === undefined) return []
+    return this.episodic.captureSessionTurns(session)
+  }
+
+  buildEpisodicContinuityHandoff(input: RayContinuityHandoffInput): RayContinuityHandoff | undefined {
+    this.assertActive()
+    if (this.episodic === undefined) return undefined
+    return this.episodic.buildContinuityHandoff(input)
   }
 
   private resolveHostOwnerContext(workspaceOverride?: string): {

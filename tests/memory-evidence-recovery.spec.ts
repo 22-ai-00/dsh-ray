@@ -47,7 +47,7 @@ class ScriptAdapter extends LlmAdapter {
   }
 }
 
-async function host(root: string, adapter: ScriptAdapter, options: { ownerVersion?: number; revoked?: boolean; denySource?: boolean; denyFile?: boolean; denyPipeline?: boolean; unregistered?: boolean; budgeted?: 'execute' | 'read'; pruneThresholdChars?: number; pruneHeadChars?: number; pruneTailChars?: number; imageStore?: boolean; imageTool?: boolean; unrelatedContext?: string } = {}) {
+async function host(root: string, adapter: ScriptAdapter, options: { ownerVersion?: number; revoked?: boolean; denySource?: boolean; denyFile?: boolean; denyPipeline?: boolean; unregistered?: boolean; budgeted?: 'execute' | 'read'; pruneThresholdChars?: number; pruneHeadChars?: number; pruneTailChars?: number; imageStore?: boolean; imageTool?: boolean; unrelatedContext?: string; evidenceManifestLimit?: number; evidenceManifestMaxBytes?: number } = {}) {
   const ctx = new Context()
   try {
   await mountAgentLoopTestDependencies(ctx, { systemPrompt: { personaPrefix: 'Use current verified evidence.', includeRuntimeContext: true } })
@@ -88,7 +88,12 @@ async function host(root: string, adapter: ScriptAdapter, options: { ownerVersio
       ] : []),
     ],
   })
-  await ctx.plugin(PersonalMemoryService, { databasePath: join(root, 'memory.sqlite'), reconcileIntervalMs: 0 })
+  await ctx.plugin(PersonalMemoryService, {
+    databasePath: join(root, 'memory.sqlite'),
+    reconcileIntervalMs: 0,
+    ...(options.evidenceManifestLimit === undefined ? {} : { evidenceManifestLimit: options.evidenceManifestLimit }),
+    ...(options.evidenceManifestMaxBytes === undefined ? {} : { evidenceManifestMaxBytes: options.evidenceManifestMaxBytes }),
+  })
   if (options.imageStore) new LocalAttachmentStore(ctx, {
     dshHome: join(root, 'dsh-home'), maxImageBytes: 1_024, maxImagesPerMessage: 4,
     maxMessageImageBytes: 4_096, maxImagePixels: 1_000_000, maxImageDimension: 1_000,
@@ -400,3 +405,227 @@ test('read_image evidence stays unavailable when the recovery route is not image
     expect(second.executions()).toBe(1)
   } finally { await handle?.dispose(); await second.ctx.fiber.dispose() }
 })
+
+test('preserves retained runtime-context snapshot and KV-cache prefix across unchanged steps when tool evidence is active, then strips immediately on authority change', async () => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'dsh-evidence-cache-stable-')))
+  roots.push(root)
+  await writeFile(join(root, 'journal.txt'), `start:${'x'.repeat(12_000)}END`)
+  const authority = { ownerVersion: 1, revoked: false }
+  const adapter = new ScriptAdapter((_request, index) => {
+    if (index === 0) return { name: 'read', args: { file_path: 'journal.txt' } }
+    return `Reply step ${index}`
+  })
+  const fixture = await host(root, adapter, authority)
+  let handle: AgentHandle | undefined
+  try {
+    handle = await fixture.ctx.agents.create({
+      sessionId: SessionId('evidence-cache-stable-session'),
+      meta: { cwd: root, agentPreset: 'primary' },
+      agentOptions: { provider: 'evidence-fixture', model: 'fixture' },
+    })
+    // Turn 1: triggers read + prune, causing step 2 to attach personal-memory:tool-evidence.
+    await prompt(handle, 'Read the journal.')
+    expect(adapter.requests).toHaveLength(2)
+    const runtimeContextsAfterTurn1 = adapter.requests[1]!.messages.filter(m => m.source.kind === 'runtime-context')
+    expect(runtimeContextsAfterTurn1).toHaveLength(1)
+    const genAfterTurn1 = handle.agent.session.surface.contentGeneration
+
+    // Turns 2..4 with unchanged authority & evidence must NOT duplicate runtime-context or bump contentGeneration.
+    await prompt(handle, 'Follow-up 1.')
+    await prompt(handle, 'Follow-up 2.')
+    await prompt(handle, 'Follow-up 3.')
+    expect(adapter.requests).toHaveLength(5)
+    for (const reqIdx of [2, 3, 4]) {
+      const rcMsgs = adapter.requests[reqIdx]!.messages.filter(m => m.source.kind === 'runtime-context')
+      expect(rcMsgs).toHaveLength(1)
+      expect(rcMsgs[0]!.source).toMatchObject({
+        form: 'snapshot',
+        sections: expect.arrayContaining([
+          expect.objectContaining({ name: 'personal-memory:tool-evidence' }),
+        ]),
+      })
+    }
+    expect(handle.agent.session.surface.contentGeneration).toBe(genAfterTurn1)
+
+    // Once owner authority rotates, the retained evidence section must still be stripped immediately.
+    authority.ownerVersion = 2
+    await prompt(handle, 'After owner rotation.')
+    expect(adapter.requests).toHaveLength(6)
+    const afterRotateMessages = adapter.requests[5]!.messages
+    expect(JSON.stringify(afterRotateMessages)).not.toContain('dsh-evidence:v1:')
+  } finally {
+    await handle?.dispose()
+    await fixture.ctx.fiber.dispose()
+  }
+})
+
+test('preserves earlier authorized tool-evidence snapshots across unrelated context updates and incremental pruning without clobbering RuntimeContextProjection, then strips all snapshots on authority change', async () => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'dsh-evidence-multi-snap-')))
+  roots.push(root)
+  await writeFile(join(root, 'journal.txt'), `start1:${'a'.repeat(12_000)}END1`)
+  await writeFile(join(root, 'other.txt'), `start2:${'b'.repeat(12_000)}END2`)
+  let dynamicUnrelated = 'unrelated-v1'
+  const authority = { ownerVersion: 1, revoked: false, unrelatedContext: 'unrelated-v1' }
+  const adapter = new ScriptAdapter((_request, index) => {
+    if (index === 0) return { name: 'read', args: { file_path: 'journal.txt' } }
+    if (index === 3) return { name: 'read', args: { file_path: 'other.txt' } }
+    return `Reply step ${index}`
+  })
+  const fixture = await host(root, adapter, authority)
+  // Register a dynamic unrelated runtime-context section to force a second runtime-context snapshot.
+  fixture.ctx.systemPrompt.context({ name: 'fixture:dynamic-unrelated', order: 238, text: () => dynamicUnrelated })
+  let handle: AgentHandle | undefined
+  try {
+    handle = await fixture.ctx.agents.create({
+      sessionId: SessionId('evidence-multi-snap-session'),
+      meta: { cwd: root, agentPreset: 'primary' },
+      agentOptions: { provider: 'evidence-fixture', model: 'fixture' },
+    })
+    // Turn 1: step 1 emits runtime-context #1 (unrelated-v1 only); after read+prune, step 2 emits
+    // runtime-context #2 (unrelated-v1 + evidence row 1).
+    await prompt(handle, 'Read journal.')
+    expect(adapter.requests).toHaveLength(2)
+    const genAfterT1 = handle.agent.session.surface.contentGeneration
+
+    // Turn 2: unrelated provider changes -> runtime-context #3 appended (unrelated-v2 + evidence row 1);
+    // snapshot #2 stays intact (no replace!).
+    dynamicUnrelated = 'unrelated-v2'
+    await prompt(handle, 'Unrelated context changed.')
+    expect(adapter.requests).toHaveLength(3)
+    expect(handle.agent.session.surface.contentGeneration).toBe(genAfterT1)
+    const rcAfterT2 = adapter.requests[2]!.messages.filter(m => m.source.kind === 'runtime-context')
+    expect(rcAfterT2).toHaveLength(3)
+    const rcEvidenceAfterT2 = rcAfterT2.filter(m =>
+      m.source.kind === 'runtime-context'
+      && m.source.form === 'snapshot'
+      && m.source.sections.some(s => s.name === 'personal-memory:tool-evidence'),
+    )
+    expect(rcEvidenceAfterT2).toHaveLength(2)
+
+    // Turn 3: reads other.txt and prunes it explicitly -> runtime-context #3 appended with [row 1, row 2];
+    // earlier snapshots #1 and #2 carry a still-authorized subset so they are NOT stripped via replace!
+    fixture.ctx.on('agent/pre-step', ({ agent }, next) => {
+      fixture.ctx.toolResultPruner.pruneSession(agent.session)
+      return next()
+    }, { prepend: true })
+    await prompt(handle, 'Read other.')
+    expect(adapter.requests).toHaveLength(5)
+    const replaceRuntimeEvents = handle.agent.session.snapshotEvents().filter(
+      ev => ev.type === 'user/message'
+        && ev.data.source.kind === 'runtime-context'
+        && ev.surfaceOp !== 'append',
+    )
+    expect(replaceRuntimeEvents).toHaveLength(0)
+
+    // Turn 4: unchanged follow-up must NOT duplicate runtime-context again.
+    const rcCountBeforeT4 = adapter.requests[4]!.messages.filter(m => m.source.kind === 'runtime-context').length
+    await prompt(handle, 'Steady follow-up.')
+    expect(adapter.requests).toHaveLength(6)
+    expect(adapter.requests[5]!.messages.filter(m => m.source.kind === 'runtime-context')).toHaveLength(rcCountBeforeT4)
+
+    // Turn 5: owner rotation MUST strip ALL retained snapshots (#1, #2, #3) immediately.
+    authority.ownerVersion = 2
+    await prompt(handle, 'After owner rotation.')
+    expect(adapter.requests).toHaveLength(7)
+    expect(JSON.stringify(adapter.requests[6]!.messages)).not.toContain('dsh-evidence:v1:')
+  } finally {
+    await handle?.dispose()
+    await fixture.ctx.fiber.dispose()
+  }
+})
+
+test.each(['manifest-limit', 'manifest-max-bytes'] as const)(
+  'preserves KV-cache prefix when newer pruned tool results displace older authorized rows out of %s window, then strips immediately on ledger eviction or owner rotation',
+  async windowMode => {
+    const root = await realpath(await mkdtemp(join(tmpdir(), `dsh-evidence-window-${windowMode}-`)))
+    roots.push(root)
+    await writeFile(join(root, 'journal.txt'), `file1:${'a'.repeat(12_000)}END1`)
+    await writeFile(join(root, 'other.txt'), `file2:${'b'.repeat(12_000)}END2`)
+    const authority = {
+      ownerVersion: 1,
+      revoked: false,
+      // manifestLimit=1 holds at most 1 row; manifestMaxBytes=900 holds header+footer (~515B) + 1 row (~240B) < 900B < 2 rows (~995B).
+      ...(windowMode === 'manifest-limit' ? { evidenceManifestLimit: 1 } : { evidenceManifestMaxBytes: 900 }),
+    }
+    const adapter = new ScriptAdapter((_request, index) => {
+      if (index === 0) return { name: 'read', args: { file_path: 'journal.txt' } }
+      if (index === 2) return { name: 'read', args: { file_path: 'other.txt' } }
+      return `Reply ${index}`
+    })
+    const fixture = await host(root, adapter, authority)
+    let handle: AgentHandle | undefined
+    try {
+      handle = await fixture.ctx.agents.create({
+        sessionId: SessionId(`evidence-window-${windowMode}`),
+        meta: { cwd: root, agentPreset: 'primary' },
+        agentOptions: { provider: 'evidence-fixture', model: 'fixture' },
+      })
+      // Turn 1: reads journal.txt -> pruned -> runtime-context snapshot #1 carries row 1 (journal.txt).
+      await prompt(handle, 'Read journal first.')
+      expect(adapter.requests).toHaveLength(2)
+
+      const dbRead1 = new DatabaseSync(join(root, 'memory.sqlite'), { readOnly: true })
+      let ref1 = ''
+      try {
+        const rows = dbRead1.prepare('SELECT reference FROM memory_evidence_anchors ORDER BY observed_at ASC').all()
+        expect(rows).toHaveLength(1)
+        ref1 = String(rows[0]!.reference)
+      } finally { dbRead1.close() }
+      expect(JSON.stringify(adapter.requests[1]!.messages)).toContain(ref1)
+
+      // Turn 2: reads other.txt and prunes it explicitly so row 2 (other.txt) displaces row 1 out of
+      // the bounded current snapshot window while row 1 remains authorized in MemoryEvidenceLedger.
+      fixture.ctx.on('agent/pre-step', ({ agent }, next) => {
+        fixture.ctx.toolResultPruner.pruneSession(agent.session)
+        return next()
+      }, { prepend: true })
+      await prompt(handle, 'Read other next.')
+      expect(adapter.requests).toHaveLength(4)
+
+      const dbRead2 = new DatabaseSync(join(root, 'memory.sqlite'), { readOnly: true })
+      let ref2 = ''
+      try {
+        const rows = dbRead2.prepare('SELECT reference FROM memory_evidence_anchors ORDER BY observed_at ASC').all()
+        expect(rows).toHaveLength(2)
+        ref2 = String(rows[1]!.reference)
+      } finally { dbRead2.close() }
+
+      // Confirm row 1 was genuinely displaced from the current bounded snapshot (only ref2 appears in the latest snapshot).
+      const latestRc = adapter.requests[3]!.messages
+        .filter(m => m.source.kind === 'runtime-context')
+        .at(-1)!
+      const latestRcText = JSON.stringify(latestRc)
+      expect(latestRcText).toContain(ref2)
+      expect(latestRcText).not.toContain(ref1)
+
+      // Critically: ZERO surfaceOp replace events against runtime-context (KV-cache prefix preserved!).
+      const replaceRuntimeEvents = handle.agent.session.snapshotEvents().filter(
+        ev => ev.type === 'user/message'
+          && ev.data.source.kind === 'runtime-context'
+          && ev.surfaceOp !== 'append',
+      )
+      expect(replaceRuntimeEvents).toHaveLength(0)
+
+      // Turn 3: if row 1 is evicted/deleted from the ledger, its earlier snapshot MUST be stripped immediately
+      // while row 2's snapshot remains intact.
+      const dbWrite = new DatabaseSync(join(root, 'memory.sqlite'))
+      try {
+        dbWrite.prepare('DELETE FROM memory_evidence_anchors WHERE reference = ?').run(ref1)
+      } finally { dbWrite.close() }
+      await prompt(handle, 'Check after ledger eviction of displaced row.')
+      expect(adapter.requests).toHaveLength(5)
+      const afterEvictText = JSON.stringify(adapter.requests[4]!.messages)
+      expect(afterEvictText).not.toContain(ref1)
+      expect(afterEvictText).toContain(ref2)
+
+      // Turn 4: owner rotation MUST strip remaining row 2 immediately too.
+      authority.ownerVersion = 2
+      await prompt(handle, 'Check after owner rotation.')
+      expect(adapter.requests).toHaveLength(6)
+      expect(JSON.stringify(adapter.requests[5]!.messages)).not.toContain(ref2)
+    } finally {
+      await handle?.dispose()
+      await fixture.ctx.fiber.dispose()
+    }
+  },
+)

@@ -1179,7 +1179,7 @@ describe('Tier 2 R2: Boundary, Bypass Probes, Verifier & Owner Isolation (Featur
       }
     })
 
-    it('T2-F10-06: [UNFIXED-R2-GAP] Revoked /new rotated owner binding loses isOwnerSessionAgent, ownsSession, and growth tool access', async () => {
+    it('T2-F10-06: [UNFIXED-R2-GAP] Revoked continuity-rotated owner binding loses isOwnerSessionAgent, ownsSession, and growth tool access', async () => {
       const ws = await tracker.create('t2-f10-06-')
       const owner = { channel: 'lark', account: 'bot-1', tenant: 't', user: 'owner' }
       const driver = createDeliveryToolDriver()
@@ -1208,17 +1208,11 @@ describe('Tier 2 R2: Boundary, Bypass Probes, Verifier & Owner Isolation (Featur
         expect(delivery.ownsSession(oldSid)).toBe(true)
         expect(h.policy!.raySelf!.isRayOwnedSession(oldAgent)).toBe(true)
 
-        await delivery.acceptInbound({
-          channel: 'lark',
-          account: 'bot-1',
-          eventId: 'ev-rot-new-cmd',
-          occurredAt: Date.now() + 1,
-          principal: owner as never,
-          conversation: { channel: 'lark', account: 'bot-1', tenant: 't', kind: 'dm', chat: 'dm-rot' },
-          kind: 'command',
-          text: '/new',
-        })
-        await delivery.tick()
+        const rollover = await delivery.rolloverBindingForContinuity(
+          { channel: 'lark', account: 'bot-1', tenant: 't', kind: 'dm', chat: 'dm-rot' },
+          { force: true, reason: 'manual-internal' },
+        )
+        expect(rollover.rolledOver).toBe(true)
         await delivery.whenIdle()
 
         const db = new DatabaseSync(deliveryDbPath, { readOnly: true })

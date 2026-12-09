@@ -560,7 +560,9 @@ for(const args of [['--dir',root,'run','typecheck'],['--dir',root,'exec','vitest
     growthFork=ctx.plugin(GrowthPlugin,growthConfig);await growthFork.await()
   }
   const invokeOwner=async(alias:string,text:string)=>{
-    await ctx.assistantDelivery.acceptInbound({channel:'web',account:'browser',eventId:randomUUID(),occurredAt:Date.now(),principal,conversation,kind:'command',text:'/new'})
+    await ctx.assistantDelivery.tick();await ctx.assistantDelivery.whenIdle()
+    const rolled=await ctx.assistantDelivery.rolloverBindingForContinuity(conversation,{force:true})
+    if(!rolled.rolledOver)throw new Error(`silent continuity rollover did not rotate owner binding: ${rolled.skippedReason ?? 'unknown'}`)
     await ctx.assistantDelivery.tick();await ctx.assistantDelivery.whenIdle()
     const binding=operator!.getActiveBinding(conversation)!
     supplier.plans.set(binding.sessionId,[{name:alias,args:{text}},undefined])

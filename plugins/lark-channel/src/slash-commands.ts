@@ -12,8 +12,10 @@ import {
 
 export const FEISHU_SLASH_COMMAND_LIMIT = 100
 
-/** Legacy PersonalAgent preset commands absent from assistant-delivery. */
+/** Legacy PersonalAgent & retired session-reset commands absent from assistant-delivery. */
 export const DEAD_PRESET_SLASH_COMMANDS: ReadonlySet<string> = new Set([
+  'new',
+  'clear',
   'sessions',
   'cd',
   'ws',

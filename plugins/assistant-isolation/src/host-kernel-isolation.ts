@@ -28,10 +28,12 @@ import {
 import { homedir, tmpdir } from 'node:os'
 import { join, posix, win32 } from 'node:path'
 import {
+  createPathResolveCache,
   resolveDshHomeDir,
   resolvePathAllowMissingLeaf,
   resolvePathAllowMissingLeafStrict,
   resolveUnifiedDenyPaths,
+  type PathResolveCache,
 } from './deny-paths.js'
 import {
   buildSandboxEnvAllowlist,
@@ -174,6 +176,8 @@ const PROTECTED_DIR_BASENAMES = new Set([
   'reflections',
   'artifacts',
   'rsi-authorities',
+  'rsi-coordinators',
+  '.dsh-ray-upgrade-backups',
   'lark-business',
   '.ssh',
   'systemd',
@@ -557,12 +561,20 @@ function defaultVerifyExec(path: string, platform: NodeJS.Platform): boolean {
   }
 }
 
-function resolvePathAllowMissingLeafHost(target: string, platform: NodeJS.Platform): string {
-  return resolvePathAllowMissingLeaf(target, platform)
+function resolvePathAllowMissingLeafHost(
+  target: string,
+  platform: NodeJS.Platform,
+  cache?: PathResolveCache,
+): string {
+  return resolvePathAllowMissingLeaf(target, platform, 0, cache)
 }
 
-function resolvePathAllowMissingLeafHostStrict(target: string, platform: NodeJS.Platform): string | undefined {
-  return resolvePathAllowMissingLeafStrict(target, platform)
+function resolvePathAllowMissingLeafHostStrict(
+  target: string,
+  platform: NodeJS.Platform,
+  cache?: PathResolveCache,
+): string | undefined {
+  return resolvePathAllowMissingLeafStrict(target, platform, 0, undefined, cache)
 }
 
 function isOverbroadHostRoot(
@@ -580,6 +592,7 @@ export function resolveRayHostDenyPaths(
   ctx?: Context,
   options?: HostKernelIsolationOptions,
   excludePaths?: readonly string[],
+  resolveCache?: PathResolveCache,
 ): string[] {
   let rayHome: string | undefined
   for (const resolver of resolvers) {
@@ -597,6 +610,7 @@ export function resolveRayHostDenyPaths(
     ...(ctx !== undefined ? { ctx } : {}),
     ...(options?.extraDenyPaths !== undefined ? { extraDenyPaths: options.extraDenyPaths } : {}),
     ...(excludePaths !== undefined && excludePaths.length > 0 ? { excludePaths } : {}),
+    ...(resolveCache !== undefined ? { resolveCache } : {}),
   })
   return [...result.denyPaths]
 }
@@ -608,6 +622,7 @@ export function resolveHostIsolationScope(
     readonly cwd: string
     readonly options?: HostKernelIsolationOptions
     readonly denyPaths?: readonly string[]
+    readonly resolveCache?: PathResolveCache
   },
 ): ResolvedHostWritableScope {
   const options = input.options
@@ -804,11 +819,12 @@ export function resolveHostIsolationScope(
   ]
 
   const denyPaths = input.denyPaths ?? []
+  const resolveCache = input.resolveCache
   const writableSet = new Set<string>()
   for (const candidate of allCandidates) {
     if (!canonicalAbsolutePath(candidate, platform)) continue
     if (isOverbroadHostRoot(candidate, homeDir, rayHome, dshHome, platform)) continue
-    const resolved = resolvePathAllowMissingLeafHostStrict(candidate, platform)
+    const resolved = resolvePathAllowMissingLeafHostStrict(candidate, platform, resolveCache)
     if (resolved === undefined) continue
     if (isOverbroadHostRoot(resolved, homeDir, rayHome, dshHome, platform)) continue
     const conflictsDeny = denyPaths.some(denied =>
@@ -846,9 +862,10 @@ function assertNoHostDenyConflict(
   executable: string,
   denyPaths: readonly string[],
   platform: NodeJS.Platform,
+  cache?: PathResolveCache,
 ): void {
-  const resolvedCwd = resolvePathAllowMissingLeafHost(cwd, platform)
-  const resolvedExec = resolvePathAllowMissingLeafHost(executable, platform)
+  const resolvedCwd = resolvePathAllowMissingLeafHost(cwd, platform, cache)
+  const resolvedExec = resolvePathAllowMissingLeafHost(executable, platform, cache)
   for (const denied of denyPaths) {
     if (
       isPathWithinOrEqual(cwd, denied, platform)
@@ -864,6 +881,7 @@ function assertNoHostDenyConflict(
 function expandHostDenyPaths(
   paths: readonly string[],
   platform: NodeJS.Platform,
+  cache?: PathResolveCache,
 ): string[] {
   const set = new Set<string>()
   const addWithSidecars = (p: string): void => {
@@ -878,12 +896,23 @@ function expandHostDenyPaths(
   for (const entry of paths) {
     if (!canonicalAbsolutePath(entry, platform)) continue
     addWithSidecars(entry)
-    const resolved = resolvePathAllowMissingLeafHost(entry, platform)
-    if (canonicalAbsolutePath(resolved, platform)) {
+    const resolved = resolvePathAllowMissingLeafHost(entry, platform, cache)
+    if (resolved !== entry && canonicalAbsolutePath(resolved, platform)) {
       addWithSidecars(resolved)
     }
   }
-  return [...set].sort((a, b) => a.length - b.length || a.localeCompare(b))
+  return [...set].sort((a, b) => a.length - b.length || (a < b ? -1 : a > b ? 1 : 0))
+}
+
+function isInsidePosixDirSet(target: string, dirSet: ReadonlySet<string>): boolean {
+  if (dirSet.size === 0) return false
+  if (dirSet.has(target)) return true
+  let idx = target.lastIndexOf('/')
+  while (idx > 0) {
+    if (dirSet.has(target.slice(0, idx))) return true
+    idx = target.lastIndexOf('/', idx - 1)
+  }
+  return dirSet.has('/')
 }
 
 function findHostMissingDenyAncestor(
@@ -891,6 +920,7 @@ function findHostMissingDenyAncestor(
   writableRoots: readonly string[],
   denyRoots: readonly string[],
   maskedDirs: readonly string[],
+  cache?: PathResolveCache,
 ): string | undefined {
   const broadRoots = new Set<string>()
   for (const r of [
@@ -910,7 +940,7 @@ function findHostMissingDenyAncestor(
     tmpdir(),
   ]) {
     broadRoots.add(r)
-    broadRoots.add(resolvePathAllowMissingLeafHost(r, 'linux'))
+    broadRoots.add(resolvePathAllowMissingLeafHost(r, 'linux', cache))
   }
   let cursor = posix.dirname(missingPath)
   while (cursor && cursor !== '/' && cursor !== '.') {
@@ -963,6 +993,7 @@ export function wrapHostArgvWithOsIsolation(input: {
   extraAllowedEnvKeys?: readonly string[]
   isTerminal?: boolean
   options?: HostKernelIsolationOptions
+  resolveCache?: PathResolveCache
 }): { argv: readonly string[]; env: Record<string, string>; cleanup: () => void } {
   if (input.denyPaths.length === 0) {
     throw new Error('assistant-isolation: non-empty denyPaths required for host kernel isolation')
@@ -972,6 +1003,7 @@ export function wrapHostArgvWithOsIsolation(input: {
   const backend = resolveIsolationBackend(options?.backend ?? 'auto', platform)
   const pathPlatform = backend === 'windows-job' ? 'win32' : backend === 'macos-seatbelt' ? 'darwin' : 'linux'
   const api = pathPlatform === 'win32' ? win32 : posix
+  const resolveCache = input.resolveCache ?? createPathResolveCache()
   if (input.argv.length === 0 || typeof input.argv[0] !== 'string' || input.argv[0].length === 0) {
     throw new Error('assistant-isolation: host execution requires non-empty argv')
   }
@@ -991,11 +1023,12 @@ export function wrapHostArgvWithOsIsolation(input: {
   const expandedDenyPaths = expandHostDenyPaths(
     blockedLarkDirsWhenOffline.length > 0 ? [...input.denyPaths, ...blockedLarkDirsWhenOffline] : input.denyPaths,
     pathPlatform,
+    resolveCache,
   )
   if (expandedDenyPaths.length === 0) {
     throw new Error('assistant-isolation: non-empty canonical denyPaths required for host kernel isolation')
   }
-  assertNoHostDenyConflict(input.cwd, resolvedCommand, expandedDenyPaths, pathPlatform)
+  assertNoHostDenyConflict(input.cwd, resolvedCommand, expandedDenyPaths, pathPlatform, resolveCache)
 
   const verifiedActiveLarkDirs = allowNetwork
     ? filterVerifiedActiveLarkBusinessDirs(
@@ -1049,7 +1082,7 @@ export function wrapHostArgvWithOsIsolation(input: {
     writeFileSync(maskFile, '', { mode: 0o000 })
     chmodSync(maskFile, 0o000)
 
-    const chdirTarget = resolvePathAllowMissingLeafHost(input.cwd, 'linux')
+    const chdirTarget = resolvePathAllowMissingLeafHost(input.cwd, 'linux', resolveCache)
     const rayHome = options?.rayHome
     const rawWritableCandidates = input.writableRoots !== undefined
       ? [
@@ -1067,7 +1100,7 @@ export function wrapHostArgvWithOsIsolation(input: {
     for (const candidate of rawWritableCandidates) {
       if (!canonicalAbsolutePath(candidate, 'linux')) continue
       if (isOverbroadHostRoot(candidate, homeDir, rayHome, dshHome, 'linux')) continue
-      const resolved = resolvePathAllowMissingLeafHostStrict(candidate, 'linux')
+      const resolved = resolvePathAllowMissingLeafHostStrict(candidate, 'linux', resolveCache)
       if (resolved === undefined) continue
       if (isOverbroadHostRoot(resolved, homeDir, rayHome, dshHome, 'linux')) continue
       if (expandedDenyPaths.some(d => isPathWithinOrEqual(candidate, d, 'linux') || isPathWithinOrEqual(resolved, d, 'linux'))) {
@@ -1127,6 +1160,7 @@ export function wrapHostArgvWithOsIsolation(input: {
     }
 
     const maskedDirs: string[] = []
+    const maskedDirSet = new Set<string>()
     const pendingMasks: Array<{ src: string; dst: string }> = []
     const createdPlaceholders: Array<{ path: string; kind: 'file' | 'dir' }> = []
     const missingAncestors = new Set<string>()
@@ -1134,7 +1168,7 @@ export function wrapHostArgvWithOsIsolation(input: {
 
     const isInsideWritableRoot = (target: string, realTarget: string): string | undefined => {
       for (const w of writableRoots) {
-        if (isPathWithinOrEqual(target, w, 'linux') || isPathWithinOrEqual(realTarget, w, 'linux')) {
+        if (isPathWithinOrEqual(target, w, 'linux') || (realTarget !== target && isPathWithinOrEqual(realTarget, w, 'linux'))) {
           return w
         }
       }
@@ -1142,9 +1176,9 @@ export function wrapHostArgvWithOsIsolation(input: {
     }
 
     const maskTarget = (target: string, depth = 0): void => {
-      if (depth > 8 || !canonicalAbsolutePath(target, 'linux') || visitedTargets.has(target)) return
+      if (depth > 8 || visitedTargets.has(target) || !canonicalAbsolutePath(target, 'linux')) return
       visitedTargets.add(target)
-      const realTarget = resolvePathAllowMissingLeafHost(target, 'linux')
+      const realTarget = resolvePathAllowMissingLeafHost(target, 'linux', resolveCache)
       if (realTarget !== target) {
         // Always resolve leaf symlinks AND intermediate symlink parent directories before
         // scheduling any bwrap --ro-bind mount or placeholder creation; mounting onto a path
@@ -1152,7 +1186,25 @@ export function wrapHostArgvWithOsIsolation(input: {
         maskTarget(realTarget, depth + 1)
         return
       }
-      if (maskedDirs.some(dir => isPathWithinOrEqual(target, dir, 'linux') || isPathWithinOrEqual(realTarget, dir, 'linux'))) {
+      if (isInsidePosixDirSet(target, maskedDirSet)) {
+        return
+      }
+
+      const enclosingWritable = isInsideWritableRoot(target, realTarget)
+      if (!enclosingWritable && resolveCache.missing.has(target)) {
+        // Already confirmed absent by resolvePathAllowMissingLeafHost and outside all writableRoots.
+        return
+      }
+
+      const cachedKind = resolveCache.entryKind.get(target)
+      if (cachedKind === 'dir') {
+        pendingMasks.push({ src: maskDir, dst: target })
+        maskedDirs.push(target)
+        maskedDirSet.add(target)
+        return
+      }
+      if (cachedKind === 'file') {
+        pendingMasks.push({ src: maskFile, dst: target })
         return
       }
 
@@ -1164,7 +1216,6 @@ export function wrapHostArgvWithOsIsolation(input: {
       }
 
       if (!info) {
-        const enclosingWritable = isInsideWritableRoot(target, realTarget)
         if (!enclosingWritable) {
           // Under `--ro-bind / /`, missing paths outside all writableRoots are already read-only!
           return
@@ -1186,6 +1237,7 @@ export function wrapHostArgvWithOsIsolation(input: {
             }
             pendingMasks.push({ src: maskDir, dst: target })
             maskedDirs.push(target)
+            maskedDirSet.add(target)
           } else {
             try {
               const fd = openSync(target, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, 0o000)
@@ -1222,9 +1274,10 @@ export function wrapHostArgvWithOsIsolation(input: {
           }
           pendingMasks.push({ src: maskDir, dst: topMissing })
           maskedDirs.push(topMissing)
+          maskedDirSet.add(topMissing)
           return
         }
-        const anc = findHostMissingDenyAncestor(realTarget, writableRoots, expandedDenyPaths, maskedDirs)
+        const anc = findHostMissingDenyAncestor(realTarget, writableRoots, expandedDenyPaths, maskedDirs, resolveCache)
         if (anc) missingAncestors.add(anc)
         return
       }
@@ -1241,6 +1294,7 @@ export function wrapHostArgvWithOsIsolation(input: {
       if (info.isDirectory()) {
         pendingMasks.push({ src: maskDir, dst: target })
         maskedDirs.push(target)
+        maskedDirSet.add(target)
       } else {
         pendingMasks.push({ src: maskFile, dst: target })
       }
@@ -1250,11 +1304,77 @@ export function wrapHostArgvWithOsIsolation(input: {
       maskTarget(denied)
     }
 
-    const sortedAncestors = [...missingAncestors].sort((a, b) => a.length - b.length || a.localeCompare(b))
+    // Coalesce individual file masks (e.g. `.sqlite` + `-wal` + `-shm`) inside dedicated
+    // plugin state subdirectories under `$DSH_HOME/*` or `$RAY_HOME/state/*` into a single
+    // directory `--ro-bind` when 100% of entries in that directory are already masked files
+    // and the directory does not intersect cwd, executable, or any writable root.
+    let finalMasks = pendingMasks
+    if (process.platform === 'linux' && pendingMasks.length >= 4) {
+      const coalesceParents = new Set<string>([
+        resolvePathAllowMissingLeafHost(dshHome, 'linux', resolveCache),
+      ])
+      if (rayHome) {
+        coalesceParents.add(resolvePathAllowMissingLeafHost(posix.join(rayHome, 'state'), 'linux', resolveCache))
+      }
+      const resolvedExecTarget = resolvePathAllowMissingLeafHost(resolvedCommand, 'linux', resolveCache)
+      const maskedFileDstSet = new Set<string>()
+      const fileCountByDir = new Map<string, number>()
+      for (const m of pendingMasks) {
+        if (m.src !== maskFile) continue
+        maskedFileDstSet.add(m.dst)
+        const dir = posix.dirname(m.dst)
+        if (coalesceParents.has(posix.dirname(dir))) {
+          fileCountByDir.set(dir, (fileCountByDir.get(dir) ?? 0) + 1)
+        }
+      }
+      const coalescedDirs = new Set<string>()
+      const excludedDirNames = new Set(['profiles', 'lark-business', 'assistant-workspace', 'tmp', 'workspaces', 'sessions', 'work'])
+      for (const [dir, count] of fileCountByDir) {
+        if (count < 2 || excludedDirNames.has(posix.basename(dir))) continue
+        if (
+          isPathWithinOrEqual(chdirTarget, dir, 'linux')
+          || isPathWithinOrEqual(resolvedExecTarget, dir, 'linux')
+          || writableRoots.some(w => isPathWithinOrEqual(w, dir, 'linux') || isPathWithinOrEqual(dir, w, 'linux'))
+        ) {
+          continue
+        }
+        let entries = resolveCache.dirEntries.get(dir)
+        if (entries === undefined) {
+          try {
+            entries = readdirSync(dir)
+          } catch {
+            entries = undefined
+          }
+        }
+        if (entries !== undefined && entries.length >= 2 && entries.every(name => maskedFileDstSet.has(posix.join(dir, name)))) {
+          coalescedDirs.add(dir)
+        }
+      }
+      if (coalescedDirs.size > 0) {
+        const emittedDirs = new Set<string>()
+        const collapsed: Array<{ src: string; dst: string }> = []
+        for (const m of pendingMasks) {
+          if (m.src === maskFile) {
+            const dir = posix.dirname(m.dst)
+            if (coalescedDirs.has(dir)) {
+              if (!emittedDirs.has(dir)) {
+                emittedDirs.add(dir)
+                collapsed.push({ src: maskDir, dst: dir })
+              }
+              continue
+            }
+          }
+          collapsed.push(m)
+        }
+        finalMasks = collapsed
+      }
+    }
+
+    const sortedAncestors = [...missingAncestors].sort((a, b) => a.length - b.length || (a < b ? -1 : a > b ? 1 : 0))
     for (const anc of sortedAncestors) {
       args.push('--ro-bind', anc, anc)
     }
-    for (const m of pendingMasks) {
+    for (const m of finalMasks) {
       args.push('--ro-bind', m.src, m.dst)
     }
 
@@ -1310,7 +1430,7 @@ export function wrapHostArgvWithOsIsolation(input: {
     for (const w of macCandidateRoots) {
       if (!canonicalAbsolutePath(w, 'darwin')) continue
       if (isOverbroadHostRoot(w, homeDir, macRayHome, dshHome, 'darwin')) continue
-      const resolvedW = resolvePathAllowMissingLeafHostStrict(w, 'darwin')
+      const resolvedW = resolvePathAllowMissingLeafHostStrict(w, 'darwin', resolveCache)
       if (resolvedW === undefined) continue
       if (isOverbroadHostRoot(resolvedW, homeDir, macRayHome, dshHome, 'darwin')) continue
       if (expandedDenyPaths.some(d => isPathWithinOrEqual(w, d, 'darwin') || isPathWithinOrEqual(resolvedW, d, 'darwin'))) {
@@ -1324,7 +1444,7 @@ export function wrapHostArgvWithOsIsolation(input: {
     for (const larkDir of verifiedActiveLarkDirs) {
       macWritableCandidates.push(larkDir)
     }
-    const resolvedCwd = resolvePathAllowMissingLeafHost(input.cwd, 'darwin')
+    const resolvedCwd = resolvePathAllowMissingLeafHost(input.cwd, 'darwin', resolveCache)
     const cwdAllowedAsFallback = input.writableRoots === undefined
       && !isOverbroadHostRoot(input.cwd, homeDir, macRayHome, dshHome, 'darwin')
       && !isOverbroadHostRoot(resolvedCwd, homeDir, macRayHome, dshHome, 'darwin')
@@ -1445,11 +1565,13 @@ export function installRayHostKernelIsolation(
       ...(shellCommand !== undefined ? { shellCommand } : {}),
       env: mergedEnv,
     })
-    let denyPaths = resolveRayHostDenyPaths(resolvers, ctx, opts, requestedLark.dirs)
+    const resolveCache = createPathResolveCache()
+    let denyPaths = resolveRayHostDenyPaths(resolvers, ctx, opts, requestedLark.dirs, resolveCache)
     let scope = resolveHostIsolationScope(ctx, resolvers, {
       cwd,
       ...(opts !== undefined ? { options: opts } : {}),
       denyPaths,
+      resolveCache,
     })
     let agentSession: unknown
     if (ctx) {
@@ -1466,11 +1588,12 @@ export function installRayHostKernelIsolation(
     const isRestrictedMode = sandboxMode === 'workspace-write' || sandboxMode === 'read-only'
     let allowNetwork = !scope.tainted || !isRestrictedMode
     if (requestedLark.dirs.length > 0 && (scope.tainted || !allowNetwork || scope.tainted !== prelimTainted)) {
-      denyPaths = resolveRayHostDenyPaths(resolvers, ctx, opts)
+      denyPaths = resolveRayHostDenyPaths(resolvers, ctx, opts, undefined, resolveCache)
       scope = resolveHostIsolationScope(ctx, resolvers, {
         cwd,
         ...(opts !== undefined ? { options: opts } : {}),
         denyPaths,
+        resolveCache,
       })
       allowNetwork = !scope.tainted || !isRestrictedMode
     }
@@ -1508,6 +1631,7 @@ export function installRayHostKernelIsolation(
       allowNetwork,
       isTerminal,
       env: mergedEnv,
+      resolveCache,
       ...(effectiveOptions !== undefined ? { options: effectiveOptions } : {}),
     }
   }

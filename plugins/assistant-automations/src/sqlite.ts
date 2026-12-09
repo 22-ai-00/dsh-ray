@@ -4,6 +4,43 @@ import { DatabaseSync } from 'node:sqlite'
 
 export const automationSchemaVersion = 18
 
+export const automationPerformanceIndexes: Readonly<Record<string, Readonly<{
+  table: string
+  columns: readonly string[]
+  sql: string
+}>>> = Object.freeze({
+  automation_runs_evidence_pending: Object.freeze({
+    table: 'automation_runs',
+    columns: Object.freeze(['evidence_status', 'updated_at', 'id']),
+    sql: `CREATE INDEX automation_runs_evidence_pending ON automation_runs(evidence_status, updated_at, id) WHERE evidence_status = 'pending'`,
+  }),
+  automation_runs_delivery_pending: Object.freeze({
+    table: 'automation_runs',
+    columns: Object.freeze(['delivery_status', 'created_at', 'id']),
+    sql: `CREATE INDEX automation_runs_delivery_pending ON automation_runs(delivery_status, created_at, id) WHERE delivery_status = 'pending'`,
+  }),
+  automation_runs_by_automation: Object.freeze({
+    table: 'automation_runs',
+    columns: Object.freeze(['automation_id', 'created_at', 'id']),
+    sql: `CREATE INDEX automation_runs_by_automation ON automation_runs(automation_id, created_at DESC, id DESC)`,
+  }),
+  automation_runs_by_created: Object.freeze({
+    table: 'automation_runs',
+    columns: Object.freeze(['created_at', 'id']),
+    sql: `CREATE INDEX automation_runs_by_created ON automation_runs(created_at DESC, id DESC)`,
+  }),
+  automation_evaluation_by_run: Object.freeze({
+    table: 'automation_evaluation_outbox',
+    columns: Object.freeze(['run_id', 'status']),
+    sql: `CREATE INDEX automation_evaluation_by_run ON automation_evaluation_outbox(run_id, status)`,
+  }),
+  automation_incidents_by_run: Object.freeze({
+    table: 'automation_incidents',
+    columns: Object.freeze(['run_id']),
+    sql: `CREATE INDEX automation_incidents_by_run ON automation_incidents(run_id) WHERE run_id IS NOT NULL`,
+  }),
+})
+
 const hostProofColumnV18 = 'host_proof_json TEXT CHECK(host_proof_json IS NULL OR json_valid(host_proof_json))'
 
 export function hasAutomationHostProofColumn(database: DatabaseSync): boolean {
@@ -852,6 +889,34 @@ function migrate(database: DatabaseSync): void {
   }
 }
 
+function ensurePerformanceIndexes(database: DatabaseSync): void {
+  const existingTables = new Set(
+    (database.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all() as Array<{ name: string }>)
+      .map(row => row.name),
+  )
+  const existingIndexes = new Set(
+    (database.prepare("SELECT name FROM sqlite_master WHERE type = 'index'").all() as Array<{ name: string }>)
+      .map(row => row.name),
+  )
+  const columnsByTable = new Map<string, Set<string>>()
+  const missing: string[] = []
+  for (const [name, definition] of Object.entries(automationPerformanceIndexes)) {
+    if (!existingTables.has(definition.table) || existingIndexes.has(name)) continue
+    let columns = columnsByTable.get(definition.table)
+    if (columns === undefined) {
+      columns = new Set(
+        (database.prepare(`PRAGMA table_info("${definition.table}")`).all() as Array<{ name: string }>)
+          .map(row => row.name),
+      )
+      columnsByTable.set(definition.table, columns)
+    }
+    if (!definition.columns.every(col => columns!.has(col))) continue
+    missing.push(definition.sql.replace(/^CREATE INDEX /u, 'CREATE INDEX IF NOT EXISTS '))
+  }
+  if (missing.length === 0) return
+  database.exec(`BEGIN IMMEDIATE;\n${missing.join(';\n')};\nCOMMIT;`)
+}
+
 export function openAutomationDatabase(path: string): DatabaseSync {
   if (path !== ':memory:' && !isAbsolute(path)) {
     throw new AutomationDatabaseError('invalid-path', 'automation database path must be absolute')
@@ -870,6 +935,7 @@ export function openAutomationDatabase(path: string): DatabaseSync {
     if (!hasAutomationHostProofColumn(database)) {
       throw new Error('automation database has an invalid schema 18 Host proof column')
     }
+    ensurePerformanceIndexes(database)
     if (path !== ':memory:') {
       database.exec('PRAGMA journal_mode = WAL')
       chmodSync(path, 0o600)

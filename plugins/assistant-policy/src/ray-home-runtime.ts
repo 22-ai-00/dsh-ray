@@ -7,6 +7,7 @@ import {
   mkdirSync,
   readdirSync,
   readFileSync,
+  readlinkSync,
   realpathSync,
   renameSync,
   rmSync,
@@ -1161,25 +1162,247 @@ export class RayHomeRuntime {
     return [...new Set(searchRoots)]
   }
 
-  private isProtectedSearchResultPath(rawCandidate: string, candidateBases: readonly string[]): boolean {
+  private createSearchFilterContext(candidateBases: readonly string[]): {
+    readonly rayHomeRoots: readonly string[]
+    readonly rayHomeNormRoots: readonly string[]
+    readonly caseInsensitiveFs: boolean
+    readonly rootEntries: ReadonlySet<string> | undefined
+    readonly baseInfos: ReadonlyArray<{
+      readonly raw: string
+      readonly canon: string
+      readonly entries: ReadonlySet<string> | undefined
+    }>
+    readonly anyBaseInsideRayHome: boolean
+    readonly anyBaseInsideProtected: boolean
+    readonly allBaseEntries: ReadonlySet<string>
+    readonly hasUnreadableBase: boolean
+    readonly realpathCache: Map<string, string>
+    readonly protectedPathCache: Map<string, boolean>
+  } {
+    const resolvedRayHome = resolve(this.rayHome)
+    const canonicalRayHome = resolveRealPathAllowMissingLeaf(resolvedRayHome)
+    const rayHomeRoots = canonicalRayHome === resolvedRayHome
+      ? [resolvedRayHome]
+      : [resolvedRayHome, canonicalRayHome]
+    const rayHomeNormRoots = [...new Set([
+      this.rayHome.replaceAll('\\', '/'),
+      canonicalRayHome.replaceAll('\\', '/'),
+    ])]
+    const caseInsensitiveFs = process.platform === 'darwin' || process.platform === 'win32'
+    let rootEntries: ReadonlySet<string> | undefined
+    if (process.platform !== 'win32') {
+      try {
+        const names = readdirSync('/')
+        rootEntries = new Set(caseInsensitiveFs ? names.map(name => name.toLowerCase()) : names)
+      } catch {
+        rootEntries = undefined
+      }
+    }
+    const seenBases = new Set<string>()
+    const baseInfos: Array<{
+      readonly raw: string
+      readonly canon: string
+      readonly entries: ReadonlySet<string> | undefined
+    }> = []
+    const allBaseEntries = new Set<string>()
+    let hasUnreadableBase = false
+    for (const base of candidateBases) {
+      if (!isAbsolute(base)) continue
+      const normalizedBase = resolve(base)
+      if (seenBases.has(normalizedBase)) continue
+      seenBases.add(normalizedBase)
+      const canon = resolveRealPathAllowMissingLeaf(normalizedBase)
+      let entries: Set<string> | undefined
+      try {
+        const names = readdirSync(normalizedBase)
+        entries = new Set(caseInsensitiveFs ? names.map(name => name.toLowerCase()) : names)
+        for (const name of entries) allBaseEntries.add(name)
+      } catch {
+        hasUnreadableBase = true
+      }
+      baseInfos.push({ raw: normalizedBase, canon, entries })
+    }
+    const anyBaseInsideRayHome = baseInfos.some(b =>
+      rayHomeRoots.some(root => isPathInsideRoot(root, b.raw) || isPathInsideRoot(root, b.canon)),
+    )
+    const anyBaseInsideProtected = baseInfos.some(b =>
+      this.isLexicalProtectedUnderRayHomeRoots(rayHomeRoots, b.raw)
+      || this.isLexicalProtectedUnderRayHomeRoots(rayHomeRoots, b.canon),
+    )
+    return {
+      rayHomeRoots,
+      rayHomeNormRoots,
+      caseInsensitiveFs,
+      rootEntries,
+      baseInfos,
+      anyBaseInsideRayHome,
+      anyBaseInsideProtected,
+      allBaseEntries,
+      hasUnreadableBase,
+      realpathCache: new Map<string, string>(),
+      protectedPathCache: new Map<string, boolean>(),
+    }
+  }
+
+  private isLexicalProtectedUnderRayHomeRoots(
+    rayHomeRoots: readonly string[],
+    candidatePath: string,
+  ): boolean {
+    for (const homeRoot of rayHomeRoots) {
+      if (!isPathInsideRoot(homeRoot, candidatePath)) continue
+      const rel = relative(homeRoot, candidatePath).replaceAll('\\', '/')
+      const firstSeg = rel.split('/', 1)[0]
+      if (
+        firstSeg === RAY_KERNEL_DIRNAME
+        || firstSeg === RAY_ENERGY_DIRNAME
+        || firstSeg === RAY_CREDENTIALS_DIRNAME
+        || firstSeg === RAY_CREDENTIALS_KEYCHAIN_DIRNAME
+      ) {
+        return true
+      }
+      if (/^energy\.sqlite(?:-(?:wal|shm|journal))?$/iu.test(basename(candidatePath))) {
+        return true
+      }
+      if (/(?:^|\/)(?:\.env(?:\.[^/]+)?|[^/]+\.(?:key|pem|p12|pfx))$/iu.test(rel)) {
+        return true
+      }
+    }
+    return false
+  }
+
+  private isProtectedSearchResultPath(
+    rawCandidate: string,
+    candidateBases: readonly string[],
+    filterCtx?: ReturnType<RayHomeRuntime['createSearchFilterContext']>,
+  ): boolean {
     const trimmed = rawCandidate.trim()
     if (trimmed === '') return false
+    const ctx = filterCtx ?? this.createSearchFilterContext(candidateBases)
+    const cached = ctx.protectedPathCache.get(trimmed)
+    if (cached !== undefined) return cached
+
+    const resolveCached = (absPath: string, depth = 0, visited?: Set<string>): string => {
+      const resolved = resolve(absPath)
+      if (depth === 0) {
+        const hit = ctx.realpathCache.get(resolved)
+        if (hit !== undefined) return hit
+      }
+      let canonical: string
+      try {
+        canonical = realpathSync(resolved)
+      } catch {
+        let isDanglingSymlink = false
+        try {
+          isDanglingSymlink = lstatSync(resolved).isSymbolicLink()
+        } catch {
+          isDanglingSymlink = false
+        }
+        if (isDanglingSymlink && depth < 16 && !(visited?.has(resolved) ?? false)) {
+          try {
+            const linkTarget = readlinkSync(resolved)
+            const nextTarget = isAbsolute(linkTarget) ? linkTarget : resolve(dirname(resolved), linkTarget)
+            const nextVisited = new Set(visited)
+            nextVisited.add(resolved)
+            canonical = resolveCached(nextTarget, depth + 1, nextVisited)
+          } catch {
+            canonical = resolved
+          }
+        } else {
+          const parent = dirname(resolved)
+          canonical = parent === resolved ? resolved : join(resolveCached(parent, depth, visited), basename(resolved))
+        }
+      }
+      if (depth === 0) {
+        ctx.realpathCache.set(resolved, canonical)
+      }
+      return canonical
+    }
+
     const checkSingle = (value: string): boolean => {
       const cleaned = value.trim().replace(/^["'`]+|["'`,]+$/gu, '').replace(/[/\\]+$/u, '')
       if (cleaned === '') return false
+      const isSimpleBareToken = !isAbsolute(cleaned)
+        && !cleaned.includes('/')
+        && !cleaned.includes('\\')
+        && !cleaned.startsWith('~')
+        && !cleaned.includes('%')
+        && !cleaned.includes(':')
+        && cleaned !== '.'
+        && cleaned !== '..'
+      if (isSimpleBareToken && !ctx.anyBaseInsideProtected && !ctx.hasUnreadableBase) {
+        const lookupKey = ctx.caseInsensitiveFs ? cleaned.toLowerCase() : cleaned
+        if (!ctx.allBaseEntries.has(lookupKey)) {
+          if (!ctx.anyBaseInsideRayHome) return false
+          const lower = cleaned.toLowerCase()
+          const maybeProtectedName = lower === RAY_KERNEL_DIRNAME
+            || lower === RAY_ENERGY_DIRNAME
+            || lower === RAY_CREDENTIALS_DIRNAME
+            || lower === RAY_CREDENTIALS_KEYCHAIN_DIRNAME
+            || lower === '.env'
+            || lower.startsWith('.env.')
+            || lower.startsWith('energy.sqlite')
+            || lower.endsWith('.key')
+            || lower.endsWith('.pem')
+            || lower.endsWith('.p12')
+            || lower.endsWith('.pfx')
+          if (!maybeProtectedName) return false
+        }
+      }
       for (const expanded of this.expandToolPathVariants(cleaned)) {
         if (isAbsolute(expanded)) {
-          const canonical = resolveRealPathAllowMissingLeaf(expanded)
-          if (isRayProtectedPath(this.rayHome, expanded) || isRayProtectedPath(this.rayHome, canonical)) {
+          const resolvedAbs = resolve(expanded)
+          if (this.isLexicalProtectedUnderRayHomeRoots(ctx.rayHomeRoots, resolvedAbs)) {
+            return true
+          }
+          if (ctx.rootEntries !== undefined && resolvedAbs.charCodeAt(0) === 47 && resolvedAbs.length > 1) {
+            const nextSlash = resolvedAbs.indexOf('/', 1)
+            const topSeg = nextSlash === -1 ? resolvedAbs.slice(1) : resolvedAbs.slice(1, nextSlash)
+            const topKey = ctx.caseInsensitiveFs ? topSeg.toLowerCase() : topSeg
+            if (!ctx.rootEntries.has(topKey)) {
+              continue
+            }
+          }
+          const canonical = resolveCached(resolvedAbs)
+          if (canonical !== resolvedAbs && this.isLexicalProtectedUnderRayHomeRoots(ctx.rayHomeRoots, canonical)) {
             return true
           }
           continue
         }
-        for (const base of candidateBases) {
-          if (!isAbsolute(base)) continue
-          const resolved = resolve(base, expanded)
-          const canonical = resolveRealPathAllowMissingLeaf(resolved)
-          if (isRayProtectedPath(this.rayHome, resolved) || isRayProtectedPath(this.rayHome, canonical)) {
+        for (const baseInfo of ctx.baseInfos) {
+          const resolved = resolve(baseInfo.raw, expanded)
+          if (this.isLexicalProtectedUnderRayHomeRoots(ctx.rayHomeRoots, resolved)) {
+            return true
+          }
+          // Only after `resolve(baseInfo.raw, expanded)` collapses all `.` and `..` segments,
+          // check if `resolved` stays strictly inside `baseInfo.raw` and its first segment
+          // is absent from `baseInfo.entries`. Only then can no symlink exist along the
+          // relative path, making `resolve(baseInfo.canon, rel)` exact with zero syscalls.
+          let canonical: string | undefined
+          if (baseInfo.entries !== undefined) {
+            const rel = process.platform !== 'win32'
+              && resolved.length > baseInfo.raw.length
+              && resolved.charCodeAt(baseInfo.raw.length) === 47
+              && resolved.startsWith(baseInfo.raw)
+              ? resolved.slice(baseInfo.raw.length + 1)
+              : relative(baseInfo.raw, resolved)
+            if (
+              rel !== ''
+              && rel !== '.'
+              && rel !== '..'
+              && !rel.startsWith('../')
+              && !rel.startsWith('..\\')
+              && !isAbsolute(rel)
+            ) {
+              const firstSep = process.platform === 'win32' ? rel.search(/[/\\]/u) : rel.indexOf('/')
+              const firstSeg = firstSep === -1 ? rel : rel.slice(0, firstSep)
+              const lookupKey = ctx.caseInsensitiveFs ? firstSeg.toLowerCase() : firstSeg
+              if (!baseInfo.entries.has(lookupKey)) {
+                canonical = resolve(baseInfo.canon, rel)
+              }
+            }
+          }
+          canonical ??= resolveCached(resolved)
+          if (canonical !== resolved && this.isLexicalProtectedUnderRayHomeRoots(ctx.rayHomeRoots, canonical)) {
             return true
           }
         }
@@ -1187,56 +1410,89 @@ export class RayHomeRuntime {
       return false
     }
 
-    if (checkSingle(trimmed)) return true
-    // Strip grep `<path>:<line>(:<col>)?(:<content>)?` suffix, avoiding Windows drive letters.
-    const grepMatch = /^(?:([A-Za-z]:[^:]+)|([^:]+)):\d+(?::\d+)?(?::.*)?$/u.exec(trimmed)
-    const grepPath = grepMatch?.[1] ?? grepMatch?.[2]
-    if (grepPath !== undefined && checkSingle(grepPath)) return true
-    const firstColon = /^[A-Za-z]:/u.test(trimmed) ? trimmed.indexOf(':', 2) : trimmed.indexOf(':')
-    if (firstColon > 0) {
-      const prefix = trimmed.slice(0, firstColon)
-      if (checkSingle(prefix)) return true
+    let result = checkSingle(trimmed)
+    if (!result) {
+      // Strip grep `<path>:<line>(:<col>)?(:<content>)?` suffix, avoiding Windows drive letters.
+      const grepMatch = /^(?:([A-Za-z]:[^:]+)|([^:]+)):\d+(?::\d+)?(?::.*)?$/u.exec(trimmed)
+      const grepPath = grepMatch?.[1] ?? grepMatch?.[2]
+      if (grepPath !== undefined && checkSingle(grepPath)) {
+        result = true
+      } else {
+        const firstColon = /^[A-Za-z]:/u.test(trimmed) ? trimmed.indexOf(':', 2) : trimmed.indexOf(':')
+        if (firstColon > 0) {
+          const prefix = trimmed.slice(0, firstColon)
+          if (checkSingle(prefix)) result = true
+        }
+      }
     }
-    return false
+    ctx.protectedPathCache.set(trimmed, result)
+    return result
   }
 
-  private lineContainsProtectedSearchEntry(line: string, candidateBases: readonly string[]): boolean {
+  private lineContainsProtectedSearchEntry(
+    line: string,
+    candidateBases: readonly string[],
+    filterCtx?: ReturnType<RayHomeRuntime['createSearchFilterContext']>,
+  ): boolean {
     const trimmed = line.trim()
     if (trimmed === '') return false
+    const ctx = filterCtx ?? this.createSearchFilterContext(candidateBases)
     const isLikelyGrepFilePath = (rawPath: string): boolean => {
       const candidate = rawPath.trim()
       if (candidate === '' || /^["'`<[{]/u.test(candidate)) return false
       if (!/\s/u.test(candidate)) return true
       const expanded = this.expandToolPathCandidate(candidate)
       if (/^(?:\/|\.{1,2}[/\\]|[A-Za-z]:[/\\])/u.test(expanded)) return true
-      return candidateBases.some(base => isAbsolute(base) && existsSync(resolve(base, expanded)))
+      const strippedRel = expanded.replace(/^(?:\.[/\\])+/u, '')
+      const firstSeg = strippedRel.split(/[/\\]/u, 1)[0] ?? ''
+      const lookupKey = ctx.caseInsensitiveFs ? firstSeg.toLowerCase() : firstSeg
+      return ctx.baseInfos.some((baseInfo) => {
+        if (firstSeg !== '' && firstSeg !== '.' && firstSeg !== '..' && baseInfo.entries !== undefined && !baseInfo.entries.has(lookupKey)) {
+          return false
+        }
+        return existsSync(resolve(baseInfo.raw, expanded))
+      })
     }
     // For standard grep `<path>:<line>(:<col>)?:<content>` lines, inspect only the file path prefix
     // so legitimate notes in non-protected subdirs mentioning protected paths in text are preserved.
     const grepMatch = /^(?:([A-Za-z]:[^:]+)|([^:]+)):\d+(?::\d+)?(?::.*)?$/u.exec(trimmed)
     const grepPath = grepMatch?.[1] ?? grepMatch?.[2]
     if (grepPath !== undefined) {
-      if (this.isProtectedSearchResultPath(grepPath, candidateBases)) return true
+      if (this.isProtectedSearchResultPath(grepPath, candidateBases, ctx)) return true
       if (isLikelyGrepFilePath(grepPath)) return false
     }
-    if (this.isProtectedSearchResultPath(trimmed, candidateBases)) return true
+    if (this.isProtectedSearchResultPath(trimmed, candidateBases, ctx)) return true
     // Check whitespace-delimited tokens, delimiter-split tokens (compact JSON, CSV, <...>), and key:value / key=value RHS.
-    const checkCandidateToken = (token: string): boolean => {
-      if (token === '') return false
-      if (this.isProtectedSearchResultPath(token, candidateBases)) return true
-      const stripped = token.replace(/^["'`([{<]+|["'`,;)\]}>]+$/gu, '')
-      if (stripped !== '' && stripped !== token && this.isProtectedSearchResultPath(stripped, candidateBases)) {
-        return true
-      }
-      const eqIdx = token.indexOf('=')
-      if (eqIdx > 0) {
-        const rhs = token.slice(eqIdx + 1)
-        if (rhs !== '' && checkCandidateToken(rhs)) return true
-      }
-      const colonIdx = /^[A-Za-z]:/u.test(token) ? token.indexOf(':', 2) : token.indexOf(':')
-      if (colonIdx > 0) {
-        const rhs = token.slice(colonIdx + 1)
-        if (rhs !== '' && checkCandidateToken(rhs)) return true
+    // Iterative worklist + seen set guarantees O(k) suffix checks instead of O(2^k) branching on repeated `=` / `:`.
+    const seenTokens = new Set<string>()
+    const checkCandidateToken = (initialToken: string): boolean => {
+      if (initialToken === '' || seenTokens.has(initialToken)) return false
+      const queue: string[] = [initialToken]
+      seenTokens.add(initialToken)
+      for (let head = 0; head < queue.length; head += 1) {
+        const token = queue[head]!
+        if (this.isProtectedSearchResultPath(token, candidateBases, ctx)) return true
+        const stripped = token.replace(/^["'`([{<]+|["'`,;)\]}>]+$/gu, '')
+        if (stripped !== '' && stripped !== token && !seenTokens.has(stripped)) {
+          if (this.isProtectedSearchResultPath(stripped, candidateBases, ctx)) return true
+          seenTokens.add(stripped)
+        }
+        const eqIdx = token.indexOf('=')
+        if (eqIdx > 0) {
+          const rhs = token.slice(eqIdx + 1)
+          if (rhs !== '' && !seenTokens.has(rhs)) {
+            seenTokens.add(rhs)
+            queue.push(rhs)
+          }
+        }
+        const colonIdx = /^[A-Za-z]:/u.test(token) ? token.indexOf(':', 2) : token.indexOf(':')
+        if (colonIdx > 0) {
+          const rhs = token.slice(colonIdx + 1)
+          if (rhs !== '' && !seenTokens.has(rhs)) {
+            seenTokens.add(rhs)
+            queue.push(rhs)
+          }
+        }
       }
       return false
     }
@@ -1247,38 +1503,94 @@ export class RayHomeRuntime {
       }
     }
     // Check all embedded absolute or tilde protected Ray Home paths on the line.
-    const normalizedLine = trimmed.replaceAll('\\', '/')
-    const canonicalRayHome = resolveRealPathAllowMissingLeaf(this.rayHome).replaceAll('\\', '/')
-    const rayHomeNorm = this.rayHome.replaceAll('\\', '/')
-    for (const root of new Set([rayHomeNorm, canonicalRayHome])) {
+    const normalizedLine = trimmed.includes('\\') ? trimmed.replaceAll('\\', '/') : trimmed
+    for (const root of ctx.rayHomeNormRoots) {
       let searchFrom = 0
       while (searchFrom < normalizedLine.length) {
         const idx = normalizedLine.indexOf(root, searchFrom)
         if (idx < 0) break
         const tail = normalizedLine.slice(idx).split(/[\s"'<>|,;()[\]{}]+/u, 1)[0] ?? ''
-        if (tail !== '' && this.isProtectedSearchResultPath(tail, candidateBases)) return true
+        if (tail !== '' && this.isProtectedSearchResultPath(tail, candidateBases, ctx)) return true
         searchFrom = idx + Math.max(1, root.length)
       }
     }
-    const tildeRe = /~\/[^\s"'<>|,;()[\]{}]+/gu
-    let tildeMatch: RegExpExecArray | null
-    while ((tildeMatch = tildeRe.exec(normalizedLine)) !== null) {
-      if (this.isProtectedSearchResultPath(tildeMatch[0], candidateBases)) {
-        return true
+    if (normalizedLine.includes('~/')) {
+      const tildeRe = /~\/[^\s"'<>|,;()[\]{}]+/gu
+      let tildeMatch: RegExpExecArray | null
+      while ((tildeMatch = tildeRe.exec(normalizedLine)) !== null) {
+        if (this.isProtectedSearchResultPath(tildeMatch[0], candidateBases, ctx)) {
+          return true
+        }
       }
     }
     return false
   }
 
-  private filterSearchResultText(text: string, candidateBases: readonly string[]): { changed: boolean; text: string } {
+  private filterSearchResultText(
+    text: string,
+    candidateBases: readonly string[],
+    filterCtx?: ReturnType<RayHomeRuntime['createSearchFilterContext']>,
+  ): { changed: boolean; text: string } {
+    const ctx = filterCtx ?? this.createSearchFilterContext(candidateBases)
     const lines = text.split('\n')
     const kept: string[] = []
     let changed = false
+    // Track `@deepseek-ai/dsh-tool-fs-search` grouped `grep` blocks:
+    //   Found N matches
+    //
+    //   /path/to/file
+    //   Line 6: <content>
+    // Under a protected file header, strip subsequent `Line <n>:` content lines so secrets
+    // cannot leak; under a verified safe file header, preserve `Line <n>:` prose in O(1)
+    // without rescanning large single-line payloads as filenames.
+    let groupedFileState: 'none' | 'safe' | 'protected' = 'none'
+    let prevLineWasBoundary = true
+    const isStandaloneSafeGrepHeader = (trimmedLine: string): boolean => {
+      if (
+        trimmedLine === ''
+        || /^["'`<[{]/u.test(trimmedLine)
+        || /^Found\s+\d+\s+match/iu.test(trimmedLine)
+        || /^Line\s+\d+:/u.test(trimmedLine)
+        || /^(?:[A-Za-z]:[^:]+|[^:]+):\d+(?::\d+)?(?::.*)?$/u.test(trimmedLine)
+      ) {
+        return false
+      }
+      if (!/\s/u.test(trimmedLine)) {
+        return trimmedLine.includes('/') || trimmedLine.includes('\\')
+          || ctx.baseInfos.some(b => {
+            const key = ctx.caseInsensitiveFs ? trimmedLine.toLowerCase() : trimmedLine
+            return b.entries !== undefined ? b.entries.has(key) : existsSync(resolve(b.raw, trimmedLine))
+          })
+      }
+      const expanded = this.expandToolPathCandidate(trimmedLine)
+      if (/^(?:\/|\.{1,2}[/\\]|[A-Za-z]:[/\\])/u.test(expanded)) return existsSync(expanded)
+      return ctx.baseInfos.some(b => existsSync(resolve(b.raw, expanded)))
+    }
     for (const line of lines) {
-      if (this.lineContainsProtectedSearchEntry(line, candidateBases)) {
+      const trimmed = line.trim()
+      if (trimmed === '') {
+        groupedFileState = 'none'
+        prevLineWasBoundary = true
+        kept.push(line)
+        continue
+      }
+      if (groupedFileState !== 'none' && /^\s*Line\s+\d+:/u.test(line)) {
+        if (groupedFileState === 'protected') {
+          changed = true
+        } else {
+          kept.push(line)
+        }
+        prevLineWasBoundary = false
+        continue
+      }
+      if (this.lineContainsProtectedSearchEntry(line, candidateBases, ctx)) {
         changed = true
+        groupedFileState = this.isProtectedSearchResultPath(trimmed, candidateBases, ctx) ? 'protected' : 'none'
+        prevLineWasBoundary = false
       } else {
         kept.push(line)
+        groupedFileState = prevLineWasBoundary && isStandaloneSafeGrepHeader(trimmed) ? 'safe' : 'none'
+        prevLineWasBoundary = false
       }
     }
     return changed ? { changed: true, text: kept.join('\n') } : { changed: false, text }
@@ -1288,10 +1600,12 @@ export class RayHomeRuntime {
     value: unknown,
     candidateBases: readonly string[],
     depth = 0,
+    filterCtx?: ReturnType<RayHomeRuntime['createSearchFilterContext']>,
   ): { changed: boolean; value: unknown } {
     if (depth > 8 || value === null || value === undefined) return { changed: false, value }
+    const ctx = filterCtx ?? this.createSearchFilterContext(candidateBases)
     if (typeof value === 'string') {
-      const filtered = this.filterSearchResultText(value, candidateBases)
+      const filtered = this.filterSearchResultText(value, candidateBases, ctx)
       return filtered.changed ? { changed: true, value: filtered.text } : { changed: false, value }
     }
     if (Array.isArray(value)) {
@@ -1300,7 +1614,7 @@ export class RayHomeRuntime {
       const pathKeys = ['path', 'file', 'filepath', 'filePath', 'file_path', 'relativePath', 'relPath', 'uri', 'target', 'name', 'dir', 'directory']
       for (const item of value) {
         if (typeof item === 'string') {
-          if (this.lineContainsProtectedSearchEntry(item, candidateBases)) {
+          if (this.lineContainsProtectedSearchEntry(item, candidateBases, ctx)) {
             changed = true
             continue
           }
@@ -1311,18 +1625,45 @@ export class RayHomeRuntime {
           const rec = item as Record<string, unknown>
           const hasProtectedField = pathKeys.some(key => {
             const field = rec[key]
-            return typeof field === 'string' && this.isProtectedSearchResultPath(field, candidateBases)
+            return typeof field === 'string' && this.isProtectedSearchResultPath(field, candidateBases, ctx)
           })
           if (hasProtectedField) {
             changed = true
             continue
           }
-          const sub = this.filterSearchResultValue(item, candidateBases, depth + 1)
+          // Structured grep match entries whose file path was already verified non-protected above:
+          // - flat entry: `{ path: <safe-file>, lineNumber: <n>, line: <text> }` (`dsh-tool-fs-search` `grep` value)
+          // - grouped entry: `{ path: <safe-file>, matches: [{ lineNumber: <n>, line: <text> }] }`
+          // Mirrors `<safe-file>:<line>:<content>` handling so prose inside safe files survives without
+          // rescanning raw lines as filenames.
+          const isFlatSafeGrepMatch = typeof rec['path'] === 'string'
+            && rec['path'].trim() !== ''
+            && typeof rec['lineNumber'] === 'number'
+            && typeof rec['line'] === 'string'
+            && Object.keys(rec).every(k => k === 'path' || k === 'lineNumber' || k === 'line' || k === 'column')
+          const isGroupedSafeGrepMatch = !isFlatSafeGrepMatch
+            && typeof rec['path'] === 'string'
+            && rec['path'].trim() !== ''
+            && Array.isArray(rec['matches'])
+            && Object.keys(rec).every(k => k === 'path' || k === 'matches' || k === 'truncated')
+            && (rec['matches'] as unknown[]).every(m =>
+              m !== null
+              && typeof m === 'object'
+              && !Array.isArray(m)
+              && typeof (m as Record<string, unknown>)['lineNumber'] === 'number'
+              && typeof (m as Record<string, unknown>)['line'] === 'string'
+              && !pathKeys.some(pk => pk in (m as Record<string, unknown>)),
+            )
+          if (isFlatSafeGrepMatch || isGroupedSafeGrepMatch) {
+            nextArr.push(item)
+            continue
+          }
+          const sub = this.filterSearchResultValue(item, candidateBases, depth + 1, ctx)
           if (sub.changed) changed = true
           nextArr.push(sub.value)
           continue
         }
-        const sub = this.filterSearchResultValue(item, candidateBases, depth + 1)
+        const sub = this.filterSearchResultValue(item, candidateBases, depth + 1, ctx)
         if (sub.changed) changed = true
         nextArr.push(sub.value)
       }
@@ -1333,7 +1674,7 @@ export class RayHomeRuntime {
       let changed = false
       const nextObj: Record<string, unknown> = {}
       for (const [k, v] of Object.entries(rec)) {
-        const sub = this.filterSearchResultValue(v, candidateBases, depth + 1)
+        const sub = this.filterSearchResultValue(v, candidateBases, depth + 1, ctx)
         if (sub.changed) changed = true
         nextObj[k] = sub.value
       }
@@ -1345,11 +1686,13 @@ export class RayHomeRuntime {
   private filterSearchResultContent(
     content: PostToolContent,
     candidateBases: readonly string[],
+    filterCtx?: ReturnType<RayHomeRuntime['createSearchFilterContext']>,
   ): { changed: boolean; content: PostToolContent } {
+    const ctx = filterCtx ?? this.createSearchFilterContext(candidateBases)
     let changed = false
     const nextContent = content.map((block) => {
       if (block.type === 'text' && typeof block.text === 'string') {
-        const filtered = this.filterSearchResultText(block.text, candidateBases)
+        const filtered = this.filterSearchResultText(block.text, candidateBases, ctx)
         if (filtered.changed) {
           changed = true
           return { ...block, text: filtered.text }
@@ -1392,10 +1735,11 @@ export class RayHomeRuntime {
           ? [workspace, resolveRealPathAllowMissingLeaf(workspace)]
           : []),
       ])]
+      const filterCtx = this.createSearchFilterContext(candidateBases)
 
       // Enforce @deepseek-ai/dsh-tools single `content`-or-`value` rule.
       if (Object.hasOwn(decision, 'content') && decision.content !== undefined) {
-        const filteredContent = this.filterSearchResultContent(decision.content, candidateBases)
+        const filteredContent = this.filterSearchResultContent(decision.content, candidateBases, filterCtx)
         if (!filteredContent.changed) return decision
         return decision.additionalContexts !== undefined
           ? { kind: 'accept', content: filteredContent.content, additionalContexts: decision.additionalContexts }
@@ -1405,14 +1749,14 @@ export class RayHomeRuntime {
       const currentValue = Object.hasOwn(decision, 'value') && decision.value !== undefined
         ? decision.value
         : result.value
-      const filteredValue = this.filterSearchResultValue(currentValue, candidateBases)
+      const filteredValue = this.filterSearchResultValue(currentValue, candidateBases, 0, filterCtx)
       if (filteredValue.changed) {
         return decision.additionalContexts !== undefined
           ? { kind: 'accept', value: filteredValue.value as ToolValue, additionalContexts: decision.additionalContexts }
           : { kind: 'accept', value: filteredValue.value as ToolValue }
       }
 
-      const filteredResultContent = this.filterSearchResultContent(result.content, candidateBases)
+      const filteredResultContent = this.filterSearchResultContent(result.content, candidateBases, filterCtx)
       if (filteredResultContent.changed) {
         return decision.additionalContexts !== undefined
           ? { kind: 'accept', content: filteredResultContent.content, additionalContexts: decision.additionalContexts }
@@ -1862,32 +2206,19 @@ export class RayHomeRuntime {
             }
           }
         }
-        const shouldEmit = catalogActiveForStep
-          ? (stepNum === 1 && decision.messages.length > 0 && priorMeterSeqs.length === 0)
-          : (stepNum > 1
-              ? (decision.messages.length > 0 || claimedCount === 0)
-              : decision.messages.length > 0)
+        // Never mutate prior `ray-status-meter` nodes via `surfaceOp: 'replace'`:
+        // replacing an earlier surface node increments `session.surface.contentGeneration`,
+        // forcing `AgentLoop` to emit a full 80 KiB `request/header` (`reason: 'series'`),
+        // reset `ToolHistoryProjection`, and invalidate the LLM KV prompt cache from that
+        // node onward on every single tool step. Emit once when no active meter is present
+        // on the surface (session start, and automatically once again after compaction clears it).
+        const shouldEmit = priorMeterSeqs.length === 0
+          && (catalogActiveForStep
+            ? (stepNum === 1 && decision.messages.length > 0)
+            : (stepNum === 1
+                ? decision.messages.length > 0
+                : (decision.messages.length > 0 || claimedCount === 0)))
         if (!shouldEmit) return decision
-
-        if (
-          !catalogActiveForStep
-          && session !== undefined
-          && typeof session.append === 'function'
-        ) {
-          for (const oldSeq of priorMeterSeqs) {
-            session.append(
-              'user/message',
-              createUserMessage({
-                content: [],
-                source: { kind: 'ray-status-meter', form: 'snapshot', sections: [] },
-              }),
-              {
-                surfaceOp: { op: 'replace', startSeq: oldSeq, endSeq: oldSeq },
-                sourceEventSeqs: [oldSeq],
-              },
-            )
-          }
-        }
 
         const pctText = await this.resolveStatusMeterContextPercent(agent, payload.modelSelection, payload.signal)
         const freeRemaining = this.energySnapshot().freeRemainingTokens

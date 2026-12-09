@@ -320,8 +320,10 @@ export async function workItemLearningFixture(options: { replyEnabled?:boolean; 
     learningFork=ctx.plugin(AssistantMemoryLearningService,learningConfig);await learningFork.await()
   }
   const queryMemory=async()=>{
+    await ctx.assistantDelivery.tick();await ctx.assistantDelivery.whenIdle()
     const previous=ctx.assistantDelivery.validateOwnerRoute(scope)
-    await ctx.assistantDelivery.acceptInbound({channel:'web',account:'browser',eventId:randomUUID(),occurredAt:Date.now(),principal,conversation,kind:'command',text:'/new'})
+    const rolled=await ctx.assistantDelivery.rolloverBindingForContinuity(conversation,{force:true})
+    if(!rolled.rolledOver)throw new Error(`native query silent continuity rollover skipped: ${rolled.skippedReason ?? 'unknown'}`)
     await ctx.assistantDelivery.tick();await ctx.assistantDelivery.whenIdle()
     const binding=operator!.getActiveBinding(conversation)!
     if(binding.generation<=previous.generation)throw new Error('native query did not rotate owner binding')

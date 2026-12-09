@@ -74,4 +74,18 @@ export class AutomationArtifactStore {
       if (existsSync(temporary)) unlinkSync(temporary)
     }
   }
+
+  remove(ref: string): boolean {
+    if (!/^occ-[A-Za-z0-9_-]{1,190}\.json$/.test(ref)) {
+      throw new AutomationArtifactError('invalid-id', 'artifact ref is invalid')
+    }
+    const target = join(this.rootPath, ref)
+    try {
+      unlinkSync(target)
+      return true
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false
+      throw error
+    }
+  }
 }

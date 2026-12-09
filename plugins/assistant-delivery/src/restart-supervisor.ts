@@ -218,7 +218,7 @@ export function inspectRestartDeliveryAuthority(databasePath: string, task: Rest
       const envelope = JSON.parse(control.envelope_json)
       return canonical(envelope.conversation) === canonical(task.binding.conversation)
         && canonical(envelope.principal) === canonical(task.binding.principal)
-        && isExactDeliveryCommand(parseDeliveryCommand(envelope), 'stop', 'new', 'clear')
+        && isExactDeliveryCommand(parseDeliveryCommand(envelope), 'stop')
     })) return 'invalid'
     const outstanding = db.prepare("SELECT count(*) AS count FROM inbox_messages WHERE status = 'claimed'")
       .get() as { count: number }

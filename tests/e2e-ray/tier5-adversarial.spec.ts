@@ -672,11 +672,11 @@ describe('Tier 5 White-Box Adversarial Tests (Feature 19: M5B Reload, Cascade Mi
     expect(deliveryEntryB.options.disabled).toBeUndefined()
     expect(deliveryEntryB.disabled).toBe(false)
 
-    // Remounted stack accepts /new to clear the interrupted execution fence and completes a fresh turn (Loader never marked delivery disabled)
-    await transport.emitMessage(larkMessage('om_t5_01_new', '/new'))
+    // Remounted stack accepts /stop to clear the interrupted execution fence and completes a fresh turn (Loader never marked delivery disabled)
+    await transport.emitMessage(larkMessage('om_t5_01_stop', '/stop'))
     await waitUntil(
-      't5-f19-01-new-session',
-      () => transport.sent.some(s => s.options?.replyTo === 'om_t5_01_new'),
+      't5-f19-01-stop-recovery',
+      () => transport.sent.some(s => s.options?.replyTo === 'om_t5_01_stop'),
       () => JSON.stringify(transport.sent),
     )
     await transport.emitMessage(larkMessage('om_t5_01_c', 'turn 3 after remount'))

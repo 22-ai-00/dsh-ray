@@ -4,8 +4,10 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import { AttachmentId } from '@deepseek-ai/dsh-attachment'
 import {
   CONTEXT_WINDOW_EXCEEDED_CODE,
+  ToolCallId,
   createAssistantMessage,
   createSystemMessage,
+  createToolResultMessage,
   createUserMessage,
 } from '@deepseek-ai/dsh-llm'
 import { Session, SessionId, SESSION_FORMAT_VERSION, type SessionSeq } from '@deepseek-ai/dsh-session'
@@ -608,5 +610,474 @@ describe('RayEpisodicRuntime Feature 17 compaction suppression & coordination', 
       name: 'ManualCompactionError',
       code: 'persistence',
     })
+  })
+
+  test('coordinates preset-scoped agent.ctx compaction & toolResultPruner (dsh-web-app layout) and skips mid-turn node-count thrashing on step > 1', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'pm-comp-agent-preset-'))
+    roots.push(root)
+    const rayHome = join(root, 'ray-home')
+    const workspace = join(root, 'ws')
+    const ctx = new Context()
+    contexts.push(ctx)
+
+    new SystemPrompt(ctx, {})
+    await ctx.plugin(Tools)
+    await ctx.plugin(NativeToolExecutor)
+    provideTokenMeterAndLlm(ctx, { 'mock/ray-fast': 4096, 'mock/ray-huge': 200_000 })
+
+    // Notice: NO compaction and NO toolResultPruner on root `ctx` (matches dsh-web-app preset layout!).
+    await ctx.plugin(AssistantPolicyService, {
+      databasePath: join(root, 'policy.sqlite'),
+      rayHome,
+      proposalMaintenanceIntervalMs: 0,
+    })
+    await ctx.assistantPolicy.raySelf!.whenReady()
+    const pmFiber = await ctx.plugin(PersonalMemoryService, {
+      databasePath: join(root, 'memory.sqlite'),
+      approvalMode: 'delivery-or-headless',
+      episodicMaxSurfaceNodes: 10,
+      episodicRetainRecentNodes: 2,
+    })
+
+    const { agent, session } = makeAgent('owner-preset-scope', workspace)
+    // Emit agent/created FIRST, then mount compaction + toolResultPruner onto agent.ctx asynchronously (preset mount order).
+    ctx.emit('agent/created' as never, { agent } as never)
+    let prunerCalls = 0
+    agent.ctx.provide('toolResultPruner' as never, {
+      pruneSession() {
+        prunerCalls += 1
+      },
+    } as never)
+    await agent.ctx.plugin(MockCompactionService)
+    const compService = (
+      (agent.ctx.get('compaction' as never) as unknown as Record<PropertyKey, unknown>)[Symbol.for('cordis.original')]
+      ?? agent.ctx.get('compaction' as never)
+    ) as unknown as MockCompactionService
+
+    for (let i = 1; i <= 6; i += 1) {
+      appendTurn(session, i, `PresetUser_${i}_${'A'.repeat(350)}`, `PresetAsst_${i}_${'B'.repeat(350)}`)
+    }
+    expect(session.surface.nodes.length).toBe(12)
+
+    // 1. Mid-turn step > 1 under token threshold must NOT fire node-count pruning (preserves KV cache).
+    // Give huge context window so token-pressure doesn't fire, only node-count (>10) would have fired before.
+    const smallSession = makeAgent('owner-midturn-no-thrash', workspace, {}, { provider: 'mock', model: 'ray-huge' })
+    for (let i = 1; i <= 6; i += 1) {
+      appendTurn(smallSession.session, i, `Short_${i}`, `Rep_${i}`)
+    }
+    expect(smallSession.session.surface.nodes.length).toBe(12)
+    await (ctx.waterfall as (ev: string, p: unknown, fn: () => unknown) => Promise<unknown>)(
+      'agent/pre-step',
+      {
+        agent: smallSession.agent,
+        messages: [],
+        turn: 7,
+        step: 2,
+        signal: new AbortController().signal,
+      },
+      () => ({ kind: 'enter', messages: [] }),
+    )
+    expect(smallSession.session.snapshotEvents().some(e => e.type === 'compaction/prune')).toBe(false)
+
+    // Step 1 (turn boundary) DOES apply node-count pruning.
+    await (ctx.waterfall as (ev: string, p: unknown, fn: () => unknown) => Promise<unknown>)(
+      'agent/pre-step',
+      {
+        agent: smallSession.agent,
+        messages: [createUserMessage({ content: [{ type: 'text', text: 'next turn' }], source: { kind: 'user' } })],
+        turn: 7,
+        step: 1,
+        signal: new AbortController().signal,
+      },
+      () => ({ kind: 'enter', messages: [] }),
+    )
+    expect(smallSession.session.snapshotEvents().some(e => e.type === 'compaction/prune')).toBe(true)
+
+    // 2. Preset-scoped agent.ctx compaction IS intercepted: zero LLM compaction, agent.ctx toolResultPruner invoked!
+    const ac = new AbortController()
+    const res = await compService.compactIfNeeded(agent, 'pressure', ac.signal)
+    expect(res).toBeNull()
+    expect(compService.calls).toHaveLength(0)
+    expect(prunerCalls).toBeGreaterThan(0)
+    expect(session.snapshotEvents().some(e => e.type === 'compaction/prune')).toBe(true)
+    await expect(compService.summarize({}, agent, ac.signal)).rejects.toThrow(/suppressed/i)
+
+    // 3. Disposing PersonalMemoryService restores the preset-scoped compaction engine cleanly.
+    await pmFiber.dispose()
+    await compService.compactIfNeeded(agent, 'pressure', ac.signal)
+    expect(compService.calls).toHaveLength(1)
+  })
+
+  test('prunes earlier balanced tool-step pairs inside a long single open turn on token pressure and context-overflow while preserving opening prompt, tail steps, and tool pairing', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'pm-comp-open-turn-steps-'))
+    roots.push(root)
+    const rayHome = join(root, 'ray-home')
+    const workspace = join(root, 'ws')
+    const ctx = new Context()
+    contexts.push(ctx)
+
+    new SystemPrompt(ctx, {})
+    await ctx.plugin(Tools)
+    await ctx.plugin(NativeToolExecutor)
+    // Context window 4096, default threshold ratio 0.5 -> threshold = 2048 tokens (~4096 chars in test meter).
+    provideTokenMeterAndLlm(ctx, { 'mock/ray-fast': 4096 })
+
+    let downstreamErrorFallbackCalls = 0
+    ctx.on('agent/request-error', async (_payload, _next) => {
+      downstreamErrorFallbackCalls += 1
+      return { kind: 'retry' }
+    })
+
+    await ctx.plugin(AssistantPolicyService, {
+      databasePath: join(root, 'policy.sqlite'),
+      rayHome,
+      proposalMaintenanceIntervalMs: 0,
+    })
+    await ctx.assistantPolicy.raySelf!.whenReady()
+    await ctx.plugin(PersonalMemoryService, {
+      databasePath: join(root, 'memory.sqlite'),
+      approvalMode: 'delivery-or-headless',
+      episodicMaxSurfaceNodes: 64,
+      episodicRetainRecentNodes: 4,
+    })
+
+    const { agent, session } = makeAgent('owner-long-single-turn', workspace)
+    ctx.emit('agent/created' as never, { agent } as never)
+    await agent.ctx.plugin(MockCompactionService)
+    const compService = (
+      (agent.ctx.get('compaction' as never) as unknown as Record<PropertyKey, unknown>)[Symbol.for('cordis.original')]
+      ?? agent.ctx.get('compaction' as never)
+    ) as unknown as MockCompactionService
+
+    const s = session as unknown as { append(type: string, data: unknown, opts?: unknown): void }
+    const appendToolStep = (turn: number, step: number, toolName: string, note: string, payload: string): void => {
+      const callId = ToolCallId(`call-t${turn}-s${step}`)
+      s.append('assistant/message', {
+        turn,
+        step,
+        attemptId: `att-${turn}-${step}`,
+        revision: 1,
+        message: createAssistantMessage({
+          content: [
+            { type: 'text', text: note },
+            { type: 'tool-call', id: callId, name: toolName, arguments: '{"cmd":"inspect"}' },
+          ],
+          source: { provider: 'mock', model: 'ray-fast' },
+        }),
+      }, { surfaceOp: 'append' })
+      s.append('tool/result', {
+        turn,
+        step,
+        message: createToolResultMessage({
+          callId,
+          content: [{ type: 'text', text: payload }],
+          isError: false,
+        }),
+      }, { surfaceOp: 'append' })
+    }
+
+    // Build a long single open turn (Turn 1, NO turn/end!) with 6 balanced tool steps exceeding threshold.
+    s.append('system/message', { turn: 1, step: 1, message: createSystemMessage('sys') }, { surfaceOp: 'append' })
+    s.append('turn/start', { turn: 1 })
+    s.append('user/message', createUserMessage({
+      content: [{ type: 'text', text: 'OWNER_OPEN_TURN_REQUEST: investigate incident logs' }],
+      source: { kind: 'user' },
+    }), { surfaceOp: 'append' })
+    for (let step = 1; step <= 6; step += 1) {
+      appendToolStep(1, step, step % 2 === 0 ? 'grep' : 'bash', `Step ${step} note UNIQUE_STEP_NOTE_${step}`, `OUTPUT_${step}_${'X'.repeat(800)}`)
+    }
+
+    const meter = ctx.get('tokenMeter' as never) as unknown as { measure(s: Session): { totalTokens: number } }
+    expect(meter.measure(session).totalTokens).toBeGreaterThan(2048)
+
+    // 1. Token-pressure pruning in agent/pre-step (step 7 inside the SAME open turn) prunes earlier balanced steps.
+    await (ctx.waterfall as (ev: string, p: unknown, fn: () => unknown) => Promise<unknown>)(
+      'agent/pre-step',
+      {
+        agent,
+        messages: [],
+        turn: 1,
+        step: 7,
+        signal: new AbortController().signal,
+      },
+      () => ({ kind: 'enter', messages: [] }),
+    )
+    expect(compService.calls).toHaveLength(0)
+    expect(meter.measure(session).totalTokens).toBeLessThan(2048)
+
+    // Verify invariants after first open-turn prune:
+    // - system message and opening user prompt preserved verbatim
+    // - open-turn-checkpoint emitted
+    // - recent tail step(s) preserved and tool-call / tool-result pairing stays strictly balanced
+    const msgsAfterFirst = session.deriveMessages()
+    expect(JSON.stringify(msgsAfterFirst)).toContain('OWNER_OPEN_TURN_REQUEST: investigate incident logs')
+    const checkpoints1 = msgsAfterFirst.filter(
+      m => m.role === 'user' && (m.source as { kind?: string; form?: string })?.kind === 'ray-episodic'
+        && (m.source as { form?: string })?.form === 'open-turn-checkpoint',
+    )
+    expect(checkpoints1).toHaveLength(1)
+    expect(JSON.stringify(msgsAfterFirst)).toContain('OUTPUT_6_')
+    // Verify archived assistant note from pruned step 1 is recallable verbatim from episodic memory!
+    const recalled = ctx.personalMemory.episodicRecall(agent, { query: 'UNIQUE_STEP_NOTE_1', limit: 5 })
+    expect(recalled.turns.some(t => t.text.includes('UNIQUE_STEP_NOTE_1'))).toBe(true)
+
+    // Verify strictly balanced tool-call / tool-result pairing on the surviving surface
+    const assertBalancedSurface = (target: Session): void => {
+      const pending = new Set<string>()
+      for (const seq of target.surface.nodes) {
+        const ev = target.eventAt(seq)
+        if (ev?.type === 'assistant/message') {
+          for (const b of ev.data.message.content) {
+            if (b.type === 'tool-call') pending.add(String(b.id))
+          }
+        } else if (ev?.type === 'tool/result') {
+          const cid = String(ev.data.message.toolCallId)
+          expect(pending.has(cid)).toBe(true)
+          pending.delete(cid)
+        }
+      }
+      expect(pending.size).toBe(0)
+    }
+    assertBalancedSurface(session)
+
+    // 2. Append 5 more heavy steps in the SAME open turn -> second prune folds prior checkpoint into ONE checkpoint.
+    for (let step = 7; step <= 11; step += 1) {
+      appendToolStep(1, step, 'bash', `Step ${step} note`, `OUTPUT_${step}_${'Y'.repeat(900)}`)
+    }
+    expect(meter.measure(session).totalTokens).toBeGreaterThan(2048)
+    await (ctx.waterfall as (ev: string, p: unknown, fn: () => unknown) => Promise<unknown>)(
+      'agent/pre-step',
+      {
+        agent,
+        messages: [],
+        turn: 1,
+        step: 12,
+        signal: new AbortController().signal,
+      },
+      () => ({ kind: 'enter', messages: [] }),
+    )
+    const msgsAfterSecond = session.deriveMessages()
+    const checkpoints2 = msgsAfterSecond.filter(
+      m => m.role === 'user' && (m.source as { kind?: string; form?: string })?.kind === 'ray-episodic'
+        && (m.source as { form?: string })?.form === 'open-turn-checkpoint',
+    )
+    expect(checkpoints2).toHaveLength(1)
+    expect(JSON.stringify(msgsAfterSecond)).toContain('OWNER_OPEN_TURN_REQUEST: investigate incident logs')
+    expect(JSON.stringify(msgsAfterSecond)).toContain('OUTPUT_11_')
+    assertBalancedSurface(session)
+
+    // 3. Simulate CONTEXT_WINDOW_EXCEEDED in agent/request-error inside the open turn -> prunes & retries without BasicCompactionEngine.
+    appendToolStep(1, 12, 'read', 'Step 12 note', `OUTPUT_12_${'Z'.repeat(1200)}`)
+    const overflowAction = await (ctx.waterfall as (ev: string, p: unknown, fn: () => unknown) => Promise<unknown>)(
+      'agent/request-error',
+      {
+        agent,
+        turn: 1,
+        step: 13,
+        provider: 'mock',
+        failure: { code: CONTEXT_WINDOW_EXCEEDED_CODE, message: 'context window exceeded' },
+        retryPolicy: undefined,
+        signal: new AbortController().signal,
+      },
+      () => undefined,
+    )
+    expect(overflowAction).toEqual({ kind: 'retry' })
+    expect(downstreamErrorFallbackCalls).toBe(0)
+    expect(compService.calls).toHaveLength(0)
+    expect(JSON.stringify(session.deriveMessages())).toContain('OWNER_OPEN_TURN_REQUEST: investigate incident logs')
+    expect(JSON.stringify(session.deriveMessages())).toContain('OUTPUT_12_')
+    assertBalancedSurface(session)
+
+    // 4. Unclosed tool-call inside an open turn must NEVER be split even when allowOpenTurnStepPrune is true.
+    const unclosed = makeAgent('owner-open-turn-unclosed', workspace)
+    const us = unclosed.session as unknown as { append(type: string, data: unknown, opts?: unknown): void }
+    us.append('system/message', { turn: 1, step: 1, message: createSystemMessage('sys') }, { surfaceOp: 'append' })
+    us.append('turn/start', { turn: 1 })
+    us.append('user/message', createUserMessage({
+      content: [{ type: 'text', text: 'user prompt' }],
+      source: { kind: 'user' },
+    }), { surfaceOp: 'append' })
+    us.append('assistant/message', {
+      turn: 1,
+      step: 1,
+      attemptId: 'att-unclosed',
+      revision: 1,
+      message: createAssistantMessage({
+        content: [{ type: 'tool-call', id: ToolCallId('dangling-call'), name: 'bash', arguments: '{}' }],
+        source: { provider: 'mock', model: 'ray-fast' },
+      }),
+    }, { surfaceOp: 'append' })
+    const unclosedRes = ctx.personalMemory.pruneEpisodicSession(unclosed.session, {
+      retainRecentNodes: 0,
+      minPruneNodes: 1,
+      allowOpenTurnStepPrune: true,
+    })
+    expect(unclosedRes.pruned).toBe(false)
+
+    // 5. Prior turns pruned mid-turn (high-seq prior pointer at index 1) + trailing unanswered human steer
+    //    inside the open turn: compactIfNeeded('context-overflow') preserves prior pointer, opening user prompt,
+    //    AND trailing unanswered human steer while pruning completed balanced steps in between.
+    const mixed = makeAgent('owner-mixed-open-turn', workspace)
+    ctx.emit('agent/created' as never, { agent: mixed.agent } as never)
+    await mixed.agent.ctx.plugin(MockCompactionService)
+    const mixedComp = (
+      (mixed.agent.ctx.get('compaction' as never) as unknown as Record<PropertyKey, unknown>)[Symbol.for('cordis.original')]
+      ?? mixed.agent.ctx.get('compaction' as never)
+    ) as unknown as MockCompactionService
+    const ms = mixed.session as unknown as { append(type: string, data: unknown, opts?: unknown): void }
+    ms.append('system/message', { turn: 1, step: 1, message: createSystemMessage('sys') }, { surfaceOp: 'append' })
+    appendTurn(mixed.session, 1, `PriorUser_${'P'.repeat(400)}`, `PriorAsst_${'Q'.repeat(400)}`)
+    ms.append('turn/start', { turn: 2 })
+    ms.append('user/message', createUserMessage({
+      content: [{ type: 'text', text: 'MIXED_OPEN_USER_PROMPT' }],
+      source: { kind: 'user' },
+    }), { surfaceOp: 'append' })
+    // Prune prior Turn 1 mid-Turn-2 (prior pointer gets seq > openTurnStartSeq!)
+    const priorOnlyRes = ctx.personalMemory.pruneEpisodicSession(mixed.session, { retainRecentNodes: 0, minPruneNodes: 1 })
+    expect(priorOnlyRes.pruned).toBe(true)
+    const appendMixedStep = (step: number, payload: string): void => {
+      const cid = ToolCallId(`mixed-call-${step}`)
+      ms.append('assistant/message', {
+        turn: 2,
+        step,
+        attemptId: `mixed-att-${step}`,
+        revision: 1,
+        message: createAssistantMessage({
+          content: [{ type: 'tool-call', id: cid, name: 'read', arguments: '{}' }],
+          source: { provider: 'mock', model: 'ray-fast' },
+        }),
+      }, { surfaceOp: 'append' })
+      ms.append('tool/result', {
+        turn: 2,
+        step,
+        message: createToolResultMessage({ callId: cid, content: [{ type: 'text', text: payload }], isError: false }),
+      }, { surfaceOp: 'append' })
+    }
+    appendMixedStep(1, `MIXED_STEP_1_${'M'.repeat(900)}`)
+    appendMixedStep(2, `MIXED_STEP_2_${'N'.repeat(900)}`)
+    ms.append('user/message', createUserMessage({
+      content: [{ type: 'text', text: 'UNANSWERED_HUMAN_STEER' }],
+      source: { kind: 'user' },
+    }), { surfaceOp: 'append' })
+
+    const genBeforeMixed = mixed.session.surface.replaceGeneration
+    await mixedComp.compactIfNeeded(mixed.agent, 'context-overflow', new AbortController().signal)
+    expect(mixedComp.calls).toHaveLength(0)
+    expect(mixed.session.surface.replaceGeneration).toBeGreaterThan(genBeforeMixed)
+    const mixedDerived = JSON.stringify(mixed.session.deriveMessages())
+    expect(mixedDerived).toContain('MIXED_OPEN_USER_PROMPT')
+    expect(mixedDerived).toContain('UNANSWERED_HUMAN_STEER')
+    expect(mixedDerived).toContain('Ray 无LLM单轮步骤裁剪检查点')
+    assertBalancedSurface(mixed.session)
+
+    // 6. Interior mid-turn human steer inside a long open turn MUST NEVER be pruned:
+    //    both opening prompt AND interior human steer survive verbatim while heavy steps after
+    //    (and/or before) the steer are folded into an open-turn checkpoint with balanced pairing.
+    const steered = makeAgent('owner-interior-steer', workspace)
+    const ss = steered.session as unknown as { append(type: string, data: unknown, opts?: unknown): void }
+    const appendSteeredStep = (step: number, payload: string): void => {
+      const cid = ToolCallId(`steer-call-${step}`)
+      ss.append('assistant/message', {
+        turn: 1,
+        step,
+        attemptId: `steer-att-${step}`,
+        revision: 1,
+        message: createAssistantMessage({
+          content: [{ type: 'tool-call', id: cid, name: 'bash', arguments: '{}' }],
+          source: { provider: 'mock', model: 'ray-fast' },
+        }),
+      }, { surfaceOp: 'append' })
+      ss.append('tool/result', {
+        turn: 1,
+        step,
+        message: createToolResultMessage({ callId: cid, content: [{ type: 'text', text: payload }], isError: false }),
+      }, { surfaceOp: 'append' })
+    }
+    ss.append('system/message', { turn: 1, step: 1, message: createSystemMessage('sys') }, { surfaceOp: 'append' })
+    ss.append('turn/start', { turn: 1 })
+    ss.append('user/message', createUserMessage({
+      content: [{ type: 'text', text: 'OPENING_OWNER_GOAL' }],
+      source: { kind: 'user' },
+    }), { surfaceOp: 'append' })
+    appendSteeredStep(1, `BEFORE_STEER_STEP_${'A'.repeat(200)}`)
+    ss.append('user/message', createUserMessage({
+      content: [{ type: 'text', text: 'MID_TURN_OWNER_STEER_MUST_SURVIVE' }],
+      source: { kind: 'user' },
+    }), { surfaceOp: 'append' })
+    appendSteeredStep(2, `AFTER_STEER_HEAVY_2_${'B'.repeat(1400)}`)
+    appendSteeredStep(3, `AFTER_STEER_HEAVY_3_${'C'.repeat(1400)}`)
+    appendSteeredStep(4, `AFTER_STEER_TAIL_4_${'D'.repeat(400)}`)
+
+    const steerPruneRes = ctx.personalMemory.pruneEpisodicSession(steered.session, {
+      retainRecentNodes: 2,
+      minPruneNodes: 1,
+      allowOpenTurnStepPrune: true,
+    })
+    expect(steerPruneRes.pruned).toBe(true)
+    const steeredDerived = JSON.stringify(steered.session.deriveMessages())
+    expect(steeredDerived).toContain('OPENING_OWNER_GOAL')
+    expect(steeredDerived).toContain('MID_TURN_OWNER_STEER_MUST_SURVIVE')
+    expect(steeredDerived).toContain('AFTER_STEER_TAIL_4_')
+    expect(steeredDerived).not.toContain('AFTER_STEER_HEAVY_2_')
+    expect(steeredDerived).toContain('Ray 无LLM单轮步骤裁剪检查点')
+    assertBalancedSurface(steered.session)
+
+    // 7. Tiny prior turn + massive open turn hitting CONTEXT_WINDOW_EXCEEDED in agent/request-error
+    //    (with default maxOverflowRetries = 1): prior-turn pruning frees <15% and pressure persists,
+    //    so open-turn step pruning MUST ALSO run in the SAME overflow pass instead of wasting retry #1.
+    const tinyPrior = makeAgent('owner-tiny-prior-overflow', workspace)
+    ctx.emit('agent/created' as never, { agent: tinyPrior.agent } as never)
+    await tinyPrior.agent.ctx.plugin(MockCompactionService)
+    const ts = tinyPrior.session as unknown as { append(type: string, data: unknown, opts?: unknown): void }
+    ts.append('system/message', { turn: 1, step: 1, message: createSystemMessage('sys') }, { surfaceOp: 'append' })
+    appendTurn(tinyPrior.session, 1, `Hi_${'h'.repeat(180)}`, `Hello_${'e'.repeat(180)}`)
+    ts.append('turn/start', { turn: 2 })
+    ts.append('user/message', createUserMessage({
+      content: [{ type: 'text', text: 'TINY_PRIOR_OPEN_PROMPT' }],
+      source: { kind: 'user' },
+    }), { surfaceOp: 'append' })
+    for (let step = 1; step <= 6; step += 1) {
+      const cid = ToolCallId(`tp-call-${step}`)
+      ts.append('assistant/message', {
+        turn: 2,
+        step,
+        attemptId: `tp-att-${step}`,
+        revision: 1,
+        message: createAssistantMessage({
+          content: [{ type: 'tool-call', id: cid, name: 'bash', arguments: '{}' }],
+          source: { provider: 'mock', model: 'ray-fast' },
+        }),
+      }, { surfaceOp: 'append' })
+      ts.append('tool/result', {
+        turn: 2,
+        step,
+        message: createToolResultMessage({
+          callId: cid,
+          content: [{ type: 'text', text: `TP_STEP_${step}_${'Q'.repeat(900)}` }],
+          isError: false,
+        }),
+      }, { surfaceOp: 'append' })
+    }
+    expect(meter.measure(tinyPrior.session).totalTokens).toBeGreaterThan(2048)
+    const tpAction = await (ctx.waterfall as (ev: string, p: unknown, fn: () => unknown) => Promise<unknown>)(
+      'agent/request-error',
+      {
+        agent: tinyPrior.agent,
+        turn: 2,
+        step: 7,
+        provider: 'mock',
+        failure: { code: CONTEXT_WINDOW_EXCEEDED_CODE, message: 'context window exceeded' },
+        retryPolicy: undefined,
+        signal: new AbortController().signal,
+      },
+      () => undefined,
+    )
+    expect(tpAction).toEqual({ kind: 'retry' })
+    expect(meter.measure(tinyPrior.session).totalTokens).toBeLessThan(2048)
+    const tpDerived = JSON.stringify(tinyPrior.session.deriveMessages())
+    expect(tpDerived).toContain('TINY_PRIOR_OPEN_PROMPT')
+    expect(tpDerived).toContain('TP_STEP_6_')
+    expect(tpDerived).toContain('Ray 无LLM单轮步骤裁剪检查点')
+    assertBalancedSurface(tinyPrior.session)
   })
 })

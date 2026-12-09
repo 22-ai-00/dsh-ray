@@ -38,7 +38,7 @@ async function fixture(options: { maxAttempts?: number; maxConcurrency?: number 
     retryBaseMs: 100, retryMaxMs: 10_000, now: () => now, random: () => 0 })
   const makeIntent = (key: string): OutboundIntent => ({ idempotencyKey: key, bindingId: binding.id,
     target: { principal, conversation }, text: key, format: 'plain' })
-  return { binding, context, coordinator, makeIntent, registry, store, setNow(value: number) { now = value } }
+  return { binding, context, coordinator, makeIntent, registry, store, getNow() { return now }, setNow(value: number) { now = value } }
 }
 
 function adapter(options: {
@@ -1550,4 +1550,184 @@ describe('adapter registry and delivery coordinator', () => {
       }
     }
   }, 8_000)
+
+  test('proactively renews active in-process inbox claims in tick() before recoverInbox and aborts immediately when renewal fails', async () => {
+    vi.useFakeTimers()
+    const f = await fixture()
+    const target = f.makeIntent('tick-renew').target
+    const record = f.store.acceptInbound({
+      channel: 'lark',
+      account: 'bot-1',
+      eventId: 'evt-tick-renew',
+      occurredAt: 1,
+      principal: target.principal,
+      conversation: target.conversation,
+      kind: 'text',
+      text: 'tick renew before recover',
+    }).record
+    f.store.queueInbox(record.id, f.binding.id)
+
+    let release!: () => void
+    let observedSignal: AbortSignal | undefined
+    const gate = new Promise<void>(resolve => { release = resolve })
+    const coordinator = new InboundCoordinator({
+      store: f.store,
+      processor: () => ({
+        process: async (_binding, _envelope, signal) => {
+          observedSignal = signal
+          await gate
+          return { outcome: 'processed' as const }
+        },
+      }),
+      ownerId: 'inbound-worker',
+      leaseMs: 100,
+      maxAttempts: 3,
+      maxConcurrency: 1,
+      retryBaseMs: 100,
+      retryMaxMs: 10_000,
+    })
+
+    try {
+      await coordinator.tick()
+      expect(f.store.getInbox(record.id)).toMatchObject({ status: 'claimed', leaseUntil: 1_100 })
+
+      // Advance logical clock close to lease expiry WITHOUT advancing the interval timer,
+      // simulating tick() running ahead of startLeaseHeartbeat after an event-loop stall.
+      f.setNow(1_095)
+      await coordinator.tick()
+      expect(observedSignal?.aborted).toBe(false)
+      expect(f.store.getInbox(record.id)).toMatchObject({ status: 'claimed', leaseUntil: 1_195 })
+
+      // If the lease genuinely already expired (now >= leaseUntil), tick() aborts immediately before recoverInbox.
+      f.setNow(1_250)
+      await coordinator.tick()
+      expect(observedSignal?.aborted).toBe(true)
+      expect(f.store.getInbox(record.id)).toMatchObject({ status: 'dead_letter', failureCode: 'dispatch-ambiguous' })
+    } finally {
+      release()
+      await coordinator.stop()
+      f.store.close()
+    }
+  })
+
+  test('proactively renews active in-process outbox claims in tick() before recoverOutbox and logs lease/stall diagnostics', async () => {
+    vi.useFakeTimers()
+    const warnings: string[] = []
+    const f = await fixture({ maxConcurrency: 2 })
+    const row = f.store.enqueue(f.makeIntent('outbox-tick-renew'))
+    let release!: () => void
+    let observedSignal: AbortSignal | undefined
+    const gate = new Promise<void>(resolve => { release = resolve })
+    const send = vi.fn(async (_intent: Readonly<OutboundIntent>, signal: AbortSignal) => {
+      observedSignal = signal
+      await gate
+      return { outcome: 'accepted' as const, providerMessageId: 'om_tick_renewed' }
+    })
+    await f.registry.register(adapter({ send }))
+    const coordinator = new DeliveryCoordinator({
+      store: f.store,
+      registry: f.registry,
+      ownerId: 'worker-outbox-tick',
+      leaseMs: 100,
+      maxAttempts: 3,
+      maxConcurrency: 2,
+      retryBaseMs: 100,
+      retryMaxMs: 10_000,
+      tickIntervalMs: 1_000,
+      now: () => f.getNow(),
+      random: () => 0,
+      warn: message => warnings.push(message),
+    })
+
+    try {
+      await coordinator.tick()
+      expect(send).toHaveBeenCalledOnce()
+      expect(f.store.getOutbox(row.id)).toMatchObject({ status: 'attempting', leaseUntil: 1_100 })
+
+      // Advance logical clock close to expiry WITHOUT firing interval timers.
+      f.setNow(1_095)
+      await coordinator.tick()
+      expect(observedSignal?.aborted).toBe(false)
+      expect(f.store.getOutbox(row.id)).toMatchObject({ status: 'attempting', leaseUntil: 1_195 })
+
+      // Simulate severe event-loop stall (>5s) past lease expiry: tick() logs stall,
+      // renewal failure, aborts active send, and logs recoverOutbox reclamation.
+      f.setNow(7_500)
+      await coordinator.tick()
+      expect(observedSignal?.aborted).toBe(true)
+      expect(f.store.getOutbox(row.id)).toMatchObject({
+        status: 'unknown_after_send',
+        failureCode: 'attempt-lease-expired',
+      })
+      expect(warnings.some(msg => msg.includes('outbox coordinator detected scheduler/event-loop stall'))).toBe(true)
+      expect(warnings.some(msg => msg.includes('outbox lease renewal in tick() returned false'))).toBe(true)
+      expect(warnings.some(msg => msg.includes('recoverOutbox reclaimed 1 expired outbox claim(s)'))).toBe(true)
+    } finally {
+      release()
+      await coordinator.stop()
+      await f.registry.stop()
+      f.store.close()
+    }
+  })
+
+  test('emits diagnostic warnings for inbound stall detection, lease loss, and recoverInbox dispatch-ambiguous reclamation', async () => {
+    vi.useFakeTimers()
+    const warnings: string[] = []
+    const f = await fixture()
+    const target = f.makeIntent('inbound-diag').target
+    const record = f.store.acceptInbound({
+      channel: 'lark',
+      account: 'bot-1',
+      eventId: 'evt-inbound-diag',
+      occurredAt: 1,
+      principal: target.principal,
+      conversation: target.conversation,
+      kind: 'text',
+      text: 'inbound diagnostics',
+    }).record
+    f.store.queueInbox(record.id, f.binding.id)
+
+    let release!: () => void
+    let observedSignal: AbortSignal | undefined
+    let beforeRecoverCalls = 0
+    const gate = new Promise<void>(resolve => { release = resolve })
+    const coordinator = new InboundCoordinator({
+      store: f.store,
+      processor: () => ({
+        process: async (_binding, _envelope, signal) => {
+          observedSignal = signal
+          await gate
+          return { outcome: 'processed' as const }
+        },
+      }),
+      ownerId: 'inbound-diag-worker',
+      leaseMs: 100,
+      maxAttempts: 3,
+      maxConcurrency: 1,
+      retryBaseMs: 100,
+      retryMaxMs: 10_000,
+      tickIntervalMs: 1_000,
+      now: () => f.getNow(),
+      warn: message => warnings.push(message),
+      onBeforeRecover: () => { beforeRecoverCalls += 1 },
+    })
+
+    try {
+      await coordinator.tick()
+      expect(beforeRecoverCalls).toBe(1)
+      expect(f.store.getInbox(record.id)).toMatchObject({ status: 'claimed', leaseUntil: 1_100 })
+      f.setNow(8_000)
+      await coordinator.tick()
+      expect(beforeRecoverCalls).toBe(2)
+      expect(observedSignal?.aborted).toBe(true)
+      expect(f.store.getInbox(record.id)).toMatchObject({ status: 'dead_letter', failureCode: 'dispatch-ambiguous' })
+      expect(warnings.some(msg => msg.includes('inbound coordinator detected scheduler/event-loop stall'))).toBe(true)
+      expect(warnings.some(msg => msg.includes('inbox lease renewal in tick() returned false'))).toBe(true)
+      expect(warnings.some(msg => msg.includes('recoverInbox reclaimed 1 expired inbox claim(s)') && msg.includes('dispatch-ambiguous'))).toBe(true)
+    } finally {
+      release()
+      await coordinator.stop()
+      f.store.close()
+    }
+  })
 })

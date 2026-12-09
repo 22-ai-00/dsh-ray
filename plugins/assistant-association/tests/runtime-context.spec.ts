@@ -591,4 +591,87 @@ describe('assistant-association runtime-context integration (ReactLoopAgent)', (
     expect(itemLines.length).toBeLessThanOrEqual(8)
     expect(estimateAssociationTokens(block)).toBeLessThanOrEqual(400)
   })
+
+  test('does not oscillate full maxItems retained block across same-turn steps with no new tool entity', async () => {
+    const { root, ctx, service, harness, ownerScope } = await createRuntimeHarness({
+      hysteresisDelta: 0.15,
+    })
+    // Seed 14 near-tied nodes sharing overlapping tokens so sessionActivation feedback would
+    // otherwise push borderline challengers past 1.15x minInjectedScore on subsequent steps.
+    await seedNodes(
+      service,
+      ownerScope,
+      Array.from({ length: 14 }, (_, idx) => ({
+        id: `a:m-osc-${idx}`,
+        title: `排查中断原因分析记录 ${idx}`,
+        body: `为什么被中断 排查原因 日志分析 任务超时 记录编号 ${idx}`,
+        updatedAt: 1_700_000_000_000 + idx * 1_000,
+      })),
+    )
+
+    const noopTool: ToolDefinition = {
+      name: 'noop_probe',
+      description: 'Return neutral output with no matching AC entity',
+      parameters: { type: 'object', properties: {}, additionalProperties: false },
+      output: {
+        schema: { type: 'object', properties: { ok: { type: 'boolean' } }, required: ['ok'] },
+        render: (_args, val) => [{ type: 'text', text: JSON.stringify(val) }],
+      },
+      async execute() {
+        return { ok: true }
+      },
+    }
+    ctx.tools.register(noopTool)
+
+    let stepNum = 0
+    class MockAdapter extends LlmAdapter {
+      override async resolveModel(provider: string, model: string) {
+        return { provider, id: model, name: model }
+      }
+      override async *stream(): AsyncIterable<StreamChunk> {
+        stepNum += 1
+        if (stepNum <= 4) {
+          yield { type: 'block-start', index: 0, blockType: 'tool-call' }
+          yield { type: 'tool-call-delta', index: 0, id: ToolCallId(`call-osc-${stepNum}`), name: 'noop_probe', argumentsDelta: '{}' }
+          yield { type: 'block-end', index: 0, block: { type: 'tool-call', id: ToolCallId(`call-osc-${stepNum}`), name: 'noop_probe', arguments: '{}' } }
+          yield { type: 'finish', reason: { kind: 'tool-calls' } }
+          return
+        }
+        yield { type: 'block-start', index: 0, blockType: 'text' }
+        yield { type: 'text-delta', index: 0, text: 'Completed multi-step check.' }
+        yield { type: 'block-end', index: 0, block: { type: 'text', text: 'Completed multi-step check.' } }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      }
+    }
+    ctx.llm.registerAdapter(['mock'], new MockAdapter())
+
+    let idx = 1
+    while (service.isTaskInHoldout(`headless-session:assoc-no-osc-${idx}:turn:1`).inHoldout) {
+      idx += 1
+    }
+    const agent = await harness.create(
+      SessionId(`assoc-no-osc-${idx}`),
+      { provider: 'mock', model: 'mock-model' },
+      { cwd: root, agentPreset: 'primary' } as unknown as { cwd: string },
+    )
+    agent.followup(
+      createUserMessage({
+        content: [{ type: 'text', text: '为什么被中断？你自己排查一下原因' }],
+        source: { kind: 'user' },
+      }),
+    )
+    await agent.whenIdle()
+
+    // Across 5 steps in the same turn with no new tool entities, RuntimeContextProjection
+    // must emit ONLY ONE runtime-context message (zero mid-turn oscillation duplicates).
+    const runtimeMessages = agent.session
+      .snapshotEvents()
+      .filter(
+        (ev) =>
+          ev.type === 'user/message' &&
+          (ev.data.source?.kind as string | undefined) === 'runtime-context',
+      )
+    expect(stepNum).toBe(5)
+    expect(runtimeMessages).toHaveLength(1)
+  })
 })

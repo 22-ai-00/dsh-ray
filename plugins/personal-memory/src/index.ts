@@ -5,6 +5,8 @@ import { version } from './version.js'
 export const name = 'dsh-ray-personal-memory'
 export { Config, PersonalMemoryService, version }
 export type {
+  RayContinuityHandoff,
+  RayContinuityHandoffInput,
   RayEpisodeSummary,
   RayEpisodeTurnRecord,
   RayEpisodeRecallResult,

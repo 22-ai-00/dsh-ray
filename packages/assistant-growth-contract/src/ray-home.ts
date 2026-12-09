@@ -584,7 +584,27 @@ function rayHomeCandidateRoots(rayHome: string): readonly string[] {
   return canonical === resolved ? [resolved] : [resolved, canonical]
 }
 
+function isNormalizedPosixAbsolute(value: string): boolean {
+  const len = value.length
+  if (len === 0 || value.charCodeAt(0) !== 47) return false
+  if (len > 1 && value.charCodeAt(len - 1) === 47) return false
+  if (value.includes('//') || value.includes('/./') || value.includes('/../')) return false
+  if (value.endsWith('/.') || value.endsWith('/..')) return false
+  return true
+}
+
 export function isPathInsideRoot(rootPath: string, candidatePath: string): boolean {
+  if (
+    process.platform !== 'win32'
+    && isNormalizedPosixAbsolute(rootPath)
+    && isNormalizedPosixAbsolute(candidatePath)
+  ) {
+    if (rootPath === '/') return true
+    if (candidatePath === rootPath) return true
+    return candidatePath.length > rootPath.length
+      && candidatePath.charCodeAt(rootPath.length) === 47
+      && candidatePath.startsWith(rootPath)
+  }
   if (!isAbsolute(rootPath) || !isAbsolute(candidatePath)) return false
   const resolvedRoot = resolve(rootPath)
   const resolvedCandidate = resolve(candidatePath)
@@ -643,10 +663,46 @@ export function isRayCredentialPath(rayHome: string, candidatePath: string): boo
   return false
 }
 
+function isCandidateProtectedUnderRoots(
+  homeRoots: readonly string[],
+  candidateResolved: string,
+  candidateReal: string,
+): boolean {
+  for (const homeRoot of homeRoots) {
+    const resolvedInside = isPathInsideRoot(homeRoot, candidateResolved)
+    const realInside = candidateReal === candidateResolved
+      ? resolvedInside
+      : isPathInsideRoot(homeRoot, candidateReal)
+    if (!resolvedInside && !realInside) continue
+    for (const candidate of candidateReal === candidateResolved ? [candidateResolved] : [candidateResolved, candidateReal]) {
+      if (!isPathInsideRoot(homeRoot, candidate)) continue
+      const rel = relative(homeRoot, candidate).replaceAll('\\', '/')
+      const firstSeg = rel.split('/', 1)[0]
+      if (
+        firstSeg === RAY_KERNEL_DIRNAME
+        || firstSeg === RAY_ENERGY_DIRNAME
+        || firstSeg === RAY_CREDENTIALS_DIRNAME
+        || firstSeg === 'credentials-keychain'
+      ) {
+        return true
+      }
+      if (/^energy\.sqlite(?:-(?:wal|shm|journal))?$/iu.test(basename(candidate))) {
+        return true
+      }
+      if (/(?:^|\/)(?:\.env(?:\.[^/]+)?|[^/]+\.(?:key|pem|p12|pfx))$/iu.test(rel)) {
+        return true
+      }
+    }
+  }
+  return false
+}
+
 export function isRayProtectedPath(rayHome: string, candidatePath: string): boolean {
-  return isRayKernelPath(rayHome, candidatePath)
-    || isRayEnergyPath(rayHome, candidatePath)
-    || isRayCredentialPath(rayHome, candidatePath)
+  if (!isAbsolute(rayHome) || !isAbsolute(candidatePath)) return false
+  const homeRoots = rayHomeCandidateRoots(rayHome)
+  const candidateResolved = resolve(candidatePath)
+  const candidateReal = resolvePathAllowMissingLeafNoThrow(candidatePath)
+  return isCandidateProtectedUnderRoots(homeRoots, candidateResolved, candidateReal)
 }
 
 function resolveHomeDirForTilde(

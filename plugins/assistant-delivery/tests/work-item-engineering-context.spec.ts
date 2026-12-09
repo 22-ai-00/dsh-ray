@@ -143,9 +143,11 @@ describe('complete owner work-item engineering context',()=>{
    expect(f.service.inspectOwnerWorkItemEngineeringContext(f.locator)).toBeUndefined()
   }
  })
- test('same owner new Session reads sealed child history while old execution source read still rejects cancellation',async()=>{
+ test('same owner continuity rollover reads sealed child history while cancelled execution source read still rejects cancellation',async()=>{
   const f=await engineeringFixture({child:true}),expectation=f.expectation(),source={id:f.reply!.id,expectedSourceDigest:f.reply!.sourceDigest}
-  await f.service.acceptInbound(f.envelope('engineering-new','/new'));await f.service.whenIdle()
+  await f.service.acceptInbound(f.envelope('engineering-stop','/stop'));await f.service.tick();await f.service.whenIdle()
+  const rolled=await f.service.rolloverBindingForContinuity(f.binding.conversation,{force:true})
+  expect(rolled.rolledOver).toBe(true)
   expect(()=>f.store.workItemReplies.read(source)).toThrow(/cancelled/)
   expect(f.store.workItemReplies.inspectHistoricalSource(source)).toMatchObject({state:'cancelled',child:{itemId:'C',planDigest:'2'.repeat(64)}})
   expect(f.service.inspectOwnerWorkItemEngineeringContext({...f.locator,...route(f)})?.manifest).toEqual(f.context!.manifest)

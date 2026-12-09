@@ -44,7 +44,7 @@ describe('tryBuildLarkCommandCard & command card rendering', () => {
     const hostileDesc = '**evil** [click](https://evil.invalid) <at user_id="all">all</at>'
     const text = [
       '会话命令：',
-      '- /new（/clear）：开始空白新会话；旧会话保留。',
+      '- /stop：停止当前任务，保留会话与已完成上下文',
       '- /help：显示当前实际可用命令。',
       '',
       'DSH / 当前 preset 命令：',
@@ -76,8 +76,9 @@ describe('tryBuildLarkCommandCard & command card rendering', () => {
       .filter(el => el.tag === 'markdown')
       .map(el => String(el.content ?? ''))
       .join('\n')
-    expect(markdownText).toContain('`/new`')
+    expect(markdownText).toContain('`/stop`')
     expect(markdownText).toContain('`/help`')
+    expect(markdownText).not.toContain('`/new`')
     expect(markdownText).not.toContain(hostileDesc)
 
     expect(elements.some(el => el.tag === 'div'
@@ -89,16 +90,19 @@ describe('tryBuildLarkCommandCard & command card rendering', () => {
     const hostileModel = '**gpt-fake** [link](https://evil.invalid)'
     const statusText = [
       '当前会话',
-      '- 第 3 代（sess_abcd）',
       '- 状态：运行中',
       '- 上下文消息：14',
       '- 已记录轮次：5',
       `- 模型：${hostileModel}`,
       '',
-      '/new 会开始空白新 session 并保留旧会话；/stop 只停止当前任务，不清空上下文。',
+      '对话记忆与上下文会自动持续整理衔接；/stop 只停止当前任务，不清空上下文。',
     ].join('\n')
 
-    const statusCard = JSON.parse(renderLarkMessage({ commandCard: tryBuildLarkCommandCard(statusText)! }).content) as Record<string, unknown>
+    const renderedStatus = renderLarkMessage({ commandCard: tryBuildLarkCommandCard(statusText)! }).content
+    expect(renderedStatus).not.toContain('/new')
+    expect(renderedStatus).not.toContain('空白新')
+    expect(renderedStatus).not.toMatch(/第\s*\d+\s*代/u)
+    const statusCard = JSON.parse(renderedStatus) as Record<string, unknown>
     const statusElements = cardElements(statusCard)
     const columnSet = statusElements.find(el => el.tag === 'column_set') as {
       columns: Array<{ width: string; weight: number }>
@@ -114,10 +118,9 @@ describe('tryBuildLarkCommandCard & command card rendering', () => {
 
     const unreadableText = [
       '当前会话暂时无法恢复；原历史未删除。',
-      '- 会话：第 3 代（sess_abcd）',
       '- 诊断：**corrupted** [link](https://evil.invalid)',
       '',
-      '请先修复或升级对应 DSH 插件后重试；也可发送 /new 开始空白新会话，旧会话仍会保留。',
+      '请先修复或升级对应 DSH 插件后重试；原历史记录已完整保留，恢复后将自动衔接。',
     ].join('\n')
     const unreadableCard = JSON.parse(renderLarkMessage({ commandCard: tryBuildLarkCommandCard(unreadableText)! }).content) as {
       header: { template: string; icon: { token: string } }
@@ -227,7 +230,7 @@ describe('LarkDeliveryAdapter command card routing & fallback', () => {
     }, transport, { now: () => 1_000 })
     await adapter.start({ accept: vi.fn(), receipt: vi.fn() } as unknown as DeliveryAdapterContext)
 
-    const helpText = '会话命令：\n- /new（/clear）：开始空白新会话；旧会话保留。'
+    const helpText = '会话命令：\n- /stop：停止当前任务，保留会话与已完成上下文'
     await expect(adapter.send(makeIntent({ idempotencyKey: 'help-1', text: helpText, format: 'plain' }),
       new AbortController().signal)).resolves.toEqual({ outcome: 'accepted', providerMessageId: 'om_sent' })
     expect(send).toHaveBeenLastCalledWith('oc_dm', {
@@ -278,7 +281,7 @@ describe('LarkDeliveryAdapter command card routing & fallback', () => {
   test('renders /update, /upgrade, /help with /update, usage warnings, and completion/rollback notices as Card 2.0', () => {
     const helpWithUpdate = tryBuildLarkCommandCard([
       '会话命令：',
-      '- /new（/clear）：开始空白新会话；旧会话保留。',
+      '- /stop：停止当前任务，保留会话与已完成上下文',
       '- /update（/upgrade）：在后台升级整体助手并自动重启恢复（仅限 owner）；不进入模型。',
       '- /help：显示当前实际可用命令。',
     ].join('\n'))
@@ -394,7 +397,6 @@ describe('LarkDeliveryAdapter command card routing & fallback', () => {
   test('renders optional Ray Self Model section inside /status card without changing legacy /status cards', () => {
     const rayStatusText = [
       '当前会话',
-      '- 第 2 代（session-123）',
       '- 状态：空闲',
       '- 上下文消息：6',
       '- 已记录轮次：2',
@@ -407,7 +409,7 @@ describe('LarkDeliveryAdapter command card routing & fallback', () => {
       '- 阶段目标：建立独立之家',
       '- 长期理想：成为真正陪伴并替你分担事务的助手',
       '',
-      '/new 会开始空白新 session 并保留旧会话；/stop 只停止当前任务，不清空上下文。',
+      '对话记忆与上下文会自动持续整理衔接；/stop 只停止当前任务，不清空上下文。',
     ].join('\n')
 
     const card = tryBuildLarkCommandCard(rayStatusText)
@@ -427,6 +429,8 @@ describe('LarkDeliveryAdapter command card routing & fallback', () => {
     for (const descriptor of DELIVERY_COMMAND_CATALOG) {
       expect(rendered).toContain(`\`/${descriptor.name}\``)
     }
+    expect(rendered).not.toContain('`/new`')
+    expect(rendered).not.toContain('`/clear`')
     expect(rendered).toContain('`/workflow`')
     expect(rendered).toContain('`/veto`')
     expect(rendered).toContain('`/tickets`')
@@ -436,7 +440,7 @@ describe('LarkDeliveryAdapter command card routing & fallback', () => {
     const hostileUnknown = '**evil** [click](https://evil.invalid)'
     const cardWithUnknown = tryBuildLarkCommandCard([
       '会话命令：',
-      '- /new（/clear）：开始空白新会话，旧会话保留',
+      '- /stop：停止当前任务，保留会话与已完成上下文',
       `- /unknown_cmd：${hostileUnknown}`,
     ].join('\n'))
     expect(cardWithUnknown).toBeDefined()
@@ -448,7 +452,8 @@ describe('LarkDeliveryAdapter command card routing & fallback', () => {
       .filter(el => el.tag === 'markdown')
       .map(el => String(el.content ?? ''))
       .join('\n')
-    expect(markdownText).toContain('`/new`')
+    expect(markdownText).toContain('`/stop`')
+    expect(markdownText).not.toContain('`/new`')
     expect(markdownText).not.toContain(hostileUnknown)
     expect(elements.some(el => el.tag === 'div'
       && (el.text as { tag?: unknown; content?: unknown } | undefined)?.tag === 'plain_text'

@@ -16,6 +16,7 @@ import {
   resolveUnifiedDenyPaths,
   wrapHostArgvWithOsIsolation,
 } from '../src/index.js'
+import { createPathResolveCache } from '../src/deny-paths.js'
 
 const roots: string[] = []
 afterEach(async () => {
@@ -2055,6 +2056,273 @@ describe.skipIf(!linuxBwrapReady())('SM1a real Linux bwrap enforcement penetrati
     } finally {
       dispose()
       await ctx.fiber.dispose()
+    }
+  })
+
+  test('Regression: resolves deny paths fast on cyclic Cordis ctx/loader graphs, collapses backup/coordinator mounts, skips runs/, and deduplicates symlinked dshHome', async () => {
+    const root = await makeTempDir('sm1a-cyclic-perf-')
+    const realHome = join(root, 'real-home')
+    const linkHome = join(root, 'link-home')
+    const realDsh = join(realHome, '.dsh')
+    const rayHome = join(realHome, '.ray')
+    const ws = join(realDsh, 'assistant-workspace')
+    await mkdir(ws, { recursive: true, mode: 0o700 })
+    await mkdir(join(rayHome, 'kernel'), { recursive: true, mode: 0o700 })
+    await mkdir(join(realDsh, '.dsh-ray-upgrade-backups', 'snap-1', 'nested'), { recursive: true, mode: 0o700 })
+    await mkdir(join(realDsh, 'rsi-coordinators', 'web', 'runs'), { recursive: true, mode: 0o700 })
+    await mkdir(join(realDsh, 'assistant-automations', 'runs'), { recursive: true, mode: 0o700 })
+    await symlink(realHome, linkHome)
+
+    // Populate upgrade backups, coordinator state, automations DB + 200 run JSON files.
+    for (let i = 0; i < 20; i += 1) {
+      await writeFile(join(realDsh, '.dsh-ray-upgrade-backups', 'snap-1', `b-${i}.sqlite`), 'bk', { mode: 0o600 })
+    }
+    await writeFile(join(realDsh, 'rsi-coordinators', 'web', 'automations.sqlite'), 'coord', { mode: 0o600 })
+    await writeFile(join(realDsh, 'assistant-automations', 'state.sqlite'), 'auto', { mode: 0o600 })
+    await Promise.all(
+      Array.from({ length: 200 }, (_, i) =>
+        writeFile(join(realDsh, 'assistant-automations', 'runs', `occ-${i}.json`), '{}', { mode: 0o600 }),
+      ),
+    )
+
+    // Build a dense cyclic Cordis ctx + loader graph (60 cross-linked entries).
+    const signingKey = join(root, 'custom-signing.ed25519.key')
+    const svcState = join(root, 'custom-actions-state')
+    const entries: Array<Record<string, unknown>> = []
+    const services: Record<string, unknown> = {}
+    const fakeCtx: Record<string, unknown> = {
+      services,
+      get(name: string) {
+        if (name === 'loader') return fakeLoader
+        return services[name]
+      },
+    }
+    fakeCtx['root'] = fakeCtx
+    const fakeLoader: Record<string, unknown> = {
+      ctx: fakeCtx,
+      config: { nested: { root: fakeCtx } },
+      entries: () => entries,
+    }
+    for (let i = 0; i < 60; i += 1) {
+      const fiber: Record<string, unknown> = { ctx: fakeCtx }
+      fiber['parent'] = fiber
+      const entry: Record<string, unknown> = {
+        id: `entry-${i}`,
+        ctx: fakeCtx,
+        parent: fakeLoader,
+        children: entries,
+        fiber,
+        options: {
+          name: `plugin-${i}`,
+          ...(i === 42 ? { clientSigningKeyPath: signingKey } : {}),
+        },
+      }
+      entries.push(entry)
+    }
+    services['assistantActions'] = {
+      ctx: fakeCtx,
+      root: fakeCtx,
+      loader: fakeLoader,
+      config: { stateRoot: svcState },
+    }
+
+    const t0 = performance.now()
+    const res = resolveUnifiedDenyPaths({
+      rayHome,
+      dshHome: realDsh,
+      homeDir: linkHome,
+      platform: 'linux',
+      ctx: fakeCtx as never,
+    })
+    const resolveMs = performance.now() - t0
+    expect(resolveMs).toBeLessThan(1_000)
+
+    // Configured keys extracted despite cyclic graph
+    expect(res.summary.extractedKeyPaths).toContain(signingKey)
+    expect(res.summary.extractedKeyPaths).toContain(svcState)
+    expect(res.denyPaths).toContain(signingKey)
+    expect(res.denyPaths).toContain(svcState)
+
+    // Whole-directory masks for upgrade backups & rsi-coordinators (no per-backup-file explosion)
+    expect(res.denyPaths).toContain(join(realDsh, '.dsh-ray-upgrade-backups'))
+    expect(res.denyPaths).toContain(join(linkHome, '.dsh', '.dsh-ray-upgrade-backups'))
+    expect(res.denyPaths).toContain(join(realDsh, 'rsi-coordinators'))
+    expect(res.denyPaths).toContain(join(linkHome, '.dsh', 'rsi-coordinators'))
+    expect(res.denyPaths.some(p => p.includes('b-0.sqlite'))).toBe(false)
+
+    // Genuine sibling DB in assistant-automations is still masked while runs/ JSONs are skipped
+    expect(res.denyPaths).toContain(join(realDsh, 'assistant-automations', 'state.sqlite'))
+    expect(res.denyPaths).toContain(join(linkHome, '.dsh', 'assistant-automations', 'state.sqlite'))
+
+    // Verify bwrap argv mounts each collapsed dir ONCE (not 20+ times)
+    const wrapped = wrapHostArgvWithOsIsolation({
+      argv: ['/bin/true'],
+      cwd: ws,
+      denyPaths: res.denyPaths,
+      options: {
+        backend: 'linux-native',
+        platform: 'linux',
+        verifyExecutable: () => true,
+        probeUserns: () => ({ available: true, bwrapPath: '/usr/bin/bwrap', usernsSupported: true }),
+        rayHome,
+        dshHome: realDsh,
+        homeDir: linkHome,
+      },
+    })
+    try {
+      const roTargets: string[] = []
+      for (let i = 0; i < wrapped.argv.length; i += 1) {
+        if (wrapped.argv[i] === '--ro-bind') roTargets.push(wrapped.argv[i + 2]!)
+      }
+      expect(roTargets.filter(t => t.includes('.dsh-ray-upgrade-backups'))).toEqual([
+        join(realDsh, '.dsh-ray-upgrade-backups'),
+      ])
+      expect(roTargets.filter(t => t.includes('rsi-coordinators'))).toEqual([
+        join(realDsh, 'rsi-coordinators'),
+      ])
+    } finally {
+      wrapped.cleanup()
+    }
+  })
+
+  test('Regression: extracts keys under loader.config.children and service.runtime, masks holdout.seed & sqlite sidecars, handles dangling symlink loops, and coalesces all-masked DB dirs in bwrap', async () => {
+    const root = await makeTempDir('sm1a-edge-coalesce-')
+    const realHome = join(root, 'real-home')
+    const linkHome = join(root, 'link-home')
+    const realDsh = join(realHome, '.dsh')
+    const rayHome = join(realHome, '.ray')
+    const ws = join(realDsh, 'assistant-workspace')
+    await mkdir(ws, { recursive: true, mode: 0o700 })
+    await mkdir(join(rayHome, 'kernel'), { recursive: true, mode: 0o700 })
+    await mkdir(join(realDsh, 'assistant-policy'), { recursive: true, mode: 0o700 })
+    await mkdir(join(realDsh, 'assistant-association'), { recursive: true, mode: 0o700 })
+    await mkdir(join(realDsh, 'assistant-verifier'), { recursive: true, mode: 0o700 })
+    await mkdir(join(realDsh, 'assistant-automations', 'runs'), { recursive: true, mode: 0o700 })
+    await mkdir(join(realDsh, '.dsh-ray-upgrade-backups', 'snap-1'), { recursive: true, mode: 0o700 })
+    await mkdir(join(realDsh, 'rsi-coordinators', 'web'), { recursive: true, mode: 0o700 })
+    await symlink(realHome, linkHome)
+
+    // Populate DB-only dir (should coalesce to 1 dir mount), holdout.seed + sqlite sidecars, mixed dir, and dangling symlink loop.
+    await writeFile(join(realDsh, 'assistant-policy', 'policy.sqlite'), 'POL', { mode: 0o600 })
+    await writeFile(join(realDsh, 'assistant-policy', 'policy.sqlite-wal'), 'WAL', { mode: 0o600 })
+    await writeFile(join(realDsh, 'assistant-policy', 'policy.sqlite-shm'), 'SHM', { mode: 0o600 })
+    await writeFile(join(realDsh, 'assistant-association', 'holdout.seed'), 'SEED', { mode: 0o600 })
+    await writeFile(join(realDsh, 'assistant-association', 'state.sqlite'), 'ASSOC', { mode: 0o600 })
+    await writeFile(join(realDsh, 'assistant-verifier', 'verification.sqlite'), 'VER', { mode: 0o600 })
+    await writeFile(join(realDsh, 'assistant-verifier', 'verification.sqlite.creation-reviews'), 'REV', { mode: 0o600 })
+    await writeFile(join(realDsh, 'assistant-automations', 'state.sqlite'), 'AUTO', { mode: 0o600 })
+    await writeFile(join(realDsh, 'assistant-automations', 'runs', 'occ-0.json'), '{"ok":true}', { mode: 0o600 })
+    await writeFile(join(realDsh, '.dsh-ray-upgrade-backups', 'snap-1', 'secret.sqlite'), 'BK', { mode: 0o600 })
+    await writeFile(join(realDsh, 'rsi-coordinators', 'web', 'coord.sqlite'), 'COORD', { mode: 0o600 })
+    // Circular symlink inside $DSH_HOME must not hang or throw.
+    await symlink(join(realDsh, 'loop-b.sqlite'), join(realDsh, 'loop-a.sqlite'))
+    await symlink(join(realDsh, 'loop-a.sqlite'), join(realDsh, 'loop-b.sqlite'))
+
+    // Verify nested loader.config.children and service.runtime key extraction are NOT skipped.
+    const childKey = join(root, 'nested-child-signing.key')
+    const runtimeState = join(root, 'nested-runtime-state')
+    const fakeCtx = {
+      get: (name: string) => {
+        if (name === 'loader') {
+          return {
+            config: {
+              children: [
+                { name: '@dsh-ray/assistant-actions', config: { clientSigningKeyPath: childKey } },
+              ],
+            },
+            entries: () => [],
+          }
+        }
+        if (name === 'assistantIsolation') {
+          return { runtime: { stateRoot: runtimeState } }
+        }
+        return undefined
+      },
+    }
+
+    const resolveCache = createPathResolveCache()
+    const res = resolveUnifiedDenyPaths({
+      rayHome,
+      dshHome: realDsh,
+      homeDir: linkHome,
+      platform: 'linux',
+      ctx: fakeCtx as never,
+      resolveCache,
+    })
+
+    expect(res.summary.extractedKeyPaths).toContain(childKey)
+    expect(res.summary.extractedKeyPaths).toContain(runtimeState)
+    expect(res.denyPaths).toContain(join(realDsh, 'assistant-association', 'holdout.seed'))
+    expect(res.denyPaths).toContain(join(realDsh, 'assistant-verifier', 'verification.sqlite.creation-reviews'))
+
+    const wrapped = wrapHostArgvWithOsIsolation({
+      argv: ['/bin/true'],
+      cwd: ws,
+      denyPaths: res.denyPaths,
+      resolveCache,
+      options: {
+        backend: 'linux-native',
+        platform: 'linux',
+        verifyExecutable: () => true,
+        probeUserns: () => ({ available: true, bwrapPath: '/usr/bin/bwrap', usernsSupported: true }),
+        rayHome,
+        dshHome: realDsh,
+        homeDir: linkHome,
+      },
+    })
+    try {
+      const roTargets: string[] = []
+      for (let i = 0; i < wrapped.argv.length; i += 1) {
+        if (wrapped.argv[i] === '--ro-bind') roTargets.push(wrapped.argv[i + 2]!)
+      }
+      // All-masked DB-only plugin dirs collapse to 1 dir mount each on Linux.
+      expect(roTargets.filter(t => t.includes('/assistant-policy'))).toEqual([join(realDsh, 'assistant-policy')])
+      expect(roTargets.filter(t => t.includes('/assistant-association'))).toEqual([join(realDsh, 'assistant-association')])
+      expect(roTargets.filter(t => t.includes('/assistant-verifier'))).toEqual([join(realDsh, 'assistant-verifier')])
+      // Mixed dir (has runs/ subdir) keeps file-level DB mask without collapsing the dir.
+      expect(roTargets).toContain(join(realDsh, 'assistant-automations', 'state.sqlite'))
+      expect(roTargets).not.toContain(join(realDsh, 'assistant-automations'))
+    } finally {
+      wrapped.cleanup()
+    }
+
+    if (linuxBwrapReady()) {
+      const probeScript = [
+        'const fs = require("node:fs");',
+        'const check = p => { try { return "READ:" + fs.readFileSync(p, "utf8"); } catch (e) { return "ERR:" + e.code; } };',
+        `console.log(JSON.stringify({`,
+        `  policy: check(${JSON.stringify(join(realDsh, 'assistant-policy', 'policy.sqlite'))}),`,
+        `  holdout: check(${JSON.stringify(join(realDsh, 'assistant-association', 'holdout.seed'))}),`,
+        `  backup: check(${JSON.stringify(join(realDsh, '.dsh-ray-upgrade-backups', 'snap-1', 'secret.sqlite'))}),`,
+        `  coord: check(${JSON.stringify(join(realDsh, 'rsi-coordinators', 'web', 'coord.sqlite'))}),`,
+        `  autoDb: check(${JSON.stringify(join(realDsh, 'assistant-automations', 'state.sqlite'))}),`,
+        `  autoRun: check(${JSON.stringify(join(realDsh, 'assistant-automations', 'runs', 'occ-0.json'))}),`,
+        `}));`,
+      ].join('\n')
+      const liveWrapped = wrapHostArgvWithOsIsolation({
+        argv: [process.execPath, '-e', probeScript],
+        cwd: ws,
+        denyPaths: res.denyPaths,
+        resolveCache,
+        options: { backend: 'linux-native', platform: 'linux', rayHome, dshHome: realDsh, homeDir: linkHome },
+      })
+      try {
+        const out = spawnSync(liveWrapped.argv[0]!, liveWrapped.argv.slice(1), {
+          cwd: ws,
+          env: liveWrapped.env,
+          encoding: 'utf8',
+        })
+        expect(out.status, out.stderr).toBe(0)
+        const parsed = JSON.parse(out.stdout.trim()) as Record<string, string>
+        expect(parsed['policy']).toMatch(/^ERR:(?:ENOENT|EACCES|EPERM)$/u)
+        expect(parsed['holdout']).toMatch(/^ERR:(?:ENOENT|EACCES|EPERM)$/u)
+        expect(parsed['backup']).toMatch(/^ERR:(?:ENOENT|EACCES|EPERM)$/u)
+        expect(parsed['coord']).toMatch(/^ERR:(?:ENOENT|EACCES|EPERM)$/u)
+        expect(parsed['autoDb']).toMatch(/^ERR:(?:ENOENT|EACCES|EPERM)$/u)
+        expect(parsed['autoRun']).toBe('READ:{"ok":true}')
+      } finally {
+        liveWrapped.cleanup()
+      }
     }
   })
 })

@@ -564,16 +564,18 @@ describe('planned restart across real Delivery, Policy, AgentLoop and JSONL Sess
     } finally { await resumed.dispose() }
   }, 60_000)
 
-  test('/new cancels the old continuation before rotating the owner session', async () => {
+  test('continuity rollover skips while a restart continuation is pending, and /stop cancels the old continuation', async () => {
     const root = await mkdtemp(join(tmpdir(), 'delivery-restart-integration-')); roots.push(root)
     const { requestId } = await seedRequest(root)
     const same = await mountHost(root, sourceInvocation, 'reply')
     try {
-      await same.service.acceptInbound(inbound('restart-new', '/new', 'command'))
+      const skipped = await same.service.rolloverBindingForContinuity(conversation, { force: true })
+      expect(skipped).toMatchObject({ rolledOver: false, skippedReason: 'pending-restart' })
+      await same.service.acceptInbound(inbound('restart-stop', '/stop', 'command'))
       await drive(same.service)
       const journal = new RestartStore({ path: join(root, 'restart.sqlite'), readOnly: true })
       try { expect(journal.getRequest(requestId)?.status).toBe('cancelled') } finally { journal.close() }
-      expect(inboundStatus(root, 'restart-new')).toBe('processed')
+      expect(inboundStatus(root, 'restart-stop')).toBe('processed')
       expect(same.model.requests).toHaveLength(0)
     } finally { await same.dispose() }
   }, 60_000)

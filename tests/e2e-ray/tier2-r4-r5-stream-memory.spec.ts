@@ -496,8 +496,17 @@ describe('Tier 2 — F15: Unified Single-Live Session Boundaries & Negative Case
     await inflightTick
     await delivery.whenIdle()
 
-    // Test /new rotates generation cleanly and preserves GEN1_ARCHIVE_CANARY in turns.jsonl
+    // /new is non-destructive and does not rotate generation; silent continuity rollover
+    // rotates generation cleanly and preserves GEN1_ARCHIVE_CANARY in turns.jsonl
     await delivery.acceptInbound(larkInbound('ev-cmd-new', '/new', 'command'))
+    await driveDelivery(delivery)
+    expect(findActiveSessionByConversationMatch(ws, 'oc_owner')).toBe(gen1Sid)
+
+    const rollover = await delivery.rolloverBindingForContinuity(OWNER_LARK_CONVERSATION, {
+      force: true,
+      reason: 'manual-internal',
+    })
+    expect(rollover.rolledOver).toBe(true)
     await driveDelivery(delivery)
     const gen2Sid = findActiveSessionByConversationMatch(ws, 'oc_owner')
     expect(gen2Sid).not.toBe('')

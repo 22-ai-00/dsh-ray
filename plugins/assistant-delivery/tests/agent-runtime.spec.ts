@@ -3601,7 +3601,8 @@ describe('real native Delivery Agent runtime', () => {
       await fixture.service.acceptInbound(message('evt-learning-switch-model', '/model use alternate/precise', 'command'))
       await drive(fixture.service)
       expect(fixture.service.inspectOwnerModelSelection(route)).toEqual({ provider: 'alternate', model: 'precise' })
-      await fixture.service.acceptInbound(message('evt-learning-new-session', '/new', 'command'))
+      const rolled = await fixture.service.rolloverBindingForContinuity(conversation, { force: true })
+      expect(rolled.rolledOver).toBe(true)
       await drive(fixture.service)
       expect(source()).toMatchObject({ source: { sessionId: initial!.source.sessionId,
         modelSelection: { provider: 'mock', model: 'delivery-model', reasoningEffort: 'low' } },
@@ -3610,7 +3611,7 @@ describe('real native Delivery Agent runtime', () => {
       store.revokePrincipal(owner.id, owner.version)
       expect(source).toThrow()
       ;(store as unknown as { handoffOwner(input: typeof principal): unknown }).handoffOwner(principal)
-      await fixture.service.acceptInbound(message('evt-learning-owner-restored', '/new', 'command'))
+      await fixture.service.acceptInbound(message('evt-learning-owner-restored', '/status', 'command'))
       await drive(fixture.service)
       expect(fixture.service.validateOwnerRoute(route).principalVersion).toBeGreaterThan(owner.version)
       expect(source()).toBeUndefined()
@@ -3654,7 +3655,8 @@ describe('real native Delivery Agent runtime', () => {
         source: { sessionId: executionBinding.sessionId, inboxId: first.inboxId, quiescent: true } })
       expect(original?.source.reply).toMatchObject({ text: 'reply-1', truncated: false, redacted: false })
 
-      await fixture.service.acceptInbound(message('evt-foreground-new-command', '/new', 'command'))
+      const rolled = await fixture.service.rolloverBindingForContinuity(conversation, { force: true })
+      expect(rolled.rolledOver).toBe(true)
       await drive(fixture.service)
       const second = await fixture.service.acceptInbound(message('evt-foreground-new-second', 'Complete a task in the new Session.'))
       await drive(fixture.service)
@@ -5255,7 +5257,7 @@ describe('real native Delivery Agent runtime', () => {
     await reopened.ctx.fiber.restart()
   })
 
-  test('adopts a durable /new session after create flush crashes before atomic rotation commit', async () => {
+  test('adopts a durable continuity-rollover session after create flush crashes before atomic rotation commit', async () => {
     const root = await mkdtemp(join(tmpdir(), 'assistant-delivery-adopt-new-generation-'))
     roots.push(root)
     const stored = new Map<string, DurableStoredSession>()
@@ -5264,33 +5266,31 @@ describe('real native Delivery Agent runtime', () => {
     const pairing = first.service.issuePairing('test', principal)
     first.service.confirmPairing({ challengeId: pairing.challenge.id, principal, code: pairing.code })
     await first.service.acceptInbound(message('evt-before-orphan-new', 'generation one'))
+    await drive(first.service)
     expect(stored.size).toBe(1)
 
-    const crash = vi.spyOn(DeliveryStore.prototype, 'rotateBindingAndQueueCommand')
+    const crash = vi.spyOn(DeliveryStore.prototype, 'rotateBindingForContinuity')
       .mockImplementationOnce(() => {
         expect(stored.size).toBe(2)
         throw new Error('simulated crash after generation-2 session flush')
       })
-    await expect(first.service.acceptInbound(message('evt-orphan-new', '/new', 'command')))
+    await expect(first.service.rolloverBindingForContinuity(conversation, { force: true }))
       .rejects.toThrow('simulated crash')
     crash.mockRestore()
     expect(runtimeStore(first.service).getActiveBinding(conversation)).toMatchObject({ generation: 1 })
-    expect(runtimeStore(first.service).getInboxByProviderEvent('lark', 'bot-1', 'evt-orphan-new'))
-      .toMatchObject({ status: 'received' })
     await first.ctx.fiber.restart()
 
     const reopened = await persistentRuntimeHarness(root, stored, JsonlPersistence)
+    const adoptedRollover = await reopened.service.rolloverBindingForContinuity(conversation, { force: true })
+    expect(adoptedRollover).toMatchObject({ rolledOver: true, nextGeneration: 2 })
     const following = await reopened.service.acceptInbound(message(
       'evt-after-orphan-new',
       'must enter the adopted generation',
     ))
     const active = runtimeStore(reopened.service).getActiveBinding(conversation)!
-    const reset = runtimeStore(reopened.service)
-      .getInboxByProviderEvent('lark', 'bot-1', 'evt-orphan-new')!
     expect(active).toMatchObject({ generation: 2 })
-    expect(reset).toMatchObject({ status: 'queued', bindingId: active.id })
     expect(runtimeStore(reopened.service).getInbox(following.inboxId))
-      .toMatchObject({ status: 'queued' })
+      .toMatchObject({ status: 'queued', bindingId: active.id })
     expect(stored.size).toBe(2)
     await reopened.ctx.fiber.restart()
   })
@@ -5600,8 +5600,8 @@ describe('real native Delivery Agent runtime', () => {
     await f.ctx.fiber.restart()
   })
 
-  test('/new is not held by pending presentation progress and suppresses the cancelled old reply', async () => {
-    const root = await mkdtemp(join(tmpdir(), 'assistant-delivery-new-pending-progress-'))
+  test('/stop is not held by pending presentation progress and suppresses the cancelled old reply', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'assistant-delivery-stop-pending-progress-'))
     roots.push(root)
     const saved = new Map<string, SavedSession>()
     const fixture = await runtimeHarness(root, saved)
@@ -5636,22 +5636,21 @@ describe('real native Delivery Agent runtime', () => {
       await originalProgress(intent)
     })
 
-    const old = await fixture.service.acceptInbound(message('evt-new-running', 'old generation task'))
+    const old = await fixture.service.acceptInbound(message('evt-stop-running', 'old running task'))
     const oldBinding = runtimeStore(fixture.service).getActiveBinding(conversation)!
     const runningTick = fixture.service.tick()
     await Promise.all([turnStarted, progressStarted])
 
-    const command = await fixture.service.acceptInbound(message('evt-new-live', '/new', 'command'))
-    const fresh = runtimeStore(fixture.service).getActiveBinding(conversation)!
-    expect(fresh).toMatchObject({ generation: 2 })
-    expect(fresh.id).not.toBe(oldBinding.id)
+    const command = await fixture.service.acceptInbound(message('evt-stop-live', '/stop', 'command'))
+    const current = runtimeStore(fixture.service).getActiveBinding(conversation)!
+    expect(current.id).toBe(oldBinding.id)
     await runningTick
     await drive(fixture.service)
 
     expect(runtimeStore(fixture.service).getInbox(old.inboxId)).toMatchObject({ status: 'processed' })
     expect(runtimeStore(fixture.service).getInbox(command.inboxId)).toMatchObject({ status: 'processed' })
     expect(fixture.sends.map(value => value.text)).toEqual([
-      expect.stringContaining('已开始新会话'),
+      expect.stringContaining('已处理停止请求'),
     ])
 
     releaseProgress()
@@ -6372,7 +6371,7 @@ describe('real native Delivery Agent runtime', () => {
       .toBe('{"truncated":true}')
   })
 
-  test('/new rotates generation without deleting the persisted old session', async () => {
+  test('/new and /clear reply naturally without rotating generation, while silent continuity rollover rotates without deleting old session or sending user reset notices', async () => {
     const root = await mkdtemp(join(tmpdir(), 'assistant-delivery-new-'))
     roots.push(root)
     const saved = new Map<string, SavedSession>()
@@ -6382,17 +6381,32 @@ describe('real native Delivery Agent runtime', () => {
     await fixture.service.acceptInbound(message('evt-1', 'first'))
     await drive(fixture.service)
     const before = new Set(saved.keys())
+    const bindingBefore = runtimeStore(fixture.service).getActiveBinding(conversation)!
+
     await fixture.service.acceptInbound(message('evt-new', '/new', 'command'))
     await drive(fixture.service)
+    expect(runtimeStore(fixture.service).getActiveBinding(conversation)?.id).toBe(bindingBefore.id)
+    expect(saved.size).toBe(before.size)
+    expect(fixture.llm.requests).toHaveLength(1)
+    expect(fixture.sends.at(-1)?.text).toContain('不需要手动重置')
+    expect(fixture.sends.at(-1)?.text).toContain('/stop')
+
+    await fixture.service.acceptInbound(message('evt-clear', '/clear', 'command'))
+    await drive(fixture.service)
+    expect(runtimeStore(fixture.service).getActiveBinding(conversation)?.id).toBe(bindingBefore.id)
+    expect(saved.size).toBe(before.size)
+    expect(fixture.llm.requests).toHaveLength(1)
+
+    const sendsBeforeRollover = fixture.sends.length
+    const rolled = await fixture.service.rolloverBindingForContinuity(conversation, { force: true })
+    expect(rolled.rolledOver).toBe(true)
     expect(saved.size).toBe(before.size + 1)
     expect([...before].every(id => saved.has(id))).toBe(true)
-    expect(fixture.llm.requests).toHaveLength(1)
-    expect(fixture.sends.at(-1)?.text).toContain('已开始新会话')
-    expect(fixture.sends.at(-1)?.text).toContain('旧会话已保留')
+    expect(fixture.sends).toHaveLength(sendsBeforeRollover)
     await fixture.ctx.fiber.restart()
   })
 
-  test('/status reports the active generation and context without starting a model turn', async () => {
+  test('/status reports current status and context without generation or /new jargon and without starting a model turn', async () => {
     const root = await mkdtemp(join(tmpdir(), 'assistant-delivery-status-'))
     roots.push(root)
     const fixture = await runtimeHarness(root, new Map())
@@ -6404,9 +6418,13 @@ describe('real native Delivery Agent runtime', () => {
     await drive(fixture.service)
 
     expect(fixture.llm.requests).toHaveLength(1)
-    expect(fixture.sends.at(-1)?.text).toContain('当前会话')
-    expect(fixture.sends.at(-1)?.text).toContain('第 1 代')
-    expect(fixture.sends.at(-1)?.text).toContain('上下文消息')
+    const statusText = fixture.sends.at(-1)?.text ?? ''
+    expect(statusText).toContain('当前会话')
+    expect(statusText).toContain('状态：')
+    expect(statusText).toContain('上下文消息')
+    expect(statusText).not.toMatch(/第\s*\d+\s*代/u)
+    expect(statusText).not.toContain('/new')
+    expect(statusText).not.toContain('空白新')
     await fixture.ctx.fiber.restart()
   })
 
@@ -8253,26 +8271,39 @@ describe('real native Delivery Agent runtime', () => {
     await fixture.ctx.fiber.restart()
   })
 
-  test('/status reports an unreadable session without deleting its persisted history', async () => {
+  test('/status reports a corrupt session without /new or raw detail, and auto-recovers legacy SessionFormatUnsupportedError', async () => {
     const root = await mkdtemp(join(tmpdir(), 'assistant-delivery-status-unreadable-'))
     roots.push(root)
     const fixture = await runtimeHarness(root, new Map())
     const pairing = fixture.service.issuePairing('test', principal)
     fixture.service.confirmPairing({ challengeId: pairing.challenge.id, principal, code: pairing.code })
-    const resumeFailure = new Error('raw persistence detail must not be shown')
-    resumeFailure.name = 'SessionFormatUnsupportedError'
-    vi.spyOn(fixture.ctx.agents, 'resume').mockRejectedValueOnce(resumeFailure)
+    const corruptFailure = new Error('raw persistence detail must not be shown')
+    corruptFailure.name = 'SessionPersistenceCorruptionError'
+    vi.spyOn(fixture.ctx.agents, 'resume').mockRejectedValueOnce(corruptFailure)
 
     const accepted = await fixture.service.acceptInbound(message('evt-status-unreadable', '/status', 'command'))
     await drive(fixture.service)
 
     expect(fixture.llm.requests).toEqual([])
     expect(runtimeStore(fixture.service).getInbox(accepted.inboxId)).toMatchObject({ status: 'processed' })
-    expect(fixture.sends.at(-1)?.text).toContain('当前会话暂时无法恢复')
-    expect(fixture.sends.at(-1)?.text).toContain('原历史未删除')
-    expect(fixture.sends.at(-1)?.text).toContain('session-format-unsupported')
-    expect(fixture.sends.at(-1)?.text).not.toContain('raw persistence detail')
-    expect(fixture.sends.at(-1)?.text).toContain('/new')
+    const diagText = fixture.sends.at(-1)?.text ?? ''
+    expect(diagText).toContain('当前会话暂时无法恢复')
+    expect(diagText).toContain('原历史未删除')
+    expect(diagText).toContain('session-persistence-corrupt')
+    expect(diagText).not.toContain('raw persistence detail')
+    expect(diagText).not.toContain('/new')
+    expect(diagText).not.toMatch(/第\s*\d+\s*代/u)
+
+    // Legacy unsupported format auto-recovers silently to generation 2 without user typing /new
+    const unsupportedFailure = new Error('legacy format v0')
+    unsupportedFailure.name = 'SessionFormatUnsupportedError'
+    vi.spyOn(fixture.ctx.agents, 'resume').mockRejectedValueOnce(unsupportedFailure)
+    const recoveredTurn = await fixture.service.acceptInbound(message('evt-legacy-format-auto-recover', 'hello after upgrade'))
+    await drive(fixture.service)
+    await drive(fixture.service)
+    expect(runtimeStore(fixture.service).getInbox(recoveredTurn.inboxId)).toMatchObject({ status: 'processed' })
+    expect(runtimeStore(fixture.service).getActiveBinding(conversation)).toMatchObject({ generation: 2 })
+    expect(fixture.llm.requests).toHaveLength(1)
     await fixture.ctx.fiber.restart()
   })
 
@@ -9113,7 +9144,7 @@ describe('real native Delivery Agent runtime', () => {
       return await originalCreate(input)
     })
     try {
-      const reset = fixture.service.acceptInbound(message('evt-new-racing-permission-picker', '/new', 'command'))
+      const rollover = fixture.service.rolloverBindingForContinuity(conversation, { force: true })
       await createStarted
       let selectionSettled = false
       const settlement = fixture.service.settlePermissionSelection(selection).finally(() => {
@@ -9123,7 +9154,7 @@ describe('real native Delivery Agent runtime', () => {
       expect(selectionSettled).toBe(false)
 
       releaseCreate()
-      await expect(reset).resolves.toMatchObject({ status: 'queued' })
+      await expect(rollover).resolves.toMatchObject({ rolledOver: true, nextGeneration: 2 })
       await expect(settlement).rejects.toMatchObject({ code: 'missing-binding' })
       const active = runtimeStore(fixture.service).getActiveBinding(conversation)!
       expect(active).toMatchObject({ generation: 2 })
@@ -10444,7 +10475,8 @@ describe('real native Delivery Agent runtime', () => {
     })
     expect(first.sends.at(-1)?.modelPicker?.current).toEqual({ provider: 'alternate', model: 'fast' })
 
-    await first.service.acceptInbound(message('evt-new-after-model', '/new', 'command'))
+    const rolled = await first.service.rolloverBindingForContinuity(conversation, { force: true })
+    expect(rolled.rolledOver).toBe(true)
     await drive(first.service)
     expect(first.alternate.requests).toHaveLength(0)
     await first.ctx.fiber.restart()
@@ -12067,17 +12099,19 @@ describe('real native Delivery Agent runtime', () => {
     expect(runtimeStore(fixture.service).listOutbox().find(item => item.intent.replyToEventId === 'evt-session-lease-recovery-blocked')?.intent.text)
       .toContain('上一次执行是否已经停止还无法确认')
     expect(runtimeStore(fixture.service).listOutbox().find(item => item.intent.replyToEventId === 'evt-session-lease-recovery-blocked')?.intent.text)
-      .toContain('/new')
+      .toContain('/stop')
+    expect(runtimeStore(fixture.service).listOutbox().find(item => item.intent.replyToEventId === 'evt-session-lease-recovery-blocked')?.intent.text)
+      .not.toContain('/new')
     const lease = new DatabaseSync(join(root, 'delivery.sqlite'), { readOnly: true })
     try {
       expect(lease.prepare('SELECT state FROM delivery_session_leases WHERE session_id = ?').get(oldBinding.sessionId))
         .toMatchObject({ state: 'unknown' })
     } finally { lease.close() }
 
-    await fixture.service.acceptInbound(message('evt-session-lease-recovery-new', '/new', 'command'))
+    await fixture.service.acceptInbound(message('evt-session-lease-recovery-stop', '/stop', 'command'))
     await drive(fixture.service)
     const freshBinding = runtimeStore(fixture.service).getActiveBinding(conversation)
-    if (freshBinding === undefined) throw new Error('new Session did not create an active binding')
+    if (freshBinding === undefined) throw new Error('recovery rollover did not create an active binding')
     expect(freshBinding.sessionId).not.toBe(oldBinding.sessionId)
     expect(freshBinding.generation).toBe(oldBinding.generation + 1)
 
@@ -13761,11 +13795,13 @@ test('/help, dead preset shortcuts, /permission error copy, and listSlashCommand
     await drive(fixture.service)
     const helpText = fixture.sends.at(-1)?.text ?? ''
     for (const cmd of [
-      '/new', '/stop', '/status', '/model', '/permission', '/config', '/tickets', '/help',
+      '/stop', '/status', '/model', '/permission', '/config', '/tickets', '/help',
       '/feedback', '/workflow', '/learning', '/autonomy', '/update', '/veto', '/version',
     ]) {
       expect(helpText).toContain(cmd)
     }
+    expect(helpText).not.toContain('/new')
+    expect(helpText).not.toContain('/clear')
 
     for (const dead of ['sessions', 'cd', 'ws', 'get', 'goal', 'plan']) {
       await fixture.service.acceptInbound(message(`evt-dead-${dead}`, `/${dead}`, 'command'))
@@ -13796,10 +13832,11 @@ test('/help, dead preset shortcuts, /permission error copy, and listSlashCommand
 
     const specs = fixture.service.listSlashCommands()
     expect(specs.map(s => s.name)).toEqual([
-      'new', 'stop', 'status', 'model', 'permission', 'config', 'tickets', 'help',
+      'stop', 'status', 'model', 'permission', 'config', 'tickets', 'help',
       'feedback', 'workflow', 'learning', 'autonomy', 'update', 'veto', 'version',
     ])
-    expect(specs.find(s => s.name === 'new')?.description).toBe('开始空白新会话，旧会话保留')
+    expect(specs.find(s => s.name === 'stop')?.description).toBe('停止当前任务，保留会话与上下文')
+    expect(specs.some(s => s.name === 'new' || s.name === 'clear')).toBe(false)
   } finally {
     await fixture.ctx.fiber.restart()
   }

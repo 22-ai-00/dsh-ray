@@ -820,9 +820,12 @@ export class AssistantAssociationService extends Service {
       }
     }
 
+    const currentTurnKey = `${turnNumber}:${goalKey}:${currentQueryText}`
+    const sameTurnUnchangedCue = state.lastEvaluatedTurnKey === currentTurnKey && !state.hasNewToolEntity
     const shouldDecaySession = state.lastEvaluatedNonce !== state.inputNonce
     state.lastEvaluatedNonce = state.inputNonce
     state.lastEvaluatedTurn = turnNumber
+    state.lastEvaluatedTurnKey = currentTurnKey
 
     const { cues, sessionActivations } = assembleStepCues({
       agent,
@@ -900,6 +903,7 @@ export class AssistantAssociationService extends Service {
       allowLowTrust: this.assocConfig.allowLowTrust,
       allowSensitive: this.assocConfig.allowSensitive,
       nowMs,
+      sameTurnUnchangedCue,
     })
 
     state.lastStepOutcome = { nonce: state.inputNonce, taskId, outcome: 'injected' }

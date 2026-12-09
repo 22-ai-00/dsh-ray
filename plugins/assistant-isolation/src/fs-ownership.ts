@@ -13,17 +13,56 @@ export function pathApiForPlatform(platform: NodeJS.Platform = process.platform)
   return platform === 'win32' ? win32 : posix
 }
 
+function hasControlChar(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const ch = value.charCodeAt(i)
+    if (ch < 32 || ch === 127) return true
+    if (ch >= 128) return CONTROL_CHARS.test(value)
+  }
+  return false
+}
+
+function isNormalizedPosixAbsolutePath(value: string): boolean {
+  const len = value.length
+  if (len === 0 || value.charCodeAt(0) !== 47) return false
+  if (len === 1) return true
+  if (value.charCodeAt(len - 1) === 47) return false
+  let slash = 0
+  while (slash < len) {
+    const next = slash + 1
+    const c1 = value.charCodeAt(next)
+    if (c1 === 47) return false // '//'
+    if (c1 === 46) {
+      // '/.' at end or '/./'
+      if (next + 1 === len || value.charCodeAt(next + 1) === 47) return false
+      // '/..' at end or '/../'
+      if (value.charCodeAt(next + 1) === 46 && (next + 2 === len || value.charCodeAt(next + 2) === 47)) return false
+    }
+    const nextSlash = value.indexOf('/', next)
+    if (nextSlash === -1) break
+    slash = nextSlash
+  }
+  return true
+}
+
 export function canonicalAbsolutePath(value: unknown, platform: NodeJS.Platform = process.platform): value is string {
-  if (typeof value !== 'string' || value.length === 0 || CONTROL_CHARS.test(value)) return false
+  if (typeof value !== 'string' || value.length === 0 || hasControlChar(value)) return false
   if (platform === 'win32') {
     if (!win32.isAbsolute(value) || win32.resolve(value) !== value) return false
     return win32.parse(value).root !== value
   }
-  if (value.includes('\\')) return false
-  return posix.isAbsolute(value) && posix.resolve(value) === value && value !== '/'
+  if (value.includes('\\') || value.length <= 1) return false
+  return isNormalizedPosixAbsolutePath(value)
 }
 
 export function isPathWithinOrEqual(candidate: string, root: string, platform: NodeJS.Platform = process.platform): boolean {
+  if (platform !== 'win32' && isNormalizedPosixAbsolutePath(candidate) && isNormalizedPosixAbsolutePath(root)) {
+    if (root === '/') return true
+    if (candidate === root) return true
+    return candidate.length > root.length
+      && candidate.charCodeAt(root.length) === 47
+      && candidate.startsWith(root)
+  }
   const api = pathApiForPlatform(platform)
   const rel = api.relative(root, candidate)
   return rel === '' || (!rel.startsWith('..') && !api.isAbsolute(rel))

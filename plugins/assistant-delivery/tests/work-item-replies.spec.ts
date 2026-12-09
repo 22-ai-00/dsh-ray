@@ -134,20 +134,29 @@ describe('durable exclusive owner report replies',()=>{
     f.ctx.assistantPolicy.setEmergencyStop({enabled:true,actor:'owner',reason:'test'})
     expect(()=>f.service.readWorkItemReply(input)).toThrow();expect(f.store.getInbox(source.id)?.status).toBe('processed')
   })
-  test.each(['/stop','/new','/clear'])('durably fences pending and routed replies before %s, notifying only after commit',async command=>{
+  test('durably fences pending and routed replies before /stop and preserves generation continuity across rollover, while /new and /clear stay non-destructive',async()=>{
     const f=await fixture();await f.report();await f.service.acceptInbound(f.envelope('R1'));const first=f.list()[0]!,input={id:first.id,expectedSourceDigest:first.sourceDigest}
     f.service.selectWorkItemReplyParent(input);f.service.acknowledgeWorkItemReply({...input,childItemId:'C1',childPlanDigest:'a'.repeat(64)})
     await f.service.acceptInbound(f.envelope('R2'));const second=f.list()[0]!
     vi.mocked(f.registration.onCancelled).mockImplementation(ids=>{expect(ids).toEqual(['C1']);sql(f.path,db=>expect(db.prepare("SELECT count(*) AS n FROM delivery_work_item_replies WHERE state='cancelled'").get()?.n).toBe(2))})
-    await f.service.acceptInbound({...f.envelope('cancel',command),kind:'command'})
+    await f.service.acceptInbound({...f.envelope('cancel','/stop'),kind:'command'})
     expect(f.registration.onCancelled).toHaveBeenCalledWith(['C1'])
     for(const source of [first,second])expect(()=>f.service.readWorkItemReply({id:source.id,expectedSourceDigest:source.sourceDigest})).toThrow(WorkItemReplyCancelledError)
-    if(command!=='/stop'){
-      const next=await f.service.acceptInbound(f.envelope('R3','reply after new'))
-      expect(next.status).toBe('processed')
-      const selected=f.service.selectWorkItemReplyParent({id:f.list()[0]!.id,expectedSourceDigest:f.list()[0]!.sourceDigest})
-      expect(selected).toMatchObject({executionParentItemId:'C1',binding:{generation:2},target:{itemId:'P'}})
-    }
+    await f.service.tick();await f.service.whenIdle()
+    const rolled=await f.service.rolloverBindingForContinuity(f.binding.conversation,{force:true})
+    expect(rolled.rolledOver).toBe(true)
+    const next=await f.service.acceptInbound(f.envelope('R3','reply after continuity rollover'))
+    expect(next.status).toBe('processed')
+    const selected=f.service.selectWorkItemReplyParent({id:f.list()[0]!.id,expectedSourceDigest:f.list()[0]!.sourceDigest})
+    expect(selected).toMatchObject({executionParentItemId:'C1',binding:{generation:2},target:{itemId:'P'}})
+
+    // /new and /clear must NOT cancel pending/routed replies or rotate generation
+    const f2=await fixture();await f2.report();await f2.service.acceptInbound(f2.envelope('R-keep'));const kept=f2.list()[0]!
+    await f2.service.acceptInbound({...f2.envelope('noop-new','/new'),kind:'command'})
+    await f2.service.acceptInbound({...f2.envelope('noop-clear','/clear'),kind:'command'})
+    expect(f2.registration.onCancelled).not.toHaveBeenCalled()
+    expect(f2.service.readWorkItemReply({id:kept.id,expectedSourceDigest:kept.sourceDigest}).sourceDigest).toBe(kept.sourceDigest)
+    expect(f2.store.getActiveBinding(f2.binding.conversation)?.generation).toBe(1)
   })
   test.each(['read','select','ack'] as const)('fences reentrant Policy revocation after the last producer callback during %s',async operation=>{
     const f=await fixture();await f.report();await f.service.acceptInbound(f.envelope(`reentrant-${operation}`));const source=f.list()[0]!,input={id:source.id,expectedSourceDigest:source.sourceDigest}

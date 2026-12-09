@@ -326,6 +326,8 @@ describe('preference Memory cross-instance and owner integration', () => {
       principal: principalKey, conversation, kind, text,
     })
     await delivery.acceptInbound(inbound('memory-seed-session', 'text', 'establish owner session'))
+    await delivery.tick()
+    await delivery.whenIdle()
     const firstBinding = deliveryStore.getActiveBinding(conversation)!
     expect(firstBinding).toMatchObject({ generation: 1, sessionId: 'memory-session-1' })
     const firstAgent = agent(firstBinding.sessionId)
@@ -339,10 +341,10 @@ describe('preference Memory cross-instance and owner integration', () => {
     })
 
     const ownerBefore = deliveryStore.getPrincipal(principalKey)!
-    const reset = await delivery.acceptInbound(inbound('memory-real-slash-new', 'command', '/new'))
+    const rollover = await delivery.rolloverBindingForContinuity(conversation, { force: true })
     const nextBinding = deliveryStore.getActiveBinding(conversation)!
     const ownerAfter = deliveryStore.getPrincipal(principalKey)!
-    expect(reset).toMatchObject({ duplicate: false, status: 'queued' })
+    expect(rollover.rolledOver).toBe(true)
     expect(nextBinding.id).not.toBe(firstBinding.id)
     expect(nextBinding.sessionId).toBe('memory-session-2')
     expect(nextBinding.generation).toBe(firstBinding.generation + 1)

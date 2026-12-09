@@ -133,12 +133,20 @@ interface ActiveOperationState {
   readonly fencingToken: number
   dispatched: boolean
   settled: boolean
+  settledOutcome?: 'processed' | 'dead_letter' | 'retry_wait' | 'session-format-recovered'
+}
+
+interface ActiveOutboxOperationState {
+  readonly outboxId: string
+  readonly fencingToken: number
+  settled: boolean
 }
 
 interface ActiveOperation {
   abort: AbortController
   promise: Promise<void>
   state?: ActiveOperationState
+  outboxState?: ActiveOutboxOperationState
 }
 
 async function abortAndBoundedDrain(
@@ -324,23 +332,70 @@ interface DeliveryCoordinatorOptions {
   tickIntervalMs?: number
   now?: () => number
   random?: () => number
+  warn?: (message: string) => void
+  onOutboxSettled?: (record: Readonly<OutboxRecord>) => void
 }
 
 export class DeliveryCoordinator {
   private readonly active = new Map<string, ActiveOperation>()
   private readonly now: () => number
   private readonly random: () => number
+  private readonly tickIntervalMs: number
+  private lastTickAt: number | undefined
   private timer: ReturnType<typeof setInterval> | undefined
   private stopping = false
 
   constructor(private readonly options: DeliveryCoordinatorOptions) {
     this.now = options.now ?? Date.now
     this.random = options.random ?? Math.random
+    this.tickIntervalMs = options.tickIntervalMs ?? 1_000
   }
 
   async tick(): Promise<void> {
     if (this.stopping) return
-    this.options.store.recoverOutbox({ maxAttempts: this.options.maxAttempts })
+    const tickNow = this.now()
+    if (this.lastTickAt !== undefined) {
+      const elapsed = tickNow - this.lastTickAt
+      const stallThresholdMs = Math.max(5_000, this.tickIntervalMs * 5)
+      if (elapsed >= stallThresholdMs && (this.active.size > 0 || elapsed >= 10_000)) {
+        this.options.warn?.(
+          `assistant-delivery: outbox coordinator detected scheduler/event-loop stall (${elapsed}ms since previous tick; activeClaims=${this.active.size})`,
+        )
+      }
+    }
+    this.lastTickAt = tickNow
+    for (const entry of Array.from(this.active.values())) {
+      if (entry.outboxState === undefined || entry.outboxState.settled || entry.abort.signal.aborted) continue
+      const { outboxId, fencingToken } = entry.outboxState
+      try {
+        if (!this.options.store.renewOutboxClaim({
+          outboxId,
+          ownerId: this.options.ownerId,
+          fencingToken,
+          leaseMs: this.options.leaseMs,
+        })) {
+          this.options.warn?.(
+            `assistant-delivery: outbox lease renewal in tick() returned false (outboxId=${outboxId}, fence=${fencingToken}, owner=${this.options.ownerId}); aborting active delivery`,
+          )
+          entry.abort.abort(new Error('assistant-delivery outbox lease was lost'))
+        }
+      } catch (error) {
+        this.options.warn?.(
+          `assistant-delivery: outbox lease renewal in tick() threw (outboxId=${outboxId}, fence=${fencingToken}, owner=${this.options.ownerId}): ${String(error)}`,
+        )
+        entry.abort.abort(error)
+      }
+    }
+    const recovered = this.options.store.recoverOutbox({ maxAttempts: this.options.maxAttempts })
+    if (recovered.length > 0) {
+      const summary = recovered
+        .slice(0, 8)
+        .map(r => `${r.id}:${r.status}/${r.failureCode ?? 'none'}(inProcess=${this.active.has(r.id)})`)
+        .join(', ')
+      this.options.warn?.(
+        `assistant-delivery: recoverOutbox reclaimed ${recovered.length} expired outbox claim(s): ${summary}`,
+      )
+    }
     const available = this.options.maxConcurrency - this.active.size
     if (available <= 0) return
     const claims = this.options.store.claimOutbox({
@@ -355,14 +410,24 @@ export class DeliveryCoordinator {
     for (const claim of claims) {
       const abort = new AbortController()
       const stopHeartbeat = this.startLeaseHeartbeat(claim.record.id, claim.fencingToken, abort)
+      const outboxState: ActiveOutboxOperationState = {
+        outboxId: claim.record.id,
+        fencingToken: claim.fencingToken,
+        settled: false,
+      }
       let entry!: ActiveOperation
-      const promise = this.process(claim.record, claim.fencingToken, claim.mode, abort.signal)
+      const promise = this.process(claim.record, claim.fencingToken, claim.mode, abort.signal, outboxState)
         .catch(() => {})
         .finally(() => {
           stopHeartbeat()
           if (this.active.get(claim.record.id) === entry) this.active.delete(claim.record.id)
+          if (!this.stopping) {
+            try {
+              this.options.onOutboxSettled?.(claim.record)
+            } catch {}
+          }
         })
-      entry = { abort, promise }
+      entry = { abort, promise, outboxState }
       this.active.set(claim.record.id, entry)
     }
   }
@@ -370,7 +435,7 @@ export class DeliveryCoordinator {
   start(): void {
     if (this.timer !== undefined) return
     this.stopping = false
-    const interval = this.options.tickIntervalMs ?? 1_000
+    const interval = this.tickIntervalMs
     this.timer = setInterval(() => void this.tick().catch(() => {}), interval)
     this.timer.unref?.()
     void this.tick().catch(() => {})
@@ -378,6 +443,7 @@ export class DeliveryCoordinator {
 
   async stop(): Promise<void> {
     this.stopping = true
+    this.lastTickAt = undefined
     if (this.timer !== undefined) clearInterval(this.timer)
     this.timer = undefined
     await abortAndBoundedDrain(this.active, this.options.leaseMs, new Error('assistant-delivery is stopping'))
@@ -390,13 +456,28 @@ export class DeliveryCoordinator {
   private startLeaseHeartbeat(outboxId: string, fencingToken: number, abort: AbortController): () => void {
     let active = true
     const interval = Math.max(1, Math.floor(this.options.leaseMs / 3))
+    let lastBeatAt = this.now()
     const heartbeat = setInterval(() => {
       if (!active || abort.signal.aborted) return
+      const beatNow = this.now()
+      const elapsed = beatNow - lastBeatAt
+      lastBeatAt = beatNow
+      if (elapsed >= Math.max(5_000, interval * 2)) {
+        this.options.warn?.(
+          `assistant-delivery: outbox lease heartbeat experienced severe lag (${elapsed}ms vs ${interval}ms interval; outboxId=${outboxId}, fence=${fencingToken})`,
+        )
+      }
       try {
         if (this.options.store.renewOutboxClaim({ outboxId, ownerId: this.options.ownerId, fencingToken,
           leaseMs: this.options.leaseMs })) return
+        this.options.warn?.(
+          `assistant-delivery: outbox lease heartbeat renewal returned false (outboxId=${outboxId}, fence=${fencingToken}, owner=${this.options.ownerId}); aborting active delivery`,
+        )
         abort.abort(new Error('assistant-delivery outbox lease was lost'))
       } catch (error) {
+        this.options.warn?.(
+          `assistant-delivery: outbox lease heartbeat renewal threw (outboxId=${outboxId}, fence=${fencingToken}, owner=${this.options.ownerId}): ${String(error)}`,
+        )
         abort.abort(error)
       }
     }, interval)
@@ -416,36 +497,37 @@ export class DeliveryCoordinator {
     fencingToken: number,
     mode: 'reconcile' | 'send',
     signal: AbortSignal,
+    state: ActiveOutboxOperationState,
   ): Promise<void> {
     const adapter = this.options.registry.get(record.intent.target.conversation.channel, record.intent.target.conversation.account)
     if (adapter === undefined) {
       this.finish(record, fencingToken, mode === 'reconcile'
         ? { outcome: 'unknown', failureCode: 'adapter-unavailable' }
-        : { outcome: 'not-sent', failureCode: 'adapter-unavailable', retryable: true })
+        : { outcome: 'not-sent', failureCode: 'adapter-unavailable', retryable: true }, state)
       return
     }
     if (!adapter.capabilities.formats.includes(record.intent.format ?? 'plain')) {
-      this.finish(record, fencingToken, { outcome: 'not-sent', failureCode: 'unsupported-format', retryable: false })
+      this.finish(record, fencingToken, { outcome: 'not-sent', failureCode: 'unsupported-format', retryable: false }, state)
       return
     }
     // WP19 stage 2b: the inline body of a converted notice is only a summary; never send it without its attachment.
     // Reconcile never resends, so an unknown send is still reconciled; a reconciled not-sent row lands here next.
     if (mode === 'send' && record.intent.attachment !== undefined && adapter.capabilities.textAttachments !== true) {
-      this.finish(record, fencingToken, { outcome: 'not-sent', failureCode: 'attachment-unsupported', retryable: false })
+      this.finish(record, fencingToken, { outcome: 'not-sent', failureCode: 'attachment-unsupported', retryable: false }, state)
       return
     }
     if (mode === 'reconcile') {
       if (!adapter.capabilities.reconcileUnknownSend || adapter.reconcileUnknownSend === undefined) {
-        this.finish(record, fencingToken, { outcome: 'unknown', failureCode: 'reconcile-unsupported' })
+        this.finish(record, fencingToken, { outcome: 'unknown', failureCode: 'reconcile-unsupported' }, state)
         return
       }
       try {
         const result = await adapter.reconcileUnknownSend(record, signal)
         if (signal.aborted) return
-        this.finishReconcile(record, fencingToken, result)
+        this.finishReconcile(record, fencingToken, result, state)
       } catch {
         if (signal.aborted) return
-        this.finish(record, fencingToken, { outcome: 'unknown', failureCode: 'reconcile-threw' })
+        this.finish(record, fencingToken, { outcome: 'unknown', failureCode: 'reconcile-threw' }, state)
       }
       return
     }
@@ -455,26 +537,26 @@ export class DeliveryCoordinator {
     if (ownerRoute.kind === 'denied') {
       this.finish(record, fencingToken, {
         outcome: 'not-sent', failureCode: ownerRoute.failureCode, retryable: false,
-      })
+      }, state)
       return
     }
     if (ownerRoute.kind === 'deferred') {
       this.finish(record, fencingToken, {
         outcome: 'not-sent', failureCode: ownerRoute.failureCode, retryable: true,
-      })
+      }, state)
       return
     }
     if (ownerRoute.kind === 'not-route') {
       const binding = this.options.store.getBinding(record.intent.bindingId)
       if (binding?.status !== 'active') {
-        this.finish(record, fencingToken, { outcome: 'not-sent', failureCode: 'binding-revoked', retryable: false })
+        this.finish(record, fencingToken, { outcome: 'not-sent', failureCode: 'binding-revoked', retryable: false }, state)
         return
       }
       if (!sameConversation(binding.conversation, record.intent.target.conversation)
         || !samePrincipal(binding.principal, record.intent.target.principal)) {
         this.finish(record, fencingToken, {
           outcome: 'not-sent', failureCode: 'binding-target-mismatch', retryable: false,
-        })
+        }, state)
         return
       }
       let authorized: boolean
@@ -483,27 +565,34 @@ export class DeliveryCoordinator {
       } catch {
         this.finish(record, fencingToken, {
           outcome: 'not-sent', failureCode: 'principal-authorization-check-failed', retryable: true,
-        })
+        }, state)
         return
       }
       if (!authorized) {
-        this.finish(record, fencingToken, { outcome: 'not-sent', failureCode: 'principal-revoked', retryable: false })
+        this.finish(record, fencingToken, { outcome: 'not-sent', failureCode: 'principal-revoked', retryable: false }, state)
         return
       }
     }
     const notice = this.options.notificationGuard?.(record)
-    if (notice !== undefined) { this.finish(record, fencingToken, notice); return }
+    if (notice !== undefined) { this.finish(record, fencingToken, notice, state); return }
     try {
       const result = await adapter.send(record.intent, signal)
       if (signal.aborted) return
-      this.finish(record, fencingToken, result)
+      this.finish(record, fencingToken, result, state)
     } catch {
       if (signal.aborted) return
-      this.finish(record, fencingToken, { outcome: 'unknown', failureCode: 'adapter-threw' })
+      this.finish(record, fencingToken, { outcome: 'unknown', failureCode: 'adapter-threw' }, state)
     }
   }
 
-  private finish(record: OutboxRecord, fencingToken: number, result: AdapterSendResult): void {
+  private finish(
+    record: OutboxRecord,
+    fencingToken: number,
+    result: AdapterSendResult,
+    state: ActiveOutboxOperationState,
+  ): void {
+    if (state.settled) return
+    state.settled = true
     if (result.outcome === 'accepted') {
       this.options.store.finishOutbox({ outboxId: record.id, ownerId: this.options.ownerId, fencingToken,
         outcome: 'accepted', providerMessageId: result.providerMessageId })
@@ -529,9 +618,14 @@ export class DeliveryCoordinator {
       outcome: 'retry_wait', failureCode: result.failureCode, retryAt: this.now() + Math.ceil(delay) })
   }
 
-  private finishReconcile(record: OutboxRecord, fencingToken: number, result: AdapterReconcileResult): void {
+  private finishReconcile(
+    record: OutboxRecord,
+    fencingToken: number,
+    result: AdapterReconcileResult,
+    state: ActiveOutboxOperationState,
+  ): void {
     if (result.outcome === 'unknown') {
-      this.finish(record, fencingToken, { outcome: 'unknown', failureCode: 'reconcile-inconclusive' })
+      this.finish(record, fencingToken, { outcome: 'unknown', failureCode: 'reconcile-inconclusive' }, state)
       return
     }
     if (result.outcome === 'not-sent') {
@@ -540,9 +634,11 @@ export class DeliveryCoordinator {
         outcome: 'not-sent',
         failureCode: ownerRoute ? 'owner-route-reconciled-not-sent' : 'reconciled-not-sent',
         retryable: !ownerRoute,
-      })
+      }, state)
       return
     }
+    if (state.settled) return
+    state.settled = true
     this.options.store.finishOutbox({ outboxId: record.id, ownerId: this.options.ownerId, fencingToken,
       outcome: 'accepted', providerMessageId: result.providerMessageId })
     if (result.outcome !== 'accepted') {
@@ -621,14 +717,24 @@ interface InboundCoordinatorOptions {
   retryBaseMs: number
   retryMaxMs: number
   blockedSessions?: () => ReadonlySet<string>
+  onBeforeRecover?: () => void
+  onInboxSettled?: (input: {
+    inboxId: string
+    bindingId: string | undefined
+    outcome: 'processed' | 'dead_letter' | 'retry_wait' | 'session-format-recovered'
+  }) => void
+  tickIntervalMs?: number
   now?: () => number
   random?: () => number
+  warn?: (message: string) => void
 }
 
 export class InboundCoordinator {
   private readonly active = new Map<string, ActiveOperation>()
   private readonly now: () => number
   private readonly random: () => number
+  private readonly tickIntervalMs: number
+  private lastTickAt: number | undefined
   private stopping = false
   private stopPromise: Promise<void> | undefined
   private pendingReloadCode: ReloadInterruptionFailureCode | undefined
@@ -637,11 +743,59 @@ export class InboundCoordinator {
   constructor(private readonly options: InboundCoordinatorOptions) {
     this.now = options.now ?? Date.now
     this.random = options.random ?? Math.random
+    this.tickIntervalMs = options.tickIntervalMs ?? 1_000
   }
 
   async tick(): Promise<void> {
     if (this.stopping) return
-    this.options.store.recoverInbox({ maxAttempts: this.options.maxAttempts })
+    const tickNow = this.now()
+    if (this.lastTickAt !== undefined) {
+      const elapsed = tickNow - this.lastTickAt
+      const stallThresholdMs = Math.max(5_000, this.tickIntervalMs * 5)
+      if (elapsed >= stallThresholdMs && (this.active.size > 0 || elapsed >= 10_000)) {
+        this.options.warn?.(
+          `assistant-delivery: inbound coordinator detected scheduler/event-loop stall (${elapsed}ms since previous tick; activeClaims=${this.active.size})`,
+        )
+      }
+    }
+    this.lastTickAt = tickNow
+    for (const entry of Array.from(this.active.values())) {
+      if (entry.state === undefined || entry.state.settled || entry.abort.signal.aborted) continue
+      const { inboxId, fencingToken, dispatched } = entry.state
+      try {
+        if (!this.options.store.renewInboxClaim({
+          inboxId,
+          ownerId: this.options.ownerId,
+          fencingToken,
+          leaseMs: this.options.leaseMs,
+        })) {
+          this.options.warn?.(
+            `assistant-delivery: inbox lease renewal in tick() returned false (inboxId=${inboxId}, fence=${fencingToken}, dispatched=${dispatched}, owner=${this.options.ownerId}); aborting active turn`,
+          )
+          entry.abort.abort(new Error('assistant-delivery inbox lease was lost'))
+        }
+      } catch (error) {
+        this.options.warn?.(
+          `assistant-delivery: inbox lease renewal in tick() threw (inboxId=${inboxId}, fence=${fencingToken}, dispatched=${dispatched}, owner=${this.options.ownerId}): ${String(error)}`,
+        )
+        entry.abort.abort(error)
+      }
+    }
+    try {
+      this.options.onBeforeRecover?.()
+    } catch (error) {
+      this.options.warn?.(`assistant-delivery: inbound coordinator onBeforeRecover hook threw: ${String(error)}`)
+    }
+    const recovered = this.options.store.recoverInbox({ maxAttempts: this.options.maxAttempts })
+    if (recovered.length > 0) {
+      const summary = recovered
+        .slice(0, 8)
+        .map(r => `${r.id}:${r.status}/${r.failureCode ?? 'none'}(attempts=${r.attemptCount},inProcess=${this.active.has(r.id)})`)
+        .join(', ')
+      this.options.warn?.(
+        `assistant-delivery: recoverInbox reclaimed ${recovered.length} expired inbox claim(s): ${summary}`,
+      )
+    }
     const available = this.options.maxConcurrency - this.active.size
     if (available <= 0) return
     const excludeSessionIds = this.options.blockedSessions?.()
@@ -671,6 +825,15 @@ export class InboundCoordinator {
         .finally(() => {
           stopHeartbeat()
           if (this.active.get(claim.record.id) === entry) this.active.delete(claim.record.id)
+          if (state.settledOutcome !== undefined) {
+            try {
+              this.options.onInboxSettled?.({
+                inboxId: claim.record.id,
+                bindingId: claim.record.bindingId,
+                outcome: state.settledOutcome,
+              })
+            } catch {}
+          }
         })
       entry = { abort, promise, state }
       this.active.set(claim.record.id, entry)
@@ -683,6 +846,7 @@ export class InboundCoordinator {
 
   resume(): void {
     this.stopping = false
+    this.lastTickAt = undefined
   }
 
   private settleInbox(
@@ -694,6 +858,7 @@ export class InboundCoordinator {
   ): void {
     if (state.settled) return
     state.settled = true
+    state.settledOutcome = params.outcome
     try {
       this.options.store.finishInbox({
         inboxId: state.inboxId,
@@ -731,6 +896,7 @@ export class InboundCoordinator {
     options?: { immediate?: boolean },
   ): Promise<void> {
     this.stopping = true
+    this.lastTickAt = undefined
     if (this.stopPromise !== undefined) {
       if (reloadCode !== undefined && this.pendingReloadCode === undefined) {
         this.pendingReloadCode = reloadCode
@@ -799,13 +965,28 @@ export class InboundCoordinator {
   private startLeaseHeartbeat(inboxId: string, fencingToken: number, abort: AbortController): () => void {
     let active = true
     const interval = Math.max(1, Math.floor(this.options.leaseMs / 3))
+    let lastBeatAt = this.now()
     const heartbeat = setInterval(() => {
       if (!active || abort.signal.aborted) return
+      const beatNow = this.now()
+      const elapsed = beatNow - lastBeatAt
+      lastBeatAt = beatNow
+      if (elapsed >= Math.max(5_000, interval * 2)) {
+        this.options.warn?.(
+          `assistant-delivery: inbox lease heartbeat experienced severe lag (${elapsed}ms vs ${interval}ms interval; inboxId=${inboxId}, fence=${fencingToken})`,
+        )
+      }
       try {
         if (this.options.store.renewInboxClaim({ inboxId, ownerId: this.options.ownerId, fencingToken,
           leaseMs: this.options.leaseMs })) return
+        this.options.warn?.(
+          `assistant-delivery: inbox lease heartbeat renewal returned false (inboxId=${inboxId}, fence=${fencingToken}, owner=${this.options.ownerId}); aborting active turn`,
+        )
         abort.abort(new Error('assistant-delivery inbox lease was lost'))
       } catch (error) {
+        this.options.warn?.(
+          `assistant-delivery: inbox lease heartbeat renewal threw (inboxId=${inboxId}, fence=${fencingToken}, owner=${this.options.ownerId}): ${String(error)}`,
+        )
         abort.abort(error)
       }
     }, interval)
@@ -1089,6 +1270,11 @@ export class InboundCoordinator {
       || isClassifiedAgentTurnFailureCode(result.failureCode)
       || isReloadInterruptionFailureCode(result.failureCode)) {
       this.settleInbox(state, { outcome: 'dead_letter', failureCode: result.failureCode })
+      return
+    }
+    if (result.failureCode === 'session-format-recovered') {
+      state.settled = true
+      state.settledOutcome = 'session-format-recovered'
       return
     }
     if (result.failureCode === 'session-lease-busy'

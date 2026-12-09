@@ -196,7 +196,7 @@ describe('Lark durable progress presentation', () => {
       { code: 'ACP_PROTOCOL_ERROR', expectedBody: '任务未完成', expectedErrorCode: 'ACP_PROTOCOL_ERROR', expectedErrorMsg: 'ACP_PROTOCOL_ERROR' },
       { code: 'ACP_PROCESS_FAILED', expectedBody: '外部 ACP 运行器或模型流中断', expectedErrorCode: 'PROVIDER_ABORTED' },
       { code: 'agent-turn-runtime-failed', expectedBody: '模型或运行环境发生异常', expectedErrorCode: 'AGENT_RUNTIME_FAILED' },
-      { code: 'new-session', expectedBody: '已开启新会话，结束本次等待', expectedErrorCode: 'TASK_STOPPED' },
+      { code: 'new-session', expectedBody: '当前任务已结束，停止本次等待', expectedErrorCode: 'TASK_STOPPED' },
     ]
 
     for (const item of cases) {

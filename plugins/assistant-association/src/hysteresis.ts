@@ -220,6 +220,7 @@ export function applyHysteresisAndFormat(input: {
   readonly allowLowTrust: boolean
   readonly allowSensitive: boolean
   readonly nowMs: number
+  readonly sameTurnUnchangedCue?: boolean
 }): {
   readonly block: string
   readonly triggeredRefresh: boolean
@@ -293,7 +294,9 @@ export function applyHysteresisAndFormat(input: {
       : Math.min(...validRetained.map((r) => r.injectedScore))
 
   const challengers = candidates.filter((c) => !state.retainedItems.has(c.id))
-  const strongChallenger = challengers.some((c) => c.score > minInjectedScore * (1 + hysteresisDelta))
+  const allowStrongChallenger = !(input.sameTurnUnchangedCue === true && validRetained.length >= maxItems)
+  const strongChallenger = allowStrongChallenger
+    && challengers.some((c) => c.score > minInjectedScore * (1 + hysteresisDelta))
   const openMinSlot =
     validRetained.length < minItems &&
     challengers.some((c) => !state.overflowDroppedIds.has(c.id))
@@ -347,7 +350,17 @@ export function applyHysteresisAndFormat(input: {
     for (const r of validRetained) {
       const fresh = candidateById.get(r.item.id)
       if (fresh !== undefined) {
-        mergedMap.set(r.item.id, { item: fresh, score: Math.max(fresh.score, r.injectedScore * 0.9) })
+        // Within the same turn (no new user prompt/goal/tool entity), keep the retained
+        // score floor and reason stable so feedback doesn't oscillate. On a new turn,
+        // allow fresh reasons/edges (e.g. Hop-1 edge provenance) to supersede Turn-1 cues.
+        const preserveSameTurn = input.sameTurnUnchangedCue === true
+        const stableItem = preserveSameTurn && fresh.trust === r.item.trust && fresh.title === r.item.title
+          ? { ...fresh, reason: r.item.reason }
+          : fresh
+        const nextScore = preserveSameTurn
+          ? Math.max(fresh.score, r.injectedScore)
+          : Math.max(fresh.score, r.injectedScore * 0.9)
+        mergedMap.set(r.item.id, { item: stableItem, score: nextScore })
       } else {
         const decayedScore = Math.max(0.01, r.injectedScore * 0.9)
         mergedMap.set(r.item.id, { item: r.item, score: decayedScore })
@@ -364,8 +377,8 @@ export function applyHysteresisAndFormat(input: {
     })
   }
 
-  state.overflowDroppedIds.clear()
   if (orderedMerged.length === 0) {
+    state.overflowDroppedIds.clear()
     state.retainedItems.clear()
     state.retainedBlock = ''
     state.retainedDirty = false
@@ -378,6 +391,21 @@ export function applyHysteresisAndFormat(input: {
     maxContextTokens,
     minItems,
   )
+  if (
+    !hadInvalidation
+    && input.sameTurnUnchangedCue === true
+    && state.retainedBlock !== ''
+    && selected.length === state.retainedItems.size
+    && selected.every((entry) => state.retainedItems.has(entry.item.id))
+  ) {
+    state.retainedDirty = false
+    return {
+      block: state.retainedBlock,
+      triggeredRefresh: false,
+      injectedItems: validRetained.map((r) => r.item),
+    }
+  }
+  state.overflowDroppedIds.clear()
   state.retainedItems.clear()
   for (const entry of selected) {
     state.retainedItems.set(entry.item.id, entry)
