@@ -662,6 +662,42 @@ export async function resolveLifecycleRayHome(source, { dshHome, rayHome, dshExe
   return { rayHome: resolvedRayHome, insideDshHome: inside(canonicalHome, resolvedRayHome), fromConfig }
 }
 
+export async function buildLarkOfflinePreviewOverlay(source, { dshExecutable } = {}) {
+  const yaml = await yamlModule(dshExecutable)
+  const document = yaml.parseDocument(source, {
+    customTags: [{ tag: 'tag:yaml.org,2002:js', resolve: value => value }],
+    uniqueKeys: true,
+  })
+  if (document.errors.length > 0 || document.warnings.length > 0 || !yaml.isSeq(document.contents)) {
+    throw new Error('lifecycle configuration is not structurally valid YAML')
+  }
+  const larkRows = []
+  const healthRows = []
+  for (const item of document.contents.items) {
+    if (!yaml.isMap(item)) throw new Error('lifecycle scenario configuration rows must be mappings')
+    if (item.get('disabled') === true) continue
+    const id = item.get('id'), name = item.get('name')
+    if (id === 'dsh-ray-lark-channel' || name === '@dsh-ray/lark-channel') {
+      const config = item.get('config', true)
+      if (yaml.isMap(config) && config.get('enabled') === false) continue
+      const rowId = typeof id === 'string' && id.length > 0 ? id : 'dsh-ray-lark-channel'
+      larkRows.push({ id: rowId, config: { enabled: false } })
+      continue
+    }
+    if (id === 'dsh-ray-assistant-health' || name === '@dsh-ray/assistant-health') {
+      const config = item.get('config', true)
+      const requiredProviders = yaml.isMap(config) ? config.get('requiredProviders', true) : undefined
+      if (!yaml.isSeq(requiredProviders)) continue
+      const providers = requiredProviders.items.map(entry => (yaml.isScalar(entry) ? entry.value : entry.toJSON()))
+      if (!providers.includes('larkChannel')) continue
+      const rowId = typeof id === 'string' && id.length > 0 ? id : 'dsh-ray-assistant-health'
+      healthRows.push({ id: rowId, config: { requiredProviders: providers.filter(provider => provider !== 'larkChannel') } })
+    }
+  }
+  if (larkRows.length === 0) return undefined
+  return yaml.stringify([...larkRows, ...healthRows])
+}
+
 if (process.argv[1] !== undefined && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const rawArgs = process.argv.slice(2)
   let cliRayHome = process.env.RAY_HOME

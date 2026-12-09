@@ -6,7 +6,7 @@ import { createHash } from 'node:crypto'
 import { afterEach, describe, expect, test } from 'vitest'
 import { parse, stringify } from 'yaml'
 import { createSystemdUserUnit } from '../plugins/lark-channel/src/systemd.ts'
-import { classifyLifecycleScenario, hasSupervisedGrowthRunbook, resolveLifecycleRayHome } from '../scripts/install/lifecycle-config.mjs'
+import { buildLarkOfflinePreviewOverlay, classifyLifecycleScenario, hasSupervisedGrowthRunbook, resolveLifecycleRayHome } from '../scripts/install/lifecycle-config.mjs'
 import { lifecycleProfileTest } from '../scripts/install/lifecycle-profile.mjs'
 import { createInstallerFixtures } from './helpers/installer-fixtures.ts'
 
@@ -5509,6 +5509,40 @@ describe('one-click installers', () => {
     await expect(resolveLifecycleRayHome(cfgYaml.replace(`rayHome: ${cfgRay}`, `rayHome: ${root}`), { dshHome, env: { HOME: root } })).rejects.toThrow(/must not contain DSH_HOME/u)
   })
 
+  test('buildLarkOfflinePreviewOverlay disables active Lark rows and optionally strips larkChannel from assistant-health', async () => {
+    const withHealthLark = stringify([
+      { id: 'dsh-ray-personal-assistant', name: '@dsh-ray/personal-assistant', config: { assistantAutomations: { schedulerEnabled: false } } },
+      { id: 'dsh-ray-assistant-health', name: '@dsh-ray/assistant-health', config: { requiredProviders: ['assistantPolicy', 'larkChannel', 'personalMemory'] } },
+      { id: 'custom-lark', name: '@dsh-ray/lark-channel', config: { enabled: true } },
+    ])
+    const overlayWithHealth = await buildLarkOfflinePreviewOverlay(withHealthLark)
+    expect(overlayWithHealth).toBeDefined()
+    expect(parse(overlayWithHealth!)).toEqual([
+      { id: 'custom-lark', config: { enabled: false } },
+      { id: 'dsh-ray-assistant-health', config: { requiredProviders: ['assistantPolicy', 'personalMemory'] } },
+    ])
+
+    const withoutHealthLark = stringify([
+      { id: 'dsh-ray-assistant-health', name: '@dsh-ray/assistant-health', config: { requiredProviders: ['assistantPolicy', 'personalMemory'] } },
+      { id: 'dsh-ray-lark-channel', name: '@dsh-ray/lark-channel', config: { enabled: true } },
+    ])
+    const overlayWithoutHealth = await buildLarkOfflinePreviewOverlay(withoutHealthLark)
+    expect(overlayWithoutHealth).toBeDefined()
+    expect(parse(overlayWithoutHealth!)).toEqual([
+      { id: 'dsh-ray-lark-channel', config: { enabled: false } },
+    ])
+
+    expect(await buildLarkOfflinePreviewOverlay(stringify([
+      { id: 'dsh-ray-assistant-web-owner', name: '@dsh-ray/assistant-web-owner' },
+    ]))).toBeUndefined()
+    expect(await buildLarkOfflinePreviewOverlay(stringify([
+      { id: 'dsh-ray-lark-channel', name: '@dsh-ray/lark-channel', disabled: true, config: { enabled: true } },
+    ]))).toBeUndefined()
+    expect(await buildLarkOfflinePreviewOverlay(stringify([
+      { id: 'dsh-ray-lark-channel', name: '@dsh-ray/lark-channel', config: { enabled: false } },
+    ]))).toBeUndefined()
+  })
+
   test('modern v0.3+ supervised profile without runbook upgrades via service-upgrade and npm --ray-home without mutating live RAY_HOME', async () => {
     const f = await lifecycleFixture({
       effectiveScenario: 'supervised',
@@ -5554,10 +5588,15 @@ export const supervisedGrowthDatabasePaths = () => {
     const dshContent = await readFile(dshPath, 'utf8')
     await writeFile(
       dshPath,
-      dshContent.replace(
-        'mkdir -p "$DSH_HOME/profiles/web"',
-        'if [[ -n "${RAY_HOME:-}" && "$RAY_HOME" != "false" ]]; then mkdir -p "$RAY_HOME/state" && printf "%s" "sandbox-only" > "$RAY_HOME/state/sandbox-write.txt"; fi\n  mkdir -p "$DSH_HOME/profiles/web"',
-      ),
+      dshContent
+        .replace(
+          'mkdir -p "$DSH_HOME/profiles/web"',
+          'if [[ -n "${RAY_HOME:-}" && "$RAY_HOME" != "false" ]]; then mkdir -p "$RAY_HOME/state" && printf "%s" "sandbox-only" > "$RAY_HOME/state/sandbox-write.txt"; fi\n  mkdir -p "$DSH_HOME/profiles/web"',
+        )
+        .replace(
+          ': > "$LIFECYCLE_ACTIVATION_MARKER"',
+          `: > "$LIFECYCLE_ACTIVATION_MARKER"\n  prev=''\n  for arg in "$@"; do\n    if [[ "$prev" == '--patch' ]]; then cp -- "$arg" "\${LIFECYCLE_DSH_LOG}.patch"; fi\n    prev="$arg"\n  done`,
+        ),
     )
 
     const directRes = runServiceLifecycle(['web', f.dshHome, '0', f.lifecycleTarget], f.dshHome, f.fakeBin, {
@@ -5567,8 +5606,18 @@ export const supervisedGrowthDatabasePaths = () => {
     expect(await readFile(defaultLiveMarker, 'utf8')).toBe('default-ray-state')
     await expect(stat(join(defaultRayHome, 'state', 'sandbox-write.txt'))).rejects.toMatchObject({ code: 'ENOENT' })
     await expect(stat(`${f.dshHome}.dsh-ray-transaction`)).rejects.toMatchObject({ code: 'ENOENT' })
+    expect(await readFile(f.dshLog, 'utf8')).toMatch(new RegExp(`CALL\\t--profile\\tweb\\t--patch\\t${f.dshHome.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')}\\.dsh-ray-transaction/staged-home/\\.dsh-ray-offline-preview-[^\\t]+\\.yml\\t--host\\t127\\.0\\.0\\.1\\t--no-open\\t--port\\t0\\n`, 'u'))
+    expect(parse(await readFile(`${f.dshLog}.patch`, 'utf8'))).toEqual([
+      { id: 'dsh-ray-lark-channel', config: { enabled: false } },
+    ])
+    expect((await readdir(f.dshHome)).filter(entry => entry.startsWith('.dsh-ray-offline-preview-'))).toEqual([])
 
     const defaultInvocations = await readJsonLines(f.bwrapLog)
+    const defaultActivationArgs = defaultInvocations.find(args => args.includes('--host') && args.includes('--patch'))
+    expect(defaultActivationArgs?.slice(defaultActivationArgs.indexOf('--patch'), defaultActivationArgs.indexOf('--patch') + 2)).toEqual([
+      '--patch',
+      expect.stringMatching(new RegExp(`^${f.dshHome.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')}/\\.dsh-ray-offline-preview-[^/]+\\.yml$`, 'u')),
+    ])
     const canonicalDefaultRayHome = await realpath(defaultRayHome)
     expect(defaultInvocations.length).toBeGreaterThan(0)
     for (const args of defaultInvocations) {
@@ -5588,6 +5637,8 @@ export const supervisedGrowthDatabasePaths = () => {
     expect(badRayArg.status).toBe(2)
 
     await writeFile(f.bwrapLog, '')
+    await writeFile(f.dshLog, '')
+    await rm(`${f.dshLog}.patch`, { force: true })
     const npmRes = runInstaller(npmInstaller, [
       '--operation', 'upgrade', '--scenario', 'supervised', '--confirm-dsh-home-stopped',
       '--plugin-version', version, '--ray-home', rayHome, '--yes',
@@ -5596,7 +5647,17 @@ export const supervisedGrowthDatabasePaths = () => {
     expect(await readFile(liveMarker, 'utf8')).toBe('live-ray-state')
     await expect(stat(join(rayHome, 'state', 'sandbox-write.txt'))).rejects.toMatchObject({ code: 'ENOENT' })
     await expect(stat(`${f.dshHome}.dsh-ray-transaction`)).rejects.toMatchObject({ code: 'ENOENT' })
+    expect(await readFile(f.dshLog, 'utf8')).toMatch(new RegExp(`CALL\\t--profile\\tweb\\t--patch\\t${f.dshHome.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')}\\.dsh-ray-transaction/staged-home/\\.dsh-ray-offline-preview-[^\\t]+\\.yml\\t--host\\t127\\.0\\.0\\.1\\t--no-open\\t--port\\t0\\n`, 'u'))
+    expect(parse(await readFile(`${f.dshLog}.patch`, 'utf8'))).toEqual([
+      { id: 'dsh-ray-lark-channel', config: { enabled: false } },
+    ])
+    expect((await readdir(f.dshHome)).filter(entry => entry.startsWith('.dsh-ray-offline-preview-'))).toEqual([])
     const npmInvocations = await readJsonLines(f.bwrapLog)
+    const npmActivationArgs = npmInvocations.find(args => args.includes('--host') && args.includes('--patch'))
+    expect(npmActivationArgs?.slice(npmActivationArgs.indexOf('--patch'), npmActivationArgs.indexOf('--patch') + 2)).toEqual([
+      '--patch',
+      expect.stringMatching(new RegExp(`^${f.dshHome.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')}/\\.dsh-ray-offline-preview-[^/]+\\.yml$`, 'u')),
+    ])
     const canonicalRayHome = await realpath(rayHome)
     expect(npmInvocations.length).toBeGreaterThan(0)
     for (const args of npmInvocations) {

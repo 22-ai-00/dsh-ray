@@ -7,7 +7,7 @@ import { chmod, lstat, mkdir, mkdtemp, open, opendir, readFile, readdir, readlin
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { isDeepStrictEqual } from 'node:util'
-import { assertLifecycleLocalSourceReplayMetadata, assertLifecycleNpmMetadataSafe, classifyLifecycleScenario, hasSupervisedGrowthRunbook, lifecycleWorkspacePaths, preNormalizeLifecycleNpmWorkspace, prepareLifecycleNpmMetadata, readRsiCoordinatorReceipt, resolveLifecycleRayHome, validateRsiCoordinatorPair } from './lifecycle-config.mjs'
+import { assertLifecycleLocalSourceReplayMetadata, assertLifecycleNpmMetadataSafe, buildLarkOfflinePreviewOverlay, classifyLifecycleScenario, hasSupervisedGrowthRunbook, lifecycleWorkspacePaths, preNormalizeLifecycleNpmWorkspace, prepareLifecycleNpmMetadata, readRsiCoordinatorReceipt, resolveLifecycleRayHome, validateRsiCoordinatorPair } from './lifecycle-config.mjs'
 import { candidateHostUnitSource, classifyHostUnitBytes, finiteHostUnitStartLimit, hostLocalSourcePlanMode, hostOwnerSourceRepairSelection, parseHostUpdatePlan } from './host-lifecycle.mjs'
 
 const SCRIPT_PATH = fileURLToPath(import.meta.url)
@@ -6885,6 +6885,7 @@ async function validateComposedConfig(context, label) {
     activationWorkspaces.push({ path, identity: identity(entry) })
   }
   context.activationWorkspaces = activationWorkspaces
+  context.lastDumpedConfig = dumped.stdout
   return scenario
 }
 
@@ -8922,7 +8923,8 @@ async function performLifecycle({
       await initializeCleanWebProfile(stageHome, profile)
     }
     const committedScenario = manifest.stagedScenario
-    const packageScenario = await validateComposedConfig({ ...sandbox, expectedScenario: committedScenario }, 'after-package')
+    const afterPackageContext = { ...sandbox, expectedScenario: committedScenario }
+    const packageScenario = await validateComposedConfig(afterPackageContext, 'after-package')
     if (supervisedOwner && operation === 'upgrade') {
       const nonce = manifest.supervisedLifecycle.activationNonce
       const overlay = supervisedPreviewOverlayPaths(sandbox)
@@ -9013,7 +9015,24 @@ async function performLifecycle({
           await assertNoMounts(previewRoot)
           await rm(previewRoot, { recursive: true })
         }
-      } else await activateInSandbox(sandbox)
+      } else {
+        const offlineOverlay = operation === 'upgrade' && (packageScenario === 'lark' || packageScenario === 'supervised')
+          ? await buildLarkOfflinePreviewOverlay(afterPackageContext.lastDumpedConfig, { dshExecutable })
+          : undefined
+        if (offlineOverlay !== undefined) {
+          const overlayName = `.dsh-ray-offline-preview-${manifest.id}.yml`
+          const overlayDiskPath = join(stageHome, overlayName)
+          await rm(overlayDiskPath, { force: true })
+          try {
+            await writeFile(overlayDiskPath, offlineOverlay, { flag: 'wx', mode: 0o600 })
+            await activateInSandbox({ ...sandbox, runtimePatch: join(homePath, overlayName) })
+          } finally {
+            await rm(overlayDiskPath, { force: true })
+          }
+        } else {
+          await activateInSandbox(sandbox)
+        }
+      }
     }
     await validateComposedConfig({ ...sandbox, expectedScenario: packageScenario }, 'after-activation')
     await assertSnapshotTreeSafe(stageHome, homePath, false, packageSymlinkWhitelist)
