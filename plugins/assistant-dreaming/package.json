@@ -1,6 +1,6 @@
 {
   "name": "@dsh-ray/assistant-dreaming",
-  "version": "0.3.13",
+  "version": "0.3.14",
   "description": "A DeepSeek Harness plugin for Assistant Dreaming.",
   "license": "MIT",
   "type": "module",

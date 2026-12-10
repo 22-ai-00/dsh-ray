@@ -1,6 +1,6 @@
 {
   "name": "@dsh-ray/assistant-web-owner",
-  "version": "0.3.13",
+  "version": "0.3.14",
   "description": "A DeepSeek Harness plugin for Assistant Web Owner.",
   "license": "MIT",
   "type": "module",
