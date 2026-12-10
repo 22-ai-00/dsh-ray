@@ -247,68 +247,85 @@ describe('M4.1 regression suite', () => {
     expect(sent.map(item => item.text)).toEqual(['real-web-reply-1'])
     expect(sent[0]!.text).not.toContain('hidden-chain-of-thought')
     expect(store.getOutboxByIdempotencyKey(`canonical-reply:${canonSid}:1:${larkBinding.id}`)).toBeDefined()
+    if (ctx.sessions.get(canonSid) !== undefined) {
+      await ctx.sessions.flush(handle.agent.session)
+    }
+    await handle.dispose()
+    await ctx.sessionPersistence.flush()
 
     // 2. Context injection (personal-memory) + replace surfaceOp before Lark 'delivery' turn -> MUST NOT double-mirror
-    const sentCountBeforeLark = sent.length
-    const session = handle.agent.session
-    const firstUserSeq = session.snapshotEvents().find(e => e.type === 'user/message')!.seq
-    const turn2 = 2
-    session.append('turn/start', { turn: turn2 })
-    session.append('user/message', createUserMessage({
-      content: [{ type: 'text', text: 'old compacted copy' }],
-      source: { kind: 'user' },
-    }), { surfaceOp: { op: 'replace', startSeq: firstUserSeq, endSeq: firstUserSeq }, sourceEventSeqs: [firstUserSeq] })
-    session.append('user/message', createUserMessage({
-      content: [{ type: 'text', text: 'recalled episodic memory' }],
-      source: { kind: 'personal-memory' } as never,
-    }), { surfaceOp: 'append' })
-    session.append('user/message', createUserMessage({
-      content: [{ type: 'text', text: 'hello from lark' }],
-      source: { kind: 'delivery', channel: 'lark', account: 'bot-1', eventId: 'evt-lark-2' } as never,
-    }), { surfaceOp: 'append' })
-    session.append('assistant/message', {
-      turn: turn2,
-      step: 1,
-      message: createAssistantMessage({
-        content: [{ type: 'text', text: 'lark-reply-should-not-double-mirror' }],
-        source: { provider: 'mock', model: 'delivery-model' },
-      }),
-      stream: [],
-    }, { surfaceOp: 'append' })
-    session.append('turn/end', { turn: turn2, reason: { kind: 'completed' } })
-    await service.tick()
-    expect(sent).toHaveLength(sentCountBeforeLark)
-    expect(store.getOutboxByIdempotencyKey(`canonical-reply:${canonSid}:${turn2}:${larkBinding.id}`)).toBeUndefined()
+    const leases = (service as unknown as { nativeWebRuntime: { leases: DeliverySessionLeases } }).nativeWebRuntime.leases
+    const replayAbort = new AbortController()
+    const replayLease = leases.open({ kind: 'bound', binding: larkBinding }, replayAbort.signal, { allowConcurrentOwner: true })
+    replayLease.dispatch()
+    let replayHandle: AgentHandle | undefined
+    const replayCtx = ctx.isolate('agents')
+    await replayCtx.plugin(async childCtx => {
+      replayHandle = await leases.resume(childCtx, { resumeSessionId: canonSid })
+    })
+    try {
+      const sentCountBeforeLark = sent.length
+      const session = replayHandle!.agent.session
+      const firstUserSeq = session.snapshotEvents().find(e => e.type === 'user/message')!.seq
+      const turn2 = 2
+      session.append('turn/start', { turn: turn2 })
+      session.append('user/message', createUserMessage({
+        content: [{ type: 'text', text: 'old compacted copy' }],
+        source: { kind: 'user' },
+      }), { surfaceOp: { op: 'replace', startSeq: firstUserSeq, endSeq: firstUserSeq }, sourceEventSeqs: [firstUserSeq] })
+      session.append('user/message', createUserMessage({
+        content: [{ type: 'text', text: 'recalled episodic memory' }],
+        source: { kind: 'personal-memory' } as never,
+      }), { surfaceOp: 'append' })
+      session.append('user/message', createUserMessage({
+        content: [{ type: 'text', text: 'hello from lark' }],
+        source: { kind: 'delivery', channel: 'lark', account: 'bot-1', eventId: 'evt-lark-2' } as never,
+      }), { surfaceOp: 'append' })
+      session.append('assistant/message', {
+        turn: turn2,
+        step: 1,
+        message: createAssistantMessage({
+          content: [{ type: 'text', text: 'lark-reply-should-not-double-mirror' }],
+          source: { provider: 'mock', model: 'delivery-model' },
+        }),
+        stream: [],
+      }, { surfaceOp: 'append' })
+      session.append('turn/end', { turn: turn2, reason: { kind: 'completed' } })
+      await service.tick()
+      expect(sent).toHaveLength(sentCountBeforeLark)
+      expect(store.getOutboxByIdempotencyKey(`canonical-reply:${canonSid}:${turn2}:${larkBinding.id}`)).toBeUndefined()
 
-    // 3. Context injection (personal-memory) before Web 'user' turn -> MUST mirror
-    const turn3 = 3
-    session.append('turn/start', { turn: turn3 })
-    session.append('user/message', createUserMessage({
-      content: [{ type: 'text', text: 'recalled episodic memory' }],
-      source: { kind: 'personal-memory' } as never,
-    }), { surfaceOp: 'append' })
-    session.append('user/message', createUserMessage({
-      content: [{ type: 'text', text: 'second web prompt' }],
-      source: { kind: 'user', rpcId: 'web-real-3' } as never,
-    }), { surfaceOp: 'append' })
-    session.append('assistant/message', {
-      turn: turn3,
-      step: 1,
-      message: createAssistantMessage({
-        content: [
-          { type: 'reasoning', text: 'secret-reasoning' },
-          { type: 'text', text: 'web-reply-after-memory-injection' },
-        ],
-        source: { provider: 'mock', model: 'delivery-model' },
-      }),
-      stream: [],
-    }, { surfaceOp: 'append' })
-    session.append('turn/end', { turn: turn3, reason: { kind: 'completed' } })
-    await service.tick()
-    expect(sent).toHaveLength(sentCountBeforeLark + 1)
-    expect(sent.at(-1)!.text).toBe('web-reply-after-memory-injection')
-
-    await handle.dispose()
+      // 3. Context injection (personal-memory) before Web 'user' turn -> MUST mirror
+      const turn3 = 3
+      session.append('turn/start', { turn: turn3 })
+      session.append('user/message', createUserMessage({
+        content: [{ type: 'text', text: 'recalled episodic memory' }],
+        source: { kind: 'personal-memory' } as never,
+      }), { surfaceOp: 'append' })
+      session.append('user/message', createUserMessage({
+        content: [{ type: 'text', text: 'second web prompt' }],
+        source: { kind: 'user', rpcId: 'web-real-3' } as never,
+      }), { surfaceOp: 'append' })
+      session.append('assistant/message', {
+        turn: turn3,
+        step: 1,
+        message: createAssistantMessage({
+          content: [
+            { type: 'reasoning', text: 'secret-reasoning' },
+            { type: 'text', text: 'web-reply-after-memory-injection' },
+          ],
+          source: { provider: 'mock', model: 'delivery-model' },
+        }),
+        stream: [],
+      }, { surfaceOp: 'append' })
+      session.append('turn/end', { turn: turn3, reason: { kind: 'completed' } })
+      await service.tick()
+      expect(sent).toHaveLength(sentCountBeforeLark + 1)
+      expect(sent.at(-1)!.text).toBe('web-reply-after-memory-injection')
+    } finally {
+      await replayHandle?.dispose()
+      replayLease.close()
+    }
   })
 
   test('executes /veto latest <reason> concurrently on both Web and Lark while a slow Lark turn is active', async () => {
@@ -488,6 +505,9 @@ describe('M4.1 regression suite', () => {
       preset: 'primary',
     })
     const canonSid = SessionId('canon-web-first-1')
+
+    ctx.provide('goals' as never, { get: () => undefined } as never)
+    ctx.provide('assistantGoals' as never, { hasPendingExecutionSettlement: () => true } as never)
 
     // 1. Web creates first (no canonical session existed yet)
     const webHandle1 = await webAccess.create({
@@ -890,6 +910,62 @@ describe('M4.1 regression suite', () => {
       expect(desktop2End).toMatchObject({ type: 'turn/end', data: { reason: { kind: 'completed' } } })
     } finally {
       await desktopHandle.dispose()
+    }
+  })
+
+  test('retains NativeWebOwner handle across 1 idle timer tick before evicting on 2nd consecutive idle tick', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'delivery-m41-idle-grace-'))
+    roots.push(root)
+    const { ctx, service } = await createRealAgentStack(root)
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] })
+    try {
+      const webAccess = service.bindNativeWebOwner(ctx, {
+        principal: webPrincipal,
+        workspace: root,
+        preset: 'primary',
+      })
+      const canonSid = SessionId('canon-idle-grace-1')
+      const handle = await webAccess.create({
+        sessionId: canonSid,
+        agentOptions: { provider: 'mock', model: 'delivery-model' },
+        meta: { cwd: root, agentPreset: 'primary' },
+      } as never)
+
+      // 1st idle tick after create() keeps the handle alive rather than racing an immediate prompt().
+      await vi.advanceTimersByTimeAsync(100)
+      expect(webAccess.get(canonSid)).toBe(handle.agent)
+
+      const content = [{ type: 'text' as const, text: 'hello within idle grace' }]
+      await webAccess.prompt({
+        sessionId: canonSid,
+        requestId: 'web-idle-grace-1',
+        text: content[0]!.text,
+        content,
+      }, async () => {
+        handle.agent.followup(createUserMessage({
+          content,
+          source: { kind: 'user', rpcId: 'web-idle-grace-1' } as never,
+        }))
+        await handle.agent.whenIdle()
+        return { accepted: true }
+      }, new AbortController().signal)
+
+      // 1st idle tick after prompt() retains the session; 2nd consecutive idle tick evicts it.
+      await vi.advanceTimersByTimeAsync(100)
+      expect(webAccess.get(canonSid)).toBe(handle.agent)
+
+      await vi.advanceTimersByTimeAsync(100)
+      await vi.waitFor(() => expect(webAccess.get(canonSid)).toBeUndefined(), { timeout: 2_000 })
+
+      const db = new DatabaseSync(join(root, 'delivery.sqlite'), { readOnly: true })
+      try {
+        expect(db.prepare('SELECT state FROM delivery_session_leases WHERE session_id = ?').get(canonSid))
+          .toMatchObject({ state: 'released' })
+      } finally {
+        db.close()
+      }
+    } finally {
+      vi.useRealTimers()
     }
   })
 })

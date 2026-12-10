@@ -91,6 +91,7 @@ interface ExecutionHolder {
 interface Execution {
   agent: Agent
   holders: Set<ExecutionHolder>
+  idleTicks: number
   closing?: Promise<void>
   removeModelObservation?: () => void
   terminationCause?: NativeTerminationCause
@@ -144,6 +145,7 @@ export class NativeWebOwner implements NativeWebOwnerAccess {
     this.#rootOwnerId = rootOwnerId
     // Idle Agents yield the durable lane to Automations/Delivery. Active input
     // claims renew alongside their Session lease; neither timer dispatches work.
+    const pollMs = Math.max(1, Math.min(100, Math.floor(port.leaseMs / 3)))
     this.#timer = setInterval(() => {
       for (const [id, entry] of this.#entries) {
         if (entry.closing !== undefined) continue
@@ -197,8 +199,16 @@ export class NativeWebOwner implements NativeWebOwnerAccess {
               void this.#releaseHolder(id, entry, stale)
             }
           }
-          if (!hasAdmitting && entry.agent.status === 'idle' && !(entry.agent.inbox.nextTurn.length > 0 || entry.agent.inbox.nextStep.length > 0)
-            && !this.#awaitingNativeGoal(entry.agent)) void this.#close(id, entry)
+          const isIdle = !hasAdmitting
+            && entry.agent.status === 'idle'
+            && !(entry.agent.inbox.nextTurn.length > 0 || entry.agent.inbox.nextStep.length > 0)
+            && !this.#awaitingNativeGoal(entry.agent)
+          if (!isIdle) {
+            entry.idleTicks = 0
+          } else {
+            entry.idleTicks += 1
+            if (entry.idleTicks >= 2) void this.#close(id, entry)
+          }
         } catch {
           this.#reconcileCompletedTurnsBeforeAbort(entry)
           entry.terminationCause ??= 'lease-or-authority-lost'
@@ -206,7 +216,7 @@ export class NativeWebOwner implements NativeWebOwnerAccess {
           void this.#close(id, entry)
         }
       }
-    }, Math.max(1, Math.min(100, Math.floor(port.leaseMs / 3))))
+    }, pollMs)
     this.#timer.unref?.()
     ownerCtx.on('session/event', (session, event) => {
       if (event.type === 'turn/end' && event.data.reason.kind === 'completed') {
@@ -457,10 +467,11 @@ export class NativeWebOwner implements NativeWebOwnerAccess {
     }
     const holder: ExecutionHolder = { lease, handle, deadlineAt, deadlineSignal, closed: false }
     if (existing !== undefined) {
+      existing.idleTicks = 0
       existing.holders.add(holder)
       return { agent: existing.agent, dispose: () => this.#releaseHolder(id, existing, holder) }
     }
-    const entry: Execution = { agent: handle.agent, holders: new Set([holder]), completedTurnsBeforeAbort: new Set(), inputs: new Map() }
+    const entry: Execution = { agent: handle.agent, holders: new Set([holder]), idleTicks: 0, completedTurnsBeforeAbort: new Set(), inputs: new Map() }
     this.#entries.set(id, entry)
     // The native header is emitted after adapter defaults resolve the actual
     // paid route. Never substitute the current UI/preset selection for it.
@@ -568,6 +579,7 @@ export class NativeWebOwner implements NativeWebOwnerAccess {
     }
     const entry = this.#entries.get(input.sessionId)
     if (entry === undefined || entry.closing !== undefined) throw new SessionLeaseUnavailable('busy')
+    entry.idleTicks = 0
     const now = Date.now()
     let activeHolder = this.#assertAnyActiveHolder(entry, false, now)
     const staleHolders: ExecutionHolder[] = []

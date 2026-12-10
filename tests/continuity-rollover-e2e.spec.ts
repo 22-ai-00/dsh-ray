@@ -481,8 +481,11 @@ describe('Cross-plugin silent continuity rollover E2E (Delivery + PersonalMemory
         }
         await new Promise(resolve => setTimeout(resolve, 25))
       }
-      await h1.ctx.sessions.flush(webHandle.agent.session)
+      if (h1.ctx.sessions.get(SessionId(g2Sid)) !== undefined) {
+        await h1.ctx.sessions.flush(webHandle.agent.session)
+      }
       await webHandle.dispose()
+      await h1.ctx.sessionPersistence.flush()
       await webFiber.dispose()
       await h1.delivery.whenIdle()
 
