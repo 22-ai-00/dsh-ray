@@ -805,8 +805,7 @@ export function buildPrompt(
 const HEX_4_PATTERN = /^[0-9a-fA-F]{4}$/u
 const MAX_PROTOCOL_KEY_CHARS = 8
 const MAX_PROTOCOL_VALUE_SCAN_CHARS = 32
-const MAX_ENVELOPE_MARKERS = 16
-const MAX_ENVELOPE_SPAN_ATTEMPTS = 32
+const OPENING_JSON_FENCE_SUFFIX = /```(?:json)?[ \t]*\r?\n\s*$/iu
 
 function isValidSimpleJsonEscape(ch: string): boolean {
   return ch === '"' || ch === '\\' || ch === '/' || ch === 'b' || ch === 'f' || ch === 'n' || ch === 'r' || ch === 't'
@@ -819,49 +818,39 @@ function isValidSimpleJsonEscape(ch: string): boolean {
  * string boundaries, and non-string tokens are preserved verbatim.
  */
 function repairInvalidJsonEscapes(input: string): string {
-  let output = ''
-  let changed = false
+  const parts: string[] = []
+  let lastCopied = 0
   let inString = false
   for (let index = 0; index < input.length; index += 1) {
     const ch = input[index]!
     if (!inString) {
       if (ch === '"') inString = true
-      output += ch
       continue
     }
     if (ch === '"') {
       inString = false
-      output += ch
       continue
     }
     if (ch === '\\') {
-      if (index + 1 >= input.length) {
-        output += ch
-        continue
-      }
+      if (index + 1 >= input.length) continue
       const next = input[index + 1]!
       if (isValidSimpleJsonEscape(next)) {
-        output += ch + next
         index += 1
         continue
       }
       if (next === 'u' && index + 5 < input.length && HEX_4_PATTERN.test(input.slice(index + 2, index + 6))) {
-        output += input.slice(index, index + 6)
         index += 5
         continue
       }
-      if (next.charCodeAt(0) < 0x20) {
-        output += ch
-        continue
-      }
-      output += `\\\\${next}`
-      changed = true
+      if (next.charCodeAt(0) < 0x20) continue
+      parts.push(input.slice(lastCopied, index), '\\')
+      lastCopied = index
       index += 1
-      continue
     }
-    output += ch
   }
-  return changed ? output : input
+  if (parts.length === 0) return input
+  parts.push(input.slice(lastCopied))
+  return parts.join('')
 }
 
 function parseJsonCandidate(raw: string): { readonly ok: true; readonly value: unknown } | { readonly ok: false } {
@@ -882,6 +871,7 @@ interface JsonStringToken {
   readonly decoded: string
   readonly end: number
   readonly closed: boolean
+  readonly overflowed: boolean
 }
 
 function decodeJsonEscape(
@@ -920,13 +910,17 @@ function readBoundedJsonString(
   while (index < text.length) {
     const ch = text[index]!
     if (ch === '"') {
-      return { decoded, end: index + 1, closed: true }
+      return { decoded, end: index + 1, closed: true, overflowed: false }
     }
     if (ch === '\n' || ch === '\r') {
-      return allowPrefixOverflow && decoded.length > 0 ? { decoded, end: index, closed: false } : undefined
+      return allowPrefixOverflow && decoded.length > 0
+        ? { decoded, end: index, closed: false, overflowed: false }
+        : undefined
     }
     if (decoded.length >= maxDecodedChars) {
-      return allowPrefixOverflow ? { decoded, end: index, closed: true } : undefined
+      return allowPrefixOverflow
+        ? { decoded, end: index, closed: false, overflowed: true }
+        : undefined
     }
     if (ch === '\\') {
       const esc = decodeJsonEscape(text, index)
@@ -937,7 +931,9 @@ function readBoundedJsonString(
       }
       const next = text[index + 1]
       if (next === undefined || next === '\n' || next === '\r') {
-        return allowPrefixOverflow && decoded.length > 0 ? { decoded, end: index, closed: false } : undefined
+        return allowPrefixOverflow && decoded.length > 0
+          ? { decoded, end: index, closed: false, overflowed: false }
+          : undefined
       }
       decoded += next
       index += 2
@@ -946,11 +942,19 @@ function readBoundedJsonString(
     decoded += ch
     index += 1
   }
-  return { decoded, end: text.length, closed: false }
+  return { decoded, end: text.length, closed: false, overflowed: false }
 }
 
 function isJsonWhitespace(ch: string | undefined): boolean {
   return ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r'
+}
+
+function countPrecedingBackslashes(text: string, index: number): number {
+  let count = 0
+  for (let cursor = index - 1; cursor >= 0 && text[cursor] === '\\'; cursor -= 1) {
+    count += 1
+  }
+  return count
 }
 
 function isDelegatedProtocolValue(token: JsonStringToken, textLength: number): boolean {
@@ -958,17 +962,19 @@ function isDelegatedProtocolValue(token: JsonStringToken, textLength: number): b
     return true
   }
   return !token.closed
+    && !token.overflowed
     && token.end === textLength
     && token.decoded.startsWith('dsh-tool')
     && DSH_TOOL_CALL_PROTOCOL.startsWith(token.decoded)
 }
 
-function findDelegatedToolProtocolMarkers(text: string): number[] {
-  const markers: number[] = []
+/** Detect whether text contains a JSON `"protocol":"dsh-tool-calls..."` tool-envelope marker. */
+export function hasDelegatedToolEnvelopeMarker(text: string): boolean {
   for (let index = 0; index < text.length; index += 1) {
     if (text[index] !== '"') continue
     const first = text[index + 1]
     if (first !== 'p' && first !== '\\') continue
+    if (countPrecedingBackslashes(text, index) % 2 !== 0) continue
     const key = readBoundedJsonString(text, index, MAX_PROTOCOL_KEY_CHARS, false)
     if (key === undefined || !key.closed || key.decoded !== 'protocol') continue
     let cursor = key.end
@@ -979,17 +985,10 @@ function findDelegatedToolProtocolMarkers(text: string): number[] {
     if (text[cursor] !== '"') continue
     const value = readBoundedJsonString(text, cursor, MAX_PROTOCOL_VALUE_SCAN_CHARS, true)
     if (value !== undefined && isDelegatedProtocolValue(value, text.length)) {
-      markers.push(index)
-      index = value.end - 1
-      if (markers.length >= MAX_ENVELOPE_MARKERS) break
+      return true
     }
   }
-  return markers
-}
-
-/** Detect whether text contains a JSON `"protocol":"dsh-tool-calls..."` tool-envelope marker. */
-export function hasDelegatedToolEnvelopeMarker(response: string): boolean {
-  return findDelegatedToolProtocolMarkers(response).length > 0
+  return false
 }
 
 function toolArguments(value: unknown): Record<string, unknown> | undefined {
@@ -1001,7 +1000,7 @@ function toolArguments(value: unknown): Record<string, unknown> | undefined {
 
 function jsonPayload(value: string): string {
   const trimmed = value.trim()
-  const fenced = /^```(?:json)?\s*\n([\s\S]*?)\n```$/i.exec(trimmed)
+  const fenced = /^```(?:json)?[ \t]*\r?\n([\s\S]*?)\r?\n?```$/iu.exec(trimmed)
   return fenced?.[1]?.trim() ?? trimmed
 }
 
@@ -1026,85 +1025,72 @@ function parsedToolEnvelope(
   })
 }
 
-function findMatchingObjectEnd(text: string, openIndex: number): number {
+/**
+ * Walk backward from a closing `}` to its matching outer `{` in linear time.
+ * Anchoring at the end of the response ignores stray quotes/braces in a progress preamble
+ * and skips nested JSON objects inside tool arguments before evaluating the outer envelope.
+ */
+function findMatchingObjectStartBackward(text: string, closeIndex: number): number {
+  if (closeIndex < 0 || text[closeIndex] !== '}') return -1
   let depth = 0
-  let quoted = false
-  let escaped = false
-  for (let index = openIndex; index < text.length; index += 1) {
+  let inString = false
+  for (let index = closeIndex; index >= 0; index -= 1) {
     const character = text[index]!
-    if (quoted) {
-      if (escaped) escaped = false
-      else if (character === '\\') escaped = true
-      else if (character === '"') quoted = false
+    if (inString) {
+      if (character === '"' && countPrecedingBackslashes(text, index) % 2 === 0) {
+        inString = false
+      }
       continue
     }
-    if (character === '"') quoted = true
-    else if (character === '{') depth += 1
-    else if (character === '}' && --depth === 0) return index
+    if (character === '"') {
+      if (countPrecedingBackslashes(text, index) % 2 === 0) {
+        inString = true
+      }
+      continue
+    }
+    if (character === '}') {
+      depth += 1
+    } else if (character === '{') {
+      depth -= 1
+      if (depth === 0) return index
+    }
   }
   return -1
 }
 
 function tryEmbeddedToolEnvelope(
   response: string,
-  markers: readonly number[],
   tools: readonly ToolSchema[],
 ): readonly DelegatedToolCall[] | undefined {
-  const triedSpans = new Set<string>()
-  const testSpan = (start: number, end: number): readonly DelegatedToolCall[] | undefined => {
-    if (triedSpans.size >= MAX_ENVELOPE_SPAN_ATTEMPTS) return undefined
-    const key = `${start}:${end}`
-    if (triedSpans.has(key)) return undefined
-    triedSpans.add(key)
-    const calls = parsedToolEnvelope(response.slice(start, end + 1), tools)
-    if (calls === undefined) return undefined
-    if (markers.some(pos => pos < start || pos > end)) {
-      throw new Error('TraeX returned multiple DSH tool-call envelopes', { cause: 'protocol' })
-    }
-    return calls
+  let end = response.length - 1
+  while (end >= 0 && isJsonWhitespace(response[end])) end -= 1
+  if (end < 0) return undefined
+
+  let strippedClosingFence = false
+  if (end >= 2 && response[end] === '`' && response[end - 1] === '`' && response[end - 2] === '`') {
+    strippedClosingFence = true
+    end -= 3
+    while (end >= 0 && isJsonWhitespace(response[end])) end -= 1
+    if (end < 0) return undefined
   }
 
-  // Fast path: `"protocol"` immediately follows `{` (with optional whitespace), unaffected by
-  // stray quotes or braces in an accidental progress preamble.
-  for (const markerPos of markers) {
-    let start = markerPos - 1
-    while (start >= 0 && isJsonWhitespace(response[start])) start -= 1
-    if (start < 0 || response[start] !== '{') continue
-    const end = findMatchingObjectEnd(response, start)
-    if (end < 0) continue
-    const calls = testSpan(start, end)
-    if (calls !== undefined) return calls
+  if (response[end] !== '}') return undefined
+  const start = findMatchingObjectStartBackward(response, end)
+  if (start < 0) return undefined
+
+  let prefix = response.slice(0, start)
+  if (strippedClosingFence) {
+    const openingFence = OPENING_JSON_FENCE_SUFFIX.exec(prefix)
+    if (openingFence === null) return undefined
+    prefix = prefix.slice(0, openingFence.index)
   }
 
-  // Fallback linear stack pass for envelopes whose `"calls"` key precedes `"protocol"`.
-  const stack: number[] = []
-  let quoted = false
-  let escaped = false
-  for (let index = 0; index < response.length; index += 1) {
-    const character = response[index]!
-    if (stack.length === 0) {
-      if (character === '{') stack.push(index)
-      continue
-    }
-    if (quoted) {
-      if (escaped) escaped = false
-      else if (character === '\\') escaped = true
-      else if (character === '"') quoted = false
-      continue
-    }
-    if (character === '"') {
-      quoted = true
-    } else if (character === '{') {
-      stack.push(index)
-    } else if (character === '}') {
-      const start = stack.pop()!
-      if (triedSpans.size < MAX_ENVELOPE_SPAN_ATTEMPTS && markers.some(pos => pos > start && pos < index)) {
-        const calls = testSpan(start, index)
-        if (calls !== undefined) return calls
-      }
-    }
+  const calls = parsedToolEnvelope(response.slice(start, end + 1), tools)
+  if (calls === undefined) return undefined
+  if (hasDelegatedToolEnvelopeMarker(prefix)) {
+    throw new Error('TraeX returned multiple DSH tool-call envelopes', { cause: 'protocol' })
   }
-  return undefined
+  return calls
 }
 
 /**
@@ -1124,9 +1110,8 @@ export function parseDelegatedToolCalls(
   }
   const exact = parsedToolEnvelope(response, tools)
   if (exact !== undefined) return exact
-  const markers = findDelegatedToolProtocolMarkers(response)
-  if (markers.length === 0) return undefined
-  const embedded = tryEmbeddedToolEnvelope(response, markers, tools)
+  if (!hasDelegatedToolEnvelopeMarker(response)) return undefined
+  const embedded = tryEmbeddedToolEnvelope(response, tools)
   if (embedded !== undefined) return embedded
   throw new Error('TraeX returned a malformed DSH tool-call envelope', { cause: 'protocol' })
 }

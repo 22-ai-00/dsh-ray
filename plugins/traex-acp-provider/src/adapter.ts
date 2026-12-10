@@ -925,6 +925,13 @@ export class TraexAcpAdapter extends LlmAdapter {
           assistantTextForwarded = true
           yield { type: 'text-delta', index: 0, text: delta }
         }
+      } else if (hasDelegatedToolEnvelopeMarker(text)) {
+        outcome = 'protocol'
+        throw connectorFailure(
+          command,
+          new Error(`${spec.label} returned a DSH tool-call envelope when tool delegation was disabled`, { cause: 'protocol' }),
+          spec.label,
+        )
       }
       yield { type: 'block-end', index: 0, block: { type: 'text', text } }
       yield {

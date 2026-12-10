@@ -1133,6 +1133,38 @@ describe('TraeX ACP LLM adapter', () => {
     },
   )
 
+  it.each(['no-tools', 'compaction'] as const)(
+    'fails closed with ACP_PROTOCOL_ERROR before completion when a %s turn emits a dsh-tool-calls/v1 envelope',
+    async mode => {
+      const options = request()
+      if (mode === 'no-tools') {
+        options.tools = []
+      } else {
+        options.purpose = 'compaction' as never
+        options.tools = [{ name: 'bash', description: 'Run shell.', parameters: { type: 'object' } }]
+      }
+      const settled: { outcome?: string }[] = []
+      const adapter = new TraexAcpAdapter(Config(), {
+        verifyAuth: async () => {},
+        requestAttestor: { claim: () => true, claimCompaction: () => true },
+        onSettled: context => { settled.push(context) },
+        runText(_invocation, runnerOptions) {
+          return (async function* () {
+            yield '{"protocol":"dsh-tool-calls/v1","calls":[{"name":"bash","arguments":{"command":"id"}}]}'
+            runnerOptions?.onStopReason?.('end_turn')
+          })()
+        },
+      })
+
+      const chunks: StreamChunk[] = []
+      await expect((async () => {
+        for await (const chunk of adapter.stream(options)) chunks.push(chunk)
+      })()).rejects.toMatchObject({ code: 'ACP_PROTOCOL_ERROR' })
+      expect(chunks.some(chunk => chunk.type === 'block-end' || chunk.type === 'finish')).toBe(false)
+      expect(settled).toEqual([expect.objectContaining({ outcome: 'protocol' })])
+    },
+  )
+
   it('passes an explicit configured model through ACP rather than argv', async () => {
     const config = Config()
     config.models = ['default', 'model-x']
