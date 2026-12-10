@@ -957,6 +957,15 @@ function countPrecedingBackslashes(text: string, index: number): number {
   return count
 }
 
+function hasPrecedingJsonObjectDelimiter(text: string, quoteIndex: number): boolean {
+  for (let cursor = quoteIndex - 1; cursor >= 0; cursor -= 1) {
+    const ch = text[cursor]
+    if (isJsonWhitespace(ch)) continue
+    return ch === '{' || ch === ','
+  }
+  return false
+}
+
 function isDelegatedProtocolValue(token: JsonStringToken, textLength: number): boolean {
   if (token.decoded === DSH_TOOL_CALL_PROTOCOL || token.decoded.startsWith('dsh-tool-calls')) {
     return true
@@ -975,6 +984,7 @@ export function hasDelegatedToolEnvelopeMarker(text: string): boolean {
     const first = text[index + 1]
     if (first !== 'p' && first !== '\\') continue
     if (countPrecedingBackslashes(text, index) % 2 !== 0) continue
+    if (!hasPrecedingJsonObjectDelimiter(text, index)) continue
     const key = readBoundedJsonString(text, index, MAX_PROTOCOL_KEY_CHARS, false)
     if (key === undefined || !key.closed || key.decoded !== 'protocol') continue
     let cursor = key.end
@@ -1093,6 +1103,25 @@ function tryEmbeddedToolEnvelope(
   return calls
 }
 
+const LEADING_JSON_FENCE_PREFIX = /^```(?:json)?[ \t]*\r?\n\s*/iu
+const CLOSING_FENCE_LINE = /\r?\n[ \t]*```/u
+
+/** Detect whether a response begins with a JSON or fenced-JSON DSH tool-envelope marker. */
+export function startsWithDelegatedToolEnvelope(text: string): boolean {
+  const trimmed = text.trimStart()
+  if (trimmed.length === 0) return false
+  if (trimmed.startsWith('{')) {
+    return hasDelegatedToolEnvelopeMarker(trimmed)
+  }
+  const fenceMatch = LEADING_JSON_FENCE_PREFIX.exec(trimmed)
+  if (fenceMatch === null) return false
+  const body = trimmed.slice(fenceMatch[0].length)
+  if (!body.startsWith('{')) return false
+  const closing = CLOSING_FENCE_LINE.exec(body)
+  const block = closing === null ? body : body.slice(0, closing.index)
+  return hasDelegatedToolEnvelopeMarker(block)
+}
+
 /**
  * Decode the model-hidden tool envelope; ordinary assistant text returns `undefined`.
  * Any response containing a `dsh-tool-calls` JSON protocol marker that cannot be parsed as a valid
@@ -1103,7 +1132,7 @@ export function parseDelegatedToolCalls(
   tools: readonly ToolSchema[],
 ): readonly DelegatedToolCall[] | undefined {
   if (tools.length === 0) {
-    if (hasDelegatedToolEnvelopeMarker(response)) {
+    if (startsWithDelegatedToolEnvelope(response)) {
       throw new Error('TraeX returned a DSH tool-call envelope when no tools were available', { cause: 'protocol' })
     }
     return undefined

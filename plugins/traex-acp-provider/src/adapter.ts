@@ -36,7 +36,13 @@ import { verifyTraexAuth, type TraexAuthVerifier } from './auth.js'
 import { CatalogObservationCache, type CatalogCacheKeyParts, type CachedCatalog } from './catalog-cache.js'
 import { resolveAcpCommand, type AcpCommandResolver } from './command-resolve.js'
 import type { TraexAcpProviderConfig } from './config.js'
-import { buildPromptPayload, hasDelegatedToolEnvelopeMarker, parseDelegatedToolCalls, type ImageAttachmentRef } from './prompt.js'
+import {
+  buildPromptPayload,
+  hasDelegatedToolEnvelopeMarker,
+  parseDelegatedToolCalls,
+  startsWithDelegatedToolEnvelope,
+  type ImageAttachmentRef,
+} from './prompt.js'
 import type { IsolationSandboxMode, TurnIsolationScope, TurnIsolationScopeProvider } from '@dsh-ray/assistant-isolation'
 import { resolveTrustedSessionCwd, TrustedSessionCwdError, type LiveSessionLookup } from './session-cwd.js'
 
@@ -857,6 +863,7 @@ export class TraexAcpAdapter extends LlmAdapter {
       let text = ''
       const bufferForToolDelegation = options.purpose !== 'compaction' && (options.tools?.length ?? 0) > 0
       const textDeltas: string[] = []
+      let streamBufferState: 'buffered' | 'undecided' | 'streaming' = bufferForToolDelegation ? 'buffered' : 'undecided'
       if (!bufferForToolDelegation) yield { type: 'block-start', index: 0, blockType: 'text' }
       try {
         // Calling an injected runner may synchronously start work or throw. From immediately
@@ -867,8 +874,23 @@ export class TraexAcpAdapter extends LlmAdapter {
         for await (const delta of deltas) {
           if (delta.length === 0) continue
           text += delta
-          if (bufferForToolDelegation) {
+          if (streamBufferState === 'buffered') {
             textDeltas.push(delta)
+          } else if (streamBufferState === 'undecided') {
+            textDeltas.push(delta)
+            const firstNonWhitespace = delta.trimStart()[0]
+            if (firstNonWhitespace !== undefined) {
+              if (firstNonWhitespace === '{' || firstNonWhitespace === '`') {
+                streamBufferState = 'buffered'
+              } else {
+                streamBufferState = 'streaming'
+                for (const buffered of textDeltas) {
+                  assistantTextForwarded = true
+                  yield { type: 'text-delta', index: 0, text: buffered }
+                }
+                textDeltas.length = 0
+              }
+            }
           } else {
             assistantTextForwarded = true
             yield { type: 'text-delta', index: 0, text: delta }
@@ -925,13 +947,19 @@ export class TraexAcpAdapter extends LlmAdapter {
           assistantTextForwarded = true
           yield { type: 'text-delta', index: 0, text: delta }
         }
-      } else if (hasDelegatedToolEnvelopeMarker(text)) {
-        outcome = 'protocol'
-        throw connectorFailure(
-          command,
-          new Error(`${spec.label} returned a DSH tool-call envelope when tool delegation was disabled`, { cause: 'protocol' }),
-          spec.label,
-        )
+      } else {
+        if (streamBufferState === 'buffered' && startsWithDelegatedToolEnvelope(text)) {
+          outcome = 'protocol'
+          throw connectorFailure(
+            command,
+            new Error(`${spec.label} returned a DSH tool-call envelope when tool delegation was disabled`, { cause: 'protocol' }),
+            spec.label,
+          )
+        }
+        for (const buffered of textDeltas) {
+          assistantTextForwarded = true
+          yield { type: 'text-delta', index: 0, text: buffered }
+        }
       }
       yield { type: 'block-end', index: 0, block: { type: 'text', text } }
       yield {

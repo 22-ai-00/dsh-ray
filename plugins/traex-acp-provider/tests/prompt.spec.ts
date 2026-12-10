@@ -1,6 +1,12 @@
 import { createMessage, IMAGE_OFFLOAD_REQUIRED_CODE, LlmError, type GenerateOptions } from '@deepseek-ai/dsh-llm'
 import { describe, expect, it } from 'vitest'
-import { buildPrompt, buildPromptPayload, hasDelegatedToolEnvelopeMarker, parseDelegatedToolCalls } from '../src/prompt.ts'
+import {
+  buildPrompt,
+  buildPromptPayload,
+  hasDelegatedToolEnvelopeMarker,
+  parseDelegatedToolCalls,
+  startsWithDelegatedToolEnvelope,
+} from '../src/prompt.ts'
 
 function request(): GenerateOptions {
   return {
@@ -1433,31 +1439,48 @@ describe('DSH request serialization', () => {
     expect((caught as Error).message).toMatch(/multiple DSH tool-call envelopes/u)
   })
 
-  it('fails closed when a dsh-tool-calls/v1 envelope is emitted with no tools exposed', () => {
-    const response = '{"protocol":"dsh-tool-calls/v1","calls":[{"name":"read","arguments":{"file_path":"README.md"}}]}'
-    let caught: unknown
-    try {
-      parseDelegatedToolCalls(response, [])
-    } catch (error) {
-      caught = error
+  it('fails closed when a raw or fenced dsh-tool-calls/v1 envelope starts a response with no tools exposed', () => {
+    const raw = '{"protocol":"dsh-tool-calls/v1","calls":[{"name":"read","arguments":{"file_path":"README.md"}}]}'
+    const fenced = '  \n```json\n{"protocol":"dsh-tool-calls/v1","calls":[{"name":"read","arguments":{"file_path":"README.md"}}]}\n```'
+    for (const response of [raw, fenced]) {
+      expect(startsWithDelegatedToolEnvelope(response)).toBe(true)
+      let caught: unknown
+      try {
+        parseDelegatedToolCalls(response, [])
+      } catch (error) {
+        caught = error
+      }
+      expect(caught).toBeInstanceOf(Error)
+      expect((caught as Error).cause).toBe('protocol')
+      expect((caught as Error).message).toMatch(/no tools were available/u)
     }
-    expect(caught).toBeInstanceOf(Error)
-    expect((caught as Error).cause).toBe('protocol')
-    expect((caught as Error).message).toMatch(/no tools were available/u)
   })
 
-  it('does not false-positive on ordinary prose or TypeScript snippets discussing dsh-tool-calls/v1', () => {
+  it('does not false-positive on ordinary prose, TypeScript snippets, or compaction quotes mentioning dsh-tool-calls/v1', () => {
     const tools = [{ name: 'read', description: 'Read a file.', parameters: { type: 'object' } }]
-    const samples = [
+    const noDelimiterSamples = [
       "插件使用 `dsh-tool-calls/v1` 协议把模型输出转换成 DSH 工具调用。",
       "export const DSH_TOOL_CALL_PROTOCOL = 'dsh-tool-calls/v1'",
       "const envelope = { protocol: 'dsh-tool-calls/v1', calls: [] }",
       'Result: {"protocol":"https","status":"ok"}',
       '日志中出现了转义片段 {\\"protocol\\":\\"dsh-tool-calls/v1\\"}，需要排查解析逻辑。',
+      'The parser looks for "protocol": "dsh-tool-calls/v1" in model replies.',
+      'Explain why "protocol" : "dsh-tool-calls/v1" appears in debug output.',
     ]
-    for (const sample of samples) {
+    for (const sample of noDelimiterSamples) {
       expect(hasDelegatedToolEnvelopeMarker(sample)).toBe(false)
+      expect(startsWithDelegatedToolEnvelope(sample)).toBe(false)
       expect(parseDelegatedToolCalls(sample, tools)).toBeUndefined()
+      expect(parseDelegatedToolCalls(sample, [])).toBeUndefined()
+    }
+
+    const noToolsProseAndFencedSamples = [
+      'Compaction summary: earlier messages discussed {"protocol":"dsh-tool-calls/v1","calls":[]} during debugging.',
+      '```json\n{"status":"ok"}\n```\n\nNote: logs also quoted {"protocol":"dsh-tool-calls/v1","calls":[]}.',
+    ]
+    for (const sample of noToolsProseAndFencedSamples) {
+      expect(startsWithDelegatedToolEnvelope(sample)).toBe(false)
+      expect(parseDelegatedToolCalls(sample, [])).toBeUndefined()
     }
   })
 

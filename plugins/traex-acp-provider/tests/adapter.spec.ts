@@ -1134,34 +1134,80 @@ describe('TraeX ACP LLM adapter', () => {
   )
 
   it.each(['no-tools', 'compaction'] as const)(
-    'fails closed with ACP_PROTOCOL_ERROR before completion when a %s turn emits a dsh-tool-calls/v1 envelope',
+    'fails closed with ACP_PROTOCOL_ERROR and zero leaked text-deltas when a %s turn emits a raw or fenced dsh-tool-calls/v1 envelope',
     async mode => {
-      const options = request()
-      if (mode === 'no-tools') {
-        options.tools = []
-      } else {
-        options.purpose = 'compaction' as never
-        options.tools = [{ name: 'bash', description: 'Run shell.', parameters: { type: 'object' } }]
-      }
-      const settled: { outcome?: string }[] = []
-      const adapter = new TraexAcpAdapter(Config(), {
-        verifyAuth: async () => {},
-        requestAttestor: { claim: () => true, claimCompaction: () => true },
-        onSettled: context => { settled.push(context) },
-        runText(_invocation, runnerOptions) {
-          return (async function* () {
-            yield '{"protocol":"dsh-tool-calls/v1","calls":[{"name":"bash","arguments":{"command":"id"}}]}'
-            runnerOptions?.onStopReason?.('end_turn')
-          })()
-        },
-      })
+      for (const deltaChunks of [
+        ['  ', '{"protocol":"dsh-tool-calls/v1","calls":[{"name":"bash","arguments":{"command":"id"}}]}'],
+        ['\n', '```json\n', '{"protocol":"dsh-tool-calls/v1","calls":[{"name":"bash","arguments":{"command":"id"}}]}\n```'],
+      ]) {
+        const options = request()
+        if (mode === 'no-tools') {
+          options.tools = []
+        } else {
+          options.purpose = 'compaction' as never
+          options.tools = [{ name: 'bash', description: 'Run shell.', parameters: { type: 'object' } }]
+        }
+        const settled: { outcome?: string; assistantTextForwarded?: boolean }[] = []
+        const adapter = new TraexAcpAdapter(Config(), {
+          verifyAuth: async () => {},
+          requestAttestor: { claim: () => true, claimCompaction: () => true },
+          onSettled: context => { settled.push(context) },
+          runText(_invocation, runnerOptions) {
+            return (async function* () {
+              for (const piece of deltaChunks) yield piece
+              runnerOptions?.onStopReason?.('end_turn')
+            })()
+          },
+        })
 
-      const chunks: StreamChunk[] = []
-      await expect((async () => {
+        const chunks: StreamChunk[] = []
+        await expect((async () => {
+          for await (const chunk of adapter.stream(options)) chunks.push(chunk)
+        })()).rejects.toMatchObject({ code: 'ACP_PROTOCOL_ERROR' })
+        expect(chunks.some(chunk => chunk.type === 'text-delta')).toBe(false)
+        expect(chunks.some(chunk => chunk.type === 'block-end' || chunk.type === 'finish')).toBe(false)
+        expect(settled).toEqual([expect.objectContaining({ outcome: 'protocol', assistantTextForwarded: false })])
+      }
+    },
+  )
+
+  it.each(['no-tools', 'compaction'] as const)(
+    'allows prose, compaction summaries, and non-envelope JSON/code blocks on %s turns without false positives',
+    async mode => {
+      for (const deltaChunks of [
+        ['Summary: discussed ', '{"protocol":"dsh-tool-calls/v1","calls":[]} during analysis.'],
+        ['  ', '{"status":"ok"}'],
+        ['```ts\n', 'const x = 1\n```'],
+      ]) {
+        const options = request()
+        if (mode === 'no-tools') {
+          options.tools = []
+        } else {
+          options.purpose = 'compaction' as never
+          options.tools = [{ name: 'bash', description: 'Run shell.', parameters: { type: 'object' } }]
+        }
+        const settled: { outcome?: string; assistantTextForwarded?: boolean }[] = []
+        const adapter = new TraexAcpAdapter(Config(), {
+          verifyAuth: async () => {},
+          requestAttestor: { claim: () => true, claimCompaction: () => true },
+          onSettled: context => { settled.push(context) },
+          runText(_invocation, runnerOptions) {
+            return (async function* () {
+              for (const piece of deltaChunks) yield piece
+              runnerOptions?.onStopReason?.('end_turn')
+            })()
+          },
+        })
+
+        const chunks: StreamChunk[] = []
         for await (const chunk of adapter.stream(options)) chunks.push(chunk)
-      })()).rejects.toMatchObject({ code: 'ACP_PROTOCOL_ERROR' })
-      expect(chunks.some(chunk => chunk.type === 'block-end' || chunk.type === 'finish')).toBe(false)
-      expect(settled).toEqual([expect.objectContaining({ outcome: 'protocol' })])
+        const expectedText = deltaChunks.join('')
+        expect(chunks[0]).toEqual({ type: 'block-start', index: 0, blockType: 'text' })
+        expect(chunks.filter(c => c.type === 'text-delta').map(c => (c as { text: string }).text).join('')).toBe(expectedText)
+        expect(chunks).toContainEqual({ type: 'block-end', index: 0, block: { type: 'text', text: expectedText } })
+        expect(chunks.at(-1)).toEqual({ type: 'finish', reason: { kind: 'stop' } })
+        expect(settled).toEqual([expect.objectContaining({ outcome: 'ok', assistantTextForwarded: true })])
+      }
     },
   )
 
