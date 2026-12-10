@@ -752,13 +752,23 @@ describe('Tier 2 — F16: Controlled Workers BVA, Energy Exhaustion & Isolation'
       const snap = harness.policy!.raySelf!.energySnapshot()
       expect(snap.ownerTokensUsed).toBeGreaterThanOrEqual(520)
       expect(snap.remainingDailyTokens).toBe(0)
+      expect(snap.windDown).toBe(true)
 
       await expect(
         delivery.workerTicketsRuntime()!.dispatchTicket(frontHandle.agent, {
-          title: '耗尽后派单',
-          objective: '精力耗尽时应拒绝派单',
+          title: '耗尽后自主派单',
+          objective: '自由精力耗尽时自主任务应拒绝派单',
+          lane: 'free',
         }),
-      ).rejects.toThrow()
+      ).rejects.toThrow(/free energy budget exhausted/i)
+
+      const ownerTicket = await delivery.workerTicketsRuntime()!.dispatchTicket(frontHandle.agent, {
+        title: '耗尽后主人派单',
+        objective: '正常主人任务不受每日上限拦截',
+        lane: 'owner',
+      })
+      expect(ownerTicket.status).toBe('running')
+      await delivery.whenIdle()
     } finally {
       await frontHandle.dispose()
     }
