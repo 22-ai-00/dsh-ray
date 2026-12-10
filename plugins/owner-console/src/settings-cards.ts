@@ -2727,7 +2727,7 @@ export function RaySelfPanelCard({ ctrl, remote }: Readonly<{ ctrl: ConsoleContr
                 row('身份 / 版本', `${rayState.selfModel.name}（${rayState.selfModel.aliases.join(' / ')}） · v${rayState.selfModel.version}`),
                 row('Ray Home 路径', el('span', { style: monoMuted }, rayState.rayHome ?? '-')),
                 row('当前自述', rayState.selfModel.selfSummary),
-                row('精力上限（Kernel）', rayState.energy === null ? '-' : `每日 ${rayState.energy.dailyTokenCap} tokens（自由时间 ${(rayState.energy.freeEnergyRatioBp / 100).toFixed(0)}%）`),
+                row('精力预算（Kernel）', rayState.energy === null ? '-' : `Owner 对话不限额 · 自主自由精力每日 ${Math.floor(rayState.energy.dailyTokenCap * (rayState.energy.freeEnergyRatioBp / 10_000))} tokens（基准 ${rayState.energy.dailyTokenCap} × ${(rayState.energy.freeEnergyRatioBp / 100).toFixed(0)}%）`),
                 row('长期理想', rayState.selfModel.ideals.map((i, idx) => `${idx + 1}. ${i.title}`).join('；') || '暂无'),
                 row('活跃阶段目标', rayState.selfModel.stageGoals.filter(g => g.status === 'active').map(g => `${g.title}（${g.completionCriteria}）`).join('；') || '暂无'),
                 row('缺失凭据提醒', rayState.missingCredentials.length === 0
@@ -2782,7 +2782,7 @@ export function RaySelfPanelCard({ ctrl, remote }: Readonly<{ ctrl: ConsoleContr
                   el('p', { style: subheadStyle }, '内核成长度量与精力账本'),
                   el('div', { style: listStyle },
                     growthReport.energy !== null
-                      ? row('今日精力使用', `Owner ${growthReport.energy.ownerTokensUsed} · 自由精力 ${growthReport.energy.freeTokensUsed}/${growthReport.energy.freeAllowanceTokens} tokens${growthReport.energy.windDown ? '（已进入休眠降噪）' : ''}`)
+                      ? row('今日精力使用', `Owner ${growthReport.energy.ownerTokensUsed}（不限额） · 自由精力 ${growthReport.energy.freeTokensUsed}/${growthReport.energy.freeAllowanceTokens} tokens${growthReport.energy.windDown ? '（自由精力已进入休眠降噪，Owner 不受影响）' : ''}`)
                       : null,
                     growthReport.ownerService !== null
                       ? row('服务 Owner 指标', `任务 ${growthReport.ownerService.totalOwnerTasks} · 纠正 ${growthReport.ownerService.correctionCount} · 重复请求 ${growthReport.ownerService.repeatRequestCount} (${(growthReport.ownerService.repeatRequestRate * 100).toFixed(1)}%) · 新伤退化 (newly_regressed) ${growthReport.ownerService.newlyRegressedCount} · 固有缺口 (persistent_gap) ${growthReport.ownerService.persistentGapCount}`)

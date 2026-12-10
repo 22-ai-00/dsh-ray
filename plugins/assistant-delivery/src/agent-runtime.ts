@@ -4088,7 +4088,7 @@ export class DshDeliveryRuntime implements DeliveryInboundRuntime {
             `【服务 Owner 指标】任务=${report.ownerService.totalOwnerTasks}｜纠正=${report.ownerService.correctionCount} (${(report.ownerService.correctionRate * 100).toFixed(1)}%)｜重复请求=${report.ownerService.repeatRequestCount} (${(report.ownerService.repeatRequestRate * 100).toFixed(1)}%)｜验收通过=${report.ownerService.verifiedPassCount}｜平均延迟=${report.ownerService.avgLatencyMs}ms`,
             `【退化与缺口】新伤退化 (newly_regressed)=${report.ownerService.newlyRegressedCount}｜固有缺口 (persistent_gap)=${report.ownerService.persistentGapCount}`,
             `【主动价值指标】提起=${report.proactiveValue.surfacedCount}｜采纳=${report.proactiveValue.acceptedCount} (${(report.proactiveValue.acceptanceRate * 100).toFixed(1)}%)｜嫌烦=${report.proactiveValue.annoyedCount} (${(report.proactiveValue.annoyanceRate * 100).toFixed(1)}%)｜自创能力调用=${report.proactiveValue.selfCapabilityInvocations}`,
-            `【今日精力账本】Owner=${report.energy.ownerTokensUsed} tokens｜自由精力=${report.energy.freeTokensUsed}/${report.energy.freeAllowanceTokens} tokens｜每日上限=${report.energy.dailyTokenCap}${report.energy.windDown ? '（已进入休眠降噪 wind-down）' : ''}`,
+            `【今日精力账本】Owner=${report.energy.ownerTokensUsed} tokens（不限额）｜自由精力=${report.energy.freeTokensUsed}/${report.energy.freeAllowanceTokens} tokens（基准=${report.energy.dailyTokenCap}×${(report.energy.freeEnergyRatioBp / 100).toFixed(0)}%）${report.energy.windDown ? '（自由精力已进入休眠降噪 wind-down）' : ''}`,
             ...(cog ? [`【统一点子池】待处理=${cog.pooledCount}｜静默探索=${cog.exploredCount}｜顺口提配额上限=${cog.tuning.dailyNaturalMentionCap}/天`] : []),
             `【自身目标进展｜${report.selfGoals.trustLevel} 低信任自评，不等同客观成长证明】`,
             ...report.selfGoals.stageGoals.map(g => `- [${g.status}] ${g.title}（标准：${g.completionCriteria}）`),
@@ -4796,7 +4796,7 @@ export class DshDeliveryRuntime implements DeliveryInboundRuntime {
             'Token 消耗',
             `- 当天消耗（${energySnap.dayKey}）：${formatTokens(todayTotal)} tokens（对话 ${formatTokens(energySnap.ownerTokensUsed)} · 做梦/自主思考 ${formatTokens(energySnap.freeTokensUsed)}）`,
             totalLine,
-            `- 自主思考/做梦额度：正常对话不限额；今日自由精力剩余 ${formatTokens(energySnap.freeRemainingTokens)} / ${formatTokens(energySnap.freeAllowanceTokens)} tokens${energySnap.windDown ? '（已进入降噪休眠）' : ''}`,
+            `- 自主思考/做梦额度：正常对话不限额；今日自由精力剩余 ${formatTokens(energySnap.freeRemainingTokens)} / ${formatTokens(energySnap.freeAllowanceTokens)} tokens${energySnap.windDown ? '（自由思考已降噪休眠，正常对话不受影响）' : ''}`,
           )
         }
         const workerTickets = ownsRay ? this.options.getWorkerTickets?.() : undefined

@@ -433,7 +433,7 @@ describe('LarkDeliveryAdapter command card routing & fallback', () => {
       'Token 消耗',
       '- 当天消耗（2026-12-10）：13,023 tokens（对话 12,345 · 做梦/自主思考 678）',
       `- 累计总消耗：${hostileValue}`,
-      '- 自主思考/做梦额度：正常对话不限额；今日自由精力剩余 196,852 / 197,530 tokens',
+      '- 自主思考/做梦额度：正常对话不限额；今日自由精力剩余 199,322 / 200,000 tokens（自由思考已降噪休眠，正常对话不受影响）',
       '',
       '自我模型（Ray Home）',
       '- 身份：文鳐（v1）',
@@ -457,6 +457,24 @@ describe('LarkDeliveryAdapter command card routing & fallback', () => {
       .filter(el => el.tag === 'markdown')
       .some(el => String(el.content ?? '').includes(hostileValue))).toBe(false)
     expect(elements.some(el => el.tag === 'div'
+      && (el.text as { tag?: unknown; content?: unknown } | undefined)?.tag === 'plain_text'
+      && String((el.text as { content?: unknown } | undefined)?.content ?? '').includes(hostileValue))).toBe(true)
+
+    const growthReportText = [
+      'Ray 独立成长度量报告（身体内核不可篡改口径 · 2026-12-10）：',
+      `【今日精力账本】Owner=${hostileValue} tokens（不限额）｜自由精力=170000/200000 tokens（基准=1000000×20%）（自由精力已进入休眠降噪 wind-down）`,
+    ].join('\n')
+    const growthCard = tryBuildLarkCommandCard(growthReportText)
+    expect(growthCard).toBeDefined()
+    expect(growthCard?.title).toBe('Ray 独立成长度量报告')
+    const growthRendered = renderLarkMessage({ commandCard: growthCard! }).content
+    const growthParsed = JSON.parse(growthRendered) as Record<string, unknown>
+    expect(growthParsed).toMatchObject({ schema: '2.0' })
+    const growthElements = cardElements(growthParsed)
+    expect(growthElements
+      .filter(el => el.tag === 'markdown')
+      .some(el => String(el.content ?? '').includes(hostileValue))).toBe(false)
+    expect(growthElements.some(el => el.tag === 'div'
       && (el.text as { tag?: unknown; content?: unknown } | undefined)?.tag === 'plain_text'
       && String((el.text as { content?: unknown } | undefined)?.content ?? '').includes(hostileValue))).toBe(true)
   })

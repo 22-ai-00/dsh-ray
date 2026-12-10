@@ -117,6 +117,20 @@ function resolveWindDownRatio(kernelEnergy: RayKernelEnergyConfig): number {
   return RAY_DEFAULT_WIND_DOWN_UTILIZATION_RATIO
 }
 
+function computeFreeAllowanceTokens(dailyTokenCap: number, freeEnergyRatioBp: number): number {
+  return Math.floor(dailyTokenCap * (freeEnergyRatioBp / 10_000))
+}
+
+function isFreeLaneWindDown(
+  freeAllowanceTokens: number,
+  freeTokensUsed: number,
+  kernelEnergy: RayKernelEnergyConfig,
+): boolean {
+  if (freeAllowanceTokens <= 0) return false
+  const freeWindDownThreshold = Math.max(1, Math.floor(freeAllowanceTokens * resolveWindDownRatio(kernelEnergy)))
+  return freeTokensUsed >= freeWindDownThreshold
+}
+
 function isSubagentHeader(
   header: { origin?: unknown; delegationDepth?: unknown } | undefined,
 ): boolean {
@@ -404,11 +418,10 @@ export class RayEnergyRuntime {
     const ownerTokensUsed = Math.max(0, Math.trunc(row.owner_tokens))
     const freeTokensUsed = Math.max(0, Math.trunc(row.free_tokens))
     const totalTokensUsed = ownerTokensUsed + freeTokensUsed
-    const remainingDailyTokens = Math.max(0, dailyTokenCap - totalTokensUsed)
-    const freeAllowanceTokens = Math.floor(Math.max(0, dailyTokenCap - ownerTokensUsed) * (freeEnergyRatioBp / 10_000))
-    const freeRemainingTokens = Math.min(remainingDailyTokens, Math.max(0, freeAllowanceTokens - freeTokensUsed))
-    const windDownRatio = resolveWindDownRatio(kernelEnergy)
-    const windDown = row.wind_down === 1 || totalTokensUsed >= Math.floor(dailyTokenCap * windDownRatio)
+    const freeAllowanceTokens = computeFreeAllowanceTokens(dailyTokenCap, freeEnergyRatioBp)
+    const freeRemainingTokens = Math.max(0, freeAllowanceTokens - freeTokensUsed)
+    const remainingDailyTokens = freeRemainingTokens
+    const windDown = isFreeLaneWindDown(freeAllowanceTokens, freeTokensUsed, kernelEnergy)
     return {
       dayKey,
       dailyTokenCap,
@@ -468,7 +481,7 @@ export class RayEnergyRuntime {
         remainingDailyTokens: snap.remainingDailyTokens,
       }
     }
-    if (snap.remainingDailyTokens < req || snap.freeRemainingTokens < req) {
+    if (snap.freeRemainingTokens < req) {
       return {
         allowed: false,
         reason: 'free-energy-exhausted',
@@ -552,12 +565,12 @@ export class RayEnergyRuntime {
     const amount = typeof tokens === 'number' && Number.isFinite(tokens) ? Math.max(0, Math.trunc(tokens)) : 0
     if (amount === 0) return this.snapshot(safeAtMs)
     const before = this.snapshot(safeAtMs)
-    const nextTotal = before.totalTokensUsed + amount
-    const windDown = nextTotal >= Math.floor(before.dailyTokenCap * resolveWindDownRatio(this.options.getKernelEnergy())) ? 1 : 0
+    const nextFree = before.freeTokensUsed + amount
+    const windDown = isFreeLaneWindDown(before.freeAllowanceTokens, nextFree, this.options.getKernelEnergy()) ? 1 : 0
     db.prepare(`
       UPDATE ray_energy_daily
       SET free_tokens = free_tokens + ?, turn_count = turn_count + 1,
-          wind_down = MAX(wind_down, ?), updated_at = ?
+          wind_down = ?, updated_at = ?
       WHERE day_key = ?
     `).run(amount, windDown, safeAtMs, dayKey)
     db.prepare(`
@@ -579,15 +592,11 @@ export class RayEnergyRuntime {
     this.readDailyRow(dayKey)
     const amount = typeof tokens === 'number' && Number.isFinite(tokens) ? Math.max(0, Math.trunc(tokens)) : 0
     if (amount === 0) return this.snapshot(safeAtMs)
-    const before = this.snapshot(safeAtMs)
-    const nextTotal = before.totalTokensUsed + amount
-    const windDown = nextTotal >= Math.floor(before.dailyTokenCap * resolveWindDownRatio(this.options.getKernelEnergy())) ? 1 : 0
     db.prepare(`
       UPDATE ray_energy_daily
-      SET owner_tokens = owner_tokens + ?, turn_count = turn_count + 1,
-          wind_down = MAX(wind_down, ?), updated_at = ?
+      SET owner_tokens = owner_tokens + ?, turn_count = turn_count + 1, updated_at = ?
       WHERE day_key = ?
-    `).run(amount, windDown, safeAtMs, dayKey)
+    `).run(amount, safeAtMs, dayKey)
     db.prepare(`
       INSERT INTO ray_energy_events (event_id, day_key, lane, source, tokens, session_id, allowed, reason, created_at)
       VALUES (?, ?, 'owner', ?, ?, ?, 1, 'owner-priority', ?)

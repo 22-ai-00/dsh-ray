@@ -78,7 +78,6 @@ type PolicyPort = Partial<Pick<AssistantPolicyService, 'authorize' | 'evaluate' 
     readonly energySnapshot?: () => {
       readonly windDown: boolean
       readonly freeRemainingTokens: number
-      readonly remainingDailyTokens: number
     }
     readonly checkFreeEnergyBudget?: (requestedTokens: number) => {
       readonly allowed: boolean
@@ -636,7 +635,7 @@ export class AssistantDreamingService extends Service {
         }
         if (typeof raySelf.energySnapshot === 'function') {
           const snap = raySelf.energySnapshot()
-          if (snap.windDown || snap.freeRemainingTokens <= 0 || snap.remainingDailyTokens <= 0) {
+          if (snap.windDown || snap.freeRemainingTokens <= 0) {
             return {
               ok: false,
               reason: snap.windDown ? 'daily-energy-wind-down' : 'free-energy-exhausted',

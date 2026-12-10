@@ -84,7 +84,6 @@ interface PolicyRayFreeEnergyPort {
   energySnapshot?: () => {
     windDown?: boolean
     freeRemainingTokens?: number
-    remainingDailyTokens?: number
   }
   checkFreeEnergyBudget?: (requestedTokens: number) => {
     allowed: boolean
@@ -964,7 +963,7 @@ export class AssistantGrowthDriverService extends Service {
           }
         } else if (typeof policy.raySelf!.energySnapshot === 'function') {
           const snap = policy.raySelf!.energySnapshot()
-          if (snap.windDown || (snap.freeRemainingTokens ?? 0) <= 0 || (snap.remainingDailyTokens ?? 0) <= 0) {
+          if (snap.windDown || (snap.freeRemainingTokens ?? 0) <= 0) {
             this.#health = { lastWakeAt: startedAt, outcome: 'skipped', reason: `budget:${snap.windDown ? 'daily-energy-wind-down' : 'free-energy-exhausted'}`, run: null, ownerAnchored, ...spreadDreamingHealth, ...spreadAssociationHealth }
             return
           }

@@ -216,8 +216,8 @@ describe('owner-console Ray Self integration & path fences', () => {
             freeEnergyRatioBp: 2000,
             ownerTokensUsed: 12_000,
             freeTokensUsed: 800,
-            freeAllowanceTokens: 17_600,
-            freeRemainingTokens: 16_800,
+            freeAllowanceTokens: 20_000,
+            freeRemainingTokens: 19_200,
             windDown: false,
           },
           ownerService: {
@@ -281,6 +281,8 @@ describe('owner-console Ray Self integration & path fences', () => {
     expect(container.textContent).toContain('prop-99')
     expect(container.textContent).toContain('并发调研架构')
     expect(container.textContent).toContain('内核成长度量与精力账本')
+    expect(container.textContent).toContain('Owner 对话不限额 · 自主自由精力每日 20000 tokens（基准 100000 × 20%）')
+    expect(container.textContent).toContain('Owner 12000（不限额） · 自由精力 800/20000 tokens')
     expect(container.textContent).toContain('low-self-reported')
     expect(container.textContent).toContain('newly_regressed')
 

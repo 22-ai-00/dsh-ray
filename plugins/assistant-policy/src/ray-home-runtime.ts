@@ -2024,6 +2024,9 @@ export class RayHomeRuntime {
         }
       } catch { /* ignore */ }
     }
+    const dailyTokenCap = Math.max(1, Math.trunc(this.kernel.energy.dailyTokenCap))
+    const freeEnergyRatioBp = Math.max(0, Math.min(10_000, Math.trunc(this.kernel.energy.freeEnergyRatioBp)))
+    const freeAllowance = Math.floor(dailyTokenCap * (freeEnergyRatioBp / 10_000))
     return [
       `Ray Home：${this.rayHome}`,
       `当前身份：${this.selfModel.name}（${this.selfModel.aliases.join(' / ')}）｜会话角色：${role}`,
@@ -2032,7 +2035,7 @@ export class RayHomeRuntime {
       ...(topInterests ? [`当下兴趣焦点：${topInterests}`] : []),
       ...(activeWorkersLine ? [activeWorkersLine] : []),
       ...(workspace ? [`当前工作区：${workspace}（Ray OS 沙箱：findmnt ro 属沙箱保护，非宿主机物理磁盘只读）`] : []),
-      `精力规则：每日总上限 ${this.kernel.energy.dailyTokenCap} tokens，自由时间占比 ${(this.kernel.energy.freeEnergyRatioBp / 100).toFixed(0)}%，owner 任务永远优先。`,
+      `精力规则：owner 对话与任务不限额且永远优先；自主思考/做梦每日自由精力上限 ${freeAllowance} tokens（基准 ${dailyTokenCap} × ${(freeEnergyRatioBp / 100).toFixed(0)}%）。`,
       this.host.isCapabilityCatalogEnabled?.() === true
         ? '按需索引：capability_catalog（工具/技能/自创插件目录）/ ray_read_self / episode_recall / ticket_list / ticket_dispatch / ticket_followup / ray_reflect / ray_idea_pool / assoc_read / memory_search'
         : '按需索引：ray_read_self / episode_recall / ticket_list / ticket_dispatch / ticket_followup / ray_reflect / ray_idea_pool / assoc_read / memory_search',

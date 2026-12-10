@@ -168,7 +168,6 @@ export interface DreamingPolicyPeer {
     readonly energySnapshot?: () => {
       readonly windDown: boolean
       readonly freeRemainingTokens: number
-      readonly remainingDailyTokens: number
     }
     readonly checkFreeEnergyBudget?: (requestedTokens: number) => {
       readonly allowed: boolean
@@ -2239,7 +2238,7 @@ export async function synthesizeAssociationMemoryConflicts(
     }
   } else if (typeof raySelf.energySnapshot === 'function') {
     const snap = raySelf.energySnapshot()
-    if (snap.windDown || snap.freeRemainingTokens < 400 || snap.remainingDailyTokens < 400) {
+    if (snap.windDown || snap.freeRemainingTokens < 400) {
       return {
         ran: false,
         reason: snap.windDown ? 'daily-energy-wind-down' : 'free-energy-exhausted',

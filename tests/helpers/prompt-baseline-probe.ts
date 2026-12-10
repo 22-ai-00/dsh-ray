@@ -825,6 +825,8 @@ export async function runPromptBaselineProbe(
       sections: preFh2Sections,
     })
     const selfSnap = harness.policy!.raySelf!.snapshot().selfModel
+    const kernelEnergy = harness.policy!.raySelf!.snapshot().kernel.energy
+    const freeDailyAllowance = Math.floor(kernelEnergy.dailyTokenCap * (kernelEnergy.freeEnergyRatioBp / 10_000))
     const preFh2SelfStateFull = [
       `Ray Home：${ws.rayHome}`,
       `当前身份：${selfSnap.name}（${selfSnap.aliases.join(' / ')}）｜版本 v${selfSnap.version}｜会话角色：front-consciousness`,
@@ -832,7 +834,7 @@ export async function runPromptBaselineProbe(
       `当下阶段目标：\n${selfSnap.stageGoals.filter(g => g.status === 'active').map((g, i) => `${i + 1}. [${g.id}] ${g.title}（完成标准：${g.completionCriteria}）`).join('\n')}`,
       `当下兴趣焦点：${[...selfSnap.interests].sort((a, b) => b.weight - a.weight).slice(0, 3).map(i => `${i.topic}(${i.weight.toFixed(2)})`).join('、')}`,
       `当前工作区：${ws.workspace}`,
-      `精力规则：每日总上限 ${harness.policy!.raySelf!.snapshot().kernel.energy.dailyTokenCap} tokens，自由时间占比 30%，owner 任务永远优先。`,
+      `精力规则：owner 对话与任务不限额且永远优先；自主思考/做梦每日自由精力上限 ${freeDailyAllowance} tokens（基准 ${kernelEnergy.dailyTokenCap} × ${(kernelEnergy.freeEnergyRatioBp / 100).toFixed(0)}%）。`,
     ].join('\n')
     const preFh2Episodic = epRuntime.renderPromptContext({ query: queryA, agent: ownerAgent, session: ownerAgent.session })
     const preFh2Worker = workerRuntime.renderFrontPromptContext(String(ownerSessionId))

@@ -301,4 +301,266 @@ describe('assistant-policy Ray energy accounting & assistant-dreaming auto-provi
       edb.close()
     }
   })
+
+  test('decouples free lane from owner tokens, heals legacy wind_down=1 rows, and enforces free-only windDown and boundary math', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'policy-energy-decoupled-'))
+    roots.push(root)
+
+    // 1. Heavy consumeOwnerEnergy (5 * dailyTokenCap) leaves freeAllowanceTokens, freeRemainingTokens, windDown, DB wind_down, and checkFreeEnergyBudget unaffected
+    const rayHome1 = join(root, 'ray-heavy-owner')
+    const ctx1 = new Context()
+    contexts.push(ctx1)
+    await ctx1.plugin(AssistantPolicyService, {
+      databasePath: join(root, 'policy-1.sqlite'),
+      rayHome: rayHome1,
+      proposalMaintenanceIntervalMs: 0,
+    })
+    const ray1 = ctx1.assistantPolicy.raySelf!
+    await ray1.whenReady()
+    const snap0 = ray1.energySnapshot()
+    expect(snap0.freeAllowanceTokens).toBe(200_000)
+    expect(snap0.freeRemainingTokens).toBe(200_000)
+    expect(snap0.remainingDailyTokens).toBe(200_000)
+    expect(snap0.windDown).toBe(false)
+
+    const afterHeavyOwner = ray1.consumeOwnerEnergy(5 * snap0.dailyTokenCap, 'owner:heavy-burst', 'owner-sess-1')
+    expect(afterHeavyOwner.ownerTokensUsed).toBe(5 * snap0.dailyTokenCap)
+    expect(afterHeavyOwner.freeAllowanceTokens).toBe(200_000)
+    expect(afterHeavyOwner.freeRemainingTokens).toBe(200_000)
+    expect(afterHeavyOwner.remainingDailyTokens).toBe(200_000)
+    expect(afterHeavyOwner.windDown).toBe(false)
+    expect(ray1.checkFreeEnergyBudget(10_000)).toMatchObject({
+      allowed: true,
+      reason: 'ok',
+      lane: 'free',
+      windDown: false,
+      freeRemainingTokens: 200_000,
+      remainingDailyTokens: 200_000,
+    })
+    expect(ray1.tryConsumeFreeEnergy(1_000, 'free:after-heavy-owner', 'refl-1').ok).toBe(true)
+    const db1 = new DatabaseSync(join(rayHome1, 'energy', 'energy.sqlite'), { readOnly: true })
+    try {
+      const row = db1.prepare('SELECT owner_tokens, free_tokens, wind_down FROM ray_energy_daily WHERE day_key = ?')
+        .get(snap0.dayKey) as { owner_tokens: number; free_tokens: number; wind_down: number }
+      expect(row).toEqual({
+        owner_tokens: 5 * snap0.dailyTokenCap,
+        free_tokens: 1_000,
+        wind_down: 0,
+      })
+    } finally {
+      db1.close()
+    }
+
+    // 2. Pre-existing DB row (owner_tokens=3_000_000, free_tokens=0, wind_down=1) recovers immediately and self-heals on next free write
+    const rayHome2 = join(root, 'ray-legacy-row')
+    const seedCtx = new Context()
+    await seedCtx.plugin(AssistantPolicyService, {
+      databasePath: join(root, 'seed-2.sqlite'),
+      rayHome: rayHome2,
+      proposalMaintenanceIntervalMs: 0,
+    })
+    await seedCtx.assistantPolicy.raySelf!.whenReady()
+    const dayKey2 = seedCtx.assistantPolicy.raySelf!.energySnapshot().dayKey
+    await seedCtx.fiber.dispose()
+
+    const seedDb = new DatabaseSync(join(rayHome2, 'energy', 'energy.sqlite'))
+    try {
+      seedDb.prepare(`
+        INSERT INTO ray_energy_daily (day_key, owner_tokens, free_tokens, turn_count, wind_down, updated_at)
+        VALUES (?, 3000000, 0, 42, 1, ?)
+        ON CONFLICT(day_key) DO UPDATE SET owner_tokens = 3000000, free_tokens = 0, turn_count = 42, wind_down = 1
+      `).run(dayKey2, Date.now())
+    } finally {
+      seedDb.close()
+    }
+
+    const ctx2 = new Context()
+    contexts.push(ctx2)
+    await ctx2.plugin(AssistantPolicyService, {
+      databasePath: join(root, 'policy-2.sqlite'),
+      rayHome: rayHome2,
+      proposalMaintenanceIntervalMs: 0,
+    })
+    const ray2 = ctx2.assistantPolicy.raySelf!
+    await ray2.whenReady()
+    const recoveredSnap = ray2.energySnapshot()
+    expect(recoveredSnap.ownerTokensUsed).toBe(3_000_000)
+    expect(recoveredSnap.freeTokensUsed).toBe(0)
+    expect(recoveredSnap.freeAllowanceTokens).toBe(200_000)
+    expect(recoveredSnap.freeRemainingTokens).toBe(200_000)
+    expect(recoveredSnap.remainingDailyTokens).toBe(200_000)
+    expect(recoveredSnap.windDown).toBe(false)
+    expect(ray2.checkFreeEnergyBudget(500)).toMatchObject({
+      allowed: true,
+      reason: 'ok',
+      windDown: false,
+      freeRemainingTokens: 200_000,
+    })
+    // consumeOwnerEnergy must NOT touch wind_down; next free usage self-heals wind_down to 0 in SQLite
+    ray2.consumeOwnerEnergy(25_000, 'owner:post-upgrade')
+    const db2BeforeFree = new DatabaseSync(join(rayHome2, 'energy', 'energy.sqlite'), { readOnly: true })
+    try {
+      const row = db2BeforeFree.prepare('SELECT wind_down FROM ray_energy_daily WHERE day_key = ?')
+        .get(dayKey2) as { wind_down: number }
+      expect(row.wind_down).toBe(1)
+    } finally {
+      db2BeforeFree.close()
+    }
+    const afterFreeHeal = ray2.tryConsumeFreeEnergy(1_000, 'free:self-heal')
+    expect(afterFreeHeal.ok).toBe(true)
+    const db2AfterFree = new DatabaseSync(join(rayHome2, 'energy', 'energy.sqlite'), { readOnly: true })
+    try {
+      const row = db2AfterFree.prepare('SELECT owner_tokens, free_tokens, wind_down FROM ray_energy_daily WHERE day_key = ?')
+        .get(dayKey2) as { owner_tokens: number; free_tokens: number; wind_down: number }
+      expect(row).toEqual({ owner_tokens: 3_025_000, free_tokens: 1_000, wind_down: 0 })
+    } finally {
+      db2AfterFree.close()
+    }
+
+    // 3. Free usage crossing Math.floor(freeAllowanceTokens * 0.85) triggers windDown and blocks free while owner remains allowed
+    const rayHome3 = join(root, 'ray-free-winddown')
+    const seedCtx3 = new Context()
+    await seedCtx3.plugin(AssistantPolicyService, {
+      databasePath: join(root, 'seed-3.sqlite'),
+      rayHome: rayHome3,
+      proposalMaintenanceIntervalMs: 0,
+    })
+    await seedCtx3.assistantPolicy.raySelf!.whenReady()
+    const kernel3Path = join(rayHome3, 'kernel', 'kernel.json')
+    const kernel3 = JSON.parse(await readFile(kernel3Path, 'utf8')) as {
+      energy: { dailyTokenCap: number; freeEnergyRatioBp: number }
+    }
+    kernel3.energy.dailyTokenCap = 10_000
+    kernel3.energy.freeEnergyRatioBp = 2_000 // freeAllowanceTokens = 2_000, threshold = 1_700
+    await writeFile(kernel3Path, `${JSON.stringify(kernel3, null, 2)}\n`, 'utf8')
+    await seedCtx3.fiber.dispose()
+
+    const ctx3 = new Context()
+    contexts.push(ctx3)
+    await ctx3.plugin(AssistantPolicyService, {
+      databasePath: join(root, 'policy-3.sqlite'),
+      rayHome: rayHome3,
+      proposalMaintenanceIntervalMs: 0,
+    })
+    const ray3 = ctx3.assistantPolicy.raySelf!
+    await ray3.whenReady()
+    ray3.consumeOwnerEnergy(20_000, 'owner:prior-heavy')
+    const justBelow = ray3.tryConsumeFreeEnergy(1_699, 'free:below-threshold')
+    expect(justBelow.ok).toBe(true)
+    if (justBelow.ok) {
+      expect(justBelow.snapshot.windDown).toBe(false)
+      expect(justBelow.snapshot.freeRemainingTokens).toBe(301)
+    }
+    const crossesThreshold = ray3.tryConsumeFreeEnergy(1, 'free:at-threshold')
+    expect(crossesThreshold.ok).toBe(true)
+    if (crossesThreshold.ok) {
+      expect(crossesThreshold.snapshot.freeTokensUsed).toBe(1_700)
+      expect(crossesThreshold.snapshot.windDown).toBe(true)
+      expect(crossesThreshold.snapshot.freeRemainingTokens).toBe(300)
+    }
+    expect(ray3.checkFreeEnergyBudget(1)).toMatchObject({
+      allowed: false,
+      reason: 'daily-energy-wind-down',
+      lane: 'free',
+      windDown: true,
+      freeRemainingTokens: 300,
+    })
+    expect(ray3.checkOwnerEnergyBudget(100_000)).toMatchObject({
+      allowed: true,
+      reason: 'owner-priority',
+      lane: 'owner',
+      windDown: true,
+    })
+
+    // 4. Boundaries: freeAllowanceTokens === 0 and freeAllowanceTokens === 1
+    const rayHomeZero = join(root, 'ray-free-zero')
+    const seedZero = new Context()
+    await seedZero.plugin(AssistantPolicyService, {
+      databasePath: join(root, 'seed-zero.sqlite'),
+      rayHome: rayHomeZero,
+      proposalMaintenanceIntervalMs: 0,
+    })
+    await seedZero.assistantPolicy.raySelf!.whenReady()
+    const kernelZeroPath = join(rayHomeZero, 'kernel', 'kernel.json')
+    const kernelZero = JSON.parse(await readFile(kernelZeroPath, 'utf8')) as {
+      energy: { dailyTokenCap: number; freeEnergyRatioBp: number }
+    }
+    kernelZero.energy.dailyTokenCap = 1_000
+    kernelZero.energy.freeEnergyRatioBp = 0
+    await writeFile(kernelZeroPath, `${JSON.stringify(kernelZero, null, 2)}\n`, 'utf8')
+    await seedZero.fiber.dispose()
+
+    const ctxZero = new Context()
+    contexts.push(ctxZero)
+    await ctxZero.plugin(AssistantPolicyService, {
+      databasePath: join(root, 'policy-zero.sqlite'),
+      rayHome: rayHomeZero,
+      proposalMaintenanceIntervalMs: 0,
+    })
+    const rayZero = ctxZero.assistantPolicy.raySelf!
+    await rayZero.whenReady()
+    expect(rayZero.energySnapshot()).toMatchObject({
+      freeAllowanceTokens: 0,
+      freeRemainingTokens: 0,
+      remainingDailyTokens: 0,
+      windDown: false,
+    })
+    expect(rayZero.checkFreeEnergyBudget(1)).toMatchObject({
+      allowed: false,
+      reason: 'free-energy-exhausted',
+      windDown: false,
+      freeRemainingTokens: 0,
+    })
+
+    const rayHomeOne = join(root, 'ray-free-one')
+    const seedOne = new Context()
+    await seedOne.plugin(AssistantPolicyService, {
+      databasePath: join(root, 'seed-one.sqlite'),
+      rayHome: rayHomeOne,
+      proposalMaintenanceIntervalMs: 0,
+    })
+    await seedOne.assistantPolicy.raySelf!.whenReady()
+    const kernelOnePath = join(rayHomeOne, 'kernel', 'kernel.json')
+    const kernelOne = JSON.parse(await readFile(kernelOnePath, 'utf8')) as {
+      energy: { dailyTokenCap: number; freeEnergyRatioBp: number }
+    }
+    kernelOne.energy.dailyTokenCap = 1_000
+    kernelOne.energy.freeEnergyRatioBp = 10 // Math.floor(1_000 * 0.001) = 1
+    await writeFile(kernelOnePath, `${JSON.stringify(kernelOne, null, 2)}\n`, 'utf8')
+    await seedOne.fiber.dispose()
+
+    const ctxOne = new Context()
+    contexts.push(ctxOne)
+    await ctxOne.plugin(AssistantPolicyService, {
+      databasePath: join(root, 'policy-one.sqlite'),
+      rayHome: rayHomeOne,
+      proposalMaintenanceIntervalMs: 0,
+    })
+    const rayOne = ctxOne.assistantPolicy.raySelf!
+    await rayOne.whenReady()
+    expect(rayOne.energySnapshot()).toMatchObject({
+      freeAllowanceTokens: 1,
+      freeRemainingTokens: 1,
+      remainingDailyTokens: 1,
+      windDown: false,
+    })
+    expect(rayOne.checkFreeEnergyBudget(1)).toMatchObject({
+      allowed: true,
+      reason: 'ok',
+      windDown: false,
+      freeRemainingTokens: 1,
+    })
+    const spendOne = rayOne.tryConsumeFreeEnergy(1, 'free:one-boundary')
+    expect(spendOne.ok).toBe(true)
+    if (spendOne.ok) {
+      expect(spendOne.snapshot.windDown).toBe(true)
+      expect(spendOne.snapshot.freeRemainingTokens).toBe(0)
+    }
+    expect(rayOne.checkFreeEnergyBudget(1)).toMatchObject({
+      allowed: false,
+      reason: 'daily-energy-wind-down',
+      windDown: true,
+      freeRemainingTokens: 0,
+    })
+  })
 })

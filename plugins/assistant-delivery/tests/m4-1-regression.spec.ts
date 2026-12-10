@@ -1035,5 +1035,56 @@ describe('M4.1 regression suite', () => {
     )
     expect(statusText).toContain('正常对话不限额')
     expect(statusText).toContain(`${fmt(afterTurnSnap.freeRemainingTokens)} / ${fmt(afterTurnSnap.freeAllowanceTokens)} tokens`)
+
+    // Exceeding dailyTokenCap via owner tokens keeps free lane active and non-windDown
+    const overCapOwner = raySelf.consumeOwnerEnergy(2_000_000, 'owner:over-cap', canonSid)
+    expect(overCapOwner.windDown).toBe(false)
+    expect(overCapOwner.freeAllowanceTokens).toBe(afterTurnSnap.freeAllowanceTokens)
+    expect(overCapOwner.freeRemainingTokens).toBe(afterTurnSnap.freeRemainingTokens)
+
+    // Pushing free lane past 85% windDown updates /status and /learning growth while keeping owner chat uncapped
+    const freeWindDownRes = raySelf.tryConsumeFreeEnergy(overCapOwner.freeRemainingTokens - 10_000, 'dreaming:winddown', canonSid)
+    expect(freeWindDownRes.ok).toBe(true)
+    expect(raySelf.energySnapshot().windDown).toBe(true)
+
+    const sendsBeforeWindDownStatus = sent.length
+    await service.acceptInbound({
+      channel: 'lark',
+      account: 'bot-1',
+      eventId: 'evt-status-winddown-cmd',
+      occurredAt: Date.now(),
+      principal: larkOwner,
+      conversation: larkConv,
+      kind: 'command',
+      text: '/status',
+    })
+    await service.tick()
+    await service.whenIdle()
+    await service.tick()
+    await service.whenIdle()
+    expect(sent.length).toBeGreaterThan(sendsBeforeWindDownStatus)
+    expect(sent.at(-1)!.text).toContain('正常对话不限额；今日自由精力剩余')
+    expect(sent.at(-1)!.text).toContain('自由思考已降噪休眠，正常对话不受影响')
+
+    const sendsBeforeGrowth = sent.length
+    await service.acceptInbound({
+      channel: 'lark',
+      account: 'bot-1',
+      eventId: 'evt-learning-growth-cmd',
+      occurredAt: Date.now(),
+      principal: larkOwner,
+      conversation: larkConv,
+      kind: 'command',
+      text: '/learning growth',
+    })
+    await service.tick()
+    await service.whenIdle()
+    await service.tick()
+    await service.whenIdle()
+    expect(sent.length).toBeGreaterThan(sendsBeforeGrowth)
+    const growthText = sent.at(-1)!.text
+    expect(growthText).toContain('（不限额）｜自由精力=')
+    expect(growthText).toContain('（自由精力已进入休眠降噪 wind-down）')
+    expect(growthText).not.toContain('每日上限=')
   })
 })
