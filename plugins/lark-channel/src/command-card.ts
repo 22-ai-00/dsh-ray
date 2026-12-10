@@ -108,10 +108,20 @@ function tryBuildStatusCard(text: string): LarkCommandCard | undefined {
     const messagesCount = messagesLine.replace(/^上下文消息：/u, '')
     const turnsCount = turnsLine.replace(/^已记录轮次：/u, '')
     const modelValue = modelLine.replace(/^模型：/u, '') || modelLine
-    const rayHeaderIdx = lines.indexOf('自我模型（Ray Home）')
-    const rayBullets = rayHeaderIdx >= 0
-      ? lines.slice(rayHeaderIdx + 1).filter(line => line.startsWith('- ')).map(stripBullet)
-      : []
+    const collectSectionBullets = (heading: string): string[] => {
+      const idx = lines.indexOf(heading)
+      if (idx < 0) return []
+      const out: string[] = []
+      for (let i = idx + 1; i < lines.length; i += 1) {
+        const line = lines[i]!
+        if (line === '') break
+        if (line.startsWith('- ')) out.push(stripBullet(line))
+        else break
+      }
+      return out
+    }
+    const tokenBullets = collectSectionBullets('Token 消耗')
+    const rayBullets = collectSectionBullets('自我模型（Ray Home）')
 
     return {
       summary: '查看当前运行状态、上下文、轮次与模型',
@@ -129,6 +139,13 @@ function tryBuildStatusCard(text: string): LarkCommandCard | undefined {
           tone: 'grey',
           items: [{ kind: 'plain', content: modelValue }],
         },
+        ...(tokenBullets.length > 0
+          ? [{
+              heading: 'Token 消耗',
+              tone: 'grey' as const,
+              items: plainLines(tokenBullets),
+            }]
+          : []),
         ...(rayBullets.length > 0
           ? [{
               heading: '自我模型（Ray Home）',

@@ -275,19 +275,12 @@ describe('M4.2 persistent worker governance, rollup, wakeup and sync mirrors', (
       tokenBudget: 100,
     })).rejects.toThrow()
 
-    // 3. Owner lane budget exceeded (> 500 dailyTokenCap) must reject
-    await expect(workers.dispatchTicket(frontHandle.agent, {
-      title: 'Owner lane overload',
-      objective: 'Exceed daily token cap',
-      tokenBudget: 999,
-    })).rejects.toThrow()
-
-    // 4. Dispatch valid first ticket up to maxConcurrentWorkers = 1
+    // 3. Owner lane budget (> 500 dailyTokenCap) MUST NOT reject normal owner tasks; maxConcurrentWorkers = 1 still enforces concurrency
     const first = await workers.dispatchTicket(frontHandle.agent, {
       title: 'Worker One',
-      objective: 'Run within concurrency 1',
+      objective: 'Run owner work without dailyTokenCap rejection while still respecting maxConcurrentWorkers=1',
       scopeSummary: 'tests',
-      tokenBudget: 100,
+      tokenBudget: 999,
     })
     expect(first.status).toBe('running')
 
@@ -319,7 +312,7 @@ describe('M4.2 persistent worker governance, rollup, wakeup and sync mirrors', (
       message: 'Resume now',
     })).rejects.toThrow(/concurrent/i)
 
-    // Hand back Worker Two, exhaust owner daily energy via real session/event accounting, verify followupTicket revival ALSO rejects
+    // Hand back Worker Two, exceed dailyTokenCap (500) via real session/event accounting -> free lane rejects under windDown, while owner revival still succeeds
     const secondHandle = getWorkerHandle(second.ticketId)!
     await workers.handbackTicket(secondHandle.agent, {
       reason: 'done enough',
@@ -336,10 +329,17 @@ describe('M4.2 persistent worker governance, rollup, wakeup and sync mirrors', (
       },
       stream: [],
     } as never, { surfaceOp: 'append' })
-    await expect(workers.followupTicket(frontHandle.agent, {
+    await expect(workers.dispatchTicket(frontHandle.agent, {
+      title: 'Free Worker After WindDown',
+      objective: 'Autonomous free exploration still stops at windDown',
+      lane: 'free',
+      tokenBudget: 10,
+    })).rejects.toThrow(/free energy budget exhausted/i)
+    const revived = await workers.followupTicket(frontHandle.agent, {
       ticketId: first.ticketId,
-      message: 'Resume after energy exhaustion',
-    })).rejects.toThrow(/energy|budget/i)
+      message: 'Resume owner work past dailyTokenCap',
+    })
+    expect(revived.ticket.status).toBe('running')
 
     await service.whenIdle()
     await frontHandle.dispose()

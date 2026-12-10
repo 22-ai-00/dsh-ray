@@ -18,6 +18,7 @@ export {
   type RayEnergyDailySnapshot,
   type RayEnergyLane,
   type RayEnergyRuntimeOptions,
+  type RayEnergyTotalsSnapshot,
   type RayGrowthEventCategory,
   type RayGrowthEventInput,
   type RayKernelGrowthReport,

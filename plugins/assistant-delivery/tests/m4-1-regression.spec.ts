@@ -968,4 +968,72 @@ describe('M4.1 regression suite', () => {
       vi.useRealTimers()
     }
   })
+
+  test('/status includes today and cumulative token usage breakdowns while explicitly noting unlimited normal chat', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'delivery-m41-status-tokens-'))
+    roots.push(root)
+    const { ctx, service, store, sent, policy } = await createRealAgentStack(root)
+    const raySelf = policy.raySelf!
+
+    await service.acceptInbound({
+      channel: 'lark',
+      account: 'bot-1',
+      eventId: 'evt-status-tokens-seed',
+      occurredAt: Date.now(),
+      principal: larkOwner,
+      conversation: larkConv,
+      kind: 'text',
+      text: 'seed turn',
+    })
+    await service.tick()
+    await service.whenIdle()
+    await service.tick()
+    await service.whenIdle()
+    await ctx.sessionPersistence.flush()
+
+    const canonical = store.getCanonicalOwnerSession({
+      rootOwnerId: store.getPrincipal(larkOwner)!.id,
+      workspace: root,
+      agentPreset: 'primary',
+    })!
+    expect(canonical).toBeDefined()
+    const canonSid = SessionId(canonical.canonicalSessionId)
+
+    const dayKey = raySelf.energySnapshot().dayKey
+    raySelf.consumeOwnerEnergy(12_345, 'owner:test-chat', canonSid)
+    const freeRes = raySelf.tryConsumeFreeEnergy(678, 'dreaming:test', canonSid)
+    expect(freeRes.ok).toBe(true)
+
+    const afterTurnSnap = raySelf.energySnapshot()
+    const afterTurnTotals = raySelf.energyTotals()
+    const fmt = (n: number) => Math.max(0, Math.trunc(n)).toLocaleString('en-US')
+
+    const sendsBeforeStatus = sent.length
+    await service.acceptInbound({
+      channel: 'lark',
+      account: 'bot-1',
+      eventId: 'evt-status-tokens-cmd',
+      occurredAt: Date.now(),
+      principal: larkOwner,
+      conversation: larkConv,
+      kind: 'command',
+      text: '/status',
+    })
+    await service.tick()
+    await service.whenIdle()
+    await service.tick()
+    await service.whenIdle()
+
+    expect(sent.length).toBeGreaterThan(sendsBeforeStatus)
+    const statusText = sent.at(-1)!.text
+    expect(statusText).toContain('Token 消耗')
+    expect(statusText).toContain(
+      `当天消耗（${dayKey}）：${fmt(afterTurnSnap.totalTokensUsed)} tokens（对话 ${fmt(afterTurnSnap.ownerTokensUsed)} · 做梦/自主思考 ${fmt(afterTurnSnap.freeTokensUsed)}）`,
+    )
+    expect(statusText).toContain(
+      `累计总消耗：${fmt(afterTurnTotals.totalTokens)} tokens（对话 ${fmt(afterTurnTotals.ownerTokensTotal)} · 做梦/自主思考 ${fmt(afterTurnTotals.freeTokensTotal)}）`,
+    )
+    expect(statusText).toContain('正常对话不限额')
+    expect(statusText).toContain(`${fmt(afterTurnSnap.freeRemainingTokens)} / ${fmt(afterTurnSnap.freeAllowanceTokens)} tokens`)
+  })
 })

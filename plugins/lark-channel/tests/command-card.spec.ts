@@ -421,6 +421,46 @@ describe('LarkDeliveryAdapter command card routing & fallback', () => {
     expect(rendered).toContain('成为真正陪伴并替你分担事务的助手')
   })
 
+  test('renders Token 消耗 and 自我模型（Ray Home） as distinct plain_text sections in /status card', () => {
+    const hostileValue = '**999,999** [fake](https://evil.invalid)'
+    const statusWithTokens = [
+      '当前会话',
+      '- 状态：空闲',
+      '- 上下文消息：6',
+      '- 已记录轮次：2',
+      '- 模型：deepseek / deepseek-reasoner',
+      '',
+      'Token 消耗',
+      '- 当天消耗（2026-12-10）：13,023 tokens（对话 12,345 · 做梦/自主思考 678）',
+      `- 累计总消耗：${hostileValue}`,
+      '- 自主思考/做梦额度：正常对话不限额；今日自由精力剩余 196,852 / 197,530 tokens',
+      '',
+      '自我模型（Ray Home）',
+      '- 身份：文鳐（v1）',
+      '- 家目录：/data/ray',
+      '',
+      '对话记忆与上下文会自动持续整理衔接；/stop 只停止当前任务，不清空上下文。',
+    ].join('\n')
+
+    const card = tryBuildLarkCommandCard(statusWithTokens)
+    expect(card).toBeDefined()
+    expect(card?.sections.map(s => s.heading)).toEqual(['当前模型', 'Token 消耗', '自我模型（Ray Home）'])
+    const tokenSection = card?.sections.find(s => s.heading === 'Token 消耗')
+    expect(tokenSection?.items).toHaveLength(3)
+    const raySection = card?.sections.find(s => s.heading === '自我模型（Ray Home）')
+    expect(raySection?.items).toHaveLength(2)
+
+    const rendered = renderLarkMessage({ commandCard: card! }).content
+    const parsed = JSON.parse(rendered) as Record<string, unknown>
+    const elements = cardElements(parsed)
+    expect(elements
+      .filter(el => el.tag === 'markdown')
+      .some(el => String(el.content ?? '').includes(hostileValue))).toBe(false)
+    expect(elements.some(el => el.tag === 'div'
+      && (el.text as { tag?: unknown; content?: unknown } | undefined)?.tag === 'plain_text'
+      && String((el.text as { content?: unknown } | undefined)?.content ?? '').includes(hostileValue))).toBe(true)
+  })
+
   test('renders every canonical Delivery command including /workflow, /veto, /tickets and keeps unknown bullets in plain_text', () => {
     const helpText = formatDeliverySessionHelp([])
     const card = tryBuildLarkCommandCard(helpText)

@@ -39,6 +39,7 @@ import {
   RayEnergyRuntime,
   type RayEnergyBudgetCheck,
   type RayEnergyDailySnapshot,
+  type RayEnergyTotalsSnapshot,
   type RayGrowthEventInput,
   type RayKernelGrowthReport,
 } from './ray-energy-runtime.js'
@@ -710,6 +711,11 @@ export class RayHomeRuntime {
   energySnapshot(): RayEnergyDailySnapshot {
     this.assertActive()
     return this.energy.snapshot()
+  }
+
+  energyTotals(): RayEnergyTotalsSnapshot {
+    this.assertActive()
+    return this.energy.totals()
   }
 
   growthReport(): RayKernelGrowthReport {

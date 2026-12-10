@@ -191,7 +191,7 @@ describe('Lark durable progress presentation', () => {
       { code: 'agent-turn-prompt-limit', expectedBody: '上下文或提示词体积超出上限', expectedErrorCode: 'PROMPT_LIMIT' },
       { code: 'ACP_OUTPUT_LIMIT', expectedBody: '上下文或提示词体积超出上限', expectedErrorCode: 'PROMPT_LIMIT' },
       { code: 'CONTEXT_WINDOW_EXCEEDED', expectedBody: '上下文或提示词体积超出上限', expectedErrorCode: 'PROMPT_LIMIT' },
-      { code: 'agent-turn-rate-limited', expectedBody: '触发模型额度或频率限制', expectedErrorCode: 'RATE_LIMITED' },
+      { code: 'agent-turn-rate-limited', expectedBody: '上游模型接口触发频率（TPM/RPM）或供应商额度限制（非助手自身限额）', expectedErrorCode: 'RATE_LIMITED' },
       { code: 'agent-turn-provider-aborted', expectedBody: '外部 ACP 运行器或模型流中断', expectedErrorCode: 'PROVIDER_ABORTED' },
       { code: 'ACP_PROTOCOL_ERROR', expectedBody: '任务未完成', expectedErrorCode: 'ACP_PROTOCOL_ERROR', expectedErrorMsg: 'ACP_PROTOCOL_ERROR' },
       { code: 'ACP_PROCESS_FAILED', expectedBody: '外部 ACP 运行器或模型流中断', expectedErrorCode: 'PROVIDER_ABORTED' },

@@ -1009,7 +1009,7 @@ export class RayWorkerTicketRuntime {
       return
     }
     const ownerCheck = raySelf?.checkOwnerEnergyBudget?.(requestedTokens)
-    if (ownerCheck !== undefined && (!ownerCheck.allowed || ownerCheck.remainingDailyTokens <= 0)) {
+    if (ownerCheck !== undefined && !ownerCheck.allowed) {
       throw new Error(`assistant-delivery: owner energy budget exhausted (${ownerCheck.reason})`)
     }
   }

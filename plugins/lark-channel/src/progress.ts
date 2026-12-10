@@ -246,8 +246,8 @@ function updateEvents(
     progressEvent('RUN_ERROR', { message: '上下文或提示词体积超出上限。', code: 'PROMPT_LIMIT' }),
   ]
   if (update.code === 'agent-turn-rate-limited') return [
-    ...textEvents(`failed-${sequence}-${step}`, '任务未完成：触发模型额度或频率限制，不会自动重跑。请稍后重试或用 /model 切换模型。'),
-    progressEvent('RUN_ERROR', { message: '触发模型额度或频率限制。', code: 'RATE_LIMITED' }),
+    ...textEvents(`failed-${sequence}-${step}`, '任务未完成：上游模型接口触发频率（TPM/RPM）或供应商额度限制（非助手自身限额），不会自动重跑。请稍后重试或用 /model 切换模型。'),
+    progressEvent('RUN_ERROR', { message: '上游模型接口触发频率或供应商额度限制。', code: 'RATE_LIMITED' }),
   ]
   if (
     update.code === 'agent-turn-provider-aborted'

@@ -112,10 +112,17 @@ describe('assistant-policy Ray energy accounting & assistant-dreaming auto-provi
     expect(raySelf.isRayOwnedSession({ id: 'refl-grandchild-2', session: { id: 'refl-grandchild-2', header: { origin: 'subagent' } } })).toBe(false)
     expect(raySelf.isRayOwnedSession({ id: 'worker-child-1', session: { id: 'worker-child-1', header: { origin: 'subagent' } } })).toBe(false)
 
-    // Verify checkOwnerEnergyBudget reflects exhausted cap
+    // Verify checkOwnerEnergyBudget never caps normal owner work, while energyTotals sums across active days and free energy stays capped
     const nearCap = snap.dailyTokenCap - snap.ownerTokensUsed
-    expect(raySelf.checkOwnerEnergyBudget(nearCap).allowed).toBe(true)
-    expect(raySelf.checkOwnerEnergyBudget(nearCap + 1).allowed).toBe(false)
+    expect(raySelf.checkOwnerEnergyBudget(nearCap)).toMatchObject({ allowed: true, reason: 'owner-priority', lane: 'owner' })
+    expect(raySelf.checkOwnerEnergyBudget(nearCap + 1)).toMatchObject({ allowed: true, reason: 'owner-priority', lane: 'owner' })
+    expect(raySelf.energyTotals()).toEqual({
+      ownerTokensTotal: 200,
+      freeTokensTotal: 200,
+      totalTokens: 400,
+      activeDays: 1,
+    })
+    expect(raySelf.checkFreeEnergyBudget(snap.freeRemainingTokens + 1).allowed).toBe(false)
   })
 
   test('auto-provisions assistant-dreaming-runs budget and honors toolDefaultEffect deny vs allow', async () => {

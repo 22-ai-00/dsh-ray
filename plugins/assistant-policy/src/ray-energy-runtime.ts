@@ -43,6 +43,13 @@ export interface RayEnergyDailySnapshot {
   readonly windDown: boolean
 }
 
+export interface RayEnergyTotalsSnapshot {
+  readonly ownerTokensTotal: number
+  readonly freeTokensTotal: number
+  readonly totalTokens: number
+  readonly activeDays: number
+}
+
 export interface RayEnergyBudgetCheck {
   readonly allowed: boolean
   readonly reason: string
@@ -418,6 +425,25 @@ export class RayEnergyRuntime {
     }
   }
 
+  totals(): RayEnergyTotalsSnapshot {
+    const db = this.assertOpen()
+    const row = db.prepare(`
+      SELECT
+        COALESCE(SUM(owner_tokens), 0) AS owner_total,
+        COALESCE(SUM(free_tokens), 0) AS free_total,
+        COUNT(*) AS active_days
+      FROM ray_energy_daily
+    `).get() as { owner_total: number; free_total: number; active_days: number }
+    const ownerTokensTotal = Math.max(0, Math.trunc(row.owner_total))
+    const freeTokensTotal = Math.max(0, Math.trunc(row.free_total))
+    return {
+      ownerTokensTotal,
+      freeTokensTotal,
+      totalTokens: ownerTokensTotal + freeTokensTotal,
+      activeDays: Math.max(0, Math.trunc(row.active_days)),
+    }
+  }
+
   checkFreeEnergyBudget(requestedTokens: number, atMs = this.now()): RayEnergyBudgetCheck {
     const safeAtMs = typeof atMs === 'number' && Number.isFinite(atMs) ? atMs : this.now()
     const snap = this.snapshot(safeAtMs)
@@ -475,12 +501,11 @@ export class RayEnergyRuntime {
         remainingDailyTokens: snap.remainingDailyTokens,
       }
     }
-    const req = Math.max(1, Math.trunc(requestedTokens))
-    // Strict owner precedence: owner work bypasses windDown and free-energy caps up to dailyTokenCap.
-    const allowed = snap.ownerTokensUsed + req <= snap.dailyTokenCap
+    // Normal owner conversations and owner-dispatched tasks are never capped by dailyTokenCap;
+    // only autonomous free-energy work (dreaming/reflection/self-exploration) is budget-capped.
     return {
-      allowed,
-      reason: allowed ? 'owner-priority' : 'daily-token-cap-reached',
+      allowed: true,
+      reason: 'owner-priority',
       lane: 'owner',
       windDown: snap.windDown,
       freeRemainingTokens: snap.freeRemainingTokens,

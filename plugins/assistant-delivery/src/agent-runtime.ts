@@ -4756,9 +4756,49 @@ export class DshDeliveryRuntime implements DeliveryInboundRuntime {
               }
               missingCredentials: readonly unknown[]
             }
+            energySnapshot?: () => {
+              dayKey: string
+              ownerTokensUsed: number
+              freeTokensUsed: number
+              freeAllowanceTokens: number
+              freeRemainingTokens: number
+              windDown: boolean
+            }
+            energyTotals?: () => {
+              ownerTokensTotal: number
+              freeTokensTotal: number
+              totalTokens: number
+            }
+            growthReport?: () => {
+              ownerService: { totalTokens: number }
+            }
           }
         } | undefined
         const raySnap = ownsRay && typeof rayPolicy?.raySelf?.snapshot === 'function' ? rayPolicy.raySelf.snapshot(3) : undefined
+        const energySnap = ownsRay && typeof rayPolicy?.raySelf?.energySnapshot === 'function'
+          ? rayPolicy.raySelf.energySnapshot()
+          : undefined
+        const energyTotals = ownsRay && typeof rayPolicy?.raySelf?.energyTotals === 'function'
+          ? rayPolicy.raySelf.energyTotals()
+          : undefined
+        const fallbackAllTime = ownsRay && energyTotals === undefined && typeof rayPolicy?.raySelf?.growthReport === 'function'
+          ? rayPolicy.raySelf.growthReport().ownerService.totalTokens
+          : undefined
+        const formatTokens = (n: number): string => Math.max(0, Math.trunc(n)).toLocaleString('en-US')
+        const tokenLines: string[] = []
+        if (energySnap !== undefined) {
+          const todayTotal = energySnap.ownerTokensUsed + energySnap.freeTokensUsed
+          const totalLine = energyTotals !== undefined
+            ? `- 累计总消耗：${formatTokens(energyTotals.totalTokens)} tokens（对话 ${formatTokens(energyTotals.ownerTokensTotal)} · 做梦/自主思考 ${formatTokens(energyTotals.freeTokensTotal)}）`
+            : `- 累计总消耗：${formatTokens(fallbackAllTime ?? todayTotal)} tokens`
+          tokenLines.push(
+            '',
+            'Token 消耗',
+            `- 当天消耗（${energySnap.dayKey}）：${formatTokens(todayTotal)} tokens（对话 ${formatTokens(energySnap.ownerTokensUsed)} · 做梦/自主思考 ${formatTokens(energySnap.freeTokensUsed)}）`,
+            totalLine,
+            `- 自主思考/做梦额度：正常对话不限额；今日自由精力剩余 ${formatTokens(energySnap.freeRemainingTokens)} / ${formatTokens(energySnap.freeAllowanceTokens)} tokens${energySnap.windDown ? '（已进入降噪休眠）' : ''}`,
+          )
+        }
         const workerTickets = ownsRay ? this.options.getWorkerTickets?.() : undefined
         const ticketList = workerTickets === undefined ? [] : workerTickets.listTickets({ limit: 5 })
         const workerLines = ticketList.length === 0 ? [] : [
@@ -4782,6 +4822,7 @@ export class DshDeliveryRuntime implements DeliveryInboundRuntime {
             `- 上下文消息：${messages}`,
             `- 已记录轮次：${turns}`,
             `- 模型：${routeLabel(selectedRoute)}`,
+            ...tokenLines,
             ...rayLines,
             '',
             '对话记忆与上下文会自动持续整理衔接；/stop 只停止当前任务，不清空上下文。',

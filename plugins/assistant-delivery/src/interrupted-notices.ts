@@ -231,7 +231,7 @@ function buildClassifiedAgentTurnNotice(
     case 'agent-turn-prompt-limit':
       return `这次执行因上下文或单次提示词体积超出模型上限而中断，不会自动重跑；${clause}。请缩小单次读取的文件范围或拆分任务，使用 /compact 压缩上下文，也可用 /model 切换到更大上下文模型。`
     case 'agent-turn-rate-limited':
-      return `这次执行因触发模型额度或频率限制而中断，不会自动重跑；${clause}。请稍后重试，或使用 /model 切换到其他可用模型；发送 /status 可查看当前会话状态。`
+      return `这次执行因上游模型接口触发频率（TPM/RPM）或供应商额度限制而中断（非助手自身限额），不会自动重跑；${clause}。请稍后重试，或使用 /model 切换到其他可用模型；发送 /status 可查看当前会话状态与消耗统计。`
     case 'agent-turn-runtime-failed':
       return `这次执行因模型或运行环境异常而中断，不会自动重跑；${clause}。请发送 /status 查看会话状态，或使用 /model 切换模型后重新发起；涉及写入的任务请先核对现有结果。`
   }
