@@ -718,7 +718,7 @@ export function buildPromptPayload(
     ? 'Produce only the requested compaction checkpoint as normal assistant text. Do not request or invoke any tool, and do not emit a DSH tool-call JSON envelope. Tool schemas remain present only so the host can verify that this auxiliary request is an exact projection of the active Agent Loop request.'
     : tools.length === 0
     ? `Continue the conversation as the assistant within the DSH system and user instructions in this request. Return only the next assistant response. Do not modify files or execute commands inside ${agentLabel}.`
-    : `Continue the conversation as the assistant within the DSH system and user instructions in this request. Do not modify files or execute commands inside ${agentLabel} and do not invoke ${agentLabel}-native tools; they are unavailable in this backend session. Tools can only be used through DSH. Declared tools describe availability, not authorization: follow the applicable DSH system, user, policy, and prior tool-result constraints before requesting one. If a tool action was rejected or denied by the user, by policy, or because authorization is absent, do not retry it, bypass the rejection, or substitute an equivalent action unless a later authorized user or system instruction explicitly permits it. You may correct invalid arguments through authorized read-only discovery when the tool result recommends it. You may continue independent permitted work, or honestly report that the requested work is blocked; do not claim completion for work that did not occur. When an authorized tool call is needed, request it now instead of merely describing future work: return exactly one JSON object matching constraints.tools.responseFormat. Each call.arguments value must be a JSON object matching that tool's parameter schema, never a JSON-encoded string. The first output character must be { and the last must be }; do not add a preamble, progress update, explanation, Markdown fence, or any other text before or after the object. Otherwise, return only the next assistant response as normal text.`
+    : `Continue the conversation as the assistant within the DSH system and user instructions in this request. Do not modify files or execute commands inside ${agentLabel} and do not invoke ${agentLabel}-native tools; they are unavailable in this backend session. Tools can only be used through DSH. Declared tools describe availability, not authorization: follow the applicable DSH system, user, policy, and prior tool-result constraints before requesting one. If a tool action was rejected or denied by the user, by policy, or because authorization is absent, do not retry it, bypass the rejection, or substitute an equivalent action unless a later authorized user or system instruction explicitly permits it. You may correct invalid arguments through authorized read-only discovery when the tool result recommends it. You may continue independent permitted work, or honestly report that the requested work is blocked; do not claim completion for work that did not occur. When an authorized tool call is needed, request it now instead of merely describing future work: return exactly one JSON object matching constraints.tools.responseFormat. Each call.arguments value must be a JSON object matching that tool's parameter schema, never a JSON-encoded string. Ensure valid RFC 8259 JSON escaping inside all string values (for example, escape every literal backslash as \\\\). The first output character must be { and the last must be }; do not add a preamble, progress update, explanation, Markdown fence, or any other text before or after the object. Otherwise, return only the next assistant response as normal text.`
   const buildRequest = (policy: ToolSchemaCompactionPolicy): SerializedPromptRequest => ({
     protocol: 'dsh-traex-acp-provider/v1',
     instruction: `${baseInstruction}${planGuard}${imageAttachmentNote}`,
@@ -802,15 +802,201 @@ export function buildPrompt(
   return buildPromptPayload(options, maxPromptBytes, agentLabel, { allowImages: false }).prompt
 }
 
+const HEX_4_PATTERN = /^[0-9a-fA-F]{4}$/u
+const MAX_PROTOCOL_KEY_CHARS = 8
+const MAX_PROTOCOL_VALUE_SCAN_CHARS = 32
+const MAX_ENVELOPE_MARKERS = 16
+const MAX_ENVELOPE_SPAN_ATTEMPTS = 32
+
+function isValidSimpleJsonEscape(ch: string): boolean {
+  return ch === '"' || ch === '\\' || ch === '/' || ch === 'b' || ch === 'f' || ch === 'n' || ch === 'r' || ch === 't'
+}
+
+/**
+ * Deterministically escape invalid RFC 8259 backslash sequences inside JSON string literals
+ * (for example `\{`, `\}`, `\d`, `\s`, `\.`, `\'`, or malformed `\u` inside embedded shell/Python
+ * regexes). Valid JSON escapes (`\"`, `\\`, `\/`, `\b`, `\f`, `\n`, `\r`, `\t`, `\uXXXX`),
+ * string boundaries, and non-string tokens are preserved verbatim.
+ */
+function repairInvalidJsonEscapes(input: string): string {
+  let output = ''
+  let changed = false
+  let inString = false
+  for (let index = 0; index < input.length; index += 1) {
+    const ch = input[index]!
+    if (!inString) {
+      if (ch === '"') inString = true
+      output += ch
+      continue
+    }
+    if (ch === '"') {
+      inString = false
+      output += ch
+      continue
+    }
+    if (ch === '\\') {
+      if (index + 1 >= input.length) {
+        output += ch
+        continue
+      }
+      const next = input[index + 1]!
+      if (isValidSimpleJsonEscape(next)) {
+        output += ch + next
+        index += 1
+        continue
+      }
+      if (next === 'u' && index + 5 < input.length && HEX_4_PATTERN.test(input.slice(index + 2, index + 6))) {
+        output += input.slice(index, index + 6)
+        index += 5
+        continue
+      }
+      if (next.charCodeAt(0) < 0x20) {
+        output += ch
+        continue
+      }
+      output += `\\\\${next}`
+      changed = true
+      index += 1
+      continue
+    }
+    output += ch
+  }
+  return changed ? output : input
+}
+
+function parseJsonCandidate(raw: string): { readonly ok: true; readonly value: unknown } | { readonly ok: false } {
+  try {
+    return { ok: true, value: JSON.parse(raw) as unknown }
+  } catch {
+    const repaired = repairInvalidJsonEscapes(raw)
+    if (repaired === raw) return { ok: false }
+    try {
+      return { ok: true, value: JSON.parse(repaired) as unknown }
+    } catch {
+      return { ok: false }
+    }
+  }
+}
+
+interface JsonStringToken {
+  readonly decoded: string
+  readonly end: number
+  readonly closed: boolean
+}
+
+function decodeJsonEscape(
+  text: string,
+  backslashIndex: number,
+): { readonly char: string; readonly next: number } | undefined {
+  const escape = text[backslashIndex + 1]
+  if (escape === undefined) return undefined
+  if (escape === 'u') {
+    const hex = text.slice(backslashIndex + 2, backslashIndex + 6)
+    if (!HEX_4_PATTERN.test(hex)) return undefined
+    return { char: String.fromCharCode(Number.parseInt(hex, 16)), next: backslashIndex + 6 }
+  }
+  switch (escape) {
+    case '"': return { char: '"', next: backslashIndex + 2 }
+    case '\\': return { char: '\\', next: backslashIndex + 2 }
+    case '/': return { char: '/', next: backslashIndex + 2 }
+    case 'b': return { char: '\b', next: backslashIndex + 2 }
+    case 'f': return { char: '\f', next: backslashIndex + 2 }
+    case 'n': return { char: '\n', next: backslashIndex + 2 }
+    case 'r': return { char: '\r', next: backslashIndex + 2 }
+    case 't': return { char: '\t', next: backslashIndex + 2 }
+    default: return undefined
+  }
+}
+
+function readBoundedJsonString(
+  text: string,
+  quoteStart: number,
+  maxDecodedChars: number,
+  allowPrefixOverflow: boolean,
+): JsonStringToken | undefined {
+  if (text[quoteStart] !== '"') return undefined
+  let decoded = ''
+  let index = quoteStart + 1
+  while (index < text.length) {
+    const ch = text[index]!
+    if (ch === '"') {
+      return { decoded, end: index + 1, closed: true }
+    }
+    if (ch === '\n' || ch === '\r') {
+      return allowPrefixOverflow && decoded.length > 0 ? { decoded, end: index, closed: false } : undefined
+    }
+    if (decoded.length >= maxDecodedChars) {
+      return allowPrefixOverflow ? { decoded, end: index, closed: true } : undefined
+    }
+    if (ch === '\\') {
+      const esc = decodeJsonEscape(text, index)
+      if (esc !== undefined) {
+        decoded += esc.char
+        index = esc.next
+        continue
+      }
+      const next = text[index + 1]
+      if (next === undefined || next === '\n' || next === '\r') {
+        return allowPrefixOverflow && decoded.length > 0 ? { decoded, end: index, closed: false } : undefined
+      }
+      decoded += next
+      index += 2
+      continue
+    }
+    decoded += ch
+    index += 1
+  }
+  return { decoded, end: text.length, closed: false }
+}
+
+function isJsonWhitespace(ch: string | undefined): boolean {
+  return ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r'
+}
+
+function isDelegatedProtocolValue(token: JsonStringToken, textLength: number): boolean {
+  if (token.decoded === DSH_TOOL_CALL_PROTOCOL || token.decoded.startsWith('dsh-tool-calls')) {
+    return true
+  }
+  return !token.closed
+    && token.end === textLength
+    && token.decoded.startsWith('dsh-tool')
+    && DSH_TOOL_CALL_PROTOCOL.startsWith(token.decoded)
+}
+
+function findDelegatedToolProtocolMarkers(text: string): number[] {
+  const markers: number[] = []
+  for (let index = 0; index < text.length; index += 1) {
+    if (text[index] !== '"') continue
+    const first = text[index + 1]
+    if (first !== 'p' && first !== '\\') continue
+    const key = readBoundedJsonString(text, index, MAX_PROTOCOL_KEY_CHARS, false)
+    if (key === undefined || !key.closed || key.decoded !== 'protocol') continue
+    let cursor = key.end
+    while (cursor < text.length && isJsonWhitespace(text[cursor])) cursor += 1
+    if (text[cursor] !== ':') continue
+    cursor += 1
+    while (cursor < text.length && isJsonWhitespace(text[cursor])) cursor += 1
+    if (text[cursor] !== '"') continue
+    const value = readBoundedJsonString(text, cursor, MAX_PROTOCOL_VALUE_SCAN_CHARS, true)
+    if (value !== undefined && isDelegatedProtocolValue(value, text.length)) {
+      markers.push(index)
+      index = value.end - 1
+      if (markers.length >= MAX_ENVELOPE_MARKERS) break
+    }
+  }
+  return markers
+}
+
+/** Detect whether text contains a JSON `"protocol":"dsh-tool-calls..."` tool-envelope marker. */
+export function hasDelegatedToolEnvelopeMarker(response: string): boolean {
+  return findDelegatedToolProtocolMarkers(response).length > 0
+}
+
 function toolArguments(value: unknown): Record<string, unknown> | undefined {
   if (isRecord(value)) return value
   if (typeof value !== 'string') return undefined
-  try {
-    const decoded = JSON.parse(value) as unknown
-    return isRecord(decoded) ? decoded : undefined
-  } catch {
-    return undefined
-  }
+  const parsed = parseJsonCandidate(value)
+  return parsed.ok && isRecord(parsed.value) ? parsed.value : undefined
 }
 
 function jsonPayload(value: string): string {
@@ -823,12 +1009,9 @@ function parsedToolEnvelope(
   candidate: string,
   tools: readonly ToolSchema[],
 ): readonly DelegatedToolCall[] | undefined {
-  let value: unknown
-  try {
-    value = JSON.parse(jsonPayload(candidate)) as unknown
-  } catch {
-    return undefined
-  }
+  const parsed = parseJsonCandidate(jsonPayload(candidate))
+  if (!parsed.ok) return undefined
+  const value = parsed.value
   if (!isRecord(value) || value.protocol !== DSH_TOOL_CALL_PROTOCOL) return undefined
   if (!Array.isArray(value.calls) || value.calls.length === 0 || value.calls.length > 64) {
     throw new Error('TraeX returned an invalid DSH tool-call envelope', { cause: 'protocol' })
@@ -843,41 +1026,107 @@ function parsedToolEnvelope(
   })
 }
 
-function embeddedToolEnvelope(response: string): string | undefined {
-  let searchFrom = 0
-  while (searchFrom < response.length) {
-    const protocolIndex = response.indexOf(`"protocol"`, searchFrom)
-    if (protocolIndex < 0) return undefined
-    const start = response.lastIndexOf('{', protocolIndex)
-    if (start < 0) return undefined
-    let depth = 0
-    let quoted = false
-    let escaped = false
-    for (let index = start; index < response.length; index += 1) {
-      const character = response[index]!
-      if (quoted) {
-        if (escaped) escaped = false
-        else if (character === '\\') escaped = true
-        else if (character === '"') quoted = false
-        continue
-      }
-      if (character === '"') quoted = true
-      else if (character === '{') depth += 1
-      else if (character === '}' && --depth === 0) return response.slice(start, index + 1)
+function findMatchingObjectEnd(text: string, openIndex: number): number {
+  let depth = 0
+  let quoted = false
+  let escaped = false
+  for (let index = openIndex; index < text.length; index += 1) {
+    const character = text[index]!
+    if (quoted) {
+      if (escaped) escaped = false
+      else if (character === '\\') escaped = true
+      else if (character === '"') quoted = false
+      continue
     }
-    searchFrom = protocolIndex + 10
+    if (character === '"') quoted = true
+    else if (character === '{') depth += 1
+    else if (character === '}' && --depth === 0) return index
+  }
+  return -1
+}
+
+function tryEmbeddedToolEnvelope(
+  response: string,
+  markers: readonly number[],
+  tools: readonly ToolSchema[],
+): readonly DelegatedToolCall[] | undefined {
+  const triedSpans = new Set<string>()
+  const testSpan = (start: number, end: number): readonly DelegatedToolCall[] | undefined => {
+    if (triedSpans.size >= MAX_ENVELOPE_SPAN_ATTEMPTS) return undefined
+    const key = `${start}:${end}`
+    if (triedSpans.has(key)) return undefined
+    triedSpans.add(key)
+    const calls = parsedToolEnvelope(response.slice(start, end + 1), tools)
+    if (calls === undefined) return undefined
+    if (markers.some(pos => pos < start || pos > end)) {
+      throw new Error('TraeX returned multiple DSH tool-call envelopes', { cause: 'protocol' })
+    }
+    return calls
+  }
+
+  // Fast path: `"protocol"` immediately follows `{` (with optional whitespace), unaffected by
+  // stray quotes or braces in an accidental progress preamble.
+  for (const markerPos of markers) {
+    let start = markerPos - 1
+    while (start >= 0 && isJsonWhitespace(response[start])) start -= 1
+    if (start < 0 || response[start] !== '{') continue
+    const end = findMatchingObjectEnd(response, start)
+    if (end < 0) continue
+    const calls = testSpan(start, end)
+    if (calls !== undefined) return calls
+  }
+
+  // Fallback linear stack pass for envelopes whose `"calls"` key precedes `"protocol"`.
+  const stack: number[] = []
+  let quoted = false
+  let escaped = false
+  for (let index = 0; index < response.length; index += 1) {
+    const character = response[index]!
+    if (stack.length === 0) {
+      if (character === '{') stack.push(index)
+      continue
+    }
+    if (quoted) {
+      if (escaped) escaped = false
+      else if (character === '\\') escaped = true
+      else if (character === '"') quoted = false
+      continue
+    }
+    if (character === '"') {
+      quoted = true
+    } else if (character === '{') {
+      stack.push(index)
+    } else if (character === '}') {
+      const start = stack.pop()!
+      if (triedSpans.size < MAX_ENVELOPE_SPAN_ATTEMPTS && markers.some(pos => pos > start && pos < index)) {
+        const calls = testSpan(start, index)
+        if (calls !== undefined) return calls
+      }
+    }
   }
   return undefined
 }
 
-/** Decode the model-hidden tool envelope; ordinary assistant text returns `undefined`. */
+/**
+ * Decode the model-hidden tool envelope; ordinary assistant text returns `undefined`.
+ * Any response containing a `dsh-tool-calls` JSON protocol marker that cannot be parsed as a valid
+ * tool envelope fails closed with `cause: 'protocol'` instead of leaking raw JSON to the user.
+ */
 export function parseDelegatedToolCalls(
   response: string,
   tools: readonly ToolSchema[],
 ): readonly DelegatedToolCall[] | undefined {
-  if (tools.length === 0) return undefined
+  if (tools.length === 0) {
+    if (hasDelegatedToolEnvelopeMarker(response)) {
+      throw new Error('TraeX returned a DSH tool-call envelope when no tools were available', { cause: 'protocol' })
+    }
+    return undefined
+  }
   const exact = parsedToolEnvelope(response, tools)
   if (exact !== undefined) return exact
-  const embedded = embeddedToolEnvelope(response)
-  return embedded === undefined ? undefined : parsedToolEnvelope(embedded, tools)
+  const markers = findDelegatedToolProtocolMarkers(response)
+  if (markers.length === 0) return undefined
+  const embedded = tryEmbeddedToolEnvelope(response, markers, tools)
+  if (embedded !== undefined) return embedded
+  throw new Error('TraeX returned a malformed DSH tool-call envelope', { cause: 'protocol' })
 }

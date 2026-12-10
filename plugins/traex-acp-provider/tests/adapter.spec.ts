@@ -1032,6 +1032,107 @@ describe('TraeX ACP LLM adapter', () => {
     })()).rejects.toMatchObject({ code: 'ACP_PROTOCOL_ERROR' })
   })
 
+  it('recovers a delegated ACP tool envelope containing invalid JSON backslash escapes instead of leaking raw JSON', async () => {
+    const options = request()
+    options.tools = [
+      { name: 'read', description: 'Read a file.', parameters: { type: 'object' } },
+      { name: 'bash', description: 'Run a shell command.', parameters: { type: 'object' } },
+    ]
+    const rawEnvelope = String.raw`{"protocol":"dsh-tool-calls/v1","calls":[{"name":"read","arguments":{"file_path":"/tmp/a.md"}},{"name":"bash","arguments":{"command":"python3 -c \"re.findall(r'frontmatter:\{[^}]*\}', s)\""}}]}`
+    const settled: { outcome?: string; assistantTextForwarded?: boolean }[] = []
+    const adapter = new TraexAcpAdapter(Config(), {
+      verifyAuth: async () => {},
+      onSettled: context => { settled.push(context) },
+      runText(_invocation, runnerOptions) {
+        return (async function* () {
+          yield rawEnvelope.slice(0, 64)
+          yield rawEnvelope.slice(64)
+          runnerOptions?.onStopReason?.('end_turn')
+        })()
+      },
+    })
+
+    const chunks = []
+    for await (const chunk of adapter.stream(options)) chunks.push(chunk)
+
+    expect(chunks.some(chunk => chunk.type === 'text-delta')).toBe(false)
+    const callDeltas = chunks.filter(chunk => chunk.type === 'tool-call-delta')
+    expect(callDeltas).toHaveLength(2)
+    expect(callDeltas[0]).toMatchObject({ name: 'read', argumentsDelta: '{"file_path":"/tmp/a.md"}' })
+    expect(JSON.parse(callDeltas[1]!.argumentsDelta)).toEqual({
+      command: String.raw`python3 -c "re.findall(r'frontmatter:\{[^}]*\}', s)"`,
+    })
+    expect(chunks.at(-1)).toEqual({ type: 'finish', reason: { kind: 'tool-calls' } })
+    expect(settled).toEqual([expect.objectContaining({ outcome: 'ok', assistantTextForwarded: false })])
+  })
+
+  it('fails closed with ACP_PROTOCOL_ERROR instead of leaking an unrecoverable malformed tool envelope as text', async () => {
+    const options = request()
+    options.tools = [{ name: 'bash', description: 'Run shell.', parameters: { type: 'object' } }]
+    const settled: { outcome?: string; assistantTextForwarded?: boolean }[] = []
+    const adapter = new TraexAcpAdapter(Config(), {
+      verifyAuth: async () => {},
+      onSettled: context => { settled.push(context) },
+      runText(_invocation, runnerOptions) {
+        return (async function* () {
+          yield '{"protocol":"dsh-tool-calls/v1","calls":[{"name":"bash","arguments":{"command":"echo "broken""}}]}'
+          runnerOptions?.onStopReason?.('end_turn')
+        })()
+      },
+    })
+
+    const chunks: unknown[] = []
+    await expect((async () => {
+      for await (const chunk of adapter.stream(options)) chunks.push(chunk)
+    })()).rejects.toMatchObject({ code: 'ACP_PROTOCOL_ERROR' })
+    expect(chunks).toEqual([])
+    expect(settled).toEqual([expect.objectContaining({ outcome: 'protocol', assistantTextForwarded: false })])
+  })
+
+  it.each(['max_tokens', 'max_turn_requests'] as const)(
+    'fails closed with ACP_PROTOCOL_ERROR instead of leaking a %s-truncated tool envelope, while allowing ordinary truncated prose',
+    async reason => {
+      const options = request()
+      options.tools = [{ name: 'bash', description: 'Run shell.', parameters: { type: 'object' } }]
+      const settled: { outcome?: string; assistantTextForwarded?: boolean; terminalReason?: string }[] = []
+      const truncatedAdapter = new TraexAcpAdapter(Config(), {
+        verifyAuth: async () => {},
+        onSettled: context => { settled.push(context) },
+        runText(_invocation, runnerOptions) {
+          return (async function* () {
+            yield '{"protocol":"dsh-tool-calls/v1","calls":[{"name":"bash","arguments":{"command":"python3 -'
+            runnerOptions?.onStopReason?.(reason)
+          })()
+        },
+      })
+
+      const leakedChunks: unknown[] = []
+      await expect((async () => {
+        for await (const chunk of truncatedAdapter.stream(options)) leakedChunks.push(chunk)
+      })()).rejects.toMatchObject({ code: 'ACP_PROTOCOL_ERROR' })
+      expect(leakedChunks).toEqual([])
+      expect(settled).toEqual([expect.objectContaining({ outcome: 'protocol', assistantTextForwarded: false })])
+
+      const proseAdapter = new TraexAcpAdapter(Config(), {
+        verifyAuth: async () => {},
+        runText(_invocation, runnerOptions) {
+          return (async function* () {
+            yield 'Partial ordinary answer before token limit'
+            runnerOptions?.onStopReason?.(reason)
+          })()
+        },
+      })
+      const proseChunks = []
+      for await (const chunk of proseAdapter.stream(options)) proseChunks.push(chunk)
+      expect(proseChunks).toEqual([
+        { type: 'block-start', index: 0, blockType: 'text' },
+        { type: 'text-delta', index: 0, text: 'Partial ordinary answer before token limit' },
+        { type: 'block-end', index: 0, block: { type: 'text', text: 'Partial ordinary answer before token limit' } },
+        { type: 'finish', reason: { kind: 'max-tokens' } },
+      ])
+    },
+  )
+
   it('passes an explicit configured model through ACP rather than argv', async () => {
     const config = Config()
     config.models = ['default', 'model-x']

@@ -36,7 +36,7 @@ import { verifyTraexAuth, type TraexAuthVerifier } from './auth.js'
 import { CatalogObservationCache, type CatalogCacheKeyParts, type CachedCatalog } from './catalog-cache.js'
 import { resolveAcpCommand, type AcpCommandResolver } from './command-resolve.js'
 import type { TraexAcpProviderConfig } from './config.js'
-import { buildPromptPayload, parseDelegatedToolCalls, type ImageAttachmentRef } from './prompt.js'
+import { buildPromptPayload, hasDelegatedToolEnvelopeMarker, parseDelegatedToolCalls, type ImageAttachmentRef } from './prompt.js'
 import type { IsolationSandboxMode, TurnIsolationScope, TurnIsolationScopeProvider } from '@dsh-ray/assistant-isolation'
 import { resolveTrustedSessionCwd, TrustedSessionCwdError, type LiveSessionLookup } from './session-cwd.js'
 
@@ -912,6 +912,14 @@ export class TraexAcpAdapter extends LlmAdapter {
       }
 
       if (bufferForToolDelegation) {
+        if (terminal !== 'end_turn' && hasDelegatedToolEnvelopeMarker(text)) {
+          outcome = 'protocol'
+          throw connectorFailure(
+            command,
+            new Error(`${spec.label} returned a truncated DSH tool-call envelope`, { cause: 'protocol' }),
+            spec.label,
+          )
+        }
         yield { type: 'block-start', index: 0, blockType: 'text' }
         for (const delta of textDeltas) {
           assistantTextForwarded = true

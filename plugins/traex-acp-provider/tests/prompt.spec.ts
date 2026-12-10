@@ -1,6 +1,6 @@
 import { createMessage, IMAGE_OFFLOAD_REQUIRED_CODE, LlmError, type GenerateOptions } from '@deepseek-ai/dsh-llm'
 import { describe, expect, it } from 'vitest'
-import { buildPrompt, buildPromptPayload, parseDelegatedToolCalls } from '../src/prompt.ts'
+import { buildPrompt, buildPromptPayload, hasDelegatedToolEnvelopeMarker, parseDelegatedToolCalls } from '../src/prompt.ts'
 
 function request(): GenerateOptions {
   return {
@@ -134,6 +134,7 @@ describe('DSH request serialization', () => {
     expect(prompt).toContain('honestly report that the requested work is blocked')
     expect(prompt).toContain('request it now instead of merely describing future work')
     expect(prompt).toContain('never a JSON-encoded string')
+    expect(prompt).toContain('RFC 8259 JSON escaping')
     expect(prompt).toContain('"name":"read"')
     expect(prompt).toContain('"description":"Read a workspace file."')
     expect(prompt).toContain('"required":["path"]')
@@ -1288,5 +1289,146 @@ describe('DSH request serialization', () => {
     expect(statusLines).toHaveLength(1)
     expect(statusLines[0]!.content[0]!.text).toBe('[status ctx=12% free=179500t elapsed=2s]')
     expect(payload.conversation.some(m => m.content.length === 0)).toBe(false)
+  })
+
+  it('recovers a dsh-tool-calls/v1 envelope with invalid JSON backslash escapes inside regex/shell arguments', () => {
+    const tools = [
+      { name: 'read', description: 'Read a file.', parameters: { type: 'object' } },
+      { name: 'web_fetch', description: 'Fetch URL.', parameters: { type: 'object' } },
+      { name: 'bash', description: 'Run shell command.', parameters: { type: 'object' } },
+    ]
+    // Reproduces the exact production failure where an inline Python regex emitted unescaped `\{` and `\}` inside JSON.
+    const rawEnvelope = String.raw`{"protocol":"dsh-tool-calls/v1","calls":[{"name":"read","arguments":{"file_path":"/tmp/doc.md"}},{"name":"web_fetch","arguments":{"url":"https://example.test/api"}},{"name":"bash","arguments":{"description":"Inspect routes","command":"python3 - <<'EOF'\nimport re\nprint('\\n=== ROUTES ===')\npages = re.findall(r'title:\"([^\"]+)\",frontmatter:\{[^}]*\},regularPath:\"([^\"]+)\"', js)\nnums = re.findall(r'\d+\.\w+\s+\'ok\'', js)\nwin = 'C:\users\demo\u0041'\nkeep = 'already\\{escaped\\} and \\\"quoted\\\"'\nEOF"}}]}`
+
+    expect(() => JSON.parse(rawEnvelope)).toThrow(SyntaxError)
+    const calls = parseDelegatedToolCalls(rawEnvelope, tools)
+    expect(calls).toHaveLength(3)
+    expect(calls?.[0]).toEqual({ name: 'read', arguments: '{"file_path":"/tmp/doc.md"}' })
+    expect(calls?.[1]).toEqual({ name: 'web_fetch', arguments: '{"url":"https://example.test/api"}' })
+
+    const bashArgs = JSON.parse(calls![2]!.arguments) as { description: string; command: string }
+    expect(bashArgs.description).toBe('Inspect routes')
+    expect(bashArgs.command).toContain(String.raw`print('\n=== ROUTES ===')`)
+    expect(bashArgs.command).toContain(String.raw`pages = re.findall(r'title:"([^"]+)",frontmatter:\{[^}]*\},regularPath:"([^"]+)"', js)`)
+    expect(bashArgs.command).toContain(String.raw`nums = re.findall(r'\d+\.\w+\s+\'ok\'', js)`)
+    expect(bashArgs.command).toContain(String.raw`win = 'C:\users\demoA'`)
+    expect(bashArgs.command).toContain(String.raw`keep = 'already\{escaped\} and \"quoted\"'`)
+  })
+
+  it('recovers invalid JSON escapes in fenced, preambled, key-reordered, and JSON-string arguments envelopes', () => {
+    const tools = [
+      { name: 'read', description: 'Read a file.', parameters: { type: 'object' } },
+      { name: 'bash', description: 'Run shell.', parameters: { type: 'object' } },
+    ]
+
+    const fenced = '```json\n' + String.raw`{"protocol":"dsh-tool-calls/v1","calls":[{"name":"bash","arguments":{"command":"grep 'a\{2\}' file"}}]}` + '\n```'
+    expect(parseDelegatedToolCalls(fenced, tools)).toEqual([
+      { name: 'bash', arguments: JSON.stringify({ command: String.raw`grep 'a\{2\}' file` }) },
+    ])
+
+    const preambledWithUnrelatedProtocol = 'Checking "protocol" {"protocol":"https"} first.\n'
+      + String.raw`{"protocol":"dsh-tool-calls/v1","calls":[{"name":"bash","arguments":{"command":"echo \d+"}}]}`
+    expect(parseDelegatedToolCalls(preambledWithUnrelatedProtocol, tools)).toEqual([
+      { name: 'bash', arguments: JSON.stringify({ command: String.raw`echo \d+` }) },
+    ])
+
+    const reversedKeys = '我先读一下配置。\n'
+      + String.raw`{"calls":[{"name":"bash","arguments":{"command":"re.match(r'\{x\}', s)"}}],"protocol":"dsh-tool-calls/v1"}`
+    expect(parseDelegatedToolCalls(reversedKeys, tools)).toEqual([
+      { name: 'bash', arguments: JSON.stringify({ command: String.raw`re.match(r'\{x\}', s)` }) },
+    ])
+
+    const stringifiedArgs = JSON.stringify({
+      protocol: 'dsh-tool-calls/v1',
+      calls: [{ name: 'bash', arguments: String.raw`{"command":"grep '\{x\}' a"}` }],
+    })
+    expect(parseDelegatedToolCalls(stringifiedArgs, tools)).toEqual([
+      { name: 'bash', arguments: JSON.stringify({ command: String.raw`grep '\{x\}' a` }) },
+    ])
+  })
+
+  it.each([
+    ['unescaped inner quote', '{"protocol":"dsh-tool-calls/v1","calls":[{"name":"bash","arguments":{"command":"echo "hi""}}]}'],
+    ['truncated mid-call', '{"protocol":"dsh-tool-calls/v1","calls":[{"name":"read","arguments":{"file_path":"README.md"'],
+    ['truncated mid-protocol', '{"protocol":"dsh-tool-calls'],
+    ['truncated protocol with newline', '{"protocol":"dsh-tool-calls\n'],
+    ['trailing backslash at EOF', '{"protocol":"dsh-tool-calls/v1","calls":[{"name":"bash","arguments":{"command":"abc\\'],
+    ['raw literal newline in string', '{"protocol":"dsh-tool-calls/v1","calls":[{"name":"bash","arguments":{"command":"line1\nline2"}}]}'],
+    ['trailing comma', '{"protocol":"dsh-tool-calls/v1","calls":[{"name":"read","arguments":{}},]}'],
+    ['escaped slash malformed envelope', String.raw`{"protocol":"dsh-tool-calls\/v1","calls":[broken}`],
+    ['double-escaped slash marker', String.raw`{"protocol":"dsh-tool-calls\\/v1","calls":[{"name":"read","arguments":{}}]}`],
+    ['unicode-escaped protocol value', String.raw`broken {"protocol":"\u0064\u0073\u0068\u002d\u0074\u006f\u006f\u006c\u002d\u0063\u0061\u006c\u006c\u0073\u002f\u0076\u0031","calls":[broken`],
+    ['unicode-escaped protocol key', String.raw`{"\u0070rotocol":"dsh-tool-calls/v1","calls":[broken`],
+    ['duplicate protocol key smuggling', '{"protocol":"dsh-tool-calls/v1","calls":[{"name":"read","arguments":{}}],"protocol":"other"}'],
+    ['multiple concatenated envelopes', '{"protocol":"dsh-tool-calls/v1","calls":[{"name":"read","arguments":{"file_path":"a"}}]}\n{"protocol":"dsh-tool-calls/v1","calls":[{"name":"read","arguments":{"file_path":"b"}}]}'],
+  ])('fails closed instead of leaking raw JSON for unrecoverable malformed envelope: %s', (_label, response) => {
+    const tools = [
+      { name: 'read', description: 'Read a file.', parameters: { type: 'object' } },
+      { name: 'bash', description: 'Run shell.', parameters: { type: 'object' } },
+    ]
+    expect(hasDelegatedToolEnvelopeMarker(response)).toBe(true)
+    let caught: unknown
+    try {
+      parseDelegatedToolCalls(response, tools)
+    } catch (error) {
+      caught = error
+    }
+    expect(caught).toBeInstanceOf(Error)
+    expect((caught as Error).cause).toBe('protocol')
+  })
+
+  it('fails closed when a dsh-tool-calls/v1 envelope is emitted with no tools exposed', () => {
+    const response = '{"protocol":"dsh-tool-calls/v1","calls":[{"name":"read","arguments":{"file_path":"README.md"}}]}'
+    let caught: unknown
+    try {
+      parseDelegatedToolCalls(response, [])
+    } catch (error) {
+      caught = error
+    }
+    expect(caught).toBeInstanceOf(Error)
+    expect((caught as Error).cause).toBe('protocol')
+    expect((caught as Error).message).toMatch(/no tools were available/u)
+  })
+
+  it('does not false-positive on ordinary prose or TypeScript snippets discussing dsh-tool-calls/v1', () => {
+    const tools = [{ name: 'read', description: 'Read a file.', parameters: { type: 'object' } }]
+    const samples = [
+      "插件使用 `dsh-tool-calls/v1` 协议把模型输出转换成 DSH 工具调用。",
+      "export const DSH_TOOL_CALL_PROTOCOL = 'dsh-tool-calls/v1'",
+      "const envelope = { protocol: 'dsh-tool-calls/v1', calls: [] }",
+      'Result: {"protocol":"https","status":"ok"}',
+      '日志中出现了转义片段 {\\"protocol\\":\\"dsh-tool-calls/v1\\"}，需要排查解析逻辑。',
+    ]
+    for (const sample of samples) {
+      expect(hasDelegatedToolEnvelopeMarker(sample)).toBe(false)
+      expect(parseDelegatedToolCalls(sample, tools)).toBeUndefined()
+    }
+  })
+
+  it('handles large adversarial malformed inputs in linear time without throwing non-protocol errors', () => {
+    const tools = [{ name: 'read', description: 'Read a file.', parameters: { type: 'object' } }]
+    const adversarialBraces = `${'{'.repeat(40_000)}"protocol":"dsh-tool-calls/v1","calls":[`
+    let caught: unknown
+    try {
+      parseDelegatedToolCalls(adversarialBraces, tools)
+    } catch (error) {
+      caught = error
+    }
+    expect(caught).toBeInstanceOf(Error)
+    expect((caught as Error).cause).toBe('protocol')
+
+    const adversarialNested = `${'{'.repeat(40_000)}"protocol":"dsh-tool-calls/v1","calls":[${'}'.repeat(40_000)}`
+    let caughtNested: unknown
+    try {
+      parseDelegatedToolCalls(adversarialNested, tools)
+    } catch (error) {
+      caughtNested = error
+    }
+    expect(caughtNested).toBeInstanceOf(Error)
+    expect((caughtNested as Error).cause).toBe('protocol')
+
+    const adversarialQuotes = `${'"p'.repeat(40_000)} normal prose`
+    expect(hasDelegatedToolEnvelopeMarker(adversarialQuotes)).toBe(false)
+    expect(parseDelegatedToolCalls(adversarialQuotes, tools)).toBeUndefined()
   })
 })
