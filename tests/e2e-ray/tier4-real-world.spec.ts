@@ -2383,10 +2383,19 @@ describe('Tier 4 Real-World Multi-Feature Workload Scenarios (Scenarios #1–#9)
     await subHandle.dispose()
     expect(h.policy!.raySelf!.energySnapshot().ownerTokensUsed).toBeGreaterThanOrEqual(tokensBeforeSub + 1_500)
 
-    // 3. Cross windDown threshold (>= 8_500 tokens) -> free energy blocked, direct owner turn still allowed
-    const usedSoFar = h.policy!.raySelf!.energySnapshot().totalTokensUsed
-    if (usedSoFar < 8_600) {
-      h.policy!.raySelf!.energy.consumeOwnerEnergy(8_600 - usedSoFar, 'owner:s9-push-winddown')
+    // 3. Heavy owner load (> 2x dailyTokenCap) leaves free energy and windDown untouched;
+    //    crossing free-lane windDown threshold (>= 85% of 2_000 = 1_700 tokens) blocks free energy while owner turn remains allowed
+    const snapBeforeOwner = h.policy!.raySelf!.energySnapshot()
+    h.policy!.raySelf!.energy.consumeOwnerEnergy(snapBeforeOwner.dailyTokenCap * 2, 'owner:s9-heavy-owner')
+    const snapAfterOwner = h.policy!.raySelf!.energySnapshot()
+    expect(snapAfterOwner.windDown).toBe(false)
+    expect(snapAfterOwner.freeAllowanceTokens).toBe(2_000)
+    expect(h.policy!.raySelf!.energy.checkFreeEnergyBudget(100).allowed).toBe(true)
+
+    const freeThreshold = Math.max(1, Math.floor(snapAfterOwner.freeAllowanceTokens * 0.85))
+    const neededFree = Math.max(0, freeThreshold - snapAfterOwner.freeTokensUsed)
+    if (neededFree > 0) {
+      expect(h.policy!.raySelf!.tryConsumeFreeEnergy(neededFree, 'free:s9-push-winddown').ok).toBe(true)
     }
     expect(h.policy!.raySelf!.energySnapshot().windDown).toBe(true)
 

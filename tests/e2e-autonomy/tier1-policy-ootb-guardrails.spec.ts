@@ -1015,13 +1015,20 @@ describe('Tier 1 — F8: Relax Over-Broad Guards & Preserve Essential Guardrails
     }
   })
 
-  it('F8.6 preserves RayEnergyRuntime 85% windDown cap on free lane while preserving strict owner precedence', async () => {
+  it('F8.6 preserves RayEnergyRuntime 85% free-lane windDown cap regardless of owner load while preserving strict owner precedence', async () => {
     const h = await bootAutonomyHarness({ tracker })
     try {
       const energy = h.policy.raySelf!.energy
       const snap0 = energy.snapshot()
-      const windDownTokens = Math.floor(snap0.dailyTokenCap * 0.85)
-      energy.consumeOwnerEnergy(windDownTokens, 'owner-heavy-task')
+      energy.consumeOwnerEnergy(snap0.dailyTokenCap * 3, 'owner-heavy-task')
+      expect(energy.snapshot().windDown).toBe(false)
+      expect(energy.snapshot().freeAllowanceTokens).toBe(snap0.freeAllowanceTokens)
+      expect(energy.snapshot().freeRemainingTokens).toBe(snap0.freeAllowanceTokens)
+      expect(energy.checkFreeEnergyBudget(100).allowed).toBe(true)
+
+      const windDownTokens = Math.max(1, Math.floor(snap0.freeAllowanceTokens * 0.85))
+      expect(energy.tryConsumeFreeEnergy(windDownTokens, 'free-heavy-task').ok).toBe(true)
+      expect(energy.snapshot().windDown).toBe(true)
 
       const freeCheck = energy.checkFreeEnergyBudget(100)
       expect(freeCheck.allowed).toBe(false)

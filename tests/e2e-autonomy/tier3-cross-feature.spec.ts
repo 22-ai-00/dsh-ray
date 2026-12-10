@@ -278,7 +278,7 @@ describe('Tier 3 — Pairwise Cross-Feature Combinations (F2–F10)', () => {
     }
   })
 
-  it('T3.4 (F4 × F8): Free-energy 85% windDown halts reflection & idea exploration while foreground owner memory writes continue', async () => {
+  it('T3.4 (F4 × F8): Free-energy 85% windDown halts reflection & idea exploration while heavy owner load does not shrink free energy and owner writes continue', async () => {
     const h = await bootAutonomyHarness({
       tracker,
       delivery: false,
@@ -286,11 +286,19 @@ describe('Tier 3 — Pairwise Cross-Feature Combinations (F2–F10)', () => {
     })
     try {
       const energy = h.policy.raySelf!.energy
-      energy.consumeOwnerEnergy(Math.floor(energy.snapshot().dailyTokenCap * 0.85), 'owner-burst')
+      const snap0 = energy.snapshot()
+      energy.consumeOwnerEnergy(snap0.dailyTokenCap * 3, 'owner-burst')
+      expect(energy.snapshot().windDown).toBe(false)
+      expect(energy.snapshot().freeRemainingTokens).toBe(snap0.freeAllowanceTokens)
+
+      const freeThreshold = Math.max(1, Math.floor(snap0.freeAllowanceTokens * 0.85))
+      expect(energy.tryConsumeFreeEnergy(freeThreshold, 'free-burst').ok).toBe(true)
+      expect(energy.snapshot().windDown).toBe(true)
 
       const refl = h.proactive?.rayRunReflection('aftertaste')
       expect(refl?.ok).toBe(false)
       expect(refl?.skipped).toBe(true)
+      expect(refl?.reason).toBe('daily-energy-wind-down')
 
       const idea = h.proactive?.rayIngestIdea({
         source: 'dreaming',

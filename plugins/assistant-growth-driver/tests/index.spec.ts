@@ -2815,11 +2815,21 @@ describe('opt-in plugin source proposals', () => {
     expect(driver.health()).toMatchObject({ outcome: 'skipped', reason: 'policy:emergency-stop' })
     policy.setEmergencyStop({ enabled: false, actor: 'owner:test', reason: 'resume growth' })
 
-    // 5. 85% windDown skips wake
+    // 5. Heavy owner usage does NOT shrink free energy or trigger windDown
     const energy = policy.raySelf!.energy
-    const cap = energy.snapshot().dailyTokenCap
-    const needed = Math.max(0, Math.floor(cap * 0.85) - energy.snapshot().totalTokensUsed)
-    if (needed > 0) energy.consumeOwnerEnergy(needed, 'test-wind-down')
+    const snapBeforeOwner = energy.snapshot()
+    energy.consumeOwnerEnergy(snapBeforeOwner.dailyTokenCap * 3, 'test-owner-heavy')
+    expect(energy.snapshot().windDown).toBe(false)
+    expect(energy.snapshot().freeAllowanceTokens).toBe(snapBeforeOwner.freeAllowanceTokens)
+    await driver.wake()
+    expect(driver.health()).toMatchObject({ outcome: 'ran', reason: 'succeeded' })
+
+    // 6. 85% free-lane windDown skips wake
+    const snapBeforeFree = energy.snapshot()
+    const freeThreshold = Math.max(1, Math.floor(snapBeforeFree.freeAllowanceTokens * 0.85))
+    const neededFree = Math.max(0, freeThreshold - snapBeforeFree.freeTokensUsed)
+    if (neededFree > 0) expect(energy.tryConsumeFreeEnergy(neededFree, 'test-free-wind-down').ok).toBe(true)
+    expect(energy.snapshot().windDown).toBe(true)
     await driver.wake()
     expect(driver.health()).toMatchObject({ outcome: 'skipped', reason: 'budget:daily-energy-wind-down' })
 

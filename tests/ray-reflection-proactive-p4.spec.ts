@@ -295,12 +295,22 @@ describe('Ray P4 end-to-end: Kernel energy ledger, 4-cadence reflection, aspirat
     expect(activeGoalsAfterStage.length).toBeLessThanOrEqual(4)
     expect(raySelf.snapshot().selfModel.interests.find(i => i.id === 'int-stale')!.weight).toBeLessThan(0.5)
 
-    // 5. Exhaust free energy & verify wind-down blocks reflection while owner work stays unblocked
-    raySelf.energy.consumeOwnerEnergy(8_600, 'owner:p4-heavy-turn') // hits >85% of 10,000 cap -> windDown!
+    // 5. Heavy owner usage does NOT shrink free energy or trigger windDown; free-lane wind-down blocks reflection while owner work stays unblocked
+    const snapBeforeOwner = raySelf.energySnapshot()
+    raySelf.energy.consumeOwnerEnergy(snapBeforeOwner.dailyTokenCap * 3, 'owner:p4-heavy-turn')
+    expect(raySelf.energySnapshot().windDown).toBe(false)
+    expect(raySelf.energySnapshot().freeAllowanceTokens).toBe(snapBeforeOwner.freeAllowanceTokens)
+    expect(ctx.assistantProactive.rayRunReflection('aftertaste', { tokens: 50 })).toMatchObject({ ok: true })
+
+    const snapBeforeFree = raySelf.energySnapshot()
+    const freeThreshold = Math.max(1, Math.floor(snapBeforeFree.freeAllowanceTokens * 0.85))
+    const neededFree = Math.max(0, freeThreshold - snapBeforeFree.freeTokensUsed)
+    if (neededFree > 0) expect(raySelf.tryConsumeFreeEnergy(neededFree, 'free:p4-winddown').ok).toBe(true)
     expect(raySelf.energySnapshot().windDown).toBe(true)
     expect(raySelf.energy.checkOwnerEnergyBudget(1_000).allowed).toBe(true)
     const skippedRefl = ctx.assistantProactive.rayRunReflection('daily-diary', { tokens: 100 })!
     expect(skippedRefl.skipped).toBe(true)
+    expect(skippedRefl.reason).toBe('daily-energy-wind-down')
 
     // 6. Verify /learning growth grammar (leaving legacy /learning help unchanged), Card 2.0, and owner-console rayGrowthReport RPC
     expect(parseLearningCommand(' growth')).toEqual({ kind: 'growth' })

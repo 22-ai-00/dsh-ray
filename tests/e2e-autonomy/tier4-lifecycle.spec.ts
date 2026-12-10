@@ -507,13 +507,21 @@ describe('Tier 4 — Real-World Application Lifecycle Scenarios', () => {
       const energy = h.policy.raySelf!.energy
       expect(energy.tryConsumeFreeEnergy(200, 'growth-wake-1').ok).toBe(true)
 
-      // Push utilization to 85% windDown
-      const cap = energy.snapshot().dailyTokenCap
-      const alreadyUsed = energy.snapshot().totalTokensUsed
-      const needed = Math.max(0, Math.floor(cap * 0.85) - alreadyUsed)
-      if (needed > 0) {
-        energy.consumeOwnerEnergy(needed, 'owner-session-load')
+      // Heavy owner load must NOT shrink free allowance or trigger windDown
+      const snapBeforeOwner = energy.snapshot()
+      energy.consumeOwnerEnergy(snapBeforeOwner.dailyTokenCap * 3, 'owner-session-load')
+      expect(energy.snapshot().windDown).toBe(false)
+      expect(energy.snapshot().freeAllowanceTokens).toBe(snapBeforeOwner.freeAllowanceTokens)
+      expect(energy.checkFreeEnergyBudget(100).allowed).toBe(true)
+
+      // Push free-lane utilization to 85% windDown
+      const snapBeforeFree = energy.snapshot()
+      const freeThreshold = Math.max(1, Math.floor(snapBeforeFree.freeAllowanceTokens * 0.85))
+      const neededFree = Math.max(0, freeThreshold - snapBeforeFree.freeTokensUsed)
+      if (neededFree > 0) {
+        expect(energy.tryConsumeFreeEnergy(neededFree, 'free-wind-down-load').ok).toBe(true)
       }
+      expect(energy.snapshot().windDown).toBe(true)
       const halted = energy.tryConsumeFreeEnergy(100, 'growth-wake-2')
       expect(halted.ok).toBe(false)
 

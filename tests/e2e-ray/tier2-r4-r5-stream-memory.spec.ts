@@ -699,7 +699,7 @@ describe('Tier 2 — F16: Controlled Workers BVA, Energy Exhaustion & Isolation'
     }
   })
 
-  it('T2-F16-02: Energy cap exhaustion & subagent energy bypass attempt blocked', async () => {
+  it('T2-F16-02: Owner subagent load leaves free lane unstarved while worker-free subagent exhaustion triggers windDown and preserves owner precedence', async () => {
     const ws = await workspaceTracker.create('t2-f16-02-')
     const kernelDir = join(ws.rayHome, 'kernel')
     mkdirSync(kernelDir, { recursive: true })
@@ -713,11 +713,17 @@ describe('Tier 2 — F16: Controlled Workers BVA, Energy Exhaustion & Isolation'
       workspace: ws,
       policy: { rules: buildPolicyRules(ws.workspace) },
       delivery: true,
-      llmStream: async function* () {
+      llmStream: async function* (options) {
+        const textIn = flattenMessagesText(options.messages)
+        const usage = textIn.includes('自由泳道子代理耗尽自由精力')
+          ? { inputTokens: 60, outputTokens: 30, totalTokens: 90 }
+          : textIn.includes('消耗精力直到上限')
+            ? { inputTokens: 320, outputTokens: 200, totalTokens: 520 }
+            : { inputTokens: 10, outputTokens: 10, totalTokens: 20 }
         yield { type: 'block-start', index: 0, blockType: 'text' }
         yield { type: 'text-delta', index: 0, text: '高耗能子代理回复' }
         yield { type: 'block-end', index: 0, block: { type: 'text', text: '高耗能子代理回复' } }
-        yield { type: 'usage', usage: { inputTokens: 320, outputTokens: 200, totalTokens: 520 } }
+        yield { type: 'usage', usage }
         yield { type: 'finish', reason: { kind: 'stop' } }
       },
     })
@@ -730,10 +736,10 @@ describe('Tier 2 — F16: Controlled Workers BVA, Energy Exhaustion & Isolation'
     const sid = findActiveSessionByConversationMatch(ws, 'oc_owner')
     const frontHandle = await harness.ctx.agents.resume({ resumeSessionId: SessionId(sid) })
 
-    // Subagent consumes 520 tokens, exhausting 500 dailyTokenCap
+    // 1. Owner-parented subagent consumes 520 tokens (> 500 dailyTokenCap) -> must NOT trigger windDown or starve free lane
     const subHandle = await harness.ctx.agents.create({
       sessionId: SessionId('subagent-drain-cap'),
-      meta: { cwd: ws.workspace, agentPreset: 'standard', origin: 'subagent' },
+      meta: { cwd: ws.workspace, agentPreset: 'standard', origin: 'subagent', delegationDepth: 1, parentSession: sid },
       agentOptions: { provider: 'mock', model: 'ray-fast' },
     })
     try {
@@ -749,20 +755,68 @@ describe('Tier 2 — F16: Controlled Workers BVA, Energy Exhaustion & Isolation'
     }
 
     try {
-      const snap = harness.policy!.raySelf!.energySnapshot()
-      expect(snap.ownerTokensUsed).toBeGreaterThanOrEqual(520)
-      expect(snap.remainingDailyTokens).toBe(0)
-      expect(snap.windDown).toBe(true)
+      const snapAfterOwnerSub = harness.policy!.raySelf!.energySnapshot()
+      expect(snapAfterOwnerSub.ownerTokensUsed).toBeGreaterThanOrEqual(520)
+      expect(snapAfterOwnerSub.freeAllowanceTokens).toBe(100)
+      expect(snapAfterOwnerSub.freeRemainingTokens).toBe(100)
+      expect(snapAfterOwnerSub.remainingDailyTokens).toBe(100)
+      expect(snapAfterOwnerSub.windDown).toBe(false)
+
+      // Free lane remains runnable after owner load > dailyTokenCap
+      const workerRuntime = delivery.workerTicketsRuntime()!
+      const freeAllowedTicket = await workerRuntime.dispatchTicket(frontHandle.agent, {
+        title: 'owner超限后自由泳道派单',
+        objective: '验证 owner 超限不饿死自由泳道',
+        lane: 'free',
+        tokenBudget: 10,
+      })
+      expect(freeAllowedTicket.status).toBe('running')
+      await delivery.whenIdle()
+      await waitUntil(
+        'free-worker-settled',
+        () => delivery.listRayWorkerTickets().filter(t => t.status === 'running').length === 0,
+      )
+      expect(harness.policy!.raySelf!.getSessionRole(freeAllowedTicket.sessionId)).toBe('worker-free')
+
+      // 2. worker-free-parented subagent exhausts free allowance -> triggers windDown and blocks free lane while owner lane still runs
+      const subFreeHandle = await harness.ctx.agents.create({
+        sessionId: SessionId('subagent-free-drain'),
+        meta: {
+          cwd: ws.workspace,
+          agentPreset: 'standard',
+          origin: 'subagent',
+          delegationDepth: 1,
+          parentSession: freeAllowedTicket.sessionId,
+        },
+        agentOptions: { provider: 'mock', model: 'ray-fast' },
+      })
+      try {
+        subFreeHandle.agent.followup(
+          createUserMessage({
+            content: [{ type: 'text', text: '自由泳道子代理耗尽自由精力' }],
+            source: { kind: 'user' },
+          }),
+        )
+        await subFreeHandle.agent.whenIdle()
+      } finally {
+        await subFreeHandle.dispose()
+      }
+
+      const snapAfterFreeSub = harness.policy!.raySelf!.energySnapshot()
+      expect(snapAfterFreeSub.freeTokensUsed).toBeGreaterThanOrEqual(100)
+      expect(snapAfterFreeSub.freeRemainingTokens).toBe(0)
+      expect(snapAfterFreeSub.remainingDailyTokens).toBe(0)
+      expect(snapAfterFreeSub.windDown).toBe(true)
 
       await expect(
-        delivery.workerTicketsRuntime()!.dispatchTicket(frontHandle.agent, {
+        workerRuntime.dispatchTicket(frontHandle.agent, {
           title: '耗尽后自主派单',
           objective: '自由精力耗尽时自主任务应拒绝派单',
           lane: 'free',
         }),
-      ).rejects.toThrow(/free energy budget exhausted/i)
+      ).rejects.toThrow(/free energy budget exhausted \(daily-energy-wind-down\)/i)
 
-      const ownerTicket = await delivery.workerTicketsRuntime()!.dispatchTicket(frontHandle.agent, {
+      const ownerTicket = await workerRuntime.dispatchTicket(frontHandle.agent, {
         title: '耗尽后主人派单',
         objective: '正常主人任务不受每日上限拦截',
         lane: 'owner',

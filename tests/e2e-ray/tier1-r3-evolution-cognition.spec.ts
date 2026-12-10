@@ -821,7 +821,7 @@ describe('Tier 1 R3: Open-Ended Autonomous Evolution, Cognition & 11-Metric Tele
       expect(ideas.some(i => i.topic === '图数据库索引' && i.source === 'reflection')).toBe(true)
     })
 
-    it('T1-F12-04: windDown (>=85% daily cap) and exhausted free energy skip reflections without blocking owner budget', async () => {
+    it('T1-F12-04: free-lane windDown (>=85% free allowance) and exhausted free energy skip reflections while heavy owner load leaves free lane and owner budget intact', async () => {
       const harness = await bootTrackedHarness({
         proactive: true,
         policy: { toolDefaultEffect: 'allow' },
@@ -840,17 +840,25 @@ describe('Tier 1 R3: Open-Ended Autonomous Evolution, Cognition & 11-Metric Tele
       })
       raySelf.applyOwnerKernelDecision(proposal.proposalId, 'approved', 'owner:t1:energy-bva')
 
-      // Part A: Free energy exhausted while total usage < 85% windDown
-      const free1 = raySelf.tryConsumeFreeEnergy(1_900, 'test:free-drain')
+      // Part A: Heavy owner load (> dailyTokenCap) leaves freeAllowanceTokens/freeRemainingTokens intact and windDown=false
+      raySelf.energy.consumeOwnerEnergy(25_000, 'test:owner-heavy')
+      const afterOwnerSnap = raySelf.energySnapshot()
+      expect(afterOwnerSnap.windDown).toBe(false)
+      expect(afterOwnerSnap.freeAllowanceTokens).toBe(2_000)
+      expect(afterOwnerSnap.freeRemainingTokens).toBe(2_000)
+
+      // Part B: Free energy exhausted while free usage < 85% windDown (1500 < 1700)
+      const free1 = raySelf.tryConsumeFreeEnergy(1_500, 'test:free-drain')
       expect(free1.ok).toBe(true)
       expect(raySelf.energySnapshot().windDown).toBe(false)
-      const skippedExhausted = proactive.rayRunReflection('aftertaste', { tokens: 200 })
+      const skippedExhausted = proactive.rayRunReflection('aftertaste', { tokens: 600 })
       expect(skippedExhausted?.ok).toBe(false)
       expect(skippedExhausted?.skipped).toBe(true)
       expect(skippedExhausted?.reason).toBe('free-energy-exhausted')
 
-      // Part B: Owner usage pushes total >= 85% (1900 + 6600 = 8500) -> windDown skips reflection, owner still allowed
-      raySelf.energy.consumeOwnerEnergy(6_600, 'test:owner-heavy')
+      // Part C: Free usage crosses 85% free-lane windDown (1500 + 200 = 1700) -> windDown skips reflection, owner still allowed
+      const free2 = raySelf.tryConsumeFreeEnergy(200, 'test:free-winddown')
+      expect(free2.ok).toBe(true)
       expect(raySelf.energySnapshot().windDown).toBe(true)
       expect(raySelf.energy.checkOwnerEnergyBudget(1_000).allowed).toBe(true)
 

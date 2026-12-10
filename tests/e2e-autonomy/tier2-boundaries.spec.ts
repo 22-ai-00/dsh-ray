@@ -524,19 +524,29 @@ describe('Tier 2 — F3 Boundaries: Supersedes, CAS Versions, Multi-Hop Chains &
 })
 
 describe('Tier 2 — F4 Boundaries: Reflection Energy Limits, Idea Tiers & Dreaming Retirement', () => {
-  it('T2-F4.1 reflection defers gracefully when free energy is exhausted (85% windDown)', async () => {
+  it('T2-F4.1 reflection defers gracefully on 85% free-lane windDown while ignoring heavy owner load', async () => {
     const h = await bootAutonomyHarness({
       tracker,
       proactive: { reflection: { provider: 'mock', model: 'ray-fast', schedulerIntervalMs: 0 } },
     })
     try {
       const energy = h.policy.raySelf!.energy
-      const cap = energy.snapshot().dailyTokenCap
-      energy.consumeOwnerEnergy(Math.floor(cap * 0.85), 'exhaust-free-lane')
+      const snap0 = energy.snapshot()
+      energy.consumeOwnerEnergy(snap0.dailyTokenCap * 3, 'owner-heavy-load')
+      expect(energy.snapshot().windDown).toBe(false)
+      expect(energy.snapshot().freeAllowanceTokens).toBe(snap0.freeAllowanceTokens)
+      expect(h.proactive?.rayRunReflection('aftertaste', { tokens: 50 })?.ok).toBe(true)
+
+      const snap1 = energy.snapshot()
+      const freeThreshold = Math.max(1, Math.floor(snap1.freeAllowanceTokens * 0.85))
+      const neededFree = Math.max(0, freeThreshold - snap1.freeTokensUsed)
+      if (neededFree > 0) expect(energy.tryConsumeFreeEnergy(neededFree, 'exhaust-free-lane').ok).toBe(true)
+      expect(energy.snapshot().windDown).toBe(true)
 
       const res = h.proactive?.rayRunReflection('aftertaste')
       expect(res?.ok).toBe(false)
       expect(res?.skipped).toBe(true)
+      expect(res?.reason).toBe('daily-energy-wind-down')
     } finally {
       await h.dispose()
     }
@@ -1106,19 +1116,25 @@ describe('Tier 2 — F8 Boundaries: Kernel Path Traversal, Energy Boundary, Veto
     }
   })
 
-  it('T2-F8.4 RayEnergyRuntime triggers windDown at exact Math.floor(dailyTokenCap * 0.85) boundary', async () => {
+  it('T2-F8.4 RayEnergyRuntime triggers windDown at exact Math.floor(freeAllowanceTokens * 0.85) boundary regardless of owner load', async () => {
     const h = await bootAutonomyHarness({ tracker })
     try {
       const energy = h.policy.raySelf!.energy
-      const cap = energy.snapshot().dailyTokenCap
-      const threshold = Math.floor(cap * 0.85)
-      energy.consumeOwnerEnergy(threshold - 1, 'just-below-threshold')
+      const snap0 = energy.snapshot()
+      energy.consumeOwnerEnergy(snap0.dailyTokenCap * 3, 'owner-heavy-unrelated')
+      expect(energy.snapshot().windDown).toBe(false)
+      expect(energy.snapshot().freeAllowanceTokens).toBe(snap0.freeAllowanceTokens)
+      expect(energy.snapshot().freeRemainingTokens).toBe(snap0.freeAllowanceTokens)
+
+      const threshold = Math.max(1, Math.floor(snap0.freeAllowanceTokens * 0.85))
+      expect(energy.tryConsumeFreeEnergy(threshold - 1, 'just-below-threshold').ok).toBe(true)
       expect(energy.snapshot().windDown).toBe(false)
       expect(energy.checkFreeEnergyBudget(1).allowed).toBe(true)
 
-      energy.consumeOwnerEnergy(1, 'hit-exact-threshold')
+      expect(energy.tryConsumeFreeEnergy(1, 'hit-exact-threshold').ok).toBe(true)
       expect(energy.snapshot().windDown).toBe(true)
       expect(energy.checkFreeEnergyBudget(1).reason).toBe('daily-energy-wind-down')
+      expect(energy.checkOwnerEnergyBudget(1).allowed).toBe(true)
     } finally {
       await h.dispose()
     }

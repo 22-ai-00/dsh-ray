@@ -1811,7 +1811,7 @@ describe('Tier 2 R3: Multi-Plugin Evolution, Cognitive Loop & Telemetry Integrat
       expect(recent.some(r => r.cadence === 'weekly-review')).toBe(true)
     })
 
-    it('T2-F12-05: high owner-token load triggers windDown (85%) mid-session, skipping reflections while allowing owner chat', async () => {
+    it('T2-F12-05: high owner-token load leaves free allowance and windDown untouched, while free-lane windDown (85%) skips reflections and allows owner chat', async () => {
       const ws = await createTrackedWorkspace('ray-t2-f12-05-')
       const harness = await bootTrackedHarness({
         workspace: ws,
@@ -1826,7 +1826,7 @@ describe('Tier 2 R3: Multi-Plugin Evolution, Cognitive Loop & Telemetry Integrat
           yield { type: 'block-start', index: 0, blockType: 'text' }
           yield { type: 'text-delta', index: 0, text }
           yield { type: 'block-end', index: 0, block: { type: 'text', text } }
-          yield { type: 'usage', usage: { inputTokens: 1_200, outputTokens: 600, totalTokens: 1_800 } }
+          yield { type: 'usage', usage: { inputTokens: 1_500, outputTokens: 700, totalTokens: 2_200 } }
           yield { type: 'finish', reason: { kind: 'stop' } }
         },
       })
@@ -1845,7 +1845,7 @@ describe('Tier 2 R3: Multi-Plugin Evolution, Cognitive Loop & Telemetry Integrat
         section: 'energy',
         summary: 'T2 调整每日精力上限为 2000',
         patch: { dailyTokenCap: 2_000, freeEnergyRatioBp: 1_500 },
-        reason: '验证 85% windDown 保护 owner 对话',
+        reason: '验证 owner 高负载不压缩自由精力，且 85% 自由精力 windDown 保护 owner 对话',
       })
       harness.policy.raySelf.applyOwnerKernelDecision(prop.proposalId, 'approved', 'owner:t2:winddown')
 
@@ -1853,10 +1853,23 @@ describe('Tier 2 R3: Multi-Plugin Evolution, Cognitive Loop & Telemetry Integrat
       await driveDelivery(harness)
 
       const heavySnap = harness.policy.raySelf.energySnapshot()
-      expect(heavySnap.ownerTokensUsed).toBeGreaterThanOrEqual(1_800)
-      expect(heavySnap.windDown).toBe(true)
+      expect(heavySnap.ownerTokensUsed).toBeGreaterThanOrEqual(2_200)
+      expect(heavySnap.freeAllowanceTokens).toBe(300)
+      expect(heavySnap.freeRemainingTokens).toBe(300)
+      expect(heavySnap.windDown).toBe(false)
 
-      const skipped = harness.proactive.rayRunReflection('daily-diary', { tokens: 100 })
+      const activeRefl = harness.proactive.rayRunReflection('daily-diary', { tokens: 100 })
+      expect(activeRefl?.ok).toBe(true)
+
+      const snapBeforeFreeWindDown = harness.policy.raySelf.energySnapshot()
+      const freeThreshold = Math.max(1, Math.floor(snapBeforeFreeWindDown.freeAllowanceTokens * 0.85))
+      const neededFree = Math.max(0, freeThreshold - snapBeforeFreeWindDown.freeTokensUsed)
+      if (neededFree > 0) {
+        expect(harness.policy.raySelf.tryConsumeFreeEnergy(neededFree, 'test:free-winddown').ok).toBe(true)
+      }
+      expect(harness.policy.raySelf.energySnapshot().windDown).toBe(true)
+
+      const skipped = harness.proactive.rayRunReflection('daily-diary', { tokens: 50 })
       expect(skipped?.ok).toBe(false)
       expect(skipped?.skipped).toBe(true)
       expect(skipped?.reason).toBe('daily-energy-wind-down')

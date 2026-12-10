@@ -321,11 +321,16 @@ describe('autonomous-local memory learning', () => {
     await new Promise(resolve => setTimeout(resolve, 50))
     expect(f.adapter.requests).toHaveLength(0)
 
-    // 2. Free energy exhaustion defers without error.
+    // 2. Heavy owner usage does not trigger windDown or block free energy; free-lane exhaustion defers cleanly.
     f.policy.setEmergencyStop({ enabled: false, actor: 'owner', reason: 'resume-test' })
+    const snapBeforeOwner = f.policy.raySelf!.energySnapshot()
+    f.policy.raySelf!.consumeOwnerEnergy(snapBeforeOwner.dailyTokenCap * 3, 'owner-heavy-unrelated')
+    expect(f.policy.raySelf!.energySnapshot().windDown).toBe(false)
+    expect(f.policy.raySelf!.checkFreeEnergyBudget(1000).allowed).toBe(true)
+
     const energySpy = vi.spyOn(f.policy.raySelf!, 'checkFreeEnergyBudget').mockReturnValue({
       allowed: false,
-      reason: 'free-energy-wind-down',
+      reason: 'daily-energy-wind-down',
       lane: 'free',
       windDown: true,
       freeRemainingTokens: 0,
@@ -342,7 +347,7 @@ describe('autonomous-local memory learning', () => {
       lane: 'free',
       windDown: false,
       freeRemainingTokens: 100_000,
-      remainingDailyTokens: 500_000,
+      remainingDailyTokens: 100_000,
     })
     f.memory.consolidateMemories({
       consolidationId: 'seed-dup',
@@ -573,7 +578,7 @@ describe('autonomous-local memory learning', () => {
     const requestsBefore = adapter.requests.length
     const energySpy = vi.spyOn(ctx.assistantPolicy.raySelf!, 'checkFreeEnergyBudget').mockReturnValue({
       allowed: false,
-      reason: 'free-energy-wind-down',
+      reason: 'daily-energy-wind-down',
       lane: 'free',
       windDown: true,
       freeRemainingTokens: 0,
@@ -593,7 +598,7 @@ describe('autonomous-local memory learning', () => {
       lane: 'free',
       windDown: false,
       freeRemainingTokens: 100_000,
-      remainingDailyTokens: 500_000,
+      remainingDailyTokens: 100_000,
     })
     await ctx.assistantAutomations.tick()
 

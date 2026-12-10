@@ -312,7 +312,8 @@ describe('M4.2 persistent worker governance, rollup, wakeup and sync mirrors', (
       message: 'Resume now',
     })).rejects.toThrow(/concurrent/i)
 
-    // Hand back Worker Two, exceed dailyTokenCap (500) via real session/event accounting -> free lane rejects under windDown, while owner revival still succeeds
+    // Hand back Worker Two, exceed dailyTokenCap (500) via owner session/event accounting -> free lane MUST stay unstarved and windDown === false;
+    // then exceed free-lane 85% windDown via real worker-free session/event accounting -> free lane rejects under windDown while owner revival still succeeds
     const secondHandle = getWorkerHandle(second.ticketId)!
     await workers.handbackTicket(secondHandle.agent, {
       reason: 'done enough',
@@ -323,18 +324,61 @@ describe('M4.2 persistent worker governance, rollup, wakeup and sync mirrors', (
       step: 1,
       message: {
         role: 'assistant',
-        content: [{ type: 'text', text: 'exhaust daily cap' }],
+        content: [{ type: 'text', text: 'exhaust daily cap on owner lane' }],
         source: { provider: 'mock', model: 'delivery-model' },
         usage: { inputTokens: 500, outputTokens: 0 },
       },
       stream: [],
     } as never, { surfaceOp: 'append' })
+    const raySelf = (ctx.get('assistantPolicy' as never) as {
+      raySelf?: {
+        energySnapshot: () => {
+          ownerTokensUsed: number
+          freeAllowanceTokens: number
+          freeRemainingTokens: number
+          windDown: boolean
+        }
+      }
+    } | undefined)?.raySelf
+    const snapAfterOwner = raySelf?.energySnapshot()
+    expect(snapAfterOwner?.ownerTokensUsed).toBeGreaterThanOrEqual(500)
+    expect(snapAfterOwner?.windDown).toBe(false)
+    expect(snapAfterOwner?.freeAllowanceTokens).toBe(50)
+    expect(snapAfterOwner?.freeRemainingTokens).toBe(50)
+
+    const freeWorker = await workers.dispatchTicket(frontHandle.agent, {
+      title: 'Free Worker After Owner Cap',
+      objective: 'Owner usage past dailyTokenCap does not starve free lane',
+      lane: 'free',
+      tokenBudget: 10,
+    })
+    expect(freeWorker.status).toBe('running')
+    const freeWorkerHandle = getWorkerHandle(freeWorker.ticketId)!
+    freeWorkerHandle.agent.session.append('assistant/message', {
+      turn: 1,
+      step: 1,
+      message: {
+        role: 'assistant',
+        content: [{ type: 'text', text: 'cross 85% free-lane windDown' }],
+        source: { provider: 'mock', model: 'delivery-model' },
+        usage: { inputTokens: 43, outputTokens: 0 },
+      },
+      stream: [],
+    } as never, { surfaceOp: 'append' })
+    if (workers.getTicket(freeWorker.ticketId)?.status === 'running') {
+      await workers.handbackTicket(freeWorkerHandle.agent, {
+        reason: 'free lane crossed windDown',
+        summary: 'handed back after free windDown',
+      })
+    }
+    expect(raySelf?.energySnapshot().windDown).toBe(true)
+
     await expect(workers.dispatchTicket(frontHandle.agent, {
       title: 'Free Worker After WindDown',
       objective: 'Autonomous free exploration still stops at windDown',
       lane: 'free',
       tokenBudget: 10,
-    })).rejects.toThrow(/free energy budget exhausted/i)
+    })).rejects.toThrow(/free energy budget exhausted \(daily-energy-wind-down\)/i)
     const revived = await workers.followupTicket(frontHandle.agent, {
       ticketId: first.ticketId,
       message: 'Resume owner work past dailyTokenCap',
@@ -817,7 +861,7 @@ const rt = new RayWorkerTicketRuntime({
   isOwnerSessionAgent: () => true,
   getRaySelf: () => ({
     energySnapshot: () => ({ maxConcurrentWorkers: 1 }),
-    checkOwnerEnergyBudget: () => ({ allowed: true, reason: 'owner-priority', lane: 'owner', windDown: false, freeRemainingTokens: 100, remainingDailyTokens: 1000 }),
+    checkOwnerEnergyBudget: () => ({ allowed: true, reason: 'owner-priority', lane: 'owner', windDown: false, freeRemainingTokens: 100, remainingDailyTokens: 100 }),
   }),
   publishNarration: () => true,
 });

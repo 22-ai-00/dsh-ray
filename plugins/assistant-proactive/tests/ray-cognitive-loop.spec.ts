@@ -333,9 +333,18 @@ describe('RayCognitiveLoopRuntime M3.2 scheduler, human-message filter, LLM expl
     expect(reactAnnoyed.tuning.naturalMentionThreshold).toBeGreaterThan(0.55)
     expect(existsSync(loop2.tuningPath)).toBe(true)
 
-    // windDown blocks new reflections
-    const cap = ctx2.assistantPolicy.raySelf!.energySnapshot().dailyTokenCap
-    ctx2.assistantPolicy.raySelf!.energy.consumeOwnerEnergy(Math.ceil(cap * 0.9), 'heavy-turn')
+    // Heavy owner usage does NOT shrink free energy or trigger windDown
+    const snapBeforeOwner = ctx2.assistantPolicy.raySelf!.energySnapshot()
+    ctx2.assistantPolicy.raySelf!.energy.consumeOwnerEnergy(snapBeforeOwner.dailyTokenCap * 3, 'heavy-turn')
+    expect(ctx2.assistantPolicy.raySelf!.energySnapshot().windDown).toBe(false)
+    expect(ctx2.assistantPolicy.raySelf!.energySnapshot().freeAllowanceTokens).toBe(snapBeforeOwner.freeAllowanceTokens)
+    expect(loop2.runReflection('aftertaste', { tokens: 50 })).toMatchObject({ ok: true })
+
+    // Free-lane windDown blocks new reflections while owner work remains unaffected
+    const snapBeforeFree = ctx2.assistantPolicy.raySelf!.energySnapshot()
+    const freeThreshold = Math.max(1, Math.floor(snapBeforeFree.freeAllowanceTokens * 0.85))
+    const neededFree = Math.max(0, freeThreshold - snapBeforeFree.freeTokensUsed)
+    if (neededFree > 0) expect(ctx2.assistantPolicy.raySelf!.tryConsumeFreeEnergy(neededFree, 'free-winddown').ok).toBe(true)
     expect(ctx2.assistantPolicy.raySelf!.energySnapshot().windDown).toBe(true)
     const skipped = loop2.runReflection('daily-diary', { tokens: 100 })
     expect(skipped).toMatchObject({ ok: false, skipped: true, reason: 'daily-energy-wind-down' })

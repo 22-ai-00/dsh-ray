@@ -898,7 +898,14 @@ describe('cold start, pre-gates, personalMemory recall and owner idea transition
     const workspace = root()
     const { ctx, fakes } = fakeContext()
     const evidenceRef = acceptanceDigest(fakes.projection!).slice(0, 64)
-    fakes.agents.create = (dreamingAgents({ workspace, preset: 'primary', evidenceRef }).create) as never
+    let ideaSeq = 0
+    fakes.agents.create = ((...args: Parameters<ReturnType<typeof dreamingAgents>['create']>) =>
+      dreamingAgents({
+        workspace,
+        preset: 'primary',
+        evidenceRef,
+        summary: `Playful idea #${++ideaSeq}`,
+      }).create(...args)) as never
 
     const policyState = { emergencyStop: false, authorizeEffect: 'allow' as 'allow' | 'deny' }
     const policy = makePolicyMock()
@@ -1049,7 +1056,14 @@ describe('cold start, pre-gates, personalMemory recall and owner idea transition
 
     const { ctx, fakes } = fakeContext()
     const evidenceRef = acceptanceDigest(fakes.projection!).slice(0, 64)
-    fakes.agents.create = (dreamingAgents({ workspace, preset: 'primary', evidenceRef }).create) as never
+    let ideaSeq = 0
+    fakes.agents.create = ((...args: Parameters<ReturnType<typeof dreamingAgents>['create']>) =>
+      dreamingAgents({
+        workspace,
+        preset: 'primary',
+        evidenceRef,
+        summary: `Playful idea #${++ideaSeq}`,
+      }).create(...args)) as never
 
     const policyCtx = new Context()
     contexts.push(policyCtx)
@@ -1112,9 +1126,20 @@ describe('cold start, pre-gates, personalMemory recall and owner idea transition
     })
     policyStub.getEmergencyStop = () => ({ enabled: false })
 
-    // Exhaust owner energy -> windDown blocks dreaming (Invariant I3)
-    const cap = raySelf.energySnapshot().dailyTokenCap
-    raySelf.energy.consumeOwnerEnergy(Math.ceil(cap * 0.9), 'heavy-turn')
+    // Heavy owner usage MUST NOT shrink free allowance or trigger windDown
+    const beforeOwnerSnap = raySelf.energySnapshot()
+    raySelf.energy.consumeOwnerEnergy(beforeOwnerSnap.dailyTokenCap * 3, 'heavy-turn')
+    const afterOwnerSnap = raySelf.energySnapshot()
+    expect(afterOwnerSnap.windDown).toBe(false)
+    expect(afterOwnerSnap.freeAllowanceTokens).toBe(beforeOwnerSnap.freeAllowanceTokens)
+    const afterOwnerRes = await executor.execute(executorInput(fakes, 'occ-after-heavy-owner'))
+    expect(afterOwnerRes).toMatchObject({ outcome: 'succeeded', sideEffectState: 'possible' })
+
+    // Exhaust free lane to 85% windDown -> blocks dreaming while keeping owner priority
+    const beforeFreeSnap = raySelf.energySnapshot()
+    const freeThreshold = Math.max(1, Math.floor(beforeFreeSnap.freeAllowanceTokens * 0.85))
+    const neededFree = Math.max(0, freeThreshold - beforeFreeSnap.freeTokensUsed)
+    if (neededFree > 0) expect(raySelf.tryConsumeFreeEnergy(neededFree, 'drain-free-winddown').ok).toBe(true)
     expect(raySelf.energySnapshot().windDown).toBe(true)
     const windDownRes = await executor.execute(executorInput(fakes, 'occ-wind-down'))
     expect(windDownRes).toMatchObject({

@@ -749,10 +749,29 @@ describe('fresh rc.1 automation Agent runner', () => {
     })
     policy.setEmergencyStop({ enabled: false, actor: 'owner:test', reason: 'resume' })
 
-    // 4. windDown fails closed as budget reservation
-    const snap = policy.raySelf!.energySnapshot()
-    policy.raySelf!.consumeOwnerEnergy(Math.floor(snap.dailyTokenCap * 0.85), 'owner-heavy')
-    await expect(runner.run(stoppedInput)).rejects.toMatchObject({
+    // 4. Heavy owner usage does NOT shrink free energy or trigger windDown
+    const snapBeforeOwner = policy.raySelf!.energySnapshot()
+    policy.raySelf!.consumeOwnerEnergy(snapBeforeOwner.dailyTokenCap * 3, 'owner-heavy')
+    const snapAfterOwner = policy.raySelf!.energySnapshot()
+    expect(snapAfterOwner.windDown).toBe(false)
+    expect(snapAfterOwner.freeAllowanceTokens).toBe(snapBeforeOwner.freeAllowanceTokens)
+    const afterOwnerInput = input(definition({ allowedTools: [] }))
+    afterOwnerInput.automation = { ...afterOwnerInput.automation, id: 'dream-ok', owner: 'assistant-dreaming' }
+    afterOwnerInput.occurrence = { ...afterOwnerInput.occurrence, id: 'occ-owner-heavy' }
+    afterOwnerInput.sessionId = 'automation-occ-owner-heavy'
+    await expect(runner.run(afterOwnerInput)).resolves.toMatchObject({ outcome: 'succeeded' })
+
+    // 5. Free-lane 85% windDown fails closed as budget reservation
+    const snapBeforeFree = policy.raySelf!.energySnapshot()
+    const freeThreshold = Math.max(1, Math.floor(snapBeforeFree.freeAllowanceTokens * 0.85))
+    const neededFree = Math.max(0, freeThreshold - snapBeforeFree.freeTokensUsed)
+    if (neededFree > 0) expect(policy.raySelf!.tryConsumeFreeEnergy(neededFree, 'free-heavy').ok).toBe(true)
+    expect(policy.raySelf!.energySnapshot().windDown).toBe(true)
+    const windDownInput = input(definition({ allowedTools: [] }))
+    windDownInput.automation = { ...windDownInput.automation, id: 'dream-ok', owner: 'assistant-dreaming' }
+    windDownInput.occurrence = { ...windDownInput.occurrence, id: 'occ-wind-down' }
+    windDownInput.sessionId = 'automation-occ-wind-down'
+    await expect(runner.run(windDownInput)).rejects.toMatchObject({
       diagnostic: {
         failureClass: 'budget', failurePhase: 'budget-reservation', failureCode: 'daily-energy-wind-down',
         budgetSettlementState: 'not-required',

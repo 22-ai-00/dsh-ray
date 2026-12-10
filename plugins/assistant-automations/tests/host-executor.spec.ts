@@ -823,10 +823,25 @@ describe('Host automation execution contract', () => {
     })
     policy.setEmergencyStop({ enabled: false, actor: 'owner:test', reason: 'resume' })
 
-    // 5. windDown fails closed as budget reservation
-    const snap = policy.raySelf!.energySnapshot()
-    policy.raySelf!.consumeOwnerEnergy(Math.floor(snap.dailyTokenCap * 0.85), 'owner-heavy')
-    await expect(runner.run(stoppedInput)).rejects.toMatchObject({
+    // 5. Heavy owner usage does NOT reduce freeAllowanceTokens or trigger windDown
+    const snapBeforeOwner = policy.raySelf!.energySnapshot()
+    policy.raySelf!.consumeOwnerEnergy(snapBeforeOwner.dailyTokenCap * 3, 'owner-heavy')
+    const snapAfterOwner = policy.raySelf!.energySnapshot()
+    expect(snapAfterOwner.windDown).toBe(false)
+    expect(snapAfterOwner.freeAllowanceTokens).toBe(snapBeforeOwner.freeAllowanceTokens)
+    const afterOwnerInput = runnerInput(unbudgetedDef, { automationId: 'growth-usage-scan', occurrenceId: 'occ-4' })
+    afterOwnerInput.automation = { ...afterOwnerInput.automation, owner: 'assistant-growth-usage' }
+    await expect(runner.run(afterOwnerInput)).resolves.toMatchObject({ outcome: 'succeeded' })
+
+    // 6. Free-lane 85% windDown fails closed as budget reservation
+    const snapBeforeFree = policy.raySelf!.energySnapshot()
+    const freeThreshold = Math.max(1, Math.floor(snapBeforeFree.freeAllowanceTokens * 0.85))
+    const neededFree = Math.max(0, freeThreshold - snapBeforeFree.freeTokensUsed)
+    if (neededFree > 0) expect(policy.raySelf!.tryConsumeFreeEnergy(neededFree, 'free-heavy').ok).toBe(true)
+    expect(policy.raySelf!.energySnapshot().windDown).toBe(true)
+    const windDownInput = runnerInput(unbudgetedDef, { automationId: 'growth-usage-scan', occurrenceId: 'occ-5' })
+    windDownInput.automation = { ...windDownInput.automation, owner: 'assistant-growth-usage' }
+    await expect(runner.run(windDownInput)).rejects.toMatchObject({
       diagnostic: {
         failureClass: 'budget', failurePhase: 'budget-reservation', failureCode: 'daily-energy-wind-down',
         budgetSettlementState: 'not-required',
