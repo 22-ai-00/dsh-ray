@@ -193,6 +193,7 @@ import {
   TRUSTED_DELIVERY_PRESENTATION_PRODUCER_PROTOCOL,
 } from './types.js'
 import type {
+  ActiveOwnerDmTarget,
   ConfigCategoryId,
   ConfigPickerActionInput,
   ConfigPickerActionResult,
@@ -9930,6 +9931,40 @@ export class AssistantDeliveryService extends Service {
       && principal?.status === 'active'
       && principal.role === 'owner'
       && JSON.stringify(principal.principal) === JSON.stringify(binding.principal)
+  }
+
+  resolveActiveOwnerDmTarget(input: Readonly<{ channel: string; account: string; tenant: string; callerSessionId?: string }>): ActiveOwnerDmTarget | undefined {
+    if (!this.active) return undefined
+    const caller = input.callerSessionId?.trim()
+    if (input.callerSessionId !== undefined && (!caller || (!this.ownsSession(caller) && this.workerTickets?.ownsOwnerWorkerSession(caller) !== true))) return undefined
+    const candidates = this.deliveryStore.listActiveBindings().filter(b => {
+      if (b.status !== 'active' || b.conversation.kind !== 'dm') return false
+      if (b.conversation.channel !== input.channel || b.conversation.account !== input.account || b.conversation.tenant !== input.tenant) return false
+      if (b.principal.channel !== input.channel || b.principal.account !== input.account || b.principal.tenant !== input.tenant) return false
+      if (this.deliveryStore.getActiveBinding(b.conversation)?.id !== b.id || !this.ownsSession(b.sessionId)) return false
+      const principal = this.deliveryStore.getPrincipal(b.principal)
+      return principal?.status === 'active' && principal.role === 'owner' && JSON.stringify(principal.principal) === JSON.stringify(b.principal)
+    })
+    const match = (caller ? candidates.find(b => b.sessionId === caller) : undefined)
+      ?? candidates.sort((a, b) => b.updatedAt - a.updatedAt)[0]
+    return match === undefined ? undefined : Object.freeze({
+      bindingId: match.id, bindingVersion: match.version, sessionId: match.sessionId,
+      chatId: match.conversation.chat, ownerUser: match.principal.user,
+    })
+  }
+
+  isVerifiedOwnerDmOperator(input: Readonly<{ channel: string; account: string; tenant: string; chatId: string; userId: string }>): boolean {
+    if (!this.active || !input.channel || !input.account || !input.tenant || !input.chatId || !input.userId) return false
+    let binding: ConversationBinding | undefined
+    try {
+      binding = this.deliveryStore.getActiveBinding({ channel: input.channel, account: input.account, tenant: input.tenant, kind: 'dm', chat: input.chatId })
+    } catch { return false }
+    if (binding?.status !== 'active' || binding.conversation.kind !== 'dm' || binding.conversation.chat !== input.chatId) return false
+    if (binding.principal.channel !== input.channel || binding.principal.account !== input.account
+      || binding.principal.tenant !== input.tenant || binding.principal.user !== input.userId) return false
+    const principal = this.deliveryStore.getPrincipal(binding.principal)
+    return principal?.status === 'active' && principal.role === 'owner'
+      && JSON.stringify(principal.principal) === JSON.stringify(binding.principal) && this.ownsSession(binding.sessionId)
   }
 
   /**

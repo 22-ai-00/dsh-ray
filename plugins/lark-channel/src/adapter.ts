@@ -30,6 +30,17 @@ import {
   parseLarkConfigPickerCallback,
   verifyLarkConfigPickerAction,
 } from './config-picker.js'
+import {
+  buildLarkCredentialVaultCardData,
+  defaultVaultSitePreset,
+  LarkCredentialVaultError,
+  normalizeTotpSecretInput,
+  normalizeVaultSiteId,
+  parseLarkCredentialVaultCallback,
+  redactVaultSecrets,
+  verifyLarkCredentialVaultAction,
+  type LarkCredentialVaultCallbackValue,
+} from './credential-vault-card.js'
 import type { LarkUxConfig } from './config.js'
 import {
   LarkApprovalError,
@@ -93,6 +104,35 @@ export interface LarkApprovalSettlementInput {
   reason: string
 }
 
+export interface LarkBlindCredentialSettlementInput {
+  readonly operationId: string
+  readonly credentialScope: string
+  readonly siteId: string
+  readonly label: string
+  readonly loginUrl: string
+  readonly username: string
+  readonly password?: string
+  readonly totpSecret?: string
+  readonly secondaryIdentifier?: string
+  readonly updatedAt: number
+}
+
+export type LarkBlindCredentialSettlementResult =
+  | Readonly<{
+    ok: true
+    siteId: string
+    label: string
+    maskedUsername: string
+    hasPassword: boolean
+    hasTotp: boolean
+    hasSecondaryIdentifier: boolean
+    updatedAt: number
+  }>
+  | Readonly<{
+    ok: false
+    message: string
+  }>
+
 export interface LarkAdapterOptions {
   now?: () => number
   /** Runtime-only readiness signal emitted after a confirmed WS connection. */
@@ -131,6 +171,16 @@ export interface LarkAdapterOptions {
     targetLevel: 'ask' | 'auto' | 'full'
   }): unknown | Promise<unknown>
   settleConfigAction?(input: ConfigPickerActionInput): ConfigPickerActionResult | Promise<ConfigPickerActionResult>
+  verifyOwnerDmOperator?(input: Readonly<{
+    channel: string
+    account: string
+    tenant: string
+    chatId: string
+    userId: string
+  }>): boolean | Promise<boolean>
+  settleBlindCredential?(
+    input: LarkBlindCredentialSettlementInput,
+  ): LarkBlindCredentialSettlementResult | Promise<LarkBlindCredentialSettlementResult>
   loadModelPicker?(input: {
     operationId: string
     callbackChatId: string
@@ -606,6 +656,8 @@ export class LarkDeliveryAdapter implements DeliveryAdapter {
   private readonly awaitModelSelection: LarkAdapterOptions['awaitModelSelection']
   private readonly settlePermissionSelection: LarkAdapterOptions['settlePermissionSelection']
   private readonly settleConfigAction: LarkAdapterOptions['settleConfigAction']
+  private readonly verifyOwnerDmOperator: LarkAdapterOptions['verifyOwnerDmOperator']
+  private readonly settleBlindCredential: LarkAdapterOptions['settleBlindCredential']
   private readonly loadModelPicker: LarkAdapterOptions['loadModelPicker']
   private readonly advanceModelPicker: LarkAdapterOptions['advanceModelPicker']
   private statusReactions: boolean
@@ -613,6 +665,8 @@ export class LarkDeliveryAdapter implements DeliveryAdapter {
   private readonly progressPresenter: LarkProgressPresenter
   private readonly progressCredentialFingerprint: string | undefined
   private configCallbackSequence = 0
+  private readonly consumedCredentialVaultOperations = new Map<string, number>()
+  private readonly inFlightCredentialVaultOperations = new Set<string>()
   private readonly pendingToolApprovals = new Map<string, PendingToolApproval>()
   private readonly pendingUserQuestions = new Map<string, PendingUserQuestion>()
   private readonly userQuestionAnswerEvents = new Map<string, ReturnType<typeof setTimeout>>()
@@ -667,6 +721,8 @@ export class LarkDeliveryAdapter implements DeliveryAdapter {
     this.awaitModelSelection = options.awaitModelSelection
     this.settlePermissionSelection = options.settlePermissionSelection
     this.settleConfigAction = options.settleConfigAction
+    this.verifyOwnerDmOperator = options.verifyOwnerDmOperator
+    this.settleBlindCredential = options.settleBlindCredential
     this.loadModelPicker = options.loadModelPicker
     this.advanceModelPicker = options.advanceModelPicker
     this.statusReactions = options.statusReactions ?? true
@@ -679,6 +735,76 @@ export class LarkDeliveryAdapter implements DeliveryAdapter {
       error => this.recordPresentationFailure(error),
       options.showBackgroundProgress ?? false,
     )
+  }
+
+  /** Send an Owner-only DM Card 2.0 blind credential form directly via transport (bypasses Delivery inbox/outbox). */
+  async sendBlindCredentialCard(input: Readonly<{
+    operationId: string
+    chatId: string
+    ownerUser: string
+    credentialScope: string
+    siteId: string
+    label?: string
+    loginUrl?: string
+    usernameHint?: string
+    secondaryIdentifierHint?: string
+    ttlMs?: number
+    signal?: AbortSignal
+  }>): Promise<
+    | Readonly<{ sent: true; operationId: string; messageId: string; chatId: string; expiresAt: number }>
+    | Readonly<{ sent: false; operationId: string; chatId: string; reason: string }>
+  > {
+    if (!hasUsableApprovalSecret(this.approvalSecret)) {
+      return { sent: false, operationId: input.operationId, chatId: input.chatId, reason: 'signing-secret-unavailable' }
+    }
+    const issuedAt = this.now()
+    const ttlMs = input.ttlMs ?? this.userQuestionTtlMs
+    const expiresAt = issuedAt + ttlMs
+    let cardData: import('./types.js').LarkCredentialVaultCard
+    try {
+      cardData = buildLarkCredentialVaultCardData(this.approvalSecret, {
+        channel: this.channel,
+        account: this.account,
+        tenant: this.config.tenant,
+        operationId: input.operationId,
+        chatId: input.chatId,
+        ownerUser: input.ownerUser,
+        credentialScope: input.credentialScope,
+        siteId: input.siteId,
+        ...(input.label === undefined ? {} : { label: input.label }),
+        ...(input.loginUrl === undefined ? {} : { loginUrl: input.loginUrl }),
+        ...(input.usernameHint === undefined ? {} : { usernameHint: input.usernameHint }),
+        ...(input.secondaryIdentifierHint === undefined ? {} : { secondaryIdentifierHint: input.secondaryIdentifierHint }),
+        issuedAt,
+        expiresAt,
+      })
+    } catch {
+      return { sent: false, operationId: input.operationId, chatId: input.chatId, reason: 'invalid-card-request' }
+    }
+    const sendInput: import('./types.js').LarkSendInput = { credentialVault: cardData }
+    if (Buffer.byteLength(renderLarkMessage(sendInput).content, 'utf8') > LARK_APPROVAL_CARD_MAX_BYTES) {
+      return { sent: false, operationId: input.operationId, chatId: input.chatId, reason: 'card-too-large' }
+    }
+    try {
+      const sent = await this.transport.send(input.chatId, sendInput, {
+        requestKey: `credential-vault:${input.operationId}`,
+        ...(input.signal === undefined ? {} : { signal: input.signal }),
+      })
+      return {
+        sent: true,
+        operationId: input.operationId,
+        messageId: sent.messageId,
+        chatId: input.chatId,
+        expiresAt,
+      }
+    } catch (error) {
+      return {
+        sent: false,
+        operationId: input.operationId,
+        chatId: input.chatId,
+        reason: error instanceof LarkTransportError ? failureCode(error.code) : 'lark-send-failed',
+      }
+    }
   }
 
   /** Apply live UX flag updates in-place without tearing down the WebSocket transport. */
@@ -2116,6 +2242,9 @@ export class LarkDeliveryAdapter implements DeliveryAdapter {
       if (Object.prototype.hasOwnProperty.call(value, 'configPicker')) {
         return await this.handleConfigPickerAction(action, parseLarkConfigPickerCallback(value))
       }
+      if (Object.prototype.hasOwnProperty.call(value, 'credentialVault')) {
+        return await this.handleCredentialVaultAction(action, parseLarkCredentialVaultCallback(value))
+      }
       if (typeof (value as { modelPicker?: unknown }).modelPicker === 'string') {
         return await this.handleModelPickerAction(action, parseLarkModelPickerCallback(value))
       }
@@ -2173,6 +2302,12 @@ export class LarkDeliveryAdapter implements DeliveryAdapter {
         } }),
       }
     } catch (error) {
+      if (error instanceof LarkCredentialVaultError) {
+        this.lastErrorCode = 'format_error'
+        return { toast: { type: 'warning', content: error.code === 'expired'
+          ? '凭据盲填卡片已过期，请重新发起获取卡片'
+          : '凭据盲填卡片无效或已失效，请重新发起获取卡片' } }
+      }
       if (error instanceof LarkConfigPickerError) {
         this.lastErrorCode = 'format_error'
         return { toast: { type: 'warning', content: error.code === 'expired'
@@ -2414,6 +2549,186 @@ export class LarkDeliveryAdapter implements DeliveryAdapter {
         : new Error(redactSecret(String(error)))
       this.recordPresentationFailure(safeError)
       return { toast: { type: 'warning', content: '配置卡片状态已更新或不可用，请重新发送 /config' } }
+    }
+  }
+
+  private markCredentialVaultOperationConsumed(operationId: string, expiresAt: number, now: number): void {
+    for (const [id, exp] of this.consumedCredentialVaultOperations) {
+      if (exp <= now) this.consumedCredentialVaultOperations.delete(id)
+    }
+    this.consumedCredentialVaultOperations.set(operationId, expiresAt)
+    while (this.consumedCredentialVaultOperations.size > 4_096) {
+      const oldest = this.consumedCredentialVaultOperations.keys().next().value
+      if (oldest === undefined) break
+      this.consumedCredentialVaultOperations.delete(oldest)
+    }
+  }
+
+  private async handleCredentialVaultAction(
+    action: import('./types.js').LarkCardAction,
+    callback: LarkCredentialVaultCallbackValue,
+  ): Promise<unknown> {
+    if (!hasUsableApprovalSecret(this.approvalSecret)
+      || this.verifyOwnerDmOperator === undefined
+      || this.settleBlindCredential === undefined
+      || action.tag !== 'button'
+      || !larkProviderMessageIdentifier.test(action.messageId)) {
+      throw new LarkCredentialVaultError('invalid', 'Lark credential vault callback is unavailable')
+    }
+    const now = this.now()
+    const payload = verifyLarkCredentialVaultAction(this.approvalSecret, callback.credentialVault, now)
+    if (payload.conversationKind !== 'dm'
+      || payload.channel !== this.channel
+      || payload.account !== this.account
+      || payload.tenant !== this.config.tenant
+      || payload.chatId !== action.chatId) {
+      throw new LarkCredentialVaultError('invalid', 'Lark credential vault route does not match')
+    }
+    if (payload.ownerUser !== action.operatorId) {
+      return { toast: { type: 'warning', content: '仅限当前绑定主人（owner）在私聊中操作此凭据卡片' } }
+    }
+    const verifiedOwner = await this.verifyOwnerDmOperator({
+      channel: payload.channel,
+      account: payload.account,
+      tenant: payload.tenant,
+      chatId: action.chatId,
+      userId: action.operatorId,
+    })
+    if (!verifiedOwner) {
+      return { toast: { type: 'warning', content: '当前私聊主人授权已失效，凭据未写入' } }
+    }
+
+    for (const [id, exp] of this.consumedCredentialVaultOperations) {
+      if (exp <= now) this.consumedCredentialVaultOperations.delete(id)
+    }
+    if (this.consumedCredentialVaultOperations.has(payload.operationId)
+      || this.inFlightCredentialVaultOperations.has(payload.operationId)) {
+      return { toast: { type: 'warning', content: '该凭据卡片已提交或已取消，请重新发起以更新凭据' } }
+    }
+
+    if (payload.action === 'cancel') {
+      this.markCredentialVaultOperationConsumed(payload.operationId, payload.expiresAt, now)
+      const preset = defaultVaultSitePreset(payload.defaultSiteId)
+      return {
+        toast: { type: 'info', content: '已取消凭据盲填，未写入任何凭据' },
+        ...callbackCard({
+          credentialVaultResult: {
+            status: 'cancelled',
+            siteId: payload.defaultSiteId,
+            label: preset.label,
+          },
+        }),
+      }
+    }
+
+    const rawForm = action.formValue
+    if (rawForm === undefined || rawForm === null || typeof rawForm !== 'object' || Array.isArray(rawForm)) {
+      throw new LarkCredentialVaultError('invalid', 'Lark credential vault form payload is invalid')
+    }
+    const entries = Object.entries(rawForm)
+    if (entries.length > 24) {
+      throw new LarkCredentialVaultError('invalid', 'Lark credential vault form payload exceeds field limit')
+    }
+    const readField = (fieldName: string): string => {
+      const value = (rawForm as Record<string, unknown>)[fieldName]
+      if (value === undefined || value === null) return ''
+      if (typeof value !== 'string' && typeof value !== 'number' && typeof value !== 'boolean') {
+        throw new LarkCredentialVaultError('invalid', 'Lark credential vault form field type is invalid')
+      }
+      const str = String(value)
+      if (str.length > 2_048) {
+        throw new LarkCredentialVaultError('invalid', 'Lark credential vault form field exceeds length budget')
+      }
+      return str
+    }
+
+    const rawSiteId = readField('siteId')
+    const rawLabel = readField('label').trim()
+    const rawLoginUrl = readField('loginUrl').trim()
+    const rawUsername = readField('username').trim()
+    const rawPassword = readField('password')
+    const rawTotpSecret = readField('totpSecret')
+    const rawSecondaryIdentifier = readField('secondaryIdentifier').trim()
+
+    let normalizedSiteId: string
+    try {
+      normalizedSiteId = normalizeVaultSiteId(rawSiteId.trim() === '' ? payload.defaultSiteId : rawSiteId)
+    } catch {
+      return { toast: { type: 'warning', content: '站点标识（siteId）格式无效，仅支持小写字母、数字和短横线（如 x、github）' } }
+    }
+    if (rawUsername === '') {
+      return { toast: { type: 'warning', content: '请填写登录账号 / 用户名（username）' } }
+    }
+    if (rawLoginUrl !== '') {
+      let validUrl = false
+      try {
+        const parsed = new URL(rawLoginUrl)
+        validUrl = parsed.protocol === 'https:' || parsed.protocol === 'http:'
+      } catch {
+        validUrl = false
+      }
+      if (!validUrl) {
+        return { toast: { type: 'warning', content: '登录页地址（loginUrl）必须是有效的 http(s) URL' } }
+      }
+    }
+    let normalizedTotpSecret: string | undefined
+    try {
+      normalizedTotpSecret = normalizeTotpSecretInput(rawTotpSecret)
+    } catch {
+      return { toast: { type: 'warning', content: 'TOTP 密钥格式无效，请输入合法 Base32 密钥或 otpauth:// 链接' } }
+    }
+
+    const submittedPassword = rawPassword.trim() === '' ? undefined : rawPassword
+    const secretCandidates: readonly (string | undefined)[] = [
+      rawPassword,
+      submittedPassword,
+      rawTotpSecret,
+      normalizedTotpSecret,
+    ]
+    const redactSecrets = (text: string): string => redactVaultSecrets(
+      redactConfigSecret(text, submittedPassword),
+      secretCandidates,
+    )
+
+    this.inFlightCredentialVaultOperations.add(payload.operationId)
+    try {
+      const result = await this.settleBlindCredential({
+        operationId: payload.operationId,
+        credentialScope: payload.credentialScope,
+        siteId: normalizedSiteId,
+        label: rawLabel,
+        loginUrl: rawLoginUrl,
+        username: rawUsername,
+        ...(submittedPassword === undefined ? {} : { password: submittedPassword }),
+        ...(normalizedTotpSecret === undefined ? {} : { totpSecret: normalizedTotpSecret }),
+        ...(rawSecondaryIdentifier === '' ? {} : { secondaryIdentifier: rawSecondaryIdentifier }),
+        updatedAt: now,
+      })
+      if (!result.ok) {
+        return { toast: { type: 'warning', content: redactSecrets(result.message) } }
+      }
+      this.markCredentialVaultOperationConsumed(payload.operationId, payload.expiresAt, now)
+      return {
+        toast: { type: 'success', content: `站点 ${result.siteId} 凭据已安全写入宿主机凭据库` },
+        ...callbackCard({
+          credentialVaultResult: {
+            status: 'saved',
+            siteId: result.siteId,
+            label: result.label,
+            maskedUsername: result.maskedUsername,
+            hasPassword: result.hasPassword,
+            hasTotp: result.hasTotp,
+            hasSecondaryIdentifier: result.hasSecondaryIdentifier,
+            updatedAt: result.updatedAt,
+          },
+        }),
+      }
+    } catch (error) {
+      const safeMessage = redactSecrets(error instanceof Error ? error.message : String(error))
+      this.recordPresentationFailure(new Error(safeMessage))
+      return { toast: { type: 'warning', content: '凭据写入失败，请检查宿主机凭据服务状态后重试' } }
+    } finally {
+      this.inFlightCredentialVaultOperations.delete(payload.operationId)
     }
   }
 

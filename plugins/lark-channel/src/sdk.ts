@@ -1398,6 +1398,207 @@ export function renderLarkMessage(input: LarkSendInput): { msgType: 'file' | 'in
       }),
     }
   }
+  if ('credentialVaultResult' in input) {
+    const result = input.credentialVaultResult
+    const saved = result.status === 'saved'
+    const lines = saved
+      ? [
+        `站点标识：\`${result.siteId}\`（${result.label}）`,
+        ...(result.maskedUsername === undefined ? [] : [`账号：${result.maskedUsername}`]),
+        `密码状态：${result.hasPassword ? '已安全写入（不回显）' : '未设置'}`,
+        `2FA TOTP：${result.hasTotp ? '已配置（不回显）' : '未配置'}`,
+        ...(result.hasSecondaryIdentifier === undefined ? [] : [`辅助校验标识：${result.hasSecondaryIdentifier ? '已配置' : '未配置'}`]),
+        '表单已销毁，本次提交未进入对话历史、大模型上下文或 ~/.ray。',
+      ]
+      : [
+        `站点标识：\`${result.siteId}\`（${result.label}）`,
+        '已取消本次凭据盲填，未写入任何凭据。',
+      ]
+    return {
+      msgType: 'interactive',
+      content: JSON.stringify({
+        schema: '2.0',
+        config: {
+          compact_width: false,
+          width_mode: 'fill',
+          update_multi: true,
+          enable_forward_interaction: false,
+          summary: { content: saved ? `凭据已写入：${result.label}` : `凭据盲填已取消：${result.label}` },
+        },
+        header: {
+          template: saved ? 'green' : 'grey',
+          title: { tag: 'plain_text', content: saved ? '站点凭据已安全写入' : '站点凭据盲填已取消' },
+          subtitle: {
+            tag: 'plain_text',
+            content: saved ? '已直接写入宿主机 ctx.credentials（0600），密码输入框已清除' : '表单已关闭，未修改宿主机凭据库',
+          },
+          icon: { tag: 'standard_icon', token: saved ? 'done_outlined' : 'close_outlined' },
+        },
+        body: {
+          padding: '12px 12px 16px 12px',
+          direction: 'vertical',
+          vertical_spacing: '8px',
+          elements: [
+            surfaceContainer(saved ? 'green' : 'grey', [
+              { tag: 'markdown', content: lines.join('\n'), text_align: 'left' },
+            ]),
+          ],
+        },
+      }),
+    }
+  }
+  if ('credentialVault' in input) {
+    const card = input.credentialVault
+    const makeInput = (opts: Readonly<{
+      name: string
+      label: string
+      inputType: 'text' | 'password'
+      placeholder?: string
+      defaultValue?: string | undefined
+      required?: boolean
+      maxLength?: number
+    }>): Record<string, unknown> => ({
+      tag: 'input',
+      name: opts.name,
+      width: 'fill',
+      input_type: opts.inputType,
+      label: { tag: 'plain_text', content: opts.label },
+      label_position: 'top',
+      ...(opts.placeholder === undefined ? {} : { placeholder: { tag: 'plain_text', content: opts.placeholder } }),
+      ...(opts.inputType !== 'password' && opts.defaultValue !== undefined && opts.defaultValue !== ''
+        ? { default_value: opts.defaultValue }
+        : {}),
+      ...(opts.required === undefined ? {} : { required: opts.required }),
+      ...(opts.maxLength === undefined ? {} : { max_length: opts.maxLength }),
+    })
+
+    const formElements: Record<string, unknown>[] = [
+      surfaceContainer('blue', [
+        makeInput({
+          name: 'siteId',
+          label: '站点标识（siteId）',
+          inputType: 'text',
+          defaultValue: card.siteId,
+          placeholder: '例如：x、github',
+          required: true,
+          maxLength: 64,
+        }),
+        makeInput({
+          name: 'label',
+          label: '站点名称（label）',
+          inputType: 'text',
+          defaultValue: card.label,
+          placeholder: '例如：X (x.com)',
+          maxLength: 120,
+        }),
+        makeInput({
+          name: 'loginUrl',
+          label: '登录页地址（loginUrl）',
+          inputType: 'text',
+          defaultValue: card.loginUrl,
+          placeholder: '例如：https://x.com/i/flow/login',
+          maxLength: 512,
+        }),
+      ]),
+      surfaceContainer('blue', [
+        makeInput({
+          name: 'username',
+          label: '登录账号 / 用户名（必填）',
+          inputType: 'text',
+          defaultValue: card.usernameHint,
+          placeholder: '邮箱、用户名或手机号',
+          required: true,
+          maxLength: 256,
+        }),
+        makeInput({
+          name: 'password',
+          label: '登录密码（密文盲填，留空保留原密码）',
+          inputType: 'password',
+          placeholder: '输入密码；更新已有站点时留空则保留原密码',
+          maxLength: 512,
+        }),
+        makeInput({
+          name: 'totpSecret',
+          label: '2FA TOTP 密钥（可选，Base32 或 otpauth://）',
+          inputType: 'password',
+          placeholder: '可选：粘贴 Base32 密钥或 otpauth:// 链接（留空保留原有）',
+          maxLength: 512,
+        }),
+        makeInput({
+          name: 'secondaryIdentifier',
+          label: '辅助校验标识（可选，@handle 或手机号）',
+          inputType: 'text',
+          defaultValue: card.secondaryIdentifierHint,
+          placeholder: '可选：X 异常登录二次校验用的 @handle 或手机号',
+          maxLength: 256,
+        }),
+      ]),
+      {
+        tag: 'button',
+        name: 'credential_vault_submit',
+        type: 'primary',
+        width: 'fill',
+        action_type: 'form_submit',
+        form_action_type: 'submit',
+        form_name: 'credential_vault_form',
+        icon: { tag: 'standard_icon', token: 'done_outlined' },
+        text: { tag: 'plain_text', content: '安全写入宿主机凭据库' },
+        value: card.submitValue,
+        behaviors: [{ type: 'callback', value: card.submitValue }],
+      },
+    ]
+
+    return {
+      msgType: 'interactive',
+      content: JSON.stringify({
+        schema: '2.0',
+        config: {
+          compact_width: false,
+          width_mode: 'fill',
+          update_multi: true,
+          enable_forward_interaction: false,
+          summary: { content: `安全盲填站点凭据：${card.label}` },
+        },
+        header: {
+          template: 'blue',
+          title: { tag: 'plain_text', content: '安全盲填站点凭据（仅限主人私聊）' },
+          subtitle: { tag: 'plain_text', content: `${card.label} · 仅写入宿主机 ctx.credentials` },
+          icon: { tag: 'standard_icon', token: 'setting_outlined' },
+        },
+        body: {
+          padding: '12px 12px 16px 12px',
+          direction: 'vertical',
+          vertical_spacing: '8px',
+          elements: [
+            surfaceContainer('orange', [
+              {
+                tag: 'markdown',
+                content: '**安全隔离声明**\n本卡片仅限在主人私聊（DM）提交。密码与 TOTP 密钥**完全绕过对话历史、大模型上下文与 `~/.ray`**，直接写入宿主机 `ctx.credentials`（`0600`），提交后表单立即销毁为只读回执。',
+                text_align: 'left',
+              },
+            ]),
+            {
+              tag: 'form',
+              name: 'credential_vault_form',
+              direction: 'vertical',
+              vertical_spacing: '8px',
+              elements: formElements,
+            },
+            {
+              tag: 'button',
+              name: 'credential_vault_cancel',
+              type: 'default',
+              width: 'fill',
+              icon: { tag: 'standard_icon', token: 'close_outlined' },
+              text: { tag: 'plain_text', content: '取消' },
+              value: card.cancelValue,
+              behaviors: [{ type: 'callback', value: card.cancelValue }],
+            },
+          ],
+        },
+      }),
+    }
+  }
   if ('configPickerClosed' in input) {
     return {
       msgType: 'interactive',

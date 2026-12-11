@@ -1242,6 +1242,14 @@ export interface PairingChallenge {
   createdAt: number
 }
 
+export interface ActiveOwnerDmTarget {
+  readonly bindingId: string
+  readonly bindingVersion: number
+  readonly sessionId: string
+  readonly chatId: string
+  readonly ownerUser: string
+}
+
 export interface DeliveryPrincipal {
   id: string
   principal: ExternalPrincipalKey

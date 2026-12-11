@@ -6,7 +6,11 @@ import {
   LARK_UX_VOLATILE_FIELDS,
   type LarkUxConfig,
 } from './config.js'
-import { LarkChannelService } from './service.js'
+import {
+  LarkChannelService,
+  type LarkBlindCredentialCardReceipt,
+  type LarkBlindCredentialCardRequest,
+} from './service.js'
 import { version } from './version.js'
 
 export const name = 'dsh-ray-lark-channel'
@@ -19,11 +23,20 @@ export {
   LarkChannelService,
   version,
 }
-export type { LarkUxConfig }
+export type {
+  LarkBlindCredentialCardReceipt,
+  LarkBlindCredentialCardRequest,
+  LarkUxConfig,
+}
 export * from './types.js'
-export { LarkDeliveryAdapter } from './adapter.js'
+export {
+  LarkDeliveryAdapter,
+  type LarkBlindCredentialSettlementInput,
+  type LarkBlindCredentialSettlementResult,
+} from './adapter.js'
 export * from './approval.js'
 export * from './config-picker.js'
+export * from './credential-vault-card.js'
 export * from './setup-profile.js'
 export * from './supervised-growth-profile.js'
 export * from './launchd.js'

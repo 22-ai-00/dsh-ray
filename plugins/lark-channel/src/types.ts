@@ -224,6 +224,28 @@ export interface LarkConfigPickerClosedCard {
   readonly summary: string
 }
 
+export interface LarkCredentialVaultCard {
+  readonly siteId: string
+  readonly label: string
+  readonly loginUrl: string
+  readonly usernameHint?: string
+  readonly secondaryIdentifierHint?: string
+  readonly expiresAt: number
+  readonly submitValue: { readonly credentialVault: string }
+  readonly cancelValue: { readonly credentialVault: string }
+}
+
+export interface LarkCredentialVaultResultCard {
+  readonly status: 'saved' | 'cancelled'
+  readonly siteId: string
+  readonly label: string
+  readonly maskedUsername?: string
+  readonly hasPassword?: boolean
+  readonly hasTotp?: boolean
+  readonly hasSecondaryIdentifier?: boolean
+  readonly updatedAt?: number
+}
+
 export type LarkSendInput =
   | { approval: LarkApprovalCard }
   | { approvalApplication: LarkApprovalApplicationCard }
@@ -232,6 +254,8 @@ export type LarkSendInput =
   | { commandCard: LarkCommandCard }
   | { configPicker: LarkConfigPickerCard }
   | { configPickerClosed: LarkConfigPickerClosedCard }
+  | { credentialVault: LarkCredentialVaultCard }
+  | { credentialVaultResult: LarkCredentialVaultResultCard }
   | { fileKey: string }
   | { markdown: string }
   | { modelPicker: LarkModelPickerCard }

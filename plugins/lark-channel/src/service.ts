@@ -10,10 +10,22 @@ import {
   type OwnerSelfIterationControlResult,
 } from '@dsh-ray/assistant-delivery'
 import { isMap, isScalar, isSeq, parseDocument, type YAMLMap } from 'yaml'
-import { LarkDeliveryAdapter } from './adapter.js'
+import {
+  LarkDeliveryAdapter,
+  type LarkBlindCredentialSettlementInput,
+  type LarkBlindCredentialSettlementResult,
+} from './adapter.js'
 import { loadCliAutoUpdateModule, type CliAutoUpdateModule } from './auto-update-bridge.js'
 import { tryBuildLarkCommandCard } from './command-card.js'
 import { Config, extractLarkUxConfig, type LarkUxConfig } from './config.js'
+import {
+  buildCredentialVaultKey,
+  DEFAULT_CREDENTIAL_VAULT_SCOPE,
+  defaultVaultSitePreset,
+  isValidCredentialVaultScope,
+  maskAccountIdentifier,
+  normalizeVaultSiteId,
+} from './credential-vault-card.js'
 import {
   createOfficialLarkTransport,
   LARK_APPROVAL_CARD_MAX_BYTES,
@@ -119,6 +131,33 @@ function hasDreamingRequiredFields(config: YAMLMap): boolean {
     && budgetAmount <= DREAMING_MAX_BUDGET_AMOUNT
 }
 
+export interface LarkBlindCredentialCardRequest {
+  readonly siteId?: string
+  readonly label?: string
+  readonly loginUrl?: string
+  readonly usernameHint?: string
+  readonly secondaryIdentifierHint?: string
+  readonly credentialScope?: string
+  readonly callerSessionId?: string
+  readonly ttlMs?: number
+}
+
+export interface LarkBlindCredentialCardReceipt {
+  readonly sent: boolean
+  readonly operationId?: string
+  readonly messageId?: string
+  readonly chatId?: string
+  readonly expiresAt?: number
+  readonly reason?: string
+}
+
+interface HostCredentialsRecordServiceLike {
+  modifyRecord(
+    key: string,
+    mutate: (current: unknown) => Promise<unknown>,
+  ): Promise<unknown>
+}
+
 export interface LarkChannelServiceOptions {
   env?: Readonly<Record<string, string | undefined>>
   createTransport?: (options: OfficialLarkTransportOptions) => LarkTransport
@@ -209,6 +248,8 @@ export class LarkChannelService extends Service {
   private transport: LarkTransport | undefined
   private transportSignal: AbortSignal | undefined
   private activeAccount: string | undefined
+  private activeTenant: string | undefined
+  private readonly defaultUserQuestionTtlMs: number
   private readonly deliveryRef: AssistantDeliveryService
   private readonly optionsRef: LarkChannelServiceOptions
   private autoUpdateReconcileFlight: Promise<void> | undefined
@@ -229,6 +270,7 @@ export class LarkChannelService extends Service {
     this.optionsRef = options
     const config = Config(input) as Required<Omit<import('./config.js').Config, 'appSecretEnv' | 'credentialHandle'>>
       & Pick<import('./config.js').Config, 'appSecretEnv' | 'credentialHandle'>
+    this.defaultUserQuestionTtlMs = config.userQuestionTtlMs
     this.allowedCalendarIds = new Set(config.allowedCalendarIds)
     this.uxConfig = extractLarkUxConfig(config)
     if (!config.enabled) {
@@ -299,6 +341,149 @@ export class LarkChannelService extends Service {
     this.adapter?.updateUxConfig(this.uxConfig)
   }
 
+  /**
+   * Send an Owner-only DM Card 2.0 blind credential form that bypasses conversation
+   * history, LLM context, and `~/.ray` and writes directly to Host `ctx.credentials`.
+   */
+  async sendBlindCredentialCard(
+    request: LarkBlindCredentialCardRequest = {},
+  ): Promise<LarkBlindCredentialCardReceipt> {
+    if (!this.active) return { sent: false, reason: 'lark-channel-disposed' }
+    if (this.disabled) return { sent: false, reason: 'lark-channel-disabled' }
+    const adapter = this.adapter
+    const transportSignal = this.transportSignal
+    const account = this.activeAccount
+    const tenant = this.activeTenant
+    if (adapter === undefined || transportSignal === undefined || transportSignal.aborted
+      || account === undefined || tenant === undefined || this.stopController.signal.aborted) {
+      return { sent: false, reason: 'lark-channel-not-ready' }
+    }
+    const credentialScope = request.credentialScope ?? DEFAULT_CREDENTIAL_VAULT_SCOPE
+    if (!isValidCredentialVaultScope(credentialScope)) {
+      return { sent: false, reason: 'invalid-credential-scope' }
+    }
+    let siteId: string
+    try {
+      siteId = request.siteId === undefined || request.siteId.trim() === ''
+        ? 'x'
+        : normalizeVaultSiteId(request.siteId)
+    } catch {
+      return { sent: false, reason: 'invalid-site-id' }
+    }
+    const ttlMs = request.ttlMs ?? this.defaultUserQuestionTtlMs
+    if (!Number.isSafeInteger(ttlMs) || ttlMs < 1_000 || ttlMs > 7 * 24 * 60 * 60 * 1_000) {
+      return { sent: false, reason: 'invalid-ttl' }
+    }
+    const delivery = this.deliveryRef as AssistantDeliveryService & {
+      resolveActiveOwnerDmTarget?: AssistantDeliveryService['resolveActiveOwnerDmTarget']
+    }
+    if (typeof delivery.resolveActiveOwnerDmTarget !== 'function') {
+      return { sent: false, reason: 'owner-dm-resolver-unavailable' }
+    }
+    const target = delivery.resolveActiveOwnerDmTarget({
+      channel: 'lark',
+      account,
+      tenant,
+      ...(request.callerSessionId === undefined ? {} : { callerSessionId: request.callerSessionId }),
+    })
+    if (target === undefined) {
+      return {
+        sent: false,
+        reason: request.callerSessionId !== undefined
+          ? 'unauthorized-or-missing-owner-dm'
+          : 'missing-active-owner-dm',
+      }
+    }
+    const operationId = `vault_${randomUUID()}`
+    const signal = AbortSignal.any([this.stopController.signal, transportSignal])
+    return await adapter.sendBlindCredentialCard({
+      operationId,
+      chatId: target.chatId,
+      ownerUser: target.ownerUser,
+      credentialScope,
+      siteId,
+      ...(request.label === undefined ? {} : { label: request.label }),
+      ...(request.loginUrl === undefined ? {} : { loginUrl: request.loginUrl }),
+      ...(request.usernameHint === undefined ? {} : { usernameHint: request.usernameHint }),
+      ...(request.secondaryIdentifierHint === undefined ? {} : { secondaryIdentifierHint: request.secondaryIdentifierHint }),
+      ttlMs,
+      signal,
+    })
+  }
+
+  private async settleBlindCredential(
+    input: LarkBlindCredentialSettlementInput,
+  ): Promise<LarkBlindCredentialSettlementResult> {
+    const credentials = this.ctx.get('credentials' as never) as HostCredentialsRecordServiceLike | undefined
+    if (credentials === undefined || typeof credentials.modifyRecord !== 'function') {
+      return { ok: false, message: '宿主机凭据服务（ctx.credentials）不可用，未写入凭据' }
+    }
+    const key = buildCredentialVaultKey(input.credentialScope, input.siteId)
+    let savedMeta: {
+      siteId: string
+      label: string
+      maskedUsername: string
+      hasPassword: boolean
+      hasTotp: boolean
+      hasSecondaryIdentifier: boolean
+      updatedAt: number
+    } | undefined
+    await credentials.modifyRecord(key, async current => {
+      const existing = current !== undefined
+        && current !== null
+        && typeof current === 'object'
+        && (current as { kind?: unknown }).kind === 'grant'
+        && (current as { payload?: unknown }).payload !== null
+        && typeof (current as { payload?: unknown }).payload === 'object'
+        && !Array.isArray((current as { payload?: unknown }).payload)
+        ? (current as { payload: Record<string, unknown> }).payload
+        : undefined
+      const existingString = (field: string): string | undefined => {
+        const value = existing?.[field]
+        return typeof value === 'string' && value.length > 0 ? value : undefined
+      }
+      const preset = defaultVaultSitePreset(input.siteId)
+      const nextLabel = input.label !== '' ? input.label : (existingString('label') ?? preset.label)
+      const nextLoginUrl = input.loginUrl !== '' ? input.loginUrl : (existingString('loginUrl') ?? preset.loginUrl)
+      const nextPassword = input.password ?? existingString('password')
+      const nextTotpSecret = input.totpSecret ?? existingString('totpSecret')
+      const nextSecondaryIdentifier = input.secondaryIdentifier ?? existingString('secondaryIdentifier')
+      const nextStorageStateJson = existingString('storageStateJson')
+      const nextNotes = existingString('notes')
+      const nextPayload: Record<string, unknown> = {
+        schemaVersion: 1,
+        siteId: input.siteId,
+        label: nextLabel,
+        loginUrl: nextLoginUrl,
+        username: input.username,
+        ...(nextPassword === undefined ? {} : { password: nextPassword }),
+        ...(nextTotpSecret === undefined ? {} : { totpSecret: nextTotpSecret }),
+        ...(nextSecondaryIdentifier === undefined ? {} : { secondaryIdentifier: nextSecondaryIdentifier }),
+        ...(nextStorageStateJson === undefined ? {} : { storageStateJson: nextStorageStateJson }),
+        ...(nextNotes === undefined ? {} : { notes: nextNotes }),
+        updatedAt: input.updatedAt,
+        updatedVia: 'lark-card',
+      }
+      savedMeta = {
+        siteId: input.siteId,
+        label: nextLabel,
+        maskedUsername: maskAccountIdentifier(input.username),
+        hasPassword: nextPassword !== undefined && nextPassword.length > 0,
+        hasTotp: nextTotpSecret !== undefined && nextTotpSecret.length > 0,
+        hasSecondaryIdentifier: nextSecondaryIdentifier !== undefined && nextSecondaryIdentifier.length > 0,
+        updatedAt: input.updatedAt,
+      }
+      return {
+        kind: 'grant',
+        payload: nextPayload,
+      }
+    })
+    if (savedMeta === undefined) {
+      return { ok: false, message: '宿主机凭据写入未完成，请重试' }
+    }
+    return { ok: true, ...savedMeta }
+  }
+
   /** Read one exact Calendar v4 page without disclosing the app credential. */
   async readCalendarEventPage(input: Readonly<{
     calendarId: string
@@ -350,6 +535,7 @@ export class LarkChannelService extends Service {
     this.transportSignal = AbortSignal.any([generation.signal, this.stopController.signal, ...(credentialSignal ? [credentialSignal] : [])])
     this.transport = transport
     this.activeAccount = config.account
+    this.activeTenant = config.tenant
     const ux = this.uxConfig
     const adapter = new LarkDeliveryAdapter({
       account: config.account,
@@ -384,6 +570,10 @@ export class LarkChannelService extends Service {
       loadModelPicker: value => delivery.getModelPickerForCallback(value),
       advanceModelPicker: value => delivery.advanceModelPickerForCallback(value),
       settleConfigAction: value => delivery.settleConfigAction(value),
+      verifyOwnerDmOperator: value => typeof delivery.isVerifiedOwnerDmOperator === 'function'
+        ? delivery.isVerifiedOwnerDmOperator(value)
+        : false,
+      settleBlindCredential: value => this.settleBlindCredential(value),
     })
     this.adapter = adapter
     let unregister: (() => Promise<void>) | undefined
@@ -408,6 +598,7 @@ export class LarkChannelService extends Service {
     } finally {
       generation.abort(new Error('lark-channel credential generation ended'))
       if (this.transport === transport) { this.transport = undefined; this.transportSignal = undefined }
+      if (this.adapter === adapter) { this.adapter = undefined }
       await unregister?.()
     }
   }
