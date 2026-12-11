@@ -406,6 +406,7 @@ export class TraexAcpAdapter extends LlmAdapter {
   private readonly onSettled: AdapterDependencies['onSettled']
   private readonly onCatalogObserved: AdapterDependencies['onCatalogObserved']
   private readonly catalogCache: CatalogObservationCache
+  private readonly streamCatalogCache: CatalogObservationCache
   private readonly liveSessions: LiveSessionLookup | undefined
   private readonly requestAttestor: AgentLoopRequestAttestor | undefined
   private readonly getAttachments: () => AcpImageAttachmentReader | undefined
@@ -427,10 +428,12 @@ export class TraexAcpAdapter extends LlmAdapter {
     this.onDiagnostic = dependencies.onDiagnostic
     this.onSettled = dependencies.onSettled
     this.onCatalogObserved = dependencies.onCatalogObserved
-    this.catalogCache = new CatalogObservationCache({
+    const catalogCacheOptions = {
       ...(dependencies.catalogCacheTtlMs !== undefined ? { ttlMs: dependencies.catalogCacheTtlMs } : {}),
       ...(dependencies.catalogClock !== undefined ? { now: dependencies.catalogClock } : {}),
-    })
+    }
+    this.catalogCache = new CatalogObservationCache(catalogCacheOptions)
+    this.streamCatalogCache = new CatalogObservationCache(catalogCacheOptions)
     this.liveSessions = dependencies.liveSessions
     this.requestAttestor = dependencies.requestAttestor
     this.getAttachments = dependencies.getAttachments ?? (() => dependencies.attachments)
@@ -497,13 +500,21 @@ export class TraexAcpAdapter extends LlmAdapter {
     // A normal stream only observes the active model's reasoning selector. Do not let that partial
     // view downgrade a still-live complete discovery result or renew its TTL. Once the complete
     // entry expires, peek evicts it and a later partial observation may be recorded normally.
+    const key = this.catalogKeyParts(spec)
     const existing = this.peekObservedCatalog(spec.route)?.observation
     if (existing?.completeReasoning !== true || observation.completeReasoning) {
       const next = !observation.completeReasoning && existing !== undefined && !existing.completeReasoning
         ? mergePartialCatalog(existing, observation)
         : observation
-      this.catalogCache.record(this.catalogKeyParts(spec), next)
+      this.catalogCache.record(key, next)
     }
+    // Always renew the secondary stream observation cache so active multi-step turns keep
+    // observed per-model reasoning metadata alive across the primary full-discovery TTL boundary.
+    const streamPrior = existing ?? this.streamCatalogCache.peek(key)?.observation
+    const streamNext = !observation.completeReasoning && streamPrior !== undefined
+      ? mergePartialCatalog(streamPrior, observation)
+      : observation
+    this.streamCatalogCache.record(key, streamNext)
     if (this.onCatalogObserved === undefined) return
     try {
       this.onCatalogObserved(observation)
@@ -668,7 +679,9 @@ export class TraexAcpAdapter extends LlmAdapter {
       // errors, and never let a slower concurrent probe erase a newer successful observation.
       if ((failureOutcome === 'auth-required' || failureOutcome === 'entitlement' || failureOutcome === 'not-found')
         && this.peekObservedCatalog(spec.route) === cacheAtStart) {
-        this.catalogCache.invalidate(this.catalogKeyParts(spec))
+        const key = this.catalogKeyParts(spec)
+        this.catalogCache.invalidate(key)
+        this.streamCatalogCache.invalidate(key)
       }
       throw connectorFailure(command, error, spec.label)
     }
@@ -712,11 +725,23 @@ export class TraexAcpAdapter extends LlmAdapter {
       ? this.lifecycle.signal
       : AbortSignal.any([signal, this.lifecycle.signal])
     if (effectiveSignal.aborted) throw abortReason(effectiveSignal, spec.label)
-    const catalog = this.peekObservedCatalog(spec.route)?.observation
+    const key = this.catalogKeyParts(spec)
+    const primary = this.peekObservedCatalog(spec.route)?.observation
+    const fallback = this.streamCatalogCache.peek(key)?.observation
+    const catalog = primary ?? fallback
     const inputModalities = this.inputModalitiesFor(catalog)
-    const catalogModel = model === 'default'
-      ? catalog?.models.find(entry => entry.id === catalog.currentValue)
-      : catalog?.models.find(entry => entry.id === model)
+    const findModel = (obs: CatalogObservation | undefined): CatalogModel | undefined => (
+      model === 'default'
+        ? obs?.models.find(entry => entry.id === obs.currentValue)
+        : obs?.models.find(entry => entry.id === model)
+    )
+    const primaryModel = findModel(primary)
+    const catalogModel = primaryModel ?? findModel(fallback)
+    const reasoningModel = catalogModel?.reasoning !== undefined
+      ? catalogModel
+      : (catalogModel !== undefined
+          ? fallback?.models.find(entry => entry.id === catalogModel.id)
+          : undefined)
     return {
       provider,
       id: model,
@@ -726,7 +751,7 @@ export class TraexAcpAdapter extends LlmAdapter {
       description: catalogModel?.description ?? 'Experimental local ACP coding-agent delegation',
       context: { contextWindow: spec.contextWindow(this.config) },
       inputModalities: [...inputModalities],
-      ...reasoningInfo(catalogModel),
+      ...reasoningInfo(reasoningModel),
     }
   }
 
@@ -787,7 +812,9 @@ export class TraexAcpAdapter extends LlmAdapter {
           // Auth precedes the ACP handshake, so the prompt never entered the stream.
           // A stale catalog observation must not outlive an auth failure (the account or plan
           // may have changed), so drop it here regardless of the eventual outcome.
-          this.catalogCache.invalidate(this.catalogKeyParts(spec))
+          const key = this.catalogKeyParts(spec)
+          this.catalogCache.invalidate(key)
+          this.streamCatalogCache.invalidate(key)
           outcome = outcomeFor(error)
           throw connectorFailure(command, error, spec.label)
         } finally {
@@ -898,7 +925,9 @@ export class TraexAcpAdapter extends LlmAdapter {
         }
       } catch (error: unknown) {
         if (error instanceof Error && error.cause === 'auth') {
-          this.catalogCache.invalidate(this.catalogKeyParts(spec))
+          const key = this.catalogKeyParts(spec)
+          this.catalogCache.invalidate(key)
+          this.streamCatalogCache.invalidate(key)
         }
         outcome = outcomeFor(error)
         throw connectorFailure(command, error, spec.label)
@@ -979,6 +1008,7 @@ export class TraexAcpAdapter extends LlmAdapter {
     }
     this.catalogRefreshInFlight.clear()
     this.catalogCache.clear()
+    this.streamCatalogCache.clear()
   }
 }
 

@@ -1612,6 +1612,189 @@ describe('TraeX ACP LLM adapter', () => {
     expect(adapter.peekObservedCatalog()).toBeUndefined()
   })
 
+  it('keeps stream-observed model reasoning alive across primary TTL expiry without suppressing listModels refresh', async () => {
+    let clock = 0
+    const ttlMs = 1_000
+    const initialCatalog = {
+      currentValue: 'gemini-4-neon',
+      modelValues: ['gemini-4-neon', 'gemini-4-carbon'],
+      models: [
+        {
+          id: 'gemini-4-neon',
+          name: 'Gemini 4 Neon',
+          reasoning: {
+            efforts: [{ id: 'medium', name: 'Medium' }, { id: 'high', name: 'High' }],
+            defaultEffort: 'medium',
+          },
+        },
+        {
+          id: 'gemini-4-carbon',
+          name: 'Gemini 4 Carbon',
+          reasoning: {
+            efforts: [{ id: 'low', name: 'Low' }],
+            defaultEffort: 'low',
+          },
+        },
+      ],
+      completeReasoning: true,
+      observedAt: 1,
+    } as const
+    const refreshedCatalog = {
+      currentValue: 'gemini-4-neon',
+      modelValues: ['gemini-4-neon'],
+      models: [
+        {
+          id: 'gemini-4-neon',
+          name: 'Gemini 4 Neon Refreshed',
+          reasoning: {
+            efforts: [{ id: 'medium', name: 'Medium' }, { id: 'high', name: 'High' }],
+            defaultEffort: 'high',
+          },
+        },
+      ],
+      completeReasoning: true,
+      observedAt: 3,
+    } as const
+    const discoverModels = vi
+      .fn()
+      .mockResolvedValueOnce(initialCatalog)
+      .mockResolvedValueOnce(refreshedCatalog)
+    const runText: TraexAcpTextRunner = (_invocation, options) => (async function* () {
+      options?.onCatalogObserved?.({
+        currentValue: 'gemini-4-neon',
+        modelValues: ['gemini-4-neon', 'gemini-4-carbon'],
+        models: [
+          {
+            id: 'gemini-4-neon',
+            name: 'Gemini 4 Neon',
+            reasoning: {
+              efforts: [{ id: 'medium', name: 'Medium' }, { id: 'high', name: 'High' }],
+              defaultEffort: 'medium',
+            },
+          },
+          { id: 'gemini-4-carbon', name: 'Gemini 4 Carbon' },
+        ],
+        completeReasoning: false,
+        observedAt: 2,
+      })
+      yield 'step-ok'
+      options?.onStopReason?.('end_turn')
+    })()
+    const adapter = new TraexAcpAdapter(Config({ agyEnabled: true } as never), {
+      discoverModels,
+      runText,
+      catalogCacheTtlMs: ttlMs,
+      catalogClock: () => clock,
+    })
+
+    // t = 0: initial listModels() populates the primary completeReasoning cache.
+    await expect(adapter.listModels(AGY_PROVIDER_ROUTE)).resolves.toEqual(expect.arrayContaining([
+      expect.objectContaining({ id: 'gemini-4-neon', name: 'Gemini 4 Neon' }),
+    ]))
+    expect(discoverModels).toHaveBeenCalledTimes(1)
+    expect(adapter.peekObservedCatalog(AGY_PROVIDER_ROUTE)?.observation.completeReasoning).toBe(true)
+
+    // t = ttl - 100ms: an active stream step observes gemini-4-neon (completeReasoning: false).
+    clock = ttlMs - 100
+    for await (const _chunk of adapter.stream({
+      ...request('gemini-4-neon', 'high'),
+      provider: AGY_PROVIDER_ROUTE,
+    })) { /* drain */ }
+
+    // t = ttl + 100ms: primary completeReasoning catalog has expired, yet resolveModel MUST remain
+    // process-free and still return stream-observed reasoning capabilities before listModels runs.
+    clock = ttlMs + 100
+    expect(adapter.peekObservedCatalog(AGY_PROVIDER_ROUTE)).toBeUndefined()
+    await expect(adapter.resolveModel(AGY_PROVIDER_ROUTE, 'gemini-4-neon')).resolves.toMatchObject({
+      provider: AGY_PROVIDER_ROUTE,
+      id: 'gemini-4-neon',
+      reasoning: {
+        efforts: [{ id: 'medium', name: 'Medium' }, { id: 'high', name: 'High' }],
+        defaultEffort: 'medium',
+      },
+    })
+    // Prior model reasoning merged via mergePartialCatalog is also preserved until stream cache expires.
+    await expect(adapter.resolveModel(AGY_PROVIDER_ROUTE, 'gemini-4-carbon')).resolves.toMatchObject({
+      provider: AGY_PROVIDER_ROUTE,
+      id: 'gemini-4-carbon',
+      reasoning: {
+        efforts: [{ id: 'low', name: 'Low' }],
+        defaultEffort: 'low',
+      },
+    })
+    expect(discoverModels).toHaveBeenCalledTimes(1)
+
+    // listModels() still triggers fresh full discovery after primary TTL expiry.
+    await expect(adapter.listModels(AGY_PROVIDER_ROUTE)).resolves.toEqual(expect.arrayContaining([
+      expect.objectContaining({ id: 'gemini-4-neon', name: 'Gemini 4 Neon Refreshed' }),
+    ]))
+    expect(discoverModels).toHaveBeenCalledTimes(2)
+  })
+
+  it('drops the stream observation cache on auth failure so resolveModel does not serve stale reasoning', async () => {
+    let clock = 0
+    const ttlMs = 1_000
+    let failAuth = false
+    const adapter = new TraexAcpAdapter(Config({ agyEnabled: true } as never), {
+      discoverModels: async () => ({
+        currentValue: 'gemini-4-neon',
+        modelValues: ['gemini-4-neon'],
+        models: [{
+          id: 'gemini-4-neon',
+          name: 'Gemini 4 Neon',
+          reasoning: {
+            efforts: [{ id: 'high', name: 'High' }],
+            defaultEffort: 'high',
+          },
+        }],
+        completeReasoning: true,
+        observedAt: 1,
+      }),
+      runText: (_invocation, options) => {
+        if (failAuth) return failedTextStream('auth')
+        return (async function* () {
+          options?.onCatalogObserved?.({
+            currentValue: 'gemini-4-neon',
+            modelValues: ['gemini-4-neon'],
+            models: [{
+              id: 'gemini-4-neon',
+              name: 'Gemini 4 Neon',
+              reasoning: {
+                efforts: [{ id: 'high', name: 'High' }],
+                defaultEffort: 'high',
+              },
+            }],
+            completeReasoning: false,
+            observedAt: 2,
+          })
+          yield 'ok'
+          options?.onStopReason?.('end_turn')
+        })()
+      },
+      catalogCacheTtlMs: ttlMs,
+      catalogClock: () => clock,
+    })
+
+    await adapter.listModels(AGY_PROVIDER_ROUTE)
+    clock = ttlMs - 100
+    for await (const _chunk of adapter.stream({
+      ...request('gemini-4-neon', 'high'),
+      provider: AGY_PROVIDER_ROUTE,
+    })) { /* drain */ }
+
+    clock = ttlMs + 100
+    failAuth = true
+    const iterator = adapter.stream({
+      ...request('gemini-4-neon'),
+      provider: AGY_PROVIDER_ROUTE,
+    })[Symbol.asyncIterator]()
+    await expect(iterator.next()).resolves.toMatchObject({ value: { type: 'block-start' } })
+    await expect(iterator.next()).rejects.toMatchObject({ code: 'ACP_AUTH_REQUIRED' })
+
+    const resolved = await adapter.resolveModel(AGY_PROVIDER_ROUTE, 'gemini-4-neon')
+    expect(resolved.reasoning).toBeUndefined()
+  })
+
   it('never lets the observed catalog gate a request: an unobserved model still runs', async () => {
     // The observation lists only 'default', but the deployer adds a 'trae-fast' advisory alias.
     // The cache remains non-authoritative for execution, so stream must NOT reject on it.

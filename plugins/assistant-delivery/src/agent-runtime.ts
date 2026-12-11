@@ -2726,6 +2726,33 @@ export class DshDeliveryRuntime implements DeliveryInboundRuntime {
     agentCtx.effect(() => unbind, `assistant-delivery.${initiator}-initiator`)
     installModelSelection(agentCtx)
     agent.model.select(selected)
+    agentCtx.on('agent/pre-step', async (payload, next) => {
+      const decision = await next()
+      if (decision.kind === 'reject' || payload.signal.aborted) return decision
+      if (payload.step === 1 && decision.messages.length === 0) return decision
+      const selection = payload.modelSelection ?? agent.model.current()
+      if (selection?.reasoningEffort === undefined) return decision
+      const llm = agentCtx.get('llm') ?? this.ctx.get('llm')
+      if (llm === undefined) return decision
+      const requestConfig = {
+        provider: selection.provider,
+        model: selection.model,
+        reasoningEffort: selection.reasoningEffort,
+      }
+      try {
+        await llm.resolveCallConfig(requestConfig, payload.signal)
+      } catch (error) {
+        if (payload.signal.aborted || !errorHasCode(error, 'UNSUPPORTED_REASONING_EFFORT')) {
+          return decision
+        }
+        try {
+          await waitWithAbort(llm.listModels(selection.provider), payload.signal)
+        } catch {
+          // Best-effort mid-turn catalog warmup; let prepareCall surface any genuine failure.
+        }
+      }
+      return decision
+    })
     const workerTickets = this.options.getWorkerTickets?.()
     const isOwnerFront = this.options.isOwnerSessionAgent
       ? this.options.isOwnerSessionAgent(agent)

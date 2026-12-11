@@ -349,6 +349,41 @@ function toModelSelection(route: { provider: string; model: string; reasoningEff
   }
 }
 
+function errorHasCode(error: unknown, code: string): boolean {
+  let current = error
+  const visited = new Set<unknown>()
+  while (typeof current === 'object' && current !== null && !visited.has(current)) {
+    visited.add(current)
+    if ('code' in current && (current as { code?: unknown }).code === code) return true
+    current = current instanceof Error ? current.cause : undefined
+  }
+  return false
+}
+
+function waitWithAbort<T>(operation: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (signal === undefined) return operation
+  if (signal.aborted) {
+    void operation.catch(() => undefined)
+    return Promise.reject(signal.reason instanceof Error ? signal.reason : new Error('aborted'))
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = (): void => {
+      reject(signal.reason instanceof Error ? signal.reason : new Error('aborted'))
+    }
+    signal.addEventListener('abort', onAbort, { once: true })
+    void operation.then(
+      value => {
+        signal.removeEventListener('abort', onAbort)
+        resolve(value)
+      },
+      error => {
+        signal.removeEventListener('abort', onAbort)
+        reject(error)
+      },
+    )
+  })
+}
+
 export class RayWorkerTicketRuntime {
   readonly databasePath: string
   private db: DatabaseSync | undefined
@@ -798,6 +833,53 @@ export class RayWorkerTicketRuntime {
     return { provider: this.options.defaultProvider, model: this.options.defaultModel }
   }
 
+  private async resolveWorkerExecutionRoute(
+    route: ModelRouteRef,
+    signal?: AbortSignal,
+  ): Promise<ModelRouteRef> {
+    if (route.reasoningEffort === undefined) return route
+    const llm = this.runtimeCtx?.get('llm')
+    if (llm === undefined) return route
+    const requestConfig = {
+      provider: route.provider,
+      model: route.model,
+      reasoningEffort: ReasoningEffortId(route.reasoningEffort),
+    }
+    const isAborted = (): boolean => signal?.aborted === true
+    try {
+      await llm.resolveCallConfig(requestConfig, signal)
+      return route
+    } catch (error) {
+      if (isAborted() || !errorHasCode(error, 'UNSUPPORTED_REASONING_EFFORT')) throw error
+      // Dynamic-catalog adapters (such as local ACP providers) keep resolveModel process-free
+      // and populate per-model reasoning metadata via prompt-free listModels(). Warm once before
+      // treating a frozen worker reasoning effort as genuinely unsupported.
+      let warmed = false
+      try {
+        await waitWithAbort(llm.listModels(route.provider), signal)
+        warmed = true
+      } catch (listError) {
+        if (isAborted()) throw listError
+      }
+      if (warmed) {
+        try {
+          await llm.resolveCallConfig(requestConfig, signal)
+          return route
+        } catch (retryError) {
+          if (isAborted() || !errorHasCode(retryError, 'UNSUPPORTED_REASONING_EFFORT')) {
+            throw retryError
+          }
+        }
+      }
+      const fallback = { provider: route.provider, model: route.model }
+      await llm.resolveCallConfig(fallback, signal)
+      this.options.warn?.(
+        `assistant-delivery: cleared stale reasoning effort "${route.reasoningEffort}" for worker route ${route.provider}/${route.model}`,
+      )
+      return fallback
+    }
+  }
+
   private async setupWorkerAgent(
     agentCtx: Context,
     preparedAgent: Agent | undefined,
@@ -817,6 +899,33 @@ export class RayWorkerTicketRuntime {
       model: ticket.model,
       ...(ticket.reasoningEffort === undefined ? {} : { reasoningEffort: ticket.reasoningEffort }),
     }))
+    agentCtx.on('agent/pre-step', async (payload, next) => {
+      const decision = await next()
+      if (decision.kind === 'reject' || payload.signal.aborted) return decision
+      if (payload.step === 1 && decision.messages.length === 0) return decision
+      const selection = payload.modelSelection ?? preparedAgent.model.current()
+      if (selection?.reasoningEffort === undefined) return decision
+      const llm = agentCtx.get('llm') ?? this.runtimeCtx?.get('llm')
+      if (llm === undefined) return decision
+      const requestConfig = {
+        provider: selection.provider,
+        model: selection.model,
+        reasoningEffort: selection.reasoningEffort,
+      }
+      try {
+        await llm.resolveCallConfig(requestConfig, payload.signal)
+      } catch (error) {
+        if (payload.signal.aborted || !errorHasCode(error, 'UNSUPPORTED_REASONING_EFFORT')) {
+          return decision
+        }
+        try {
+          await waitWithAbort(llm.listModels(selection.provider), payload.signal)
+        } catch {
+          // Best-effort mid-turn catalog warmup; let prepareCall surface any genuine failure.
+        }
+      }
+      return decision
+    })
     agentCtx.inject(['systemPrompt'], promptCtx => promptCtx.systemPrompt.context({
       name: 'ray:worker-ticket-scope',
       order: 245,
@@ -1054,7 +1163,11 @@ export class RayWorkerTicketRuntime {
     if (binding === undefined || binding.status !== 'active') {
       throw new Error('assistant-delivery: active conversation binding not found for front session')
     }
-    const route = this.resolveFrozenRoute(frontAgent, binding)
+    const frozenRoute = this.resolveFrozenRoute(frontAgent, binding)
+    const route = await this.resolveWorkerExecutionRoute(frozenRoute)
+    if (this.disposing) {
+      throw new Error('assistant-delivery: worker ticket runtime is stopping')
+    }
     const frontTaint = this.inspectFrontTaintInheritance(frontSessionId, title, objective, scopeSummary)
     const frontTainted = frontTaint.tainted
     const provenanceJson = frontTaint.hasDirectFrontTurnTaint && frontTaint.taintSources.length > 0
@@ -1299,8 +1412,20 @@ export class RayWorkerTicketRuntime {
     })
 
     if (tracked === undefined) {
-      const snapshot = rowToSnapshot(this.getTicketRow(row.ticket_id) ?? row)
       const revivePromise = (async (): Promise<TrackedWorker> => {
+        const resolvedRoute = await this.resolveWorkerExecutionRoute({
+          provider: row.provider,
+          model: row.model,
+          ...(row.reasoning_effort === null ? {} : { reasoningEffort: row.reasoning_effort }),
+        })
+        let snapshot = rowToSnapshot(this.getTicketRow(row.ticket_id) ?? row)
+        if (row.reasoning_effort !== null && resolvedRoute.reasoningEffort === undefined) {
+          this.withWriteTransaction(txDb => {
+            txDb.prepare('UPDATE ray_tickets SET reasoning_effort = NULL, updated_at = ? WHERE ticket_id = ?')
+              .run(Date.now(), row.ticket_id)
+          })
+          snapshot = rowToSnapshot(this.getTicketRow(row.ticket_id) ?? { ...row, reasoning_effort: null })
+        }
         const agentPresets = this.options.getAgentPresets()
         const presetId = agentPresets === undefined
           ? row.agent_preset
@@ -1308,8 +1433,8 @@ export class RayWorkerTicketRuntime {
         const handle = await agents.resume({
           resumeSessionId: SessionId(row.session_id),
           agentOptions: {
-            provider: row.provider,
-            model: row.model,
+            provider: resolvedRoute.provider,
+            model: resolvedRoute.model,
             maxTokens: this.options.maxOutputTokens,
           },
           setup: async (agentCtx, preparedAgent) => {
@@ -1519,15 +1644,30 @@ export class RayWorkerTicketRuntime {
       if (this.closed || this.disposing) break
       if (this.activeWorkers.has(row.ticket_id) || this.revivingTickets.has(row.ticket_id)) continue
       try {
-        const snapshot = rowToSnapshot(row)
+        const resolvedRoute = await this.resolveWorkerExecutionRoute({
+          provider: row.provider,
+          model: row.model,
+          ...(row.reasoning_effort === null ? {} : { reasoningEffort: row.reasoning_effort }),
+        })
+        if (this.closed || this.disposing) break
+        if (this.activeWorkers.has(row.ticket_id) || this.revivingTickets.has(row.ticket_id)) continue
+        let currentRow = row
+        if (row.reasoning_effort !== null && resolvedRoute.reasoningEffort === undefined) {
+          this.withWriteTransaction(txDb => {
+            txDb.prepare('UPDATE ray_tickets SET reasoning_effort = NULL, updated_at = ? WHERE ticket_id = ?')
+              .run(Date.now(), row.ticket_id)
+          })
+          currentRow = this.getTicketRow(row.ticket_id) ?? { ...row, reasoning_effort: null }
+        }
+        const snapshot = rowToSnapshot(currentRow)
         const presetId = agentPresets === undefined
-          ? row.agent_preset
-          : (await agentPresets.resolve(row.agent_preset)).id
+          ? currentRow.agent_preset
+          : (await agentPresets.resolve(currentRow.agent_preset)).id
         const handle = await agents.resume({
-          resumeSessionId: SessionId(row.session_id),
+          resumeSessionId: SessionId(currentRow.session_id),
           agentOptions: {
-            provider: row.provider,
-            model: row.model,
+            provider: resolvedRoute.provider,
+            model: resolvedRoute.model,
             maxTokens: this.options.maxOutputTokens,
           },
           setup: async (agentCtx, preparedAgent) => {
