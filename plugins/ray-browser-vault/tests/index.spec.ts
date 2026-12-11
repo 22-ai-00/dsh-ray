@@ -480,6 +480,7 @@ describe('Web Client slot registrations', () => {
     const unmount = vi.fn(async () => {})
     const slotsRegistered: Array<{ name: string; id?: string; key?: string }> = []
     const slotDisposers: Array<ReturnType<typeof vi.fn>> = []
+    let injectedDeps: readonly string[] = []
 
     const fakeClientCtx = {
       remote: {
@@ -489,7 +490,8 @@ describe('Web Client slot registrations', () => {
         }),
       },
       get: () => undefined,
-      inject: (_deps: readonly string[], cb: (runtime: unknown) => () => void) => {
+      inject: (deps: readonly string[], cb: (runtime: unknown) => () => void) => {
+        injectedDeps = deps
         const teardown = cb({
           remote: { browserVault: {} },
           slots: {
@@ -510,6 +512,7 @@ describe('Web Client slot registrations', () => {
 
     const dispose = await applyClient(fakeClientCtx as never)
     expect(mounted).toHaveLength(1)
+    expect(injectedDeps).toEqual(['remote.browserVault', 'slots'])
     expect(slotsRegistered.map(s => `${s.name}:${s.id ?? s.key}`)).toEqual([
       'sidebar.panellist:ray-browser-vault',
       'main:ray-browser-vault',

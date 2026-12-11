@@ -766,7 +766,7 @@ export async function apply(ctx: ClientContext): Promise<() => Promise<void>> {
   }
 
   try {
-    const injection = ctx.inject(['remote', 'slots'], (runtime) => {
+    const injection = ctx.inject(['remote.browserVault', 'slots'], (runtime) => {
       const remote = runtime.remote.browserVault
       const fullPanel = () => el(
         'div',
