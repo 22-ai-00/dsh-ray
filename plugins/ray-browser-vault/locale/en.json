@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Ray browser vault",
+    "description": "Double-blind credential vault over Host ctx.credentials and persistent humanoid Playwright browser automation. Open Browser Vault in the left sidebar or Settings to save site credentials, TOTP seeds, or cookies, or trigger an Owner-only Feishu DM blind credential card without exposing passwords to chat or ~/.ray.",
+    "detail": "docs/DETAIL.md"
+  }
+}

@@ -68,6 +68,8 @@
 |---|---|---|---|
 | [hello](hello) | `@dsh-ray/hello` | 示例 | 最小可安装 bundle，用于验证仓库契约和开发链路。 |
 
+| [ray-browser-vault](ray-browser-vault) | `@dsh-ray/ray-browser-vault` | 实验性 | 基于宿主 `ctx.credentials` 的双盲站点凭据库（X/GitHub/自定义、RFC 6238 TOTP、Cookie 导入与飞书盲填卡片桥接）与持久化拟人 Playwright 浏览器自动化（安全弹窗清理、人机验证人工接管与 Owner 隔离本地 Web UI）。 |
+
 <!-- plugin-catalog:end -->
 
 状态建议使用“实验性 / Beta / 稳定 / 已弃用”。新增、重命名、弃用或移除插件时必须同步维护此表。

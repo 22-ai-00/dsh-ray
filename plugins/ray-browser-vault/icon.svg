@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="36" height="36" viewBox="0 0 36 36" fill="none">
+  <defs>
+    <linearGradient id="rbv-shield" x1="8" y1="5" x2="28" y2="31" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#3b6fd8"/>
+      <stop offset="100%" stop-color="#1f4ea8"/>
+    </linearGradient>
+    <mask id="rbv-cutout">
+      <rect x="0" y="0" width="36" height="36" fill="#ffffff"/>
+      <rect x="11.5" y="12.5" width="13" height="2" rx="1" fill="#000000"/>
+      <circle cx="18" cy="19.5" r="2.6" fill="#000000"/>
+      <rect x="16.7" y="20.8" width="2.6" height="4.8" rx="1.1" fill="#000000"/>
+    </mask>
+  </defs>
+  <path d="M18 4.5L28.5 8.6V16.8C28.5 23.6 24.1 28.9 18 31.4C11.9 28.9 7.5 23.6 7.5 16.8V8.6L18 4.5Z" fill="url(#rbv-shield)" mask="url(#rbv-cutout)"/>
+  <circle cx="13" cy="10.2" r="1" fill="#c7dbff"/>
+  <circle cx="16.2" cy="10.2" r="1" fill="#c7dbff"/>
+</svg>
