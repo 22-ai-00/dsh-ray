@@ -43,6 +43,8 @@ import {
   type AssistantPolicyService,
 } from '@dsh-ray/assistant-policy'
 import { resolveLlmRouteCapability } from '@dsh-ray/llm-route-capabilities'
+import { installAcpTransientRequestRetry } from './acp-request-retry.js'
+import { PausableTaskDeadline } from './pausable-task-deadline.js'
 import {
   findDeliveryCommandDescriptor,
   formatDeliverySessionHelp,
@@ -2726,6 +2728,7 @@ export class DshDeliveryRuntime implements DeliveryInboundRuntime {
     agentCtx.effect(() => unbind, `assistant-delivery.${initiator}-initiator`)
     installModelSelection(agentCtx)
     agent.model.select(selected)
+    installAcpTransientRequestRetry(agentCtx, { logger: this.ctx.logger })
     agentCtx.on('agent/pre-step', async (payload, next) => {
       const decision = await next()
       if (decision.kind === 'reject' || payload.signal.aborted) return decision
@@ -5020,17 +5023,15 @@ export class DshDeliveryRuntime implements DeliveryInboundRuntime {
       throw error
     }
     let control: ActiveSessionControl | undefined
-    let taskDeadline: ReturnType<typeof setTimeout> | undefined
-    const taskStartedAt = Date.now()
+    let taskBudget: PausableTaskDeadline | undefined
     let controlledResult: InboundProcessResult
     try {
       control = this.beginSessionControl(binding.sessionId, lease.signal, allowConcurrentOwner)
-      taskDeadline = setTimeout(() => {
+      taskBudget = new PausableTaskDeadline(this.options.taskTimeoutMs, () => {
         // Cancel the durable lease as well as the local wait: late tools and
         // model requests must remain fenced until real teardown is observed.
         lease.cancel(new AgentTaskTimeoutError())
-      }, this.options.taskTimeoutMs)
-      taskDeadline.unref?.()
+      })
       lease.dispatch()
       controlledResult = await this.processControlled(
         binding,
@@ -5045,7 +5046,7 @@ export class DshDeliveryRuntime implements DeliveryInboundRuntime {
         },
         restartContinuation,
         control,
-        taskStartedAt,
+        taskBudget,
       )
     } catch (error) {
       if (control?.command !== undefined && causedByUserCancellation(error)) {
@@ -5059,7 +5060,7 @@ export class DshDeliveryRuntime implements DeliveryInboundRuntime {
       }
       throw error
     } finally {
-      if (taskDeadline !== undefined) clearTimeout(taskDeadline)
+      taskBudget?.dispose()
       if (control !== undefined) this.endSessionControl(binding.sessionId, control)
       lease.close()
     }
@@ -5108,8 +5109,9 @@ export class DshDeliveryRuntime implements DeliveryInboundRuntime {
     markDispatching?: MarkInboundDispatching,
     restartContinuation?: RestartRecord,
     activeControl?: ActiveSessionControl,
-    taskStartedAt = Date.now(),
+    taskBudget?: PausableTaskDeadline,
   ): Promise<InboundProcessResult> {
+    const fallbackTaskStartedAt = Date.now()
     const plainOwnerBody = isPlainOwnerBody(envelope)
     const commandEligibleBody = isUnquotedNonForwardedBody(envelope)
     const replyCommandEligibleBody = isUnquotedNonForwardedBody(envelope, { allowReply: true })
@@ -5542,6 +5544,15 @@ export class DshDeliveryRuntime implements DeliveryInboundRuntime {
         const progressTurn = eventTurn ?? currentSessionTurn
         const progressOrigin: DeliveryProgressOrigin = progressTurn !== undefined && foregroundTurns.has(progressTurn)
           ? 'foreground' : 'background'
+        if (progressOrigin === 'foreground') {
+          if (event.type === 'tool/call' && event.data.name === 'ask_user_question') {
+            taskBudget?.pause(String(event.data.callId))
+          } else if (event.type === 'tool/result') {
+            taskBudget?.resume(String(event.data.message.toolCallId))
+          } else if (event.type === 'turn/end') {
+            taskBudget?.resumeAll()
+          }
+        }
         if (event.type === 'step/start') {
           const automaticKind = automaticCompletionTurns.get(event.data.turn)
           if (automaticKind !== undefined) {
@@ -5582,7 +5593,9 @@ export class DshDeliveryRuntime implements DeliveryInboundRuntime {
           if (payload.agent !== agent || payload.step <= 1) return decision
           if (foregroundTurns.size > 0 && !foregroundTurns.has(payload.turn)) return decision
           if (automaticCompletionTurns.has(payload.turn)) return decision
-          const elapsedMs = Date.now() - taskStartedAt
+          const elapsedMs = taskBudget !== undefined
+            ? taskBudget.activeElapsedMs()
+            : Date.now() - fallbackTaskStartedAt
           if (elapsedMs < softWrapUpThresholdMs) return decision
           wrapUpNoticeSent = true
           const remainingMs = Math.max(1_000, this.options.taskTimeoutMs - elapsedMs)

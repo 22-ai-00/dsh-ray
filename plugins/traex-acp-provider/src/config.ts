@@ -7,16 +7,18 @@ export type AcpCwdMode = 'session' | 'exact'
 /**
  * Antigravity CLI (`agy acp`) wraps `session/prompt` in `<USER_REQUEST>` and silently
  * truncates input above ~192 KiB without raising an ACP error. Keep the prompt ceiling
- * safely below that cliff, while setting `DEFAULT_AGY_CONTEXT_WINDOW` to `128_000`:
+ * safely below that cliff via `DEFAULT_AGY_MAX_PROMPT_BYTES` (`180 KiB`), while setting
+ * `DEFAULT_AGY_CONTEXT_WINDOW` to `200_000` (matching `contextWindow`):
  * `@deepseek-ai/dsh-compaction-basic` reserves `headroomTokens` (`65_536`) + request
- * `maxTokens` (`8_192`), so `128_000` yields a `54_272`-token pressure threshold and
- * `19_169`-token retention budget (avoiding both `MODEL_SWITCH_COMPACTION_FAILED` below
- * `86_212` and double-compaction thrashing at `112_000`), while `buildPrompt` compacts
- * large tool schemas and older tool outputs to stay within `DEFAULT_AGY_MAX_PROMPT_BYTES`.
+ * `maxTokens` (`8_192`) = `73_728` tokens; at `128_000` that left only a `54_272`-token
+ * pressure threshold, causing per-step compaction thrashing whenever installed skills +
+ * tool schemas exceed ~55k estimated tokens. At `200_000` the pressure threshold is
+ * `126_272` tokens while `buildPrompt` still guards the `180 KiB` stdin cap directly and
+ * raises `CONTEXT_WINDOW_EXCEEDED` only when serialized bytes genuinely exceed the limit.
  */
 export const AGY_MAX_PROMPT_BYTES_CEILING = 190_000
 export const DEFAULT_AGY_MAX_PROMPT_BYTES = 180 * 1024
-export const DEFAULT_AGY_CONTEXT_WINDOW = 128_000
+export const DEFAULT_AGY_CONTEXT_WINDOW = 200_000
 export const DEFAULT_MAX_REQUEST_IMAGE_BYTES = 24 * 1024 * 1024
 
 export interface TraexAcpProviderConfig {

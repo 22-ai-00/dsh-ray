@@ -1,7 +1,0 @@
-{
-  "meta": {
-    "title": "Ray 浏览器凭据库",
-    "description": "基于宿主 ctx.credentials 的双盲站点凭据库与持久化拟人 Playwright 浏览器自动化。可在左侧栏或设置中的「浏览器凭据库」录入站点账号、密码、TOTP 密钥与 Cookie，或一键发送主人飞书私聊盲填卡片；凭据绝不进入模型对话或 ~/.ray。",
-    "detail": "docs/DETAIL.zh.md"
-  }
-}

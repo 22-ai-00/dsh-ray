@@ -1066,6 +1066,34 @@ describe('TraeX ACP LLM adapter', () => {
     expect(settled).toEqual([expect.objectContaining({ outcome: 'ok', assistantTextForwarded: false })])
   })
 
+  it('recovers tool calls when a delegated envelope ends with minor stray closing brackets', async () => {
+    const options = request()
+    options.tools = [
+      { name: 'todo_write', description: 'Update todos.', parameters: { type: 'object' } },
+      { name: 'write', description: 'Write a file.', parameters: { type: 'object' } },
+    ]
+    const settled: { outcome?: string; assistantTextForwarded?: boolean }[] = []
+    const adapter = new TraexAcpAdapter(Config(), {
+      verifyAuth: async () => {},
+      onSettled: context => { settled.push(context) },
+      runText(_invocation, runnerOptions) {
+        return (async function* () {
+          yield '{"protocol":"dsh-tool-calls/v1","calls":[{"name":"todo_write","arguments":{"todos":[]}},{"name":"write","arguments":{"file_path":"a.ts","content":"{}"}}]}]}'
+          runnerOptions?.onStopReason?.('end_turn')
+        })()
+      },
+    })
+
+    const chunks: StreamChunk[] = []
+    for await (const chunk of adapter.stream(options)) chunks.push(chunk)
+    const callDeltas = chunks.filter(chunk => chunk.type === 'tool-call-delta')
+    expect(callDeltas).toHaveLength(2)
+    expect(callDeltas[0]).toMatchObject({ name: 'todo_write', argumentsDelta: '{"todos":[]}' })
+    expect(callDeltas[1]).toMatchObject({ name: 'write', argumentsDelta: '{"file_path":"a.ts","content":"{}"}' })
+    expect(chunks.at(-1)).toEqual({ type: 'finish', reason: { kind: 'tool-calls' } })
+    expect(settled).toEqual([expect.objectContaining({ outcome: 'ok', assistantTextForwarded: false })])
+  })
+
   it('fails closed with ACP_PROTOCOL_ERROR instead of leaking an unrecoverable malformed tool envelope as text', async () => {
     const options = request()
     options.tools = [{ name: 'bash', description: 'Run shell.', parameters: { type: 'object' } }]
@@ -1962,7 +1990,7 @@ describe('TraeX ACP LLM adapter', () => {
     await expect(adapter.resolveModel(AGY_PROVIDER_ROUTE, 'gemini-4-hydrogen')).resolves.toMatchObject({
       provider: 'agy-agent',
       id: 'gemini-4-hydrogen',
-      context: { contextWindow: 128_000 },
+      context: { contextWindow: 200_000 },
       reasoning: {
         efforts: [{ id: 'high', name: 'High' }, { id: 'xhigh', name: 'XHigh' }],
         defaultEffort: 'medium',

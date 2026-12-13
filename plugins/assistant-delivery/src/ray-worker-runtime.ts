@@ -11,6 +11,7 @@ import type {} from '@deepseek-ai/dsh-system-prompt'
 import type { AssistantPolicyService } from '@dsh-ray/assistant-policy'
 import { wrapQuarantinedData } from '@dsh-ray/assistant-growth-contract'
 import { externalPrincipalId } from './canonical.js'
+import { installAcpTransientRequestRetry } from './acp-request-retry.js'
 import type { DeliveryStore } from './store.js'
 import type { ConversationBinding, ConversationRef, ModelRouteRef } from './types.js'
 
@@ -899,6 +900,7 @@ export class RayWorkerTicketRuntime {
       model: ticket.model,
       ...(ticket.reasoningEffort === undefined ? {} : { reasoningEffort: ticket.reasoningEffort }),
     }))
+    installAcpTransientRequestRetry(agentCtx, { logger: this.runtimeCtx?.logger })
     agentCtx.on('agent/pre-step', async (payload, next) => {
       const decision = await next()
       if (decision.kind === 'reject' || payload.signal.aborted) return decision

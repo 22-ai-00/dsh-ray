@@ -33,9 +33,9 @@ describe('configuration', () => {
       extraEnvNames: [],
       logDiagnostics: false,
     })
-    expect(DEFAULT_AGY_CONTEXT_WINDOW).toBe(128_000)
+    expect(DEFAULT_AGY_CONTEXT_WINDOW).toBe(200_000)
     expect(DEFAULT_MAX_REQUEST_IMAGE_BYTES).toBe(24 * 1024 * 1024)
-    expect(config.agyContextWindow).toBe(128_000)
+    expect(config.agyContextWindow).toBe(200_000)
     expect(config.agyMaxPromptBytes).toBe(184_320)
     expect(config.maxRequestImageBytes).toBe(25_165_824)
     expect(config.agyMaxPromptBytes).toBeLessThanOrEqual(AGY_MAX_PROMPT_BYTES_CEILING)

@@ -1384,6 +1384,54 @@ describe('DSH request serialization', () => {
     }
   })
 
+  it('repairs minor stray closing brackets and trailing commas in dsh-tool-calls/v1 envelopes without corrupting string literals', () => {
+    const tools = [
+      { name: 'todo_write', description: 'Update todos.', parameters: { type: 'object' } },
+      { name: 'write', description: 'Write a file.', parameters: { type: 'object' } },
+      { name: 'ticket_dispatch', description: 'Dispatch a ticket.', parameters: { type: 'object' } },
+    ]
+
+    // Exact shape of Dec 13 multi-call failure: valid root close followed by stray `]}`.
+    const codeWithBrackets = 'const x = { a: [{ b: 1, }], c: "}}]}]}" };'
+    const dec13Base = JSON.stringify({
+      protocol: 'dsh-tool-calls/v1',
+      calls: [
+        { name: 'todo_write', arguments: { todos: [{ id: '1', status: 'in_progress' }] } },
+        { name: 'write', arguments: { file_path: 'src/a.ts', content: codeWithBrackets } },
+      ],
+    })
+    const dec13Raw = `${dec13Base}]}`
+    const dec13Fenced = '```json\n' + dec13Raw + '\n```'
+    const dec13Preambled = '我现在写入核心文件：\n' + dec13Raw
+    for (const sample of [dec13Raw, dec13Fenced, dec13Preambled]) {
+      expect(parseDelegatedToolCalls(sample, tools)).toEqual([
+        { name: 'todo_write', arguments: JSON.stringify({ todos: [{ id: '1', status: 'in_progress' }] }) },
+        { name: 'write', arguments: JSON.stringify({ file_path: 'src/a.ts', content: codeWithBrackets }) },
+      ])
+    }
+
+    // Exact shape of Dec 11 failure: stray extra `}` right before `]}` closing `calls`.
+    const dec11Base = JSON.stringify({
+      protocol: 'dsh-tool-calls/v1',
+      calls: [
+        { name: 'ticket_dispatch', arguments: { title: 'Deep check', payload: { nested: [1, 2] } } },
+      ],
+    })
+    const dec11Raw = `${dec11Base.slice(0, -2)}}]}`
+    const dec11Preambled = '准备派发后台 worker：\n' + dec11Raw
+    for (const sample of [dec11Raw, dec11Preambled]) {
+      expect(parseDelegatedToolCalls(sample, tools)).toEqual([
+        { name: 'ticket_dispatch', arguments: JSON.stringify({ title: 'Deep check', payload: { nested: [1, 2] } }) },
+      ])
+    }
+
+    // Trailing commas before `}` or `]` outside strings.
+    const trailingComma = '{"protocol":"dsh-tool-calls/v1","calls":[{"name":"write","arguments":{"file_path":"a.ts","content":"x,]",},},]}'
+    expect(parseDelegatedToolCalls(trailingComma, tools)).toEqual([
+      { name: 'write', arguments: JSON.stringify({ file_path: 'a.ts', content: 'x,]' }) },
+    ])
+  })
+
   it.each([
     ['unescaped inner quote', '{"protocol":"dsh-tool-calls/v1","calls":[{"name":"bash","arguments":{"command":"echo "hi""}}]}'],
     ['truncated mid-call', '{"protocol":"dsh-tool-calls/v1","calls":[{"name":"read","arguments":{"file_path":"README.md"'],
@@ -1391,7 +1439,8 @@ describe('DSH request serialization', () => {
     ['truncated protocol with newline', '{"protocol":"dsh-tool-calls\n'],
     ['trailing backslash at EOF', '{"protocol":"dsh-tool-calls/v1","calls":[{"name":"bash","arguments":{"command":"abc\\'],
     ['raw literal newline in string', '{"protocol":"dsh-tool-calls/v1","calls":[{"name":"bash","arguments":{"command":"line1\nline2"}}]}'],
-    ['trailing comma', '{"protocol":"dsh-tool-calls/v1","calls":[{"name":"read","arguments":{}},]}'],
+    ['excessive stray closing brackets (>4)', '{"protocol":"dsh-tool-calls/v1","calls":[{"name":"read","arguments":{}}]}}]}]}'],
+    ['double trailing comma', '{"protocol":"dsh-tool-calls/v1","calls":[{"name":"read","arguments":{}},,]}'],
     ['escaped slash malformed envelope', String.raw`{"protocol":"dsh-tool-calls\/v1","calls":[broken}`],
     ['double-escaped slash marker', String.raw`{"protocol":"dsh-tool-calls\\/v1","calls":[{"name":"read","arguments":{}}]}`],
     ['unicode-escaped protocol value', String.raw`broken {"protocol":"\u0064\u0073\u0068\u002d\u0074\u006f\u006f\u006c\u002d\u0063\u0061\u006c\u006c\u0073\u002f\u0076\u0031","calls":[broken`],

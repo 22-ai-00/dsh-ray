@@ -1014,11 +1014,111 @@ function jsonPayload(value: string): string {
   return fenced?.[1]?.trim() ?? trimmed
 }
 
+const MAX_SKIPPED_ENVELOPE_CLOSERS = 4
+
+/**
+ * Deterministically repair minor structural JSON glitches produced at the end of large
+ * `dsh-tool-calls/v1` tool envelopes — specifically trailing commas before `}` / `]` and up to
+ * `MAX_SKIPPED_ENVELOPE_CLOSERS` redundant unmatched/trailing closing brackets (`}` / `]`)
+ * outside JSON strings.
+ *
+ * Fail-closed invariants:
+ * - Never touches characters inside JSON string literals.
+ * - Aborts (returns `input` unchanged) on truncated strings/objects (`stack.length !== 0`),
+ *   multiple root objects (`{...}{...}`), trailing non-whitespace prose after root close, or
+ *   more than `MAX_SKIPPED_ENVELOPE_CLOSERS` extra closing brackets.
+ */
+function repairToolEnvelopeJsonStructure(input: string): string {
+  const trimmed = input.trim()
+  if (!trimmed.startsWith('{')) return input
+  const escaped = repairInvalidJsonEscapes(trimmed)
+  const out: string[] = []
+  const stack: ('{' | '[')[] = []
+  let inString = false
+  let hasOpenedRoot = false
+  let skippedClosers = 0
+  let modified = escaped !== trimmed
+
+  for (let index = 0; index < escaped.length; index += 1) {
+    const ch = escaped[index]!
+    if (inString) {
+      out.push(ch)
+      if (ch === '\\' && index + 1 < escaped.length) {
+        out.push(escaped[index + 1]!)
+        index += 1
+      } else if (ch === '"') {
+        inString = false
+      }
+      continue
+    }
+    if (ch === '"') {
+      if (hasOpenedRoot && stack.length === 0) return input
+      inString = true
+      out.push(ch)
+      continue
+    }
+    if (ch === '{' || ch === '[') {
+      if (hasOpenedRoot && stack.length === 0) return input
+      hasOpenedRoot = true
+      stack.push(ch)
+      out.push(ch)
+      continue
+    }
+    if (ch === '}' || ch === ']') {
+      const top = stack[stack.length - 1]
+      const expected = top === '{' ? '}' : top === '[' ? ']' : undefined
+      if (ch === expected) {
+        stack.pop()
+        out.push(ch)
+        continue
+      }
+      if (!hasOpenedRoot) return input
+      skippedClosers += 1
+      if (skippedClosers > MAX_SKIPPED_ENVELOPE_CLOSERS) return input
+      modified = true
+      continue
+    }
+    if (ch === ',') {
+      if (hasOpenedRoot && stack.length === 0) return input
+      let look = index + 1
+      while (look < escaped.length && isJsonWhitespace(escaped[look])) look += 1
+      const nextNonWs = escaped[look]
+      if (nextNonWs === '}' || nextNonWs === ']') {
+        modified = true
+        continue
+      }
+      out.push(ch)
+      continue
+    }
+    if (isJsonWhitespace(ch)) {
+      out.push(ch)
+      continue
+    }
+    if (hasOpenedRoot && stack.length === 0) return input
+    out.push(ch)
+  }
+
+  if (inString || !hasOpenedRoot || stack.length !== 0 || !modified) return input
+  return out.join('')
+}
+
+function parseToolEnvelopeJson(raw: string): { readonly ok: true; readonly value: unknown } | { readonly ok: false } {
+  const direct = parseJsonCandidate(raw)
+  if (direct.ok) return direct
+  const repaired = repairToolEnvelopeJsonStructure(raw)
+  if (repaired === raw) return { ok: false }
+  try {
+    return { ok: true, value: JSON.parse(repaired) as unknown }
+  } catch {
+    return { ok: false }
+  }
+}
+
 function parsedToolEnvelope(
   candidate: string,
   tools: readonly ToolSchema[],
 ): readonly DelegatedToolCall[] | undefined {
-  const parsed = parseJsonCandidate(jsonPayload(candidate))
+  const parsed = parseToolEnvelopeJson(jsonPayload(candidate))
   if (!parsed.ok) return undefined
   const value = parsed.value
   if (!isRecord(value) || value.protocol !== DSH_TOOL_CALL_PROTOCOL) return undefined
@@ -1068,6 +1168,54 @@ function findMatchingObjectStartBackward(text: string, closeIndex: number): numb
   return -1
 }
 
+function findDelegatedToolEnvelopeObjectStarts(text: string, endInclusive: number): number[] {
+  const starts: number[] = []
+  for (let index = 0; index <= endInclusive; index += 1) {
+    if (text[index] !== '"') continue
+    const first = text[index + 1]
+    if (first !== 'p' && first !== '\\') continue
+    if (countPrecedingBackslashes(text, index) % 2 !== 0) continue
+    let braceIndex = index - 1
+    while (braceIndex >= 0 && isJsonWhitespace(text[braceIndex])) braceIndex -= 1
+    if (braceIndex < 0 || text[braceIndex] !== '{') continue
+    const key = readBoundedJsonString(text, index, MAX_PROTOCOL_KEY_CHARS, false)
+    if (key === undefined || !key.closed || key.decoded !== 'protocol') continue
+    let cursor = key.end
+    while (cursor <= endInclusive && isJsonWhitespace(text[cursor])) cursor += 1
+    if (text[cursor] !== ':') continue
+    cursor += 1
+    while (cursor <= endInclusive && isJsonWhitespace(text[cursor])) cursor += 1
+    if (text[cursor] !== '"') continue
+    const value = readBoundedJsonString(text, cursor, MAX_PROTOCOL_VALUE_SCAN_CHARS, true)
+    if (value !== undefined && isDelegatedProtocolValue(value, endInclusive + 1)) {
+      starts.push(braceIndex)
+    }
+  }
+  return starts
+}
+
+function tryEmbeddedToolEnvelopeAtStart(
+  response: string,
+  start: number,
+  end: number,
+  strippedClosingFence: boolean,
+  tools: readonly ToolSchema[],
+): readonly DelegatedToolCall[] | undefined {
+  let prefix = response.slice(0, start)
+  if (strippedClosingFence) {
+    const openingFence = OPENING_JSON_FENCE_SUFFIX.exec(prefix)
+    if (openingFence === null) return undefined
+    prefix = prefix.slice(0, openingFence.index)
+  }
+
+  const calls = parsedToolEnvelope(response.slice(start, end + 1), tools)
+  if (calls === undefined) return undefined
+  if (hasDelegatedToolEnvelopeMarker(prefix)) {
+    throw new Error('TraeX returned multiple DSH tool-call envelopes', { cause: 'protocol' })
+  }
+  return calls
+}
+
 function tryEmbeddedToolEnvelope(
   response: string,
   tools: readonly ToolSchema[],
@@ -1084,23 +1232,24 @@ function tryEmbeddedToolEnvelope(
     if (end < 0) return undefined
   }
 
-  if (response[end] !== '}') return undefined
-  const start = findMatchingObjectStartBackward(response, end)
-  if (start < 0) return undefined
-
-  let prefix = response.slice(0, start)
-  if (strippedClosingFence) {
-    const openingFence = OPENING_JSON_FENCE_SUFFIX.exec(prefix)
-    if (openingFence === null) return undefined
-    prefix = prefix.slice(0, openingFence.index)
+  if (response[end] !== '}' && response[end] !== ']') return undefined
+  if (response[end] === '}') {
+    const start = findMatchingObjectStartBackward(response, end)
+    if (start >= 0) {
+      const matched = tryEmbeddedToolEnvelopeAtStart(response, start, end, strippedClosingFence, tools)
+      if (matched !== undefined) return matched
+    }
   }
 
-  const calls = parsedToolEnvelope(response.slice(start, end + 1), tools)
-  if (calls === undefined) return undefined
-  if (hasDelegatedToolEnvelopeMarker(prefix)) {
-    throw new Error('TraeX returned multiple DSH tool-call envelopes', { cause: 'protocol' })
+  // Fallback for embedded envelopes whose tail has redundant closing brackets (e.g. `...}}]}]}`
+  // or `...}}}]}`), where backward brace matching cannot locate the opening `{`.
+  const starts = findDelegatedToolEnvelopeObjectStarts(response, end)
+  const candidates = starts.length <= 16 ? starts : [starts[0]!, starts[starts.length - 1]!]
+  for (const start of candidates) {
+    const matched = tryEmbeddedToolEnvelopeAtStart(response, start, end, strippedClosingFence, tools)
+    if (matched !== undefined) return matched
   }
-  return calls
+  return undefined
 }
 
 const LEADING_JSON_FENCE_PREFIX = /^```(?:json)?[ \t]*\r?\n\s*/iu
