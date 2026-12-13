@@ -1,6 +1,6 @@
 {
   "name": "@dsh-ray/hello",
-  "version": "0.3.14",
+  "version": "0.3.15",
   "description": "A minimal installable DeepSeek Harness plugin bundle.",
   "license": "MIT",
   "type": "module",

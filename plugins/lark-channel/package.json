@@ -1,6 +1,6 @@
 {
   "name": "@dsh-ray/lark-channel",
-  "version": "0.3.14",
+  "version": "0.3.15",
   "description": "A thin Feishu/Lark WebSocket adapter for the durable DSH assistant-delivery core.",
   "license": "MIT",
   "type": "module",
