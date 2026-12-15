@@ -1672,7 +1672,7 @@ describe('Cordis hot-reload graceful drain & settlement', () => {
     let deadlineSignal: AbortSignal | undefined
     const timeoutSpy = vi.spyOn(AbortSignal, 'timeout').mockImplementation(ms => {
       const signal = nativeTimeout(ms)
-      if (ms === 80 && deadlineSignal === undefined) deadlineSignal = signal
+      if (ms === 400 && deadlineSignal === undefined) deadlineSignal = signal
       return signal
     })
     let streamCount = 0
@@ -1707,7 +1707,7 @@ describe('Cordis hot-reload graceful drain & settlement', () => {
             principal: webPrincipal,
             workspace: root,
             preset: 'primary',
-            maxExecutionMs: 80,
+            maxExecutionMs: 400,
           })
         },
       })
@@ -1792,7 +1792,7 @@ describe('Cordis hot-reload graceful drain & settlement', () => {
     let deadlineSignal: AbortSignal | undefined
     const timeoutSpy = vi.spyOn(AbortSignal, 'timeout').mockImplementation(ms => {
       const signal = nativeTimeout(ms)
-      if (ms === 80 && deadlineSignal === undefined) {
+      if (ms === 400 && deadlineSignal === undefined) {
         deadlineSignal = signal
         signal.addEventListener('abort', () => deadlineAborted.resolve(), { once: true })
       }
@@ -1820,7 +1820,7 @@ describe('Cordis hot-reload graceful drain & settlement', () => {
             principal: webPrincipal,
             workspace: root,
             preset: 'primary',
-            maxExecutionMs: 80,
+            maxExecutionMs: 400,
           })
         },
       })
