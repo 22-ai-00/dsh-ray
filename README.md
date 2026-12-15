@@ -7,7 +7,7 @@
 <p align="center">
   <a href="https://www.npmjs.com/package/@dsh-ray/cli"><img alt="npm" src="https://img.shields.io/npm/v/%40dsh-ray%2Fcli?color=2f6f6f"></a>
   <a href="LICENSE"><img alt="license" src="https://img.shields.io/badge/license-MIT-blue"></a>
-  <img alt="node" src="https://img.shields.io/badge/node-%3E%3D24.9.0-339933">
+  <img alt="node" src="https://img.shields.io/badge/node-%3E%3D24.22.3-339933">
   <img alt="status" src="https://img.shields.io/badge/status-experimental-orange">
 </p>
 
@@ -20,7 +20,7 @@
 
 ## 开始使用
 
-前置条件：Node.js `>=24.9.0`（macOS 原生免 Docker；Linux 需 `systemd --user` 与 `bwrap`）。
+前置条件：Node.js `>=24.22.3`（macOS 原生免 Docker；Linux 需 `systemd --user` 与 `bwrap`）。
 
 **标准安装（推荐：飞书 + 本地 Web + 自成长全能力，交互式向导）**：
 
@@ -36,7 +36,7 @@ npm i -g @dsh-ray/cli && dsh-ray install --scenario web --model skip --yes && ds
 
 ### 桌面端 DSH 左栏插件（`DeepSeek Harness`）
 
-前置条件：已安装 DeepSeek Harness 桌面端（`@deepseek-ai/dsh >=0.2.2-rc.5 <0.3.0`）并至少启动初始化过一次。
+前置条件：已安装 DeepSeek Harness 桌面端（`@deepseek-ai/dsh >=0.3.0-rc.2 <0.4.0`）并至少启动初始化过一次。
 
 1. 打开 DeepSeek Harness 桌面端 → 左侧栏 **插件** → **添加插件** → **安装第三方插件**。
 2. 在 **包名或地址** 中填入 `@dsh-ray/owner-console`（本地源码安装须先在仓库根目录执行 `pnpm install && pnpm run build`，再填入 `plugins/owner-console` 的**绝对路径**，如 `/path/to/dsh-ray/plugins/owner-console`），点击 **安装**（无需先装 `@dsh-ray/assistant-web-owner`）。
@@ -108,7 +108,7 @@ dsh-ray install --profile <profile> --with console
 
 ## 参与开发
 
-开发需要 Node.js（`.node-version` 锁定 `24.9.0`，`engines.node >=24.9.0`）和 `pnpm@11.7.0`。本地与远端只保留 `dev` 与 `main`；日常开发在 `dev` 提交推送，发布验证通过后合入 `main`。
+开发需要 Node.js（`.node-version` 锁定 `24.22.3`，`engines.node >=24.22.3`）和 `pnpm@11.7.0`。本地与远端只保留 `dev` 与 `main`；日常开发在 `dev` 提交推送，发布验证通过后合入 `main`。
 
 ```sh
 pnpm install

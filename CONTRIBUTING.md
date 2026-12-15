@@ -2,7 +2,7 @@
 
 ## 开发流程
 
-开发需要 Node.js（`.node-version` 锁定 `24.9.0`，`package.json` 声明 `>=24.9.0`）和 `pnpm@11.7.0`；详细运行时与平台基线见[兼容性基线](docs/compatibility.md)，Linux 独立副本验证前提见[Linux 验证环境](docs/linux-validation.md)。本地和远端只保留 `dev` 与 `main` 分支：日常开发、提交和推送使用 `dev`，不新建 feature 或 release 分支，仅在发布验证通过后合入 `main`。
+开发需要 Node.js（`.node-version` 锁定 `24.22.3`，`package.json` 声明 `>=24.22.3`）和 `pnpm@11.7.0`；详细运行时与平台基线见[兼容性基线](docs/compatibility.md)，Linux 独立副本验证前提见[Linux 验证环境](docs/linux-validation.md)。本地和远端只保留 `dev` 与 `main` 分支：日常开发、提交和推送使用 `dev`，不新建 feature 或 release 分支，仅在发布验证通过后合入 `main`。
 
 1. 运行 `pnpm install` 安装锁定依赖。
 2. 用 `pnpm create:plugin <kebab-case-name>` 创建插件，或在现有插件/共享包内工作。

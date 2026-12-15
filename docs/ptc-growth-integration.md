@@ -3,7 +3,7 @@
 研究日期：2026-11-07。来源：飞书文章《打造 Personal Agent（四）：从 ReAct 到 CodeAct》
 （内部飞书文章（链接不随仓库公开），本地快照见忽略目录
 `docs/evidence/ptc-research-20261107/`），以及当前 Harness 的 PTC 执行实现
-（`@deepseek-ai/dsh-tool-executor-ptc` 的 `PtcExecutor`、`run_code`、生成 SDK 及运行期 `ctx.ptcRuntime`，如 `@deepseek-ai/dsh-ptc-runtime-node`）。
+（`@deepseek-ai/dsh-tool-registry-ptc` 的 `PtcToolRegistry`、`run_code`、生成 SDK 及运行期 `ctx.ptcRuntime`，如 `@deepseek-ai/dsh-ptc-runtime-node`）。
 
 本文说明 PTC 为什么与本项目的持续成长目标直接相关、它改变哪些实施顺序、以及落地边界。
 实现状态与剩余工作以 [RSI 当前状态](rsi-status.md) 为准；本文只保留设计判断。

@@ -10,13 +10,13 @@
 
 仓库级 DSH、Cordis 与 Node.js 版本基线见[兼容性基线](../../docs/compatibility.md)；本包消费的同批 Host 服务包括：
 
-- DSH / Agent / Agent Presets / LLM / Session（peer 范围 `>=0.2.2-rc.5 <0.3.0`）
+- DSH / Agent / Agent Presets / LLM / Session（peer 范围 `>=0.3.0-rc.2 <0.4.0`）
 - `@deepseek-ai/dsh-attachment`：仅图片入站路径需要的可选 Host service
 - `@deepseek-ai/dsh-user-questions`：定义 `ctx.userQuestions.ask()` 和 Agent-scoped `user-questions/request` answerer waterfall；Web Host 通过 Remote Events 在 live root Agent scope 提供 answerer。该 seam 没有可供 Delivery 消费的独立 question request/answer 事件流。
 - `@deepseek-ai/dsh-commands`：可选 Host command service；按当前命令语法/执行契约只委托安全的原生 `/compact`。`/help`、`/status`、`/session`、`/new`、`/clear`、`/stop`、`/version`、`/autonomy`、`/feedback`、`/learning` 及模型/权限控制命令都由 Delivery 自有；其他原生命令即使被宿主发布也不委托、不进入 LLM
 - `@deepseek-ai/dsh-goal`：可选原生目标服务；启用 `agentGoalContinuationTimeoutMs` 时还须由 Host 挂载同版本 `dsh-goal-round-driver`，仅安装服务不产生自动续跑
 - `@deepseek-ai/dsh-permission-presets` / `@deepseek-ai/dsh-sandbox-policy` / `@deepseek-ai/dsh-user-approval`：权限档位命令使用 preset service，并通过 sandbox/approval 包的 canonical setter 固化执行事实；所需 Host service 缺失时命令 fail closed
-- Cordis：`^4.1.0`
+- Cordis：`^4.2.0`
 - `@dsh-ray/assistant-policy`：同批发布版本，硬依赖
 - Preference Learning 是反向订阅 `subscribePreferenceFeedback()` 的可选下游；Delivery 不声明对它的 peer/runtime 依赖，避免消息核心与学习插件形成双向包依赖
 - 真实多轮恢复还要求 profile 已配置官方 `ctx.sessionPersistence` provider；缺失时新建空 session 可以成功，但冷 resume 会进入有界失败/死信路径。

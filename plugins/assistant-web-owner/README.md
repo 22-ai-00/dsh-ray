@@ -4,7 +4,7 @@
 
 ## 安装与配置
 
-兼容基线见仓库[兼容性基线](../../docs/compatibility.md)（DSH peer 范围 `>=0.2.2-rc.5 <0.3.0`）。这是可独立安装的可选实验性 bundle。本地源码安装可使用现有安装器的显式 Web 场景；默认 `core` 不会自动启用它：
+兼容基线见仓库[兼容性基线](../../docs/compatibility.md)（DSH peer 范围 `>=0.3.0-rc.2 <0.4.0`）。这是可独立安装的可选实验性 bundle。本地源码安装可使用现有安装器的显式 Web 场景；默认 `core` 不会自动启用它：
 
 ```sh
 ./scripts/install/install-local.sh --scenario web --workspace /absolute/workspace --yes --no-service

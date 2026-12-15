@@ -28,7 +28,7 @@ dsh --profile web --dump-config
   },
   "executor": {
     "id": "dsh",
-    "version": "0.2.2-rc.5",
+    "version": "0.3.0-rc.2",
     "path": "/usr/local/bin/dsh",
     "sha256": "64-hex",
     "environmentAllowlist": ["PATH"]
@@ -627,7 +627,7 @@ sourceReleases:
   "candidateId": "personal-memory",
   "packageName": "@dsh-ray/personal-memory",
   "packagePath": "plugins/personal-memory",
-  "dshBaseline": "0.2.2-rc.5",
+  "dshBaseline": "0.3.0-rc.2",
   "capabilities": ["memory"],
   "authorities": ["filesystem"],
   "requires": [],

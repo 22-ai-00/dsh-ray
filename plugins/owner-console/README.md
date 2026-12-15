@@ -10,7 +10,7 @@
 
 - **文鳐专属对话窗口**（左侧栏「文鳐」的默认视图）：独立于 DSH 原生编码界面的 `conversation.content`，由 `src/chat-view.ts` 提供专属个人助手体验：顶部显示文鳐身份徽章与已加载能力胶囊（记忆 / Wiki / 飞书），不暴露内部工作区路径（助手工作区固定默认 `$DSH_HOME/assistant-workspace`），始终以单一连续主人对话流运行并支持打开 ⚙ 设置；内置同 `/model` 的级联模型与 Effort 下拉切换条、权限预设开关、推荐开场白、Markdown 代码块渲染与复制、流式预览、默认隐藏且可设置开启的折叠式思考与工具执行过程卡、历史消息向上逐步分页加载、附件上传及浏览器语音转写/朗读；并在输入框中支持 `/veto`（经 `ownerConsole/vetoRaySelf` RPC 确定性 1 轮回退自主演化/技能/插件，不经过 LLM 且拒绝携带附件）、`/version`、`/autonomy version` 及「查看版本」「自己迭代了多少次？」等受限自然语言版本/自迭代次数本地即时查询（通过只读 `ownerConsole/versionInfo` RPC 返回结构化 Markdown 摘要，不消耗额外模型回合；自由表达的版本与迭代次数询问由已授权的 `owner_console_version_info` Host 工具处理）。底层仍直接复用 DSH 宿主 `sessions` 持久事件日志与 agent loop（不自建第二套 loop），且仅对文鳐助手注册表记录的会话在 `$DSH_HOME/assistant-workspace` 中注入 `owner-console:wenyao-persona` 身份提示，零干扰 DSH 原生编程对话。
 - **设置页与 DSH 原生设置槽**（右上角 ⚙ 及 DSH 左侧设置弹窗 `wenyao-assistant`）：按「全部 / 体检自愈 / 模型与工具 / 自主与成长 / 飞书与插件 / 只读诊断」分组浏览 `src/settings-cards.ts` 卡片，提供一键体检自愈、`/model` 级联模型/Effort 与 CLI 路径下拉选择器、自主能力一键授权向导与飞书极简安全接入。除「文鳐」⚙ 设置页外，
-  客户端还向 DSH `0.2.2-rc.5` 注入原生设置扩展槽：左侧栏设置分组 `settings.section` / `settings.section.icon`
+  客户端还向 DSH `0.3.0-rc.2` 注入原生设置扩展槽：左侧栏设置分组 `settings.section` / `settings.section.icon`
   （「文鳐助手」）、通用设置一行快捷切换 `settings.general.item`（默认编程工具 `TraeX` / `Antigravity` /
   API 路由）、模型设置页脚 `settings.models.footer`（本地 ACP 就绪探测与默认路由切换），`settings.models.provider-card`（`dsh-ray-traex-acp-provider` 的模型/Effort/CLI 一键绑定），以及插件管理详情/摘要
   `plugins.bundle.config`（覆盖 `traex-acp-provider`、`lark-channel`、`assistant-proactive`、`assistant-dreaming`、
@@ -307,7 +307,7 @@ pnpm --dir plugins/owner-console build:assets
   设置页全部卡片、原生插件页已安装行、「打开插件页 / 开始对话」均通过（证据
   `docs/evidence/owner-console/browser-smoke/`）。2026-11-06 的新 smoke 也确认 ⚙ 打开设置页、
   五张卡片渲染、返回对话正常。当时 live Harness Mac app 为 `0.2.2-rc.1`（历史 `0.1.66` 起采用
-  0.2 线 peer 范围，当前仓库 peer 基线已收紧至 `>=0.2.2-rc.5 <0.3.0`，详见[兼容性基线](../../docs/compatibility.md)），不再需要 owner 豁免即可安装；
+  当前仓库 peer 基线已升级至 `>=0.3.0-rc.2 <0.4.0`，详见[兼容性基线](../../docs/compatibility.md)），不再需要 owner 豁免即可安装；
   同日在 live `desktop` profile 复验了侧栏「文鳐」入口、对话面板、原生正文与 composer、
   ⚙ 设置入口（证据 `docs/evidence/owner-console/mac-live-app-20261106/`）。
 - **未在真实 GUI 中复验的部分**：飞书/TraeX 的“已安装未启用→启用”“活动→配置”两态此前是用 patch

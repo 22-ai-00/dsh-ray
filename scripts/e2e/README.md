@@ -2,14 +2,14 @@
 
 These opt-in probes have separate prerequisites and evidence boundaries; they are not all run by `pnpm check`. Current project progress is maintained in [RSI status](../../docs/rsi-status.md). Raw results stay in ignored local directories or CI artifacts.
 
-> **Migration note (Docker removal):** the product's Docker backend is gone; new builds/verification accept only `linux-native` (Linux) or `macos-seatbelt` (`plugin-control-plane` `create`/`revise-created`). `repo-autonomy-real.spec.mjs` is **already migrated** to `linux-native` and the Host pinned in `release-manifest.json` (currently `0.2.2-rc.5`; run only against a dedicated sandbox repo, never this repository's `dev`/`main`). Several other opt-in harnesses below — the autonomy family (`autonomy.spec.mjs`, `autonomy-goal-setup.spec.mjs`, `autonomy-goal.spec.mjs`, `autonomy-wake.spec.mjs` using `DSH_ISOLATION_TEST_IMAGE=sha256:…`), canary/repair (`web-owner-real-canary.spec.mjs`, `web-owner-real-repair.spec.mjs` using `DSH_HOLDOUT_TEST_IMAGE`), and `personal-memory-source-acceptance.mjs` — still construct Docker-era `image`/`dockerPath` configs. They are rejected by `linux-native` validation (fail-closed), are not run by CI or `pnpm check`, and remain tracked for migration to `DSH_ISOLATION_TEST_NATIVE_RUNTIME`.
+> **Migration note (Docker removal):** the product's Docker backend is gone; new builds/verification accept only `linux-native` (Linux) or `macos-seatbelt` (`plugin-control-plane` `create`/`revise-created`). `repo-autonomy-real.spec.mjs` is **already migrated** to `linux-native` and the Host pinned in `release-manifest.json` (currently `0.3.0-rc.2`; run only against a dedicated sandbox repo, never this repository's `dev`/`main`). Several other opt-in harnesses below — the autonomy family (`autonomy.spec.mjs`, `autonomy-goal-setup.spec.mjs`, `autonomy-goal.spec.mjs`, `autonomy-wake.spec.mjs` using `DSH_ISOLATION_TEST_IMAGE=sha256:…`), canary/repair (`web-owner-real-canary.spec.mjs`, `web-owner-real-repair.spec.mjs` using `DSH_HOLDOUT_TEST_IMAGE`), and `personal-memory-source-acceptance.mjs` — still construct Docker-era `image`/`dockerPath` configs. They are rejected by `linux-native` validation (fail-closed), are not run by CI or `pnpm check`, and remain tracked for migration to `DSH_ISOLATION_TEST_NATIVE_RUNTIME`.
 
 ### Probe & script inventory
 
 | Entry / Script | Status | Notes |
 | --- | --- | --- |
 | `node scripts/e2e/linux-native-boundary.mjs` | Active (`linux-native`) | Real Linux namespace + delegated cgroup v1/v2 boundary probe. |
-| `scripts/e2e/repo-autonomy-real.spec.mjs` (`playwright-repo-sandbox.config.mjs`, `playwright-repo-real.config.mjs`, `playwright-repo-external-events.config.mjs`, `repo-autonomy-sandbox.spec.mjs`) | Active (`linux-native`, Host `0.2.2-rc.5`) | WP18 standalone sandbox repository E2E (local bare Git + HTTP GitHub + separate-process `ExternalBrokerCore` UDS daemon + optional local OpenAI-compatible HTTP LLM or real model/live GitHub; see [live-repository-e2e](../../docs/live-repository-e2e.md)). |
+| `scripts/e2e/repo-autonomy-real.spec.mjs` (`playwright-repo-sandbox.config.mjs`, `playwright-repo-real.config.mjs`, `playwright-repo-external-events.config.mjs`, `repo-autonomy-sandbox.spec.mjs`) | Active (`linux-native`, Host `0.3.0-rc.2`) | WP18 standalone sandbox repository E2E (local bare Git + HTTP GitHub + separate-process `ExternalBrokerCore` UDS daemon + optional local OpenAI-compatible HTTP LLM or real model/live GitHub; see [live-repository-e2e](../../docs/live-repository-e2e.md)). |
 | `pnpm test:web-owner`, `test:web-owner:real`, `test:web-owner:real-event`, `test:web-owner:real-skill`, `test:web-owner:real-capture` | Opt-in Web/Playwright | No Docker dependency; require compatible DSH (`release-manifest.json` `pinnedHostVersion`) + Chromium (real routes require provider login). |
 | `node scripts/e2e/session-persistence-compat.mjs`, `replay-endpoint-real-dsh.mjs`, `systemd-readiness-real-dsh.mjs`, `runtime-observer-real-dsh.mjs` | Active real-Host probes | Exercise pinned DSH closure, replay, systemd readiness, and runtime observer contracts. |
 | `node scripts/e2e/npm-{publish-preparation,registry,release-verifier,catalog-admission}-readback.mjs` | Active npm readback probes | Reproducible local readback probes (fixed integrity pins in [fixtures/README.md](fixtures/README.md); see `docs/npm-*.md`). |
@@ -35,7 +35,7 @@ activate a Profile or prove model behavior.
 
 ## Native Web owner browser regression
 
-Run from the repository root after `CI=true pnpm build`, with the DSH version pinned by `release-manifest.json` (currently `0.2.2-rc.5`; see [compatibility baseline](../../docs/compatibility.md)) on PATH and a Playwright Chromium installation:
+Run from the repository root after `CI=true pnpm build`, with the DSH version pinned by `release-manifest.json` (currently `0.3.0-rc.2`; see [compatibility baseline](../../docs/compatibility.md)) on PATH and a Playwright Chromium installation:
 
 ```sh
 CI=true pnpm test:web-owner
@@ -127,7 +127,7 @@ The foreground schedules a wake and the test restarts the actual Host again. Ass
 
 ## Real model repository event continuation
 
-> **Migrated to `linux-native` (live sandbox run pending):** `repo-autonomy-real.spec.mjs` now reads `release-manifest.json`'s `pinnedHostVersion` (currently `0.2.2-rc.5`; override within the verified range via `DSH_E2E_HOST_VERSION`) and executes verification through `linux-native` with delegated cgroup v1/v2 roots (no Docker image). Run it **only** against a dedicated sandbox repository (never this repository's `dev`/`main`); see [live repository E2E](../../docs/live-repository-e2e.md) for current prerequisites and commands.
+> **Migrated to `linux-native` (live sandbox run pending):** `repo-autonomy-real.spec.mjs` now reads `release-manifest.json`'s `pinnedHostVersion` (currently `0.3.0-rc.2`; override within the verified range via `DSH_E2E_HOST_VERSION`) and executes verification through `linux-native` with delegated cgroup v1/v2 roots (no Docker image). Run it **only** against a dedicated sandbox repository (never this repository's `dev`/`main`); see [live repository E2E](../../docs/live-repository-e2e.md) for current prerequisites and commands.
 
 The installed profile receives an ordinary repair-and-delivery request. The model chooses tools and creates its own finite Goal; the test does not supply trigger IDs, invoke Goal tools or select tool order. After an independently accepted intermediate PR and a durable event wait, it restarts the real Host while CI/review remain pending, returns to the original Session, and changes only the remote fixture state. Assertions bind the resumed Goal and source execution to an event after the saved cursor, require fresh repository outcome evidence for the actual committed head and visible feedback, then check that another restart and unchanged observation create no duplicate event or commit/PR.
 
@@ -162,7 +162,7 @@ mkdir -p /data00/home/$USER/t && export TMPDIR=/data00/home/$USER/t
 pnpm exec vitest run --config scripts/e2e/vitest.sandbox.config.mjs
 ```
 
-2. **Playwright setup-only probe** (verifies `local-head` isolation prep, `dsh@0.2.2-rc.5` Host, Chromium launch, and `dsh-web-owner-setup` without model requests):
+2. **Playwright setup-only probe** (verifies `local-head` isolation prep, `dsh@0.3.0-rc.2` Host, Chromium launch, and `dsh-web-owner-setup` without model requests):
 
 ```sh
 mkdir -p /data00/home/$USER/t && export TMPDIR=/data00/home/$USER/t
@@ -268,7 +268,7 @@ retained environments after diagnosis and never publish their contents.
 
 Run from the repository root after building the workspace. The command requires
 the exact DSH version pinned by `release-manifest.json` (currently
-`0.2.2-rc.5`) on `PATH`, Playwright Chromium (or its executable path), the
+`0.3.0-rc.2`) on `PATH`, Playwright Chromium (or its executable path), the
 `traex` ACP command with an already usable local TraeX login for the selected
 model, `zstd`, and (historically, pre-migration) a reachable local Docker daemon. `DSH_HOLDOUT_TEST_IMAGE`
 must be an already-pulled `sha256:` image digest; the test does not build or
@@ -393,7 +393,7 @@ CI artifacts. The repository keeps concise outcomes and limits in
 [RSI current status](../../docs/rsi-status.md); historical navigation failures
 and later successful runs must not be presented as one unqualified command pass.
 
-DSH 兼容性：`repo-autonomy-real.spec.mjs` 默认读取 `release-manifest.json` 的 `pinnedHostVersion`（当前 `0.2.2-rc.5`）并使用 `linux-native` 原生隔离验证专用沙箱仓库（勿对本仓库 `dev`/`main` 执行），可设置 `DSH_E2E_HOST_VERSION` 指向兼容基线内的精确版本。`node scripts/e2e/session-persistence-compat.mjs /absolute/path/to/dsh` 使用指定新版 CLI 的模块闭包，在临时目录中执行审批事件的跨进程写盘、未注册拒绝与冷读恢复；不修改全局 DSH 或日常 profile。
+DSH 兼容性：`repo-autonomy-real.spec.mjs` 默认读取 `release-manifest.json` 的 `pinnedHostVersion`（当前 `0.3.0-rc.2`）并使用 `linux-native` 原生隔离验证专用沙箱仓库（勿对本仓库 `dev`/`main` 执行），可设置 `DSH_E2E_HOST_VERSION` 指向兼容基线内的精确版本。`node scripts/e2e/session-persistence-compat.mjs /absolute/path/to/dsh` 使用指定新版 CLI 的模块闭包，在临时目录中执行审批事件的跨进程写盘、未注册拒绝与冷读恢复；不修改全局 DSH 或日常 profile。
 
 ## Source proposal native boundary
 

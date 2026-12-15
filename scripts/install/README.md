@@ -4,7 +4,7 @@
 
 ## 准备
 
-- 推荐安装 [Node.js 24 LTS](https://nodejs.org/en/download)（推荐 `>=24.9.0`，与各包 `package.json` 的 `engines.node` 一致；当前安装脚本预检仍兼容 22.19+ / 24+，详见[兼容性基线](../../docs/compatibility.md)），确保 `node`、`npm` 可在终端运行。安装器会检查和准备兼容的 DSH 与 pnpm。
+- 推荐安装 [Node.js 24 LTS](https://nodejs.org/en/download)（推荐 `>=24.22.3`，与各包 `package.json` 的 `engines.node` 一致；当前安装脚本预检仍兼容 22.19+ / 24+，详见[兼容性基线](../../docs/compatibility.md)），确保 `node`、`npm` 可在终端运行。安装器会检查和准备兼容的 DSH 与 pnpm。
 - 默认安装需要飞书账号，以及已登录的本机 **TraeX (`traex`) / Antigravity (`agy`)** 或模型服务的 API Key。按向导选择机器人、发送验证码绑定本人；服务启动后再发送 `/model`，建立真实聊天会话。步骤见[连接飞书](../../plugins/lark-channel/docs/setup.md)。暂不接飞书可选下方[只用本机 Web](#只用本机-web)。
 - 在信任的机器和账号上运行。新安装且没有既有权限设置时，后续新会话默认 `danger-full-access`（「**完全自主（沙箱保护）**」）：不逐条审批，可写范围见 `doctor`，OS 沙箱仍持续隔离宿主敏感路径与凭据。已有权限设置和会话选择会保留。若需收紧新会话默认，安装时加 `--permission workspace-write`（人工批准）。原生自动审查在 Harness 当前会话中选择，助手内部自动审批由已绑定主人发送 `/permission auto` 开启。
 - macOS 原生安装、新工具构建与验证无需 Docker。Linux 新安装的默认完整学习场景采用原生隔离，需要可用的 systemd 用户服务、bubblewrap（`bwrap`）与已委派的 cgroup v1 四控制器或统一 cgroup v2 子树；环境不足时可能只能完成普通助理安装，学习授权会报告未就绪。旧部署不会自动切换 backend。完整环境前提与实验性 `autonomy` 的边界见[维护说明](maintenance.md#实验性-web-与-autonomy)。
@@ -17,7 +17,7 @@
 npm i -g @dsh-ray/cli && dsh-ray install
 ```
 
-默认 `supervised` 包含飞书常驻助理、`owner-console`（「文鳐」控制台与原生设置 UI）、`assistant-proactive` / `assistant-growth-driver` / `assistant-memory-learning` / `assistant-work-items` 等自主组件。安装器解析并固定兼容的 DSH Host（`0.2.2-rc.5`）和同批插件版本；遇到未知 Host 版本会拒绝安装，并把绑定的 Host 写入 `$DSH_HOME/.dsh-ray-host.json`。第一次安装请按终端向导完成飞书应用、本人绑定、模型与可选能力选择。
+默认 `supervised` 包含飞书常驻助理、`owner-console`（「文鳐」控制台与原生设置 UI）、`assistant-proactive` / `assistant-growth-driver` / `assistant-memory-learning` / `assistant-work-items` 等自主组件。安装器解析并固定兼容的 DSH Host（`0.3.0-rc.2`）和同批插件版本；遇到未知 Host 版本会拒绝安装，并把绑定的 Host 写入 `$DSH_HOME/.dsh-ray-host.json`。第一次安装请按终端向导完成飞书应用、本人绑定、模型与可选能力选择。
 
 交互式首装先问一次“按推荐配置一路继续 / 逐项自定义”：
 - **推荐继续**：自动探测本机 `PATH` 上已登录的 `traex`/`trae-cli` 与 `agy`（均先用无交互命令检查，必要时启用 `traex-acp-provider` 并通过 `--default-if-absent` 在未设默认模型时设为默认），缺少本机 agent 登录时则配置 DeepSeek 官方默认模型 `deepseek-v4-flash`（缺少 Key 时隐藏输入一次，存入 `0600` 的 `$DSH_HOME/.credentials.yaml`）；随后连接飞书、验证模型 route、等待首次 owner 会话（最长 600 秒，`--owner-wait-seconds <n>` 调整，`0` 关闭），并执行 `dsh-plugin-setup preset recommended`。
@@ -46,16 +46,16 @@ dsh-ray web-url --profile web       # 仅读取已运行服务的带 token URL
 
 ## 只用本机 Web
 
-适合先在本机体验聊天与「文鳐」控制台，暂不连接飞书；无需 Docker。`--scenario web` 直接包含 `owner-console` 与 `assistant-web-owner`；极简 `--scenario core` 可按需追加 `--with console`。两者都不默认注册常驻服务，安装后直接运行 `dsh-ray open --profile web` 即可自动读取 `.dsh-ray-host.json` 绑定的 `0.2.2-rc.5` 私有 Host 前台启动并打开浏览器：
+适合先在本机体验聊天与「文鳐」控制台，暂不连接飞书；无需 Docker。`--scenario web` 直接包含 `owner-console` 与 `assistant-web-owner`；极简 `--scenario core` 可按需追加 `--with console`。两者都不默认注册常驻服务，安装后直接运行 `dsh-ray open --profile web` 即可自动读取 `.dsh-ray-host.json` 绑定的 `0.3.0-rc.2` 私有 Host 前台启动并打开浏览器：
 
 ```sh
 npm i -g @dsh-ray/cli && dsh-ray install --scenario web --model skip --yes && dsh-ray open --profile web
 ```
 
-如需手动在前台直接拉起新安装的 `0.2.2-rc.5` 私有 Host，可运行（旧 Home 或自定义路径请先[查找绑定的 Host 入口](maintenance.md#查找私有-host-入口)）：
+如需手动在前台直接拉起新安装的 `0.3.0-rc.2` 私有 Host，可运行（旧 Home 或自定义路径请先[查找绑定的 Host 入口](maintenance.md#查找私有-host-入口)）：
 
 ```sh
-~/.local/share/dsh-ray/hosts/0.2.2-rc.5/node_modules/.bin/dsh --profile web
+~/.local/share/dsh-ray/hosts/0.3.0-rc.2/node_modules/.bin/dsh --profile web
 ```
 
 前台启动需要保持终端运行（Ctrl-C 停止）；它没有注册常驻服务，因此不用 `dsh-ray web-url` 或 `start`。按[模型指南](../../docs/models.md)或左栏 **Settings** 配置模型后即可对话，切勿用另一个全局 `dsh` 代替 Home 绑定入口。
@@ -76,7 +76,7 @@ dsh-ray restart --profile web
 dsh-ray install --help
 ```
 
-只需升级全局 CLI：`dsh-ray update`；普通日常用户的就地自助升级与自动回滚用 `dsh-ray upgrade --check` / `--dry-run` / `--yes`。受支持的**现有 Linux 原 Docker 冻结 owner/cohort** 可先用 `dsh-ray update --all --dry-run --yes` 看计划，再运行 `dsh-ray update --all --yes`，从原绑定官方源码一次性迁移至 native 并更新至 `0.2.2-rc.5`（保留原 owner、授权与历史；空历史与代码层已实现的非空采用封存/审查库 v2 handoff 均尚未完成完整 live 实机验收）；旧 CLI 须先单独运行一次 `dsh-ray update`。完整条件与恢复步骤见[冻结 owner 升级](maintenance.md#现有-linux-冻结-owner-程序升级)及 [CLI 升级说明](../../packages/cli/README.md#升级与重装)。macOS 必须先停止整个 Home 并显式确认；**冻结了原生 owner/source/cohort 资源的 Mac Home 暂不支持普通原地升级。** `dsh-ray reinstall` 属于破坏性清理重装；先核对 [CLI 重装与 purge 说明](../../packages/cli/README.md#升级与重装) 和[维护说明](maintenance.md#彻底卸载purge)。
+只需升级全局 CLI：`dsh-ray update`；普通日常用户的就地自助升级与自动回滚用 `dsh-ray upgrade --check` / `--dry-run` / `--yes`。受支持的**现有 Linux 原 Docker 冻结 owner/cohort** 可先用 `dsh-ray update --all --dry-run --yes` 看计划，再运行 `dsh-ray update --all --yes`，从原绑定官方源码一次性迁移至 native 并更新至 `0.3.0-rc.2`（保留原 owner、授权与历史；空历史与代码层已实现的非空采用封存/审查库 v2 handoff 均尚未完成完整 live 实机验收）；旧 CLI 须先单独运行一次 `dsh-ray update`。完整条件与恢复步骤见[冻结 owner 升级](maintenance.md#现有-linux-冻结-owner-程序升级)及 [CLI 升级说明](../../packages/cli/README.md#升级与重装)。macOS 必须先停止整个 Home 并显式确认；**冻结了原生 owner/source/cohort 资源的 Mac Home 暂不支持普通原地升级。** `dsh-ray reinstall` 属于破坏性清理重装；先核对 [CLI 重装与 purge 说明](../../packages/cli/README.md#升级与重装) 和[维护说明](maintenance.md#彻底卸载purge)。
 
 ## 配置插件
 
