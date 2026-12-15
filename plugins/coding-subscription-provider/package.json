@@ -1,6 +1,6 @@
 {
   "name": "@dsh-ray/coding-subscription-provider",
-  "version": "0.3.15",
+  "version": "0.3.16",
   "description": "Use locally authenticated coding subscriptions as DeepSeek Harness model providers.",
   "license": "MIT",
   "type": "module",
