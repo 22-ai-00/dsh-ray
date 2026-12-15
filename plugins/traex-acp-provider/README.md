@@ -199,9 +199,9 @@ agy acp --sandbox [--include-default-customizations=false] [--disable-telemetry]
 
 ## 兼容性与调研
 
-- Node.js：`package.json` 声明 `engines.node >=24.9.0`（详细运行时与安装器基线见[兼容基线](../../docs/compatibility.md)）
-- DeepSeek Harness / `@deepseek-ai/dsh-agent` / `@deepseek-ai/dsh-llm` / `@deepseek-ai/dsh-session` `>=0.2.2-rc.5 <0.3.0`（已验证基线 `0.2.2-rc.5`）
-- Cordis `^4.1.0`
+- Node.js：`package.json` 声明 `engines.node >=24.22.3`（详细运行时与安装器基线见[兼容基线](../../docs/compatibility.md)）
+- DeepSeek Harness / `@deepseek-ai/dsh-agent` / `@deepseek-ai/dsh-llm` / `@deepseek-ai/dsh-session` `>=0.3.0-rc.2 <0.4.0`（已验证基线 `0.3.0-rc.2`）
+- Cordis `^4.2.0`
 - Agent Client Protocol SDK `0.25.1`，protocol version `1`
 
 进一步阅读：[Provider 设计依据与来源](../../docs/cliproxyapi-provider-evidence-review.md)、[兼容基线](../../docs/compatibility.md)。
