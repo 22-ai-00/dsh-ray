@@ -28,7 +28,7 @@
     "typecheck": "tsc -p tsconfig.json --noEmit"
   },
   "engines": {
-    "node": ">=24.9.0"
+    "node": ">=24.22.3"
   },
   "publishConfig": {
     "access": "public"
@@ -49,8 +49,8 @@
     }
   },
   "peerDependencies": {
-    "@deepseek-ai/cordis": "^4.1.0",
-    "@deepseek-ai/dsh-tools": ">=0.2.2-rc.5 <0.3.0"
+    "@deepseek-ai/cordis": "^4.2.0",
+    "@deepseek-ai/dsh-tools": ">=0.3.0-rc.2 <0.4.0"
   },
   "peerDependenciesMeta": {
     "@deepseek-ai/cordis": {
@@ -62,7 +62,10 @@
   },
   "devDependencies": {
     "@deepseek-ai/cordis": "catalog:",
+    "@deepseek-ai/dsh-agent-loop-testkit": "catalog:",
+    "@deepseek-ai/dsh-session-projection": "catalog:",
     "@deepseek-ai/dsh-system-prompt": "catalog:",
+    "@deepseek-ai/dsh-tool-registry-native": "catalog:",
     "@deepseek-ai/dsh-tools": "catalog:",
     "@types/node": "catalog:",
     "typescript": "catalog:",

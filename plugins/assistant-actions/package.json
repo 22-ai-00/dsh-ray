@@ -28,7 +28,7 @@
     "typecheck": "tsc -p tsconfig.json --noEmit"
   },
   "engines": {
-    "node": ">=24.9.0"
+    "node": ">=24.22.3"
   },
   "publishConfig": {
     "access": "public"
@@ -49,16 +49,16 @@
     }
   },
   "peerDependencies": {
-    "@deepseek-ai/cordis": "^4.1.0",
-    "@deepseek-ai/dsh-agent": ">=0.2.2-rc.5 <0.3.0",
-    "@deepseek-ai/dsh-goal": ">=0.2.2-rc.5 <0.3.0",
-    "@deepseek-ai/dsh-tools": ">=0.2.2-rc.5 <0.3.0",
-    "@dsh-ray/assistant-automations": ">=0.1.0 <0.3.0",
-    "@dsh-ray/assistant-delivery": ">0.1.7 <0.3.0",
-    "@dsh-ray/assistant-goals": ">=0.1.0 <0.3.0",
-    "@dsh-ray/assistant-policy": ">0.1.7 <0.3.0",
-    "@dsh-ray/assistant-verifier": ">=0.1.0 <0.3.0",
-    "@dsh-ray/credentials-keychain": ">=0.1.0 <0.3.0"
+    "@deepseek-ai/cordis": "^4.2.0",
+    "@deepseek-ai/dsh-agent": ">=0.3.0-rc.2 <0.4.0",
+    "@deepseek-ai/dsh-goal": ">=0.3.0-rc.2 <0.4.0",
+    "@deepseek-ai/dsh-tools": ">=0.3.0-rc.2 <0.4.0",
+    "@dsh-ray/assistant-automations": ">=0.1.0 <0.4.0",
+    "@dsh-ray/assistant-delivery": ">0.1.7 <0.4.0",
+    "@dsh-ray/assistant-goals": ">=0.1.0 <0.4.0",
+    "@dsh-ray/assistant-policy": ">0.1.7 <0.4.0",
+    "@dsh-ray/assistant-verifier": ">=0.1.0 <0.4.0",
+    "@dsh-ray/credentials-keychain": ">=0.1.0 <0.4.0"
   },
   "peerDependenciesMeta": {
     "@deepseek-ai/cordis": {
@@ -100,7 +100,10 @@
     "@deepseek-ai/dsh-llm": "catalog:",
     "@deepseek-ai/dsh-scope": "catalog:",
     "@deepseek-ai/dsh-session": "catalog:",
+    "@deepseek-ai/dsh-session-projection": "catalog:",
+    "@deepseek-ai/dsh-session-store": "catalog:",
     "@deepseek-ai/dsh-system-prompt": "catalog:",
+    "@deepseek-ai/dsh-tool-registry-native": "catalog:",
     "@deepseek-ai/dsh-tools": "catalog:",
     "@deepseek-ai/dsh-user-approval": "catalog:",
     "@dsh-ray/assistant-automations": "workspace:*",
@@ -111,8 +114,7 @@
     "@dsh-ray/credentials-keychain": "workspace:*",
     "@types/node": "catalog:",
     "typescript": "catalog:",
-    "vitest": "catalog:",
-    "@deepseek-ai/dsh-tool-executor-native": "catalog:"
+    "vitest": "catalog:"
   },
   "dependencies": {
     "@deepseek-ai/schemastery": "catalog:",

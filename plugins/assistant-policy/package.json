@@ -46,7 +46,7 @@
     "typecheck": "tsc -p tsconfig.json --noEmit"
   },
   "engines": {
-    "node": ">=24.9.0"
+    "node": ">=24.22.3"
   },
   "publishConfig": {
     "access": "public"
@@ -75,16 +75,16 @@
     "yaml": "2.9.0"
   },
   "peerDependencies": {
-    "@deepseek-ai/cordis": "^4.1.0",
-    "@deepseek-ai/dsh-agent": ">=0.2.2-rc.5 <0.3.0",
-    "@deepseek-ai/dsh-llm": ">=0.2.2-rc.5 <0.3.0",
-    "@deepseek-ai/dsh-mcp-client": ">=0.2.2-rc.5 <0.3.0",
-    "@deepseek-ai/dsh-mcp-manager": ">=0.2.2-rc.5 <0.3.0",
-    "@deepseek-ai/dsh-mcp-resources": ">=0.2.2-rc.5 <0.3.0",
-    "@deepseek-ai/dsh-permission-presets": ">=0.2.2-rc.5 <0.3.0",
-    "@deepseek-ai/dsh-session": ">=0.2.2-rc.5 <0.3.0",
-    "@deepseek-ai/dsh-tools": ">=0.2.2-rc.5 <0.3.0",
-    "@deepseek-ai/dsh-user-approval": ">=0.2.2-rc.5 <0.3.0"
+    "@deepseek-ai/cordis": "^4.2.0",
+    "@deepseek-ai/dsh-agent": ">=0.3.0-rc.2 <0.4.0",
+    "@deepseek-ai/dsh-llm": ">=0.3.0-rc.2 <0.4.0",
+    "@deepseek-ai/dsh-mcp-client": ">=0.3.0-rc.2 <0.4.0",
+    "@deepseek-ai/dsh-mcp-manager": ">=0.3.0-rc.2 <0.4.0",
+    "@deepseek-ai/dsh-mcp-resources": ">=0.3.0-rc.2 <0.4.0",
+    "@deepseek-ai/dsh-permission-presets": ">=0.3.0-rc.2 <0.4.0",
+    "@deepseek-ai/dsh-session": ">=0.3.0-rc.2 <0.4.0",
+    "@deepseek-ai/dsh-tools": ">=0.3.0-rc.2 <0.4.0",
+    "@deepseek-ai/dsh-user-approval": ">=0.3.0-rc.2 <0.4.0"
   },
   "peerDependenciesMeta": {
     "@deepseek-ai/cordis": {
@@ -129,13 +129,16 @@
     "@deepseek-ai/dsh-mcp-resources": "catalog:",
     "@deepseek-ai/dsh-permission-presets": "catalog:",
     "@deepseek-ai/dsh-session": "catalog:",
+    "@deepseek-ai/dsh-session-data-persisted": "catalog:",
+    "@deepseek-ai/dsh-session-projection": "catalog:",
+    "@deepseek-ai/dsh-session-store": "catalog:",
     "@deepseek-ai/dsh-system-prompt": "catalog:",
-    "@deepseek-ai/dsh-tool-executor-ptc": "catalog:",
+    "@deepseek-ai/dsh-tool-registry-native": "catalog:",
+    "@deepseek-ai/dsh-tool-registry-ptc": "catalog:",
     "@deepseek-ai/dsh-tools": "catalog:",
     "@deepseek-ai/dsh-user-approval": "catalog:",
     "@types/node": "catalog:",
     "typescript": "catalog:",
-    "vitest": "catalog:",
-    "@deepseek-ai/dsh-tool-executor-native": "catalog:"
+    "vitest": "catalog:"
   }
 }

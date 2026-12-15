@@ -32,7 +32,7 @@
     "typecheck": "tsc -p tsconfig.json --noEmit"
   },
   "engines": {
-    "node": ">=24.9.0"
+    "node": ">=24.22.3"
   },
   "publishConfig": {
     "access": "public"
@@ -62,16 +62,17 @@
     "@dsh-ray/task-acceptance-contract": "workspace:*"
   },
   "peerDependencies": {
-    "@deepseek-ai/cordis": "^4.1.0",
-    "@deepseek-ai/dsh-agent": ">=0.2.2-rc.5 <0.3.0",
-    "@deepseek-ai/dsh-agent-preset-registry": ">=0.2.2-rc.5 <0.3.0",
-    "@deepseek-ai/dsh-llm": ">=0.2.2-rc.5 <0.3.0",
-    "@deepseek-ai/dsh-session": ">=0.2.2-rc.5 <0.3.0",
-    "@deepseek-ai/dsh-tools": ">=0.2.2-rc.5 <0.3.0",
-    "@dsh-ray/assistant-delivery": ">0.1.7 <0.3.0",
-    "@dsh-ray/assistant-evaluation": ">0.1.7 <0.3.0",
-    "@dsh-ray/assistant-evolution": ">=0.1.3 <0.3.0",
-    "@dsh-ray/assistant-policy": ">=0.1.0 <0.3.0"
+    "@deepseek-ai/cordis": "^4.2.0",
+    "@deepseek-ai/dsh-agent": ">=0.3.0-rc.2 <0.4.0",
+    "@deepseek-ai/dsh-agent-preset-registry": ">=0.3.0-rc.2 <0.4.0",
+    "@deepseek-ai/dsh-llm": ">=0.3.0-rc.2 <0.4.0",
+    "@deepseek-ai/dsh-session": ">=0.3.0-rc.2 <0.4.0",
+    "@deepseek-ai/dsh-session-store": ">=0.3.0-rc.2 <0.4.0",
+    "@deepseek-ai/dsh-tools": ">=0.3.0-rc.2 <0.4.0",
+    "@dsh-ray/assistant-delivery": ">0.1.7 <0.4.0",
+    "@dsh-ray/assistant-evaluation": ">0.1.7 <0.4.0",
+    "@dsh-ray/assistant-evolution": ">=0.1.3 <0.4.0",
+    "@dsh-ray/assistant-policy": ">=0.1.0 <0.4.0"
   },
   "peerDependenciesMeta": {
     "@deepseek-ai/cordis": {
@@ -87,6 +88,9 @@
       "optional": true
     },
     "@deepseek-ai/dsh-session": {
+      "optional": true
+    },
+    "@deepseek-ai/dsh-session-store": {
       "optional": true
     },
     "@deepseek-ai/dsh-tools": {
@@ -114,6 +118,7 @@
     "@deepseek-ai/dsh-agent-preset-registry": "catalog:",
     "@deepseek-ai/dsh-llm": "catalog:",
     "@deepseek-ai/dsh-session": "catalog:",
+    "@deepseek-ai/dsh-session-store": "catalog:",
     "@deepseek-ai/dsh-session-projection": "catalog:",
     "@deepseek-ai/dsh-system-prompt": "catalog:",
     "@deepseek-ai/dsh-tools": "catalog:",
@@ -124,6 +129,6 @@
     "@types/node": "catalog:",
     "typescript": "catalog:",
     "vitest": "catalog:",
-    "@deepseek-ai/dsh-tool-executor-native": "catalog:"
+    "@deepseek-ai/dsh-tool-registry-native": "catalog:"
   }
 }

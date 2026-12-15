@@ -52,7 +52,10 @@ export default {
 
 ```ts
 import { Context } from '@deepseek-ai/cordis'
+import { MemorySessionDataService } from '@deepseek-ai/dsh-agent-loop-testkit'
+import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
+import * as NativeToolRegistry from '@deepseek-ai/dsh-tool-registry-native'
 import Tools from '@deepseek-ai/dsh-tools'
 import { expect, test } from 'vitest'
 import plugin from '../src/index.js'
@@ -60,15 +63,18 @@ import plugin from '../src/index.js'
 test('registers and unregisters the native tool with its owning plugin', async () => {
   const ctx = new Context()
   try {
+    await ctx.plugin(MemorySessionDataService)
+    await ctx.plugin(SessionProjectionRegistry)
     await ctx.plugin(SystemPrompt)
     const consumer = ctx.plugin(plugin)
     await consumer.await()
     expect(consumer.state).toBe(0) // pending until Tools appears
     await ctx.plugin(Tools)
+    await ctx.plugin(NativeToolRegistry)
     await consumer.await()
-    expect(ctx.tools.schemas().map(tool => tool.name)).toContain('{{PLUGIN_NAME}}_echo')
+    expect(ctx.tools.getAll().map(tool => tool.name)).toContain('{{PLUGIN_NAME}}_echo')
     await consumer.dispose()
-    expect(ctx.tools.schemas().map(tool => tool.name)).not.toContain('{{PLUGIN_NAME}}_echo')
+    expect(ctx.tools.getAll().map(tool => tool.name)).not.toContain('{{PLUGIN_NAME}}_echo')
   } finally {
     await ctx.fiber.dispose()
   }

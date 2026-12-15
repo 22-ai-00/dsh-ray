@@ -28,7 +28,7 @@
     "typecheck": "tsc -p tsconfig.json --noEmit"
   },
   "engines": {
-    "node": ">=24.9.0"
+    "node": ">=24.22.3"
   },
   "publishConfig": {
     "access": "public"
@@ -54,13 +54,13 @@
     "@dsh-ray/task-acceptance-contract": "workspace:*"
   },
   "peerDependencies": {
-    "@deepseek-ai/cordis": "^4.1.0",
-    "@deepseek-ai/dsh-agent": ">=0.2.2-rc.5 <0.3.0",
-    "@deepseek-ai/dsh-tools": ">=0.2.2-rc.5 <0.3.0",
-    "@dsh-ray/assistant-automations": ">0.1.7 <0.3.0",
-    "@dsh-ray/assistant-delivery": ">=0.1.0 <0.3.0",
-    "@dsh-ray/assistant-evaluation": ">=0.1.0 <0.3.0",
-    "@dsh-ray/assistant-policy": ">=0.1.0 <0.3.0"
+    "@deepseek-ai/cordis": "^4.2.0",
+    "@deepseek-ai/dsh-agent": ">=0.3.0-rc.2 <0.4.0",
+    "@deepseek-ai/dsh-tools": ">=0.3.0-rc.2 <0.4.0",
+    "@dsh-ray/assistant-automations": ">0.1.7 <0.4.0",
+    "@dsh-ray/assistant-delivery": ">=0.1.0 <0.4.0",
+    "@dsh-ray/assistant-evaluation": ">=0.1.0 <0.4.0",
+    "@dsh-ray/assistant-policy": ">=0.1.0 <0.4.0"
   },
   "peerDependenciesMeta": {
     "@deepseek-ai/cordis": {
@@ -103,6 +103,6 @@
     "@types/node": "catalog:",
     "typescript": "catalog:",
     "vitest": "catalog:",
-    "@deepseek-ai/dsh-tool-executor-native": "catalog:"
+    "@deepseek-ai/dsh-tool-registry-native": "catalog:"
   }
 }

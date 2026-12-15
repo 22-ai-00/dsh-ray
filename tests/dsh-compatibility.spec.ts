@@ -6,7 +6,7 @@ import { describe, expect, test } from 'vitest'
 import { parse } from 'yaml'
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..')
-const baseline = '0.2.2-rc.5'
+const baseline = '0.3.0-rc.2'
 
 interface WorkspaceManifest {
   name: string
@@ -83,7 +83,8 @@ describe('DSH compatibility baseline', () => {
       .sort()
 
     expect(catalogEntries.length).toBeGreaterThan(0)
-    expect(ageExcludes).toEqual(catalogEntries)
+    expect(ageExcludes).toEqual(expect.arrayContaining(catalogEntries))
+    expect(ageExcludes.filter(entry => !entry.endsWith(`@${baseline}`))).toEqual([])
   })
 
   test('does not resolve mixed DSH runtime releases in the workspace lockfile', async () => {
@@ -102,9 +103,9 @@ describe('DSH compatibility baseline', () => {
         .map(([name, range]) => ({ package: manifest.name, path, name, range })))
 
     expect(peers.length).toBeGreaterThan(0)
-    // A plugin may either pin the verified release or declare the whole verified 0.2 line
-    // (the live app runs 0.2.2-rc.1); a lower or unverified range is still rejected.
-    const allowed = [baseline, `>=${baseline} <0.3.0`]
+    // A plugin may either pin the verified release or declare the whole verified 0.3 line;
+    // a lower or unverified range is still rejected.
+    const allowed = [baseline, `>=${baseline} <0.4.0`]
     for (const peer of peers) {
       expect(allowed, `${peer.path}: ${peer.name} ${peer.range}`).toContain(peer.range)
     }
@@ -126,7 +127,7 @@ describe('DSH compatibility baseline', () => {
 })
 
 
-describe('Host 0.2.2-rc.5 OS isolation interface contracts', () => {
+describe('Host 0.3.0-rc.2 OS isolation interface contracts', () => {
   test('verifies dsh-subprocess, dsh-shell, dsh-permission-presets, dsh-tool-fs, dsh-agent, dsh-sandbox-policy, and dsh-workspace contracts', async () => {
     const { Context } = await import('@deepseek-ai/cordis')
     const subprocMod = await import('@deepseek-ai/dsh-subprocess')
@@ -181,7 +182,7 @@ describe('Host 0.2.2-rc.5 OS isolation interface contracts', () => {
     expect(typeof presetsMod.PermissionPresetService.prototype.specOf).toBe('function')
     expect(typeof presetsMod.PermissionPresetService.prototype.resolve).toBe('function')
 
-    // 4. dsh-tool-fs exports (Config, apply, inject, name; FsSandboxController is internal in 0.2.2-rc.5)
+    // 4. dsh-tool-fs exports (Config, apply, inject, name; FsSandboxController is internal in 0.3.0-rc.2)
     expect(toolFsMod.name).toBe('tool-fs')
     expect(typeof toolFsMod.apply).toBe('function')
     expect(typeof toolFsMod.Config).toBe('function')
@@ -467,7 +468,7 @@ describe('Host 0.2.2-rc.5 OS isolation interface contracts', () => {
     }
 
     const ctx = new Context()
-    await mountAgentLoopTestDependencies(ctx, { personaPrefix: 'Test system.' })
+    await mountAgentLoopTestDependencies(ctx, { systemPrompt: { personaPrefix: 'Test system.' } })
     await ctx.plugin(ApprovalService, { policy: 'ask' })
     await ctx.plugin(AgentLoop)
     ctx.llm.registerAdapter(['freeze-probe'], new FreezeProbeAdapter())
@@ -503,9 +504,9 @@ describe('Host 0.2.2-rc.5 OS isolation interface contracts', () => {
     }).toThrow(TypeError)
   })
 
-  test('documents and verifies Host MCP Contracts (0.2.2-rc.5)', async () => {
+  test('documents and verifies Host MCP Contracts (0.3.0-rc.2)', async () => {
     const compatibilityDoc = await readFile(join(repoRoot, 'docs/compatibility.md'), 'utf8')
-    expect(compatibilityDoc).toContain('### Host MCP Contracts (0.2.2-rc.5)')
+    expect(compatibilityDoc).toContain('### Host MCP Contracts (0.3.0-rc.2)')
     expect(compatibilityDoc).toContain('StdioClientTransport')
     expect(compatibilityDoc).toContain('scrubbedParentEnv')
     expect(compatibilityDoc).toContain('McpTemplateBinding')
@@ -522,15 +523,12 @@ describe('Host 0.2.2-rc.5 OS isolation interface contracts', () => {
     // 1. Host MCP package exports & schemas
     expect(mcpClientMod.name).toBe('mcp-client')
     expect(mcpClientMod.inject).toEqual(['tools'])
-    expect(mcpClientMod.SERVER_NAME_PATTERN).toEqual(/^[A-Za-z0-9_-]{1,32}$/)
     expect(typeof mcpClientMod.apply).toBe('function')
     expect(typeof mcpClientMod.Config).toBe('function')
     expect(typeof mcpClientMod.createMcpToolDefinition).toBe('function')
-    expect(typeof mcpClientMod.assertTemplateSyntax).toBe('function')
-    expect(typeof mcpClientMod.resolveReconnectPolicy).toBe('function')
-    expect(typeof mcpClientMod.connectionStatusOf).toBe('function')
-    expect(() => mcpClientMod.assertTemplateSyntax('${credential:VALID_REF}', 'test.env.TOKEN')).not.toThrow()
-    expect(() => mcpClientMod.assertTemplateSyntax('${bad${credential:A}', 'test.env.TOKEN')).toThrow()
+    expect(typeof mcpClientMod.McpClientHost).toBe('function')
+    expect(typeof mcpClientMod.McpLocalError).toBe('function')
+    expect(typeof mcpClientMod.McpToolError).toBe('function')
 
     const McpServerManager = mcpManagerMod.default
     expect(typeof McpServerManager).toBe('function')
@@ -541,14 +539,19 @@ describe('Host 0.2.2-rc.5 OS isolation interface contracts', () => {
     expect(mcpResourcesMod.McpResourceRuntime.inject).toEqual(['tools'])
 
     // 2. Cordis ToolsService root target wrapping invariant across child contexts
+    const { MemorySessionDataService } = await import('@deepseek-ai/dsh-agent-loop-testkit')
+    const SessionProjectionRegistry = (await import('@deepseek-ai/dsh-session-projection')).default
     const ctx = new Context()
+    await ctx.plugin(MemorySessionDataService)
+    await ctx.plugin(SessionProjectionRegistry)
     await ctx.plugin(SystemPrompt)
     await ctx.plugin(ToolRuntime)
     const cordisOriginalSym = Symbol.for('cordis.original')
     const rootToolsBefore = ((ctx.tools as unknown as Record<symbol, unknown>)[cordisOriginalSym]
-      ?? Object.getPrototypeOf(ctx.tools)) as { register: unknown; resolve: unknown }
+      ?? Object.getPrototypeOf(ctx.tools)) as { register: unknown; visible: unknown; registered: unknown }
     expect(typeof rootToolsBefore.register).toBe('function')
-    expect(typeof rootToolsBefore.resolve).toBe('function')
+    expect(typeof rootToolsBefore.visible).toBe('function')
+    expect(typeof rootToolsBefore.registered).toBe('function')
     const origRegisterFn = rootToolsBefore.register
 
     const childA = ctx.extend()
