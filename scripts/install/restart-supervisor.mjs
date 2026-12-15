@@ -91,7 +91,7 @@ async function hostIdentity(home, userHome) {
   const bindingSource = await privateFile(join(home, '.dsh-ray-host.json'), 16_384)
   const binding = JSON.parse(bindingSource.toString('utf8'))
   if (binding.schemaVersion !== 1 || !safePath(binding.cacheRoot)
-    || !/^0\.2\.[0-9]+-rc\.[0-9]+$/u.test(binding.version)
+    || !/^0\.(?:2|3)\.[0-9]+(?:-rc\.[0-9]+)?$/u.test(binding.version)
     || !SHA.test(binding.receiptDigest)) fail('invalid Home Host binding')
   const hostRoot = join(binding.cacheRoot, binding.version)
   if (!inside(userHome, hostRoot) || await realpath(hostRoot) !== hostRoot) fail('Host escapes private user runtime')

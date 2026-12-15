@@ -32,9 +32,9 @@ async function readSessionTitle(page) {
 
 const root = fileURLToPath(new URL('../../', import.meta.url))
 const releaseManifest = JSON.parse(readFileSync(resolve(root, 'release-manifest.json'), 'utf8'))
-const defaultHostVersion = releaseManifest?.pending?.pinnedHostVersion ?? releaseManifest?.current?.pinnedHostVersion ?? '0.2.2-rc.5'
+const defaultHostVersion = releaseManifest?.pending?.pinnedHostVersion ?? releaseManifest?.nextPinnedHostVersion ?? releaseManifest?.current?.pinnedHostVersion ?? '0.3.0-rc.2'
 const hostVersion = process.env.DSH_E2E_HOST_VERSION ?? defaultHostVersion
-if (!/^0\.(?:1|2)\.\d+(?:-rc\.\d+)?$/u.test(hostVersion)) throw new Error('DSH_E2E_HOST_VERSION must select an exact compatible Host release')
+if (!/^0\.(?:1|2|3)\.\d+(?:-rc\.\d+)?$/u.test(hostVersion)) throw new Error('DSH_E2E_HOST_VERSION must select an exact compatible Host release')
 const verifiedDelivery = process.env.DSH_REPO_VERIFIED_DELIVERY === 'fixture'
 const directFixture = verifiedDelivery && process.env.DSH_REPO_DELIVERY_MODE === 'commit'
 const externalBrokerFixture = process.env.DSH_REPO_EXTERNAL_BROKER === 'fixture'

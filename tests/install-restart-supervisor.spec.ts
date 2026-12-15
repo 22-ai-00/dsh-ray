@@ -14,7 +14,7 @@ const sha = (source: string | Uint8Array) => createHash('sha256').update(source)
 const roots: string[] = []
 afterEach(async () => { for (const root of roots.splice(0)) await rm(root, { recursive: true, force: true }) })
 
-async function fixture() {
+async function fixture(hostVersion = '0.2.1-rc.2') {
   const root = await realpath(await mkdtemp(join(tmpdir(), 'dsh-restart-install-')))
   roots.push(root)
   const userHome = join(root, 'user'), home = join(root, 'dsh-home')
@@ -64,23 +64,23 @@ async function fixture() {
     ] }] }), { mode: 0o600 })
   await writeFile(join(home, 'profiles', 'assistant', 'cordis.patch.yml'),
     `- id: dsh-ray-personal-assistant\n  config:\n    assistantAutomations:\n      databasePath: !!js dshHomePath('assistant-automations/state.sqlite')\n    assistantPolicy:\n      databasePath: !!js dshHomePath('assistant-policy/policy.sqlite')\n      rules:\n        - id: exact-restart\n          effect: allow\n          actions: [maintenance.restart]\n- id: dsh-ray-assistant-delivery\n  config:\n    databasePath: !!js dshHomePath('assistant-delivery/state.sqlite')\n    ownerRoutes:\n      - id: owner-route-1\n    restart:\n      databasePath: ${join(home, 'assistant-delivery', 'restart.sqlite')}\n      ownerRouteId: owner-route-1\n`)
-  const hostRoot = join(userHome, 'hosts', '0.2.1-rc.2')
+  const hostRoot = join(userHome, 'hosts', hostVersion)
   const hostBin = join(hostRoot, 'node_modules', '.bin')
   const hostPackage = join(hostRoot, 'node_modules', '@deepseek-ai', 'dsh')
   await Promise.all([mkdir(hostBin, { recursive: true }), mkdir(join(hostPackage, 'lib'), { recursive: true })])
   const hostJs = '#!/usr/bin/env node\n'
-  const hostManifest = JSON.stringify({ name: '@deepseek-ai/dsh', version: '0.2.1-rc.2' })
+  const hostManifest = JSON.stringify({ name: '@deepseek-ai/dsh', version: hostVersion })
   await writeFile(join(hostPackage, 'lib', 'bin.js'), hostJs)
   await writeFile(join(hostPackage, 'package.json'), hostManifest)
   await symlink('../@deepseek-ai/dsh/lib/bin.js', join(hostBin, 'dsh'))
-  const hostReceipt = JSON.stringify({ schemaVersion: 1, version: '0.2.1-rc.2', entries: [
+  const hostReceipt = JSON.stringify({ schemaVersion: 1, version: hostVersion, entries: [
     { path: 'node_modules/.bin/dsh', type: 'link', mode: 0o777, target: '../@deepseek-ai/dsh/lib/bin.js' },
     { path: 'node_modules/@deepseek-ai/dsh/lib/bin.js', type: 'file', mode: 0o644, sha256: sha(hostJs) },
     { path: 'node_modules/@deepseek-ai/dsh/package.json', type: 'file', mode: 0o644, sha256: sha(hostManifest) },
   ] })
   await writeFile(join(hostRoot, 'receipt.json'), hostReceipt)
   const hostBinding = JSON.stringify({ schemaVersion: 1, cacheRoot: join(userHome, 'hosts'),
-    version: '0.2.1-rc.2', receiptDigest: sha(hostReceipt) })
+    version: hostVersion, receiptDigest: sha(hostReceipt) })
   await writeFile(join(home, '.dsh-ray-host.json'), hostBinding, { mode: 0o600 })
   const fragment = join(root, 'dsh-profile-assistant.service')
   await writeFile(fragment, `[Unit]\nStartLimitIntervalSec=600\nStartLimitBurst=3\n\n[Service]\nWorkingDirectory=${join(home, 'profiles', 'assistant')}\n`
@@ -139,6 +139,30 @@ describe('external restart supervisor installer', () => {
     expect((await stat(plan.configPath)).mode & 0o777).toBe(0o600)
     expect((await stat(plan.stateDir)).mode & 0o777).toBe(0o700)
     expect(await readFile(plan.servicePath, 'utf8')).toBe(plan.serviceSource)
+  })
+
+  it('accepts DSH 0.3.0-rc.2 Host bindings in both installer and runtime inspection', async () => {
+    const sample = await fixture('0.3.0-rc.2')
+    const plan = await planRestartSupervisorInstall(sample.input,
+      { userHome: sample.userHome, showUnit: sample.showUnit })
+    const validated = validateRestartSupervisorConfig(JSON.parse(plan.configSource) as RestartSupervisorConfig)
+    expect(validated.hostReceiptPath).toBe(join(sample.userHome, 'hosts', '0.3.0-rc.2', 'receipt.json'))
+    await mkdir(dirname(sample.input.policyDatabasePath), { recursive: true, mode: 0o700 })
+    const policyDb = new DatabaseSync(sample.input.policyDatabasePath)
+    try {
+      policyDb.exec('CREATE TABLE IF NOT EXISTS emergency_state (singleton INTEGER PRIMARY KEY, enabled INTEGER NOT NULL); INSERT OR REPLACE INTO emergency_state (singleton, enabled) VALUES (1, 0);')
+    } finally {
+      policyDb.close()
+    }
+    expect(await inspectRestartPolicyAndCode(validated, {
+      id: 'task-03',
+      updatedAt: 1,
+      binding: {
+        preset: 'assistant',
+        workspace: join(sample.home, 'ws'),
+        principal: { channel: 'lark', account: 'acc', tenant: 't', user: 'u' },
+      },
+    })).toBe(true)
   })
 
   it('suppresses SQLite experimental warnings without hiding ordinary warnings or errors', () => {

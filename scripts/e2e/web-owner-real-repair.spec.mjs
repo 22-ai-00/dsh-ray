@@ -91,7 +91,7 @@ async function assertPinnedDshCli(env) {
   const manifest = JSON.parse(await readFile(join(root, 'release-manifest.json'), 'utf8'))
   const selected = env.DSH_E2E_HOST_VERSION ?? manifest?.pending?.pinnedHostVersion
     ?? manifest?.nextPinnedHostVersion ?? manifest?.current?.pinnedHostVersion
-  if (typeof selected !== 'string' || !/^0\.1\.\d+(?:-rc\.\d+)?$/u.test(selected)) throw new Error('DSH_E2E_HOST_VERSION must select an exact compatible Host release')
+  if (typeof selected !== 'string' || !/^0\.(?:1|2|3)\.\d+(?:-rc\.\d+)?$/u.test(selected)) throw new Error('DSH_E2E_HOST_VERSION must select an exact compatible Host release')
   let resolved
   try { resolved = (await run('dsh', ['--version'], env)).trim() } catch (error) {
     throw new Error(`real repair requires dsh ${selected} on PATH before starting the Host: ${error instanceof Error ? error.message : String(error)}`)

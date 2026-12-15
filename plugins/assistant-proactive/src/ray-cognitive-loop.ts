@@ -1751,7 +1751,7 @@ export class RayCognitiveLoopRuntime {
                       version: pluginVer,
                       type: 'module',
                       main: './index.mjs',
-                      dependencies: { '@deepseek-ai/cordis': '^4.1.0' },
+                      dependencies: { '@deepseek-ai/cordis': '^4.2.0' },
                     }, null, 2),
                   },
                   {

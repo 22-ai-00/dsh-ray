@@ -1,6 +1,6 @@
 # 旧 Delivery 会话迁移
 
-> **适用范围（历史 DSH 0.1 遗留迁移）：** 本工具仅用于将遗留 DSH `0.1.x`（session format `v2 → v3`）中包含 `delivery` 来源的旧会话离线迁移到 v3；当前仓库基线 DSH `0.2.2-rc.5` 已使用 Session format `4`（见[兼容性基线](../../docs/compatibility.md)）。
+> **适用范围（历史 DSH 0.1 遗留迁移）：** 本工具仅用于将遗留 DSH `0.1.x`（session format `v2 → v3`）中包含 `delivery` 来源的旧会话离线迁移到 v3；当前仓库基线 DSH `0.3.0-rc.2` 已使用 Session format `4`（见[兼容性基线](../../docs/compatibility.md)）。
 
 `migrate-delivery-session.mjs` 修复一种已复现的兼容问题：旧格式会话包含本项目的 `delivery` 消息来源，新版 DSH 的 v2→v3 迁移器拒绝它，导致飞书无法恢复原会话。
 

@@ -460,7 +460,7 @@ async function hostCodeMatches(config: RestartSupervisorConfig): Promise<boolean
   const bound = JSON.parse(binding.source.toString('utf8')) as Record<string, unknown>
   if (bound.schemaVersion !== 1 || typeof bound.cacheRoot !== 'string'
     || !isAbsolute(bound.cacheRoot) || resolve(bound.cacheRoot) !== bound.cacheRoot
-    || typeof bound.version !== 'string' || !/^0\.2\.[0-9]+-rc\.[0-9]+$/u.test(bound.version)
+    || typeof bound.version !== 'string' || !/^0\.(?:2|3)\.[0-9]+(?:-rc\.[0-9]+)?$/u.test(bound.version)
     || typeof bound.receiptDigest !== 'string' || !shaPattern.test(bound.receiptDigest)) return false
   const hostRoot = join(bound.cacheRoot, bound.version)
   if (hostRoot !== dirname(config.hostReceiptPath) || await realpath(hostRoot) !== hostRoot) return false
