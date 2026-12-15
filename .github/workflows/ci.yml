@@ -77,13 +77,12 @@ jobs:
           set -euo pipefail
           test "$(node --version)" = "v$(cat .node-version)"
           test "$(/usr/bin/node --version)" = 'v22.23.2'
-          # Pre-cached /opt/hostedtoolcache Node binaries on ubuntu-24.04 runners may be
-          # group-writable (0775); tighten the workspace Node executable to root:root 0755
-          # so strict local-source runtime pinning sees a non-group-writable binary.
+          # Pre-cached /opt/hostedtoolcache Node binaries on ubuntu-24.04 runners are
+          # baked as 0777 owned by runner; strip group/other write bits while preserving
+          # runner ownership so both local-source pinning and authority dir checks pass.
           workspace_node="$(node -p 'process.execPath')"
           ls -ln "${workspace_node}"
-          sudo chown root:root "${workspace_node}"
-          sudo chmod 0755 "${workspace_node}"
+          chmod go-w "${workspace_node}"
           ls -ln "${workspace_node}"
           sudo apt-get update
           sudo env DEBIAN_FRONTEND=noninteractive apt-get install --yes --no-install-recommends \
@@ -249,13 +248,12 @@ jobs:
           set -euo pipefail
           test "$(node --version)" = "v$(cat .node-version)"
           test "$(/usr/bin/node --version)" = 'v22.23.2'
-          # Pre-cached /opt/hostedtoolcache Node binaries on ubuntu-24.04 runners may be
-          # group-writable (0775); tighten the workspace Node executable to root:root 0755
-          # so strict local-source runtime pinning sees a non-group-writable binary.
+          # Pre-cached /opt/hostedtoolcache Node binaries on ubuntu-24.04 runners are
+          # baked as 0777 owned by runner; strip group/other write bits while preserving
+          # runner ownership so both local-source pinning and authority dir checks pass.
           workspace_node="$(node -p 'process.execPath')"
           ls -ln "${workspace_node}"
-          sudo chown root:root "${workspace_node}"
-          sudo chmod 0755 "${workspace_node}"
+          chmod go-w "${workspace_node}"
           ls -ln "${workspace_node}"
           sudo apt-get update
           sudo env DEBIAN_FRONTEND=noninteractive apt-get install --yes --no-install-recommends \
@@ -392,13 +390,12 @@ jobs:
           set -euo pipefail
           test "$(node --version)" = "v$(cat .node-version)"
           test "$(/usr/bin/node --version)" = 'v22.23.2'
-          # Pre-cached /opt/hostedtoolcache Node binaries on ubuntu-24.04 runners may be
-          # group-writable (0775); tighten the workspace Node executable to root:root 0755
-          # so strict local-source runtime pinning sees a non-group-writable binary.
+          # Pre-cached /opt/hostedtoolcache Node binaries on ubuntu-24.04 runners are
+          # baked as 0777 owned by runner; strip group/other write bits while preserving
+          # runner ownership so both local-source pinning and authority dir checks pass.
           workspace_node="$(node -p 'process.execPath')"
           ls -ln "${workspace_node}"
-          sudo chown root:root "${workspace_node}"
-          sudo chmod 0755 "${workspace_node}"
+          chmod go-w "${workspace_node}"
           ls -ln "${workspace_node}"
           sudo apt-get update
           sudo env DEBIAN_FRONTEND=noninteractive apt-get install --yes --no-install-recommends \
