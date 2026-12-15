@@ -28,6 +28,6 @@
 
 ## 最新验证
 
-- **2026-12-15 `0.3.16` 集成前独立复核（`TMPDIR=/data00/home/jiataorui/t DSH_TEST_CONCURRENCY=4`）**：
-  - `diagnose`（`traex-acp-provider`）：`build` / `typecheck` / `oxlint --deny-warnings` / `test`（10/10 文件，282/282 用例）与 `bwrap` 隔离 `traex` 目录实探（18 个模型）通过。
-  - `upgrade`（DSH `0.3.0-rc.2` + Cordis `4.2.0`）：`pnpm peers check`（0 问题）与全量 `pnpm check`（`validate` 40/40、`lint` 2192 文件 0 警告、`build`/`typecheck:built`/`pack:check` 40/40、`test:root` 152 passed | 1 skipped、`test:packages` 40/40）全部通过；集成后全量门禁与跨平台 CI 见对应 Git 提交与 Actions 记录。
+- **2026-12-15 `0.3.16` 集成全量本地与跨平台 CI 门禁（`TMPDIR=/data00/home/jiataorui/t DSH_TEST_CONCURRENCY=4`）**：
+  - 本地门禁：`pnpm peers check`（0 问题）与全量 `pnpm check`（`validate` 40/40、`lint` 0 警告 0 错误、`build`/`typecheck:built`/`pack:check` 40/40、`test:root` 152 passed | 1 skipped、`test:packages` 40/40 全部通过，exit 0）。
+  - 跨平台 CI：GitHub Actions `ci.yml` run `49485948391`（commit `1f6d1d4e`）8/8 任务全绿（`linux-packages`、`linux-slow-package-tests` `control-plane`/`lark-channel`、`linux-root-tests` shards 1–2、`macos-verify`、`windows-acp-smoke`、`verify`）。
