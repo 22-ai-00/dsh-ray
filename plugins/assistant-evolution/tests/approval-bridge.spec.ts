@@ -1,4 +1,4 @@
-import { createInboxStub } from '@deepseek-ai/dsh-agent-loop-testkit'
+import { createInboxStub, MemorySessionDataService } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { createHash } from 'node:crypto'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -7,10 +7,12 @@ import { DatabaseSync } from 'node:sqlite'
 import { Context } from '@deepseek-ai/cordis'
 import { agentEvents, type Agent } from '@deepseek-ai/dsh-agent'
 import { ToolCallId } from '@deepseek-ai/dsh-llm'
-import { Session, SessionId, SESSION_FORMAT_VERSION } from '@deepseek-ai/dsh-session'
+import { SessionId, SessionLogOffset, SESSION_FORMAT_VERSION } from '@deepseek-ai/dsh-session'
+import { SessionProjectionRegistry } from '@deepseek-ai/dsh-session-projection'
+import { Session } from '@deepseek-ai/dsh-session-store'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
-import ToolRuntime, { type ToolBatchInput } from '@deepseek-ai/dsh-tools'
-import * as NativeToolExecutor from '@deepseek-ai/dsh-tool-executor-native'
+import ToolRuntime, { projectToolSchema, type ToolBatchInput } from '@deepseek-ai/dsh-tools'
+import * as NativeToolRegistry from '@deepseek-ai/dsh-tool-registry-native'
 import {
   AssistantPolicyService,
   setApprovalReviewer,
@@ -110,14 +112,22 @@ function installPresentationSink(
 
 function agent(options: { id?: string; cwd?: string; preset?: string } = {}): Agent {
   const id = SessionId(options.id ?? `evolution-approval-agent-${Math.random()}`)
-  const session = Session.create(id, [], {
-    version: SESSION_FORMAT_VERSION,
-    id,
-    createdAt: 1,
-    cwd: options.cwd ?? WORKSPACE,
-    agentPreset: options.preset ?? PRESET,
-    isSeeded: false,
-  })
+  const session = Session.fromData(
+    new MemorySessionDataService(new Context()).replayDecodedLog({
+      header: {
+        version: SESSION_FORMAT_VERSION,
+        id,
+        createdAt: 1,
+        cwd: options.cwd ?? WORKSPACE,
+        agentPreset: options.preset ?? PRESET,
+        isSeeded: false,
+      },
+      events: [],
+      inheritedEventCount: SessionLogOffset(0),
+      eventState: 'detached',
+    }),
+    { mode: 'create' },
+  )
   setApprovalReviewer(session, 'none')
   session.append('approval/policy', { policy: 'never' })
   const append = session.append as unknown as (type: string, data: unknown) => unknown
@@ -154,9 +164,11 @@ async function openHarness(options: {
   const ctx = new Context()
   contexts.add(ctx)
   if (options.tools === true) {
+    await ctx.plugin(MemorySessionDataService)
+    await ctx.plugin(SessionProjectionRegistry)
     await ctx.plugin(SystemPrompt)
     await ctx.plugin(ToolRuntime)
-    await ctx.plugin(NativeToolExecutor)
+    await ctx.plugin(NativeToolRegistry)
   }
   await ctx.plugin(AssistantPolicyService, {
     databasePath: policyPath,
@@ -338,7 +350,8 @@ describe('assistant evolution approval bridge', () => {
       principal: OWNER,
     }
     const fixture = await openHarness({ route, tools: true })
-    const schema = fixture.ctx.tools.schemas().find(candidate => candidate.name === 'evolution_propose')
+    const def = fixture.ctx.tools.get('evolution_propose')
+    const schema = def === undefined ? undefined : projectToolSchema(def, false)
     const parameters = schema?.parameters as {
       properties?: Record<string, unknown>
       required?: string[]

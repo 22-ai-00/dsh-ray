@@ -44,7 +44,7 @@ async function fixture() {
     inspectProductionOccurrence:(input:{occurrenceId:string})=>state.proofs.get(input.occurrenceId)}
   const delivery={validateOwnerRoute:()=>owner}
   const context={get:(name:string)=>({assistantAutomations:automations,assistantDelivery:delivery,assistantPolicy:f.policy.service})[name as 'assistantAutomations'],
-    tools:{schemas:()=>schemas}} as unknown as Context
+    tools:{getAll:()=>schemas}} as unknown as Context
   let sequence=0,wakes=0,runtime:WorkItemContinuation
   const hooks={assertOwner:(item:WorkItemRecord)=>{
     if(item.owner.generation!==owner.generation || item.owner.bindingVersion!==owner.bindingVersion

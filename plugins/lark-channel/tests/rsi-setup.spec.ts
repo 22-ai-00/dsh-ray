@@ -1,11 +1,10 @@
 import { chmod, lstat, mkdir, mkdtemp, readFile, realpath, rm, stat, symlink, writeFile } from 'node:fs/promises'
 import { rsiServiceEnvironmentPath } from '../src/rsi-service-environment.js'
 import { readFileSync } from 'node:fs'
-import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, test, vi } from 'vitest'
-import { applyEntryPatches, entryListSchema } from '@deepseek-ai/cordis-plugin-include'
+import { applyEntryPatches, parseEntryYaml, stringifyEntryYaml } from '@deepseek-ai/cordis-plugin-include'
 import type { ActiveLarkOwnerBindingsSnapshot } from '@dsh-ray/assistant-delivery'
 import { assertRsiEffectivePatch, configureRsiSetup, parseRsiSetupArgs, readRsiInstalledBase, rsiSetupPorts, runRsiSetup, waitForOwnerDmBinding, type RsiSetupPorts } from '../src/rsi-setup.js'
 
@@ -338,17 +337,12 @@ describe('RSI dual profile setup transaction', () => {
   })
   test('accepts a native Include YAML roundtrip with reordered maps, quotes and comments', async () => {
     const setup = await fixture()
-    const require = createRequire(import.meta.url)
-    const includeRequire = createRequire(require.resolve('@deepseek-ai/cordis-plugin-include/package.json'))
-    const nativeYaml = includeRequire('js-yaml') as { load(source: string, options: { schema: unknown }): unknown;
-      dump(value: unknown, options: { schema: unknown; noRefs: boolean }): string }
     const targetPatch = '- id: target\n  name: "@owner/target"\n  config:\n    status: configured\n    expression: !!js dshHomePath("state")\n    steps: [first, second]\n'
     const coordinatorPatch = '- id: coordinator\n  config: { status: configured, count: 2 }\n'
     const roundtrip = (source: string): string => {
-      const rows = nativeYaml.load(source, { schema: entryListSchema }) as Array<{ config: Record<string, unknown> }>
+      const rows = parseEntryYaml(source) as Array<{ config: Record<string, unknown> }>
       rows[0]!.config = Object.fromEntries(Object.entries(rows[0]!.config).reverse())
-      return `# native Include dump\n${nativeYaml.dump(applyEntryPatches([], [{ insert: rows as unknown as Parameters<typeof applyEntryPatches>[0] }], () => {}),
-        { schema: entryListSchema, noRefs: true })}`
+      return `# native Include dump\n${stringifyEntryYaml(applyEntryPatches([], [{ insert: rows as unknown as Parameters<typeof applyEntryPatches>[0] }], () => {}).data)}`
     }
     const recompiled = { targetPatch: roundtrip(targetPatch), coordinatorPatch: roundtrip(coordinatorPatch) }
     expect(recompiled.targetPatch).not.toBe(targetPatch)

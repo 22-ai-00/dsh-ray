@@ -4,8 +4,9 @@ import AgentLoop from '@deepseek-ai/dsh-agent-loop'
 import { mountAgentLoopTestDependencies } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { createUserMessage, LlmAdapter, ReasoningEffortId, ToolCallId,
   type GenerateOptions, type LlmResolvedModelInfo, type StreamChunk } from '@deepseek-ai/dsh-llm'
-import { pluginRecordOf, SessionId } from '@deepseek-ai/dsh-session'
-import { defineTool } from '@deepseek-ai/dsh-tools'
+import { SessionId } from '@deepseek-ai/dsh-session'
+import { pluginRecordOf } from '@deepseek-ai/dsh-session-store'
+import { defineTool, projectToolSchema } from '@deepseek-ai/dsh-tools'
 import { AssistantPolicyService } from '@dsh-ray/assistant-policy'
 import { createTaskAcceptanceContract, type TaskAcceptanceContract } from '@dsh-ray/task-acceptance-contract'
 import { createHash } from 'node:crypto'
@@ -159,7 +160,7 @@ async function harness(options: { budget?: 'none' | 'wrong-metric'; retry?: bool
   }
   const contract = (overrides: Partial<HostAgentExecutionContract> = {}): HostAgentExecutionContract => ({
     provider: 'mock', model: 'script-model', ...(options.absentEffort ? {} : { reasoningEffort: 'low' }), prompt: 'Call probe, then report the result.',
-    allowedTools: ['probe'], toolSchemaDigest: hostAgentToolSchemaDigest(ctx.tools.schemas().filter(schema => schema.name === 'probe')),
+    allowedTools: ['probe'], toolSchemaDigest: hostAgentToolSchemaDigest(ctx.tools.getAll().filter(def => def.name === 'probe').map(def => projectToolSchema(def, false))),
     maxModelCalls: 2, maxToolCalls: 1, maxOutputTokens: 128, timeoutMs: 5_000, ...overrides,
   })
   const invocations: HostAutomationExecutorInput[] = [], nativeResults: HostAgentExecutionResult[] = [], apiErrors: unknown[] = []

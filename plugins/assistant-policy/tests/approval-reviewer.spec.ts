@@ -1,6 +1,7 @@
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
-import { Session, SessionId, SESSION_FORMAT_VERSION, type SessionEvent } from '@deepseek-ai/dsh-session'
+import { SessionId, SESSION_FORMAT_VERSION, type Session, type SessionEvent } from '@deepseek-ai/dsh-session'
 import { describe, expect, test } from 'vitest'
+import { createDetachedTestSession } from './helpers/dsh-fixture.ts'
 import {
   approvalReviewerOf,
   foldApprovalReviewer,
@@ -10,7 +11,7 @@ import {
 
 function session(seed: readonly SessionEvent[] = []): Session {
   const id = SessionId('approval-reviewer-test')
-  return Session.create(id, seed, {
+  return createDetachedTestSession(id, seed, {
     version: SESSION_FORMAT_VERSION,
     id,
     createdAt: 1,

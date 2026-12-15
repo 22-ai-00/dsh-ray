@@ -1,11 +1,12 @@
-import { createInboxStub } from '@deepseek-ai/dsh-agent-loop-testkit'
+import { createInboxStub, MemorySessionDataService } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { Context } from '@deepseek-ai/cordis'
 import { type Agent } from '@deepseek-ai/dsh-agent'
-import { Session, SessionId, SESSION_FORMAT_VERSION } from '@deepseek-ai/dsh-session'
+import { SessionId, SessionLogOffset, SESSION_FORMAT_VERSION } from '@deepseek-ai/dsh-session'
+import { Session } from '@deepseek-ai/dsh-session-store'
 import {
   AssistantPolicyService,
   setApprovalReviewer,
@@ -48,14 +49,22 @@ function analystAgent(options: {
   frozen?: boolean
 } = {}): Agent {
   const id = SessionId(options.id ?? `analyst-agent-${Math.random()}`)
-  const session = Session.create(id, [], {
-    version: SESSION_FORMAT_VERSION,
-    id,
-    createdAt: 1,
-    cwd: WORKSPACE,
-    agentPreset: PRESET,
-    isSeeded: false,
-  })
+  const session = Session.fromData(
+    new MemorySessionDataService(new Context()).replayDecodedLog({
+      header: {
+        version: SESSION_FORMAT_VERSION,
+        id,
+        createdAt: 1,
+        cwd: WORKSPACE,
+        agentPreset: PRESET,
+        isSeeded: false,
+      },
+      events: [],
+      inheritedEventCount: SessionLogOffset(0),
+      eventState: 'detached',
+    }),
+    { mode: 'create' },
+  )
   setApprovalReviewer(session, 'none')
   session.append('approval/policy', { policy: 'never' })
   const agent: Agent = {

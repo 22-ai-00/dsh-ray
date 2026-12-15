@@ -1,13 +1,13 @@
 import { Context } from '@deepseek-ai/cordis'
+import { createLiveSession, MemorySessionDataService } from '@deepseek-ai/dsh-agent-loop-testkit'
 import {
   KNOWN_SESSION_EVENT_TYPES,
   SESSION_FORMAT_VERSION,
   SessionId,
-  SessionStore,
   type SessionEvent,
   type SessionHeader,
-  type SessionPreparation,
 } from '@deepseek-ai/dsh-session'
+import { SessionStore, type SessionPreparation } from '@deepseek-ai/dsh-session-store'
 import { mkdir, mkdtemp, realpath, rm, symlink, writeFile } from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
@@ -153,6 +153,7 @@ async function context(withPolicy: boolean): Promise<{ ctx: Context; root: strin
   roots.add(root)
   const ctx = new Context()
   contexts.add(ctx)
+  await ctx.plugin(MemorySessionDataService)
   new SessionStore(ctx)
   if (withPolicy) apply(ctx, { databasePath: join(root, 'policy.sqlite'), rules: [] })
   return { ctx, root }
@@ -457,15 +458,16 @@ describe('assistant-policy session event registration', () => {
     expect(reader.module.KNOWN_SESSION_EVENT_TYPES).not.toBe(KNOWN_SESSION_EVENT_TYPES)
     expect(reader.module.KNOWN_SESSION_EVENT_TYPES.has(REVIEWER_EVENT_TYPE)).toBe(false)
 
-    const selections = [
+    const selections = await Promise.all([
       { id: SessionId('assistant-policy-reviewer-late-auto'), reviewer: 'auto-review' as const },
       { id: SessionId('assistant-policy-reviewer-late-full'), reviewer: 'none' as const },
-    ].map(selection => ({
+    ].map(async selection => ({
       ...selection,
-      session: first.ctx.sessions.create(selection.id, {
+      session: await createLiveSession(first.ctx, {
+        id: selection.id,
         meta: { cwd: '/work/late', agentPreset: 'primary', delegationDepth: 0 },
       }),
-    }))
+    })))
     for (const selection of selections) {
       expect(() => setApprovalReviewer(selection.session, selection.reviewer)).toThrow(/reader.*proven/i)
       await expect(waitForApprovalReviewerSessionEventReady(selection.session))
@@ -559,7 +561,8 @@ describe('assistant-policy session event registration', () => {
     }
     const fixture = await context(false)
     const registration = registerApprovalReviewerSessionEvent(fixture.ctx)
-    const session = fixture.ctx.sessions.create(SessionId('hmr-failed-reader-proof'), {
+    const session = await createLiveSession(fixture.ctx, {
+      id: SessionId('hmr-failed-reader-proof'),
       meta: { cwd: '/work/hmr', agentPreset: 'primary', delegationDepth: 0 },
     })
     const provider = fixture.ctx.plugin((providerCtx: Context) => {
@@ -702,7 +705,8 @@ describe('assistant-policy session event registration', () => {
     expect(KNOWN_SESSION_EVENT_TYPES.has(REVIEWER_EVENT_TYPE)).toBe(true)
 
     const id = SessionId('assistant-policy-reviewer-cold-resume')
-    const original = first.ctx.sessions.create(id, {
+    const original = await createLiveSession(first.ctx, {
+      id,
       meta: { cwd: '/work/alpha', agentPreset: 'primary', delegationDepth: 0 },
     })
     original.append('approval/policy', { policy: 'ask' })

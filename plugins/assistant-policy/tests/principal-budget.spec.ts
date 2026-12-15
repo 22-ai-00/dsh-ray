@@ -1,7 +1,8 @@
 import { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { createInboxStub } from '@deepseek-ai/dsh-agent-loop-testkit'
-import { Session, SessionId, SESSION_FORMAT_VERSION } from '@deepseek-ai/dsh-session'
+import { SessionId, SESSION_FORMAT_VERSION } from '@deepseek-ai/dsh-session'
+import { createDetachedTestSession } from './helpers/dsh-fixture.ts'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -18,7 +19,7 @@ const resource = { kind: 'automation' as const, id: 'worker' }
 
 function agent(id: string): Agent {
   const sid = SessionId(id)
-  const session = Session.create(sid, [], { version: SESSION_FORMAT_VERSION, id: sid, createdAt: 1, isSeeded: false,
+  const session = createDetachedTestSession(sid, [], { version: SESSION_FORMAT_VERSION, id: sid, createdAt: 1, isSeeded: false,
     cwd: '/work/owner', agentPreset: 'primary' })
   return { id: sid, options: { provider: 'test-provider', model: 'test-model' }, session, inbox: createInboxStub(),
     model: { current: () => ({ provider: 'test-provider', model: 'test-model' }), select: () => {} },

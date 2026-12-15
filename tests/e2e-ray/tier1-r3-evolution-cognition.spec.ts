@@ -2,9 +2,11 @@ import { randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
-import type { Context } from '@deepseek-ai/cordis'
+import { Context } from '@deepseek-ai/cordis'
+import { MemorySessionDataService, createLiveSession } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { ToolCallId, createUserMessage } from '@deepseek-ai/dsh-llm'
-import { SessionId } from '@deepseek-ai/dsh-session'
+import { SESSION_FORMAT_VERSION, SessionId, SessionLogOffset } from '@deepseek-ai/dsh-session'
+import { Session } from '@deepseek-ai/dsh-session-store'
 import { AssistantEvaluationService } from '@dsh-ray/assistant-evaluation'
 import {
   AssistantEvolutionService,
@@ -495,9 +497,19 @@ describe('Tier 1 R3: Open-Ended Autonomous Evolution, Cognition & 11-Metric Tele
       const sessionId = SessionId(resolvedRoute.binding.sessionId)
       const session =
         harness.ctx.sessions.get(sessionId)
-        ?? harness.ctx.sessions.create(sessionId, {
-          meta: { cwd: ws.workspace, agentPreset: 'standard' },
-        })
+        ?? Session.fromData(new MemorySessionDataService(new Context()).replayDecodedLog({
+          header: {
+            version: SESSION_FORMAT_VERSION,
+            id: sessionId,
+            createdAt: 1,
+            cwd: ws.workspace,
+            agentPreset: 'standard',
+            isSeeded: false,
+          },
+          events: [],
+          inheritedEventCount: SessionLogOffset(0),
+          eventState: 'detached',
+        }), { mode: 'create' })
       const agent = { id: 'lead', session }
       const unbindRoute = harness.delivery.bindAgentApprovalRoute(agent as never, {
         bindingId: resolvedRoute.binding.id,
@@ -1089,7 +1101,8 @@ describe('Tier 1 R3: Open-Ended Autonomous Evolution, Cognition & 11-Metric Tele
       expect(fourth?.reason).toBe('daily-mention-cap-reached')
       expect(fourth?.remainingToday).toBe(0)
 
-      const session = harness.ctx.sessions.create(SessionId('t1-f13-02-sess'), {
+      const session = await createLiveSession(harness.ctx, {
+        id: SessionId('t1-f13-02-sess'),
         meta: { cwd: harness.workspace.workspace, agentPreset: 'standard' },
       })
       ;(session as unknown as { append: (t: string, d: unknown, o?: unknown) => void }).append(

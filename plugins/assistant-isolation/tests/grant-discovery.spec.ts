@@ -1,13 +1,15 @@
 import { Context } from '@deepseek-ai/cordis'
 import { AgentRegistry, type Agent } from '@deepseek-ai/dsh-agent'
 import AgentLoop from '@deepseek-ai/dsh-agent-loop'
+import { MemorySessionDataService } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { LlmRuntime, ToolCallId } from '@deepseek-ai/dsh-llm'
-import { SessionId, SessionStore } from '@deepseek-ai/dsh-session'
+import { SessionId } from '@deepseek-ai/dsh-session'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
+import { SessionStore } from '@deepseek-ai/dsh-session-store'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import ApprovalService from '@deepseek-ai/dsh-user-approval'
 import ToolRuntime, { type ToolExecution } from '@deepseek-ai/dsh-tools'
-import * as NativeToolExecutor from '@deepseek-ai/dsh-tool-executor-native'
+import * as NativeToolRegistry from '@deepseek-ai/dsh-tool-registry-native'
 import { AssistantPolicyService } from '@dsh-ray/assistant-policy'
 import { DatabaseSync } from 'node:sqlite'
 import { mkdtemp, mkdir, realpath, rm } from 'node:fs/promises'
@@ -26,8 +28,8 @@ afterAll(async () => { await cleanupNativeFixtures() })
 async function fixture(discoveryAllowed = true, legacyPolicy = false, directClassMount = false) {
   const root = await realpath(await mkdtemp(join(tmpdir(), 'isolation-grant-discovery-'))); roots.push(root)
   const stateRoot = join(root, 'state'), workspace = join(root, 'workspace'); await Promise.all([mkdir(stateRoot, { recursive: true, mode: 0o700 }), mkdir(workspace)])
-  const ctx = new Context(); await ctx.plugin(LlmRuntime); await ctx.plugin(SessionStore); new SessionProjectionRegistry(ctx)
-  await ctx.plugin(SystemPrompt, { includeHarnessIdentity: false, includeRuntimeContext: true, personaPrefix: '' }); await ctx.plugin(ToolRuntime); await ctx.plugin(NativeToolExecutor); await ctx.plugin(AgentRegistry); await ctx.plugin(AgentLoop, { agents: [] })
+  const ctx = new Context(); await ctx.plugin(LlmRuntime); await ctx.plugin(MemorySessionDataService); await ctx.plugin(SessionStore); await ctx.plugin(SessionProjectionRegistry)
+  await ctx.plugin(SystemPrompt, { includeHarnessIdentity: false, includeRuntimeContext: true, personaPrefix: '' }); await ctx.plugin(ToolRuntime); await ctx.plugin(NativeToolRegistry); await ctx.plugin(AgentRegistry); await ctx.plugin(AgentLoop, { agents: [] })
   const owners = new Map<Agent, string | undefined>()
   ctx.provide('assistantDelivery' as never, { preferencePrincipalForAgent: (agent: Agent) => {
     const principalId = owners.get(agent)

@@ -1,12 +1,14 @@
 import { Context } from '@deepseek-ai/cordis'
 import { AgentRegistry, type Agent } from '@deepseek-ai/dsh-agent'
 import AgentLoop from '@deepseek-ai/dsh-agent-loop'
+import { MemorySessionDataService } from '@deepseek-ai/dsh-agent-loop-testkit'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import { LlmRuntime, ToolCallId } from '@deepseek-ai/dsh-llm'
-import { SessionStore, SessionId } from '@deepseek-ai/dsh-session'
+import { SessionId } from '@deepseek-ai/dsh-session'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
+import { SessionStore } from '@deepseek-ai/dsh-session-store'
 import ToolRuntime from '@deepseek-ai/dsh-tools'
-import * as NativeToolExecutor from '@deepseek-ai/dsh-tool-executor-native'
+import * as NativeToolRegistry from '@deepseek-ai/dsh-tool-registry-native'
 import { createTaskAcceptanceContract, type GoalArtifactAdmission } from '@dsh-ray/task-acceptance-contract'
 import { AssistantPolicyService } from '@dsh-ray/assistant-policy'
 import { chmod, mkdir, mkdtemp, readdir, rm, stat, writeFile } from 'node:fs/promises'
@@ -37,9 +39,9 @@ async function setup(maxRuns = 12) {
   const linux = await linuxRuntimeFixture(root)
   const ctx = new Context()
   cleanups.push(async () => { await ctx.fiber.dispose() })
-  await ctx.plugin(LlmRuntime); await ctx.plugin(SessionStore); new SessionProjectionRegistry(ctx)
+  await ctx.plugin(LlmRuntime); await ctx.plugin(MemorySessionDataService); await ctx.plugin(SessionStore); await ctx.plugin(SessionProjectionRegistry)
   await ctx.plugin(SystemPrompt, { includeHarnessIdentity: false, includeRuntimeContext: true, personaPrefix: '' })
-  await ctx.plugin(ToolRuntime); await ctx.plugin(NativeToolExecutor); await ctx.plugin(AgentRegistry); await ctx.plugin(AgentLoop, { agents: [] })
+  await ctx.plugin(ToolRuntime); await ctx.plugin(NativeToolRegistry); await ctx.plugin(AgentRegistry); await ctx.plugin(AgentLoop, { agents: [] })
   let owner = 'owner'
   let admission: GoalArtifactAdmission | undefined
   ctx.provide('assistantDelivery' as never, { preferencePrincipalForAgent: (agent: Agent) => ({ principalId: owner,

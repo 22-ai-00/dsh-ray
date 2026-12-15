@@ -1,11 +1,12 @@
-import { createInboxStub } from '@deepseek-ai/dsh-agent-loop-testkit'
+import { createInboxStub, MemorySessionDataService } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { Context } from '@deepseek-ai/cordis'
 import { type Agent } from '@deepseek-ai/dsh-agent'
-import { ToolCallId } from '@deepseek-ai/dsh-llm/brand'
-import { Session, SessionId, SESSION_FORMAT_VERSION } from '@deepseek-ai/dsh-session'
+import { ToolCallId } from '@deepseek-ai/dsh-llm'
+import { SessionId, SessionLogOffset, SESSION_FORMAT_VERSION } from '@deepseek-ai/dsh-session'
+import { Session } from '@deepseek-ai/dsh-session-store'
 import { createScope } from '@deepseek-ai/dsh-scope'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
-import * as NativeToolExecutor from '@deepseek-ai/dsh-tool-executor-native'
+import * as NativeToolRegistry from '@deepseek-ai/dsh-tool-registry-native'
 import ToolRuntime from '@deepseek-ai/dsh-tools'
 import ApprovalService from '@deepseek-ai/dsh-user-approval'
 import { AssistantPolicyService } from '@dsh-ray/assistant-policy'
@@ -32,7 +33,15 @@ afterAll(cleanupNativeIsolation)
 
 function makeAgent(ctx: Context, workspace: string, sid: string): Agent {
   const id = SessionId(sid)
-  const session = Session.create(id, [], { version: SESSION_FORMAT_VERSION, id, createdAt: 1, isSeeded: false, cwd: workspace, agentPreset: 'primary' })
+  const session = Session.fromData(
+    new MemorySessionDataService(new Context()).replayDecodedLog({
+      header: { version: SESSION_FORMAT_VERSION, id, createdAt: 1, isSeeded: false, cwd: workspace, agentPreset: 'primary' },
+      events: [],
+      inheritedEventCount: SessionLogOffset(0),
+      eventState: 'detached',
+    }),
+    { mode: 'create' },
+  )
   const value: Agent = { id, options: { provider: 'test', model: 'test' }, session,
     model: { current: () => ({ provider: 'test', model: 'test' }), select: () => {} },
     inbox: createInboxStub(), ctx: undefined as unknown as Context,
@@ -170,7 +179,7 @@ async function makeHarness(options: HarnessOptions = {}) {
       })
     },
   } as never)
-  await ctx.plugin(SystemPrompt); await ctx.plugin(ToolRuntime); await ctx.plugin(NativeToolExecutor); await ctx.plugin(ApprovalService, { policy: 'ask' })
+  await ctx.plugin(SystemPrompt); await ctx.plugin(ToolRuntime); await ctx.plugin(NativeToolRegistry); await ctx.plugin(ApprovalService, { policy: 'ask' })
   await ctx.plugin(AssistantPolicyService, { databasePath: join(root, 'policy.sqlite'), toolDefaultEffect: 'allow', budgets: [
     { id: 'commits', metric: 'dispatches', limit: 1, periodMs: 60_000, scope: 'subject' },
     { id: 'rollbacks', metric: 'github-compensations', limit: 1, periodMs: 60_000, scope: 'subject' },

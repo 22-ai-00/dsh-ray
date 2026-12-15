@@ -1,7 +1,7 @@
 import { Context } from '@deepseek-ai/cordis'
 import AgentRegistry from '@deepseek-ai/dsh-agent'
 import LlmRuntime from '@deepseek-ai/dsh-llm'
-import { SessionStore } from '@deepseek-ai/dsh-session'
+import { SessionStore } from '@deepseek-ai/dsh-session-store'
 import { resolveLlmRouteCapability } from '@dsh-ray/llm-route-capabilities'
 import { describe, expect, it } from 'vitest'
 import * as Plugin from '../src/index.ts'

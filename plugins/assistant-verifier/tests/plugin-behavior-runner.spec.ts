@@ -490,7 +490,7 @@ it('rejects empty UI stubs, false cordis.patch.yml UI matches, typert leaks, inc
     'package/lib/index.js': `
       export const inject = ['typert']
       export function apply(ctx) {
-        ctx.root.typert.register({
+        ctx[Symbol.for('cordis.root')].typert.register({
           package: 'leak-typert',
           face: 'host',
           schemas: { panel: { type: 'object' } },

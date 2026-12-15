@@ -4,11 +4,10 @@ import { Config as PolicyConfig } from '@dsh-ray/assistant-policy'
 import { AssistantPolicyService } from '@dsh-ray/assistant-policy'
 import { AssistantVerifierService } from '@dsh-ray/assistant-verifier'
 import { Context } from '@deepseek-ai/cordis'
-import { entryListSchema } from '@deepseek-ai/cordis-plugin-include'
+import { parseEntryYaml } from '@deepseek-ai/cordis-plugin-include'
 import { interpolate, isJsExpr } from '@deepseek-ai/cordis-plugin-loader'
 import { Config as AutomationConfig } from '@dsh-ray/assistant-automations'
 import { chmod, mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises'
-import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { parse } from 'yaml'
@@ -132,10 +131,7 @@ describe('RSI profile compiler', () => {
       const second = await compileRsiProfiles({ ...input, targetPatch: first.targetPatch, coordinatorPatch: first.coordinatorPatch })
       expect(second).toEqual(first)
       expect(first.targetPatch).toContain('!!js dshHomePath')
-      const require = createRequire(import.meta.url)
-      const includeRequire = createRequire(require.resolve('@deepseek-ai/cordis-plugin-include/package.json'))
-      const nativeYaml = includeRequire('js-yaml') as { load(source: string, options: { schema: unknown }): unknown }
-      const nativeRows = (source: string) => nativeYaml.load(source, { schema: entryListSchema }) as Array<{ id: string; config: Record<string, unknown> }>
+      const nativeRows = (source: string) => parseEntryYaml(source) as Array<{ id: string; config: Record<string, unknown> }>
       const coordinatorRows = nativeRows(first.coordinatorPatch)
       const coordinatorRoot = join(home, 'rsi-coordinators', 'coordinator')
       const coordinatorPolicy = coordinatorRows.find(row => row.id === 'dsh-ray-assistant-policy')!.config

@@ -13,10 +13,11 @@ import LlmRuntime, {
   type LlmResolvedModelInfo,
   type StreamChunk,
 } from '@deepseek-ai/dsh-llm'
-import { Session, SessionId, SESSION_FORMAT_VERSION, type SessionEvent } from '@deepseek-ai/dsh-session'
+import { SessionId, SESSION_FORMAT_VERSION, type Session, type SessionEvent } from '@deepseek-ai/dsh-session'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import ToolRuntime, { defineTool } from '@deepseek-ai/dsh-tools'
-import * as NativeToolExecutor from '@deepseek-ai/dsh-tool-executor-native'
+import * as NativeToolRegistry from '@deepseek-ai/dsh-tool-registry-native'
+import { createDetachedTestSession } from './helpers/dsh-fixture.ts'
 import { afterEach, describe, expect, test } from 'vitest'
 import { AssistantPolicyService, isExternalCliModelProvider } from '../src/index.ts'
 import {
@@ -33,7 +34,7 @@ afterEach(async () => {
 
 function makeAgent(idStr: string, cwd: string, extraHeader: Record<string, unknown> = {}): Agent {
   const id = SessionId(idStr)
-  const session = Session.create(id, [], {
+  const session = createDetachedTestSession(id, [], {
     version: SESSION_FORMAT_VERSION,
     id,
     createdAt: 1,
@@ -240,11 +241,11 @@ describe('SM2 trust tiering, monotonic taint ledger, walled workspace, and gated
     await symlink(join(outsideRoot, 'dangling_target.txt'), join(workspace, 'escape_dangling_link.txt'))
 
     const ctx = new Context()
+    const bus = provideTestRuntimeDeps(ctx)
     await ctx.plugin(SystemPrompt)
     await ctx.plugin(LlmRuntime)
     await ctx.plugin(ToolRuntime)
-    await ctx.plugin(NativeToolExecutor)
-    const bus = provideTestRuntimeDeps(ctx)
+    await ctx.plugin(NativeToolRegistry)
     // Intentionally leave ApprovalService (@deepseek-ai/dsh-user-approval) unmounted!
     expect(ctx.get('approval')).toBeUndefined()
 
@@ -579,11 +580,11 @@ describe('SM2 trust tiering, monotonic taint ledger, walled workspace, and gated
 
       // Full policy tools/execute path under tainted session with reviewer='none'
       const ctx = new Context()
+      const bus = provideTestRuntimeDeps(ctx)
       await ctx.plugin(SystemPrompt)
       await ctx.plugin(LlmRuntime)
       await ctx.plugin(ToolRuntime)
-      await ctx.plugin(NativeToolExecutor)
-      const bus = provideTestRuntimeDeps(ctx)
+      await ctx.plugin(NativeToolRegistry)
 
       ctx.tools.register(defineTool({
         name: 'write',

@@ -204,7 +204,7 @@ describe('published Linux behavior assets', () => {
       'package/lib/index.js': `
         export const inject = ['typert']
         export function apply(ctx) {
-          ctx.root.typert.register({
+          ctx[Symbol.for('cordis.root')].typert.register({
             package: 'linux-leak-typert', face: 'host',
             schemas: { s: { type: 'object' } }, model: { services: [], events: [], objects: [] }, invocations: [],
           })

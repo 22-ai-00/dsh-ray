@@ -136,7 +136,7 @@ async function fixture(backgroundRead = false) {
     sources: { foregroundFailures: { enabled: true, kind: 'diagnosis', includeTimedOut: true, sweepIntervalMs: 60000, maxCandidatesPerSweep: 10, maxAdmitsPerSweep: 1 } },
     diagnosis: { enabled: true, budgetId: 'diagnosis-runs', budgetAmount: 1, maxModelCalls: 5, maxToolCalls: 4, maxOutputTokens: 512, timeoutMs: 15000, expiresAt: expiry } }
   await ctx.plugin(AssistantWorkItemsService, workConfig).await()
-  expect(ctx.tools.schemas().map(t => t.name)).toEqual(expect.arrayContaining(['work_item_list', 'work_item_recall']))
+  expect(ctx.tools.getAll().map(t => t.name)).toEqual(expect.arrayContaining(['work_item_list', 'work_item_recall']))
   const authObservations: unknown[] = []
   ctx.on('tools/pre-execute', (execution, next) => {
     const agent = execution.agent

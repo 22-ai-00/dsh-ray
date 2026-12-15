@@ -1,7 +1,8 @@
-import { createInboxStub } from '@deepseek-ai/dsh-agent-loop-testkit'
+import { MemorySessionDataService, createInboxStub, createLiveSession } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { Context } from '@deepseek-ai/cordis'
 import AgentRegistry, { type Agent } from '@deepseek-ai/dsh-agent'
-import SessionStore, { SessionId } from '@deepseek-ai/dsh-session'
+import { SessionId } from '@deepseek-ai/dsh-session'
+import SessionStore from '@deepseek-ai/dsh-session-store'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import UserQuestionService from '@deepseek-ai/dsh-user-questions'
 import { AssistantPolicyService } from '@dsh-ray/assistant-policy'
@@ -62,7 +63,7 @@ function adapter(
 
 async function liveAgent(ctx: Context, sessionId: string): Promise<Agent> {
   const id = SessionId(sessionId)
-  const session = ctx.sessions.create(id, { meta: { cwd: '/work/alpha', agentPreset: 'primary' } })
+  const session = await createLiveSession(ctx, { id, meta: { cwd: '/work/alpha', agentPreset: 'primary' } })
   const agent: Agent = {
     id,
     options: {},
@@ -95,8 +96,9 @@ async function fixture(options: { blockingAnswererBeforeDelivery?: boolean } = {
   roots.push(root)
   const ctx = new Context()
   contexts.push(ctx)
-  await ctx.plugin(SessionStore)
+  await ctx.plugin(MemorySessionDataService)
   await ctx.plugin(SessionProjectionRegistry)
+  await ctx.plugin(SessionStore)
   await ctx.plugin(AgentRegistry)
   await ctx.plugin(UserQuestionService)
   const earlierAnswerer = vi.fn(() => new Promise<AskUserQuestionAnswer>(() => {}))

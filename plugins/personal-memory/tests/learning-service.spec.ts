@@ -1,8 +1,10 @@
 import { Context } from '@deepseek-ai/cordis'
 import { agentEvents, type Agent } from '@deepseek-ai/dsh-agent'
-import { createInboxStub } from '@deepseek-ai/dsh-agent-loop-testkit'
+import { createInboxStub, MemorySessionDataService } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
-import { Session, SessionId, SESSION_FORMAT_VERSION, type UserMessage } from '@deepseek-ai/dsh-session'
+import { SessionId, SessionLogOffset, SESSION_FORMAT_VERSION, type UserMessage } from '@deepseek-ai/dsh-session'
+import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
+import { Session } from '@deepseek-ai/dsh-session-store'
 import SystemPrompt, { renderContextSnapshot } from '@deepseek-ai/dsh-system-prompt'
 import { AssistantPolicyService } from '@dsh-ray/assistant-policy'
 import { growthObjectDigest, memoryLearningRequestDigest, type MemoryLearningReviewRequest } from '@dsh-ray/assistant-growth-contract'
@@ -70,11 +72,23 @@ async function fixture(options: { prompt?: boolean; allowAdoption?: boolean; tas
   ctx.provide('assistantDelivery', delivery as never)
   ctx.provide('assistantEvaluation', evaluation as never)
   ctx.provide('assistantVerifier', reviewer as never)
-  if (options.prompt !== false) new SystemPrompt(ctx, {})
+  if (options.prompt !== false) {
+    await ctx.plugin(MemorySessionDataService)
+    await ctx.plugin(SessionProjectionRegistry)
+    await ctx.plugin(SystemPrompt)
+  }
   const service = new PersonalMemoryService(ctx, { databasePath: join(root, 'memory.sqlite'), automaticLearning: grant,
     reconcileIntervalMs: 0, toolEvidence: false })
-  const id = SessionId('memory-learning-session'), session = Session.create(id, [], { version: SESSION_FORMAT_VERSION,
-    id, createdAt: Date.now(), isSeeded: false, cwd: root, agentPreset: 'assistant' })
+  const id = SessionId('memory-learning-session')
+  const session = Session.fromData(new MemorySessionDataService(new Context()).replayDecodedLog({
+    header: {
+      version: SESSION_FORMAT_VERSION,
+      id, createdAt: Date.now(), isSeeded: false, cwd: root, agentPreset: 'assistant',
+    },
+    events: [],
+    inheritedEventCount: SessionLogOffset(0),
+    eventState: 'detached',
+  }), { mode: 'create' })
   if (options.task !== false) session.append('user/message', createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'Atlas package manager' }] }), { surfaceOp: 'append' })
   const injections: UserMessage[] = []
   const agent: Agent = { id, session, options: {}, inbox: createInboxStub(), ctx, status: 'idle',
@@ -277,14 +291,19 @@ test('current owner and Policy remain required; stored review alone gives no mut
     expect(() => disabledSvc.listLearningTargets({ owner: f.owner })).toThrow(/disabled/)
     expect(() => disabledSvc.inspectLearningAdoptionAvailability({ owner: f.owner })).toThrow(/disabled/)
     const disabledAgentSessionId = SessionId('memory-disabled-session')
-    const disabledSession = Session.create(disabledAgentSessionId, [], {
-      version: SESSION_FORMAT_VERSION,
-      id: disabledAgentSessionId,
-      createdAt: Date.now(),
-      isSeeded: false,
-      cwd: defaultRoot,
-      agentPreset: 'assistant',
-    })
+    const disabledSession = Session.fromData(new MemorySessionDataService(new Context()).replayDecodedLog({
+      header: {
+        version: SESSION_FORMAT_VERSION,
+        id: disabledAgentSessionId,
+        createdAt: Date.now(),
+        isSeeded: false,
+        cwd: defaultRoot,
+        agentPreset: 'assistant',
+      },
+      events: [],
+      inheritedEventCount: SessionLogOffset(0),
+      eventState: 'detached',
+    }), { mode: 'create' })
     const disabledAgent: Agent = {
       id: disabledAgentSessionId,
       session: disabledSession,

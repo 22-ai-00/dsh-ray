@@ -33,15 +33,19 @@ function sameArtifact(a, b) {
 
 async function createLegacy(root, suffix = 'a') {
   const { Context } = require('@deepseek-ai/cordis')
-  const { SessionStore, SessionId } = require('@deepseek-ai/dsh-session')
+  const { SessionId } = require('@deepseek-ai/dsh-session')
+  const { SessionStore } = require('@deepseek-ai/dsh-session-store')
+  const { PersistedSessionDataService } = require('@deepseek-ai/dsh-session-data-persisted')
+  const { createLiveSession } = require('@deepseek-ai/dsh-agent-loop-testkit')
   const { createUserMessage } = require('@deepseek-ai/dsh-llm')
-  const Jsonl = require('@deepseek-ai/dsh-session-persistence-jsonl').default
+  const jsonlPersistence = require('@deepseek-ai/dsh-session-persistence-jsonl')
   const ctx = new Context()
   const id = `delivery-${suffix.length === 32 ? suffix : suffix.repeat(32)}-g1`
   try {
-    new SessionStore(ctx)
-    new Jsonl(ctx, { root, compression: 'zstd' })
-    const session = ctx.sessions.create(SessionId(id), { meta: { cwd: '/synthetic/workspace', agentPreset: 'standard', delegationDepth: 0 } })
+    await ctx.plugin(SessionStore)
+    await ctx.plugin(PersistedSessionDataService)
+    await ctx.plugin({ name: jsonlPersistence.name, apply: jsonlPersistence.apply }, { root, compression: 'zstd' })
+    const session = await createLiveSession(ctx, { id: SessionId(id), meta: { cwd: '/synthetic/workspace', agentPreset: 'standard', delegationDepth: 0 } })
     session.append('turn/start', { turn: 1 })
     session.append('step/start', { turn: 1, step: 1 })
     session.append('user/message', createUserMessage({

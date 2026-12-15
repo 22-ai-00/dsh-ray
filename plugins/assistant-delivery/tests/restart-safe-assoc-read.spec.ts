@@ -1,7 +1,9 @@
 import { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
+import * as NativeToolRegistry from '@deepseek-ai/dsh-tool-registry-native'
 import ToolRuntime, { defineTool } from '@deepseek-ai/dsh-tools'
+import { mountSystemPromptDeps } from './helpers/dsh-fixture.ts'
 import { AssistantPolicyService } from '@dsh-ray/assistant-policy'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -44,8 +46,10 @@ async function createRestartDeliveryHarness() {
   roots.push(root)
   const ctx = new Context()
   contexts.add(ctx)
+  await mountSystemPromptDeps(ctx)
   await ctx.plugin(SystemPrompt)
   await ctx.plugin(ToolRuntime)
+  await ctx.plugin(NativeToolRegistry)
   await ctx.plugin(AssistantPolicyService, {
     databasePath: join(root, 'policy.sqlite'),
     rules: [],

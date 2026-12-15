@@ -30,11 +30,11 @@ describe('dsh-ray-assistant-skills', () => {
       expect(dependency.startsWith('@deepseek-ai/dsh-')).toBe(false)
     }
     for (const dependency of hostPackages) {
-      expect(manifest.peerDependencies[dependency]).toBe('>=0.2.2-rc.5 <0.3.0')
+      expect(manifest.peerDependencies[dependency]).toBe('>=0.3.0-rc.2 <0.4.0')
       expect(manifest.peerDependenciesMeta[dependency]?.optional).toBe(true)
     }
     expect(manifest.dependencies['@dsh-ray/assistant-recovery']).toBeUndefined()
-    expect(manifest.peerDependencies['@dsh-ray/assistant-recovery']).toBe('>=0.1.0 <0.3.0')
+    expect(manifest.peerDependencies['@dsh-ray/assistant-recovery']).toBe('>=0.1.0 <0.4.0')
     expect(manifest.peerDependenciesMeta['@dsh-ray/assistant-recovery']?.optional).toBe(true)
   })
 })

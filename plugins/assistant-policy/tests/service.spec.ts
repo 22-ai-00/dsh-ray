@@ -3,11 +3,13 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { Context } from '@deepseek-ai/cordis'
-import SessionStore, { Session, SessionId, SESSION_FORMAT_VERSION } from '@deepseek-ai/dsh-session'
+import { SessionId, SESSION_FORMAT_VERSION } from '@deepseek-ai/dsh-session'
+import SessionStore from '@deepseek-ai/dsh-session-store'
 import PermissionPresetService from '@deepseek-ai/dsh-permission-presets'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
-import * as NativeToolExecutor from '@deepseek-ai/dsh-tool-executor-native'
+import * as NativeToolRegistry from '@deepseek-ai/dsh-tool-registry-native'
 import ToolRuntime, { defineTool } from '@deepseek-ai/dsh-tools'
+import { createDetachedTestSession, mountSystemPromptDeps } from './helpers/dsh-fixture.ts'
 import { afterEach, describe, expect, test, vi } from 'vitest'
 import { AssistantPolicyService, RAY_BASELINE_BUDGETS, RAY_BASELINE_RULES } from '../src/service.ts'
 import type { PolicyRequest } from '../src/types.ts'
@@ -575,9 +577,10 @@ describe('assistant policy Cordis service', () => {
     new SessionStore(ctx)
     ctx.provide('shell' as never, { sandboxMode: 'danger-full-access' } as never)
     ctx.provide('approval' as never, { config: { policy: 'never' } } as never)
+    await mountSystemPromptDeps(ctx)
     await ctx.plugin(SystemPrompt)
     await ctx.plugin(ToolRuntime)
-    await ctx.plugin(NativeToolExecutor)
+    await ctx.plugin(NativeToolRegistry)
     await ctx.plugin(AssistantPolicyService, {
       databasePath: join(root, 'policy.sqlite'),
       rayHome,
@@ -597,7 +600,7 @@ describe('assistant policy Cordis service', () => {
     }))
 
     const id = SessionId('c3-default-session')
-    const session = Session.create(id, [], {
+    const session = createDetachedTestSession(id, [], {
       version: SESSION_FORMAT_VERSION,
       id,
       createdAt: 1,

@@ -18,6 +18,7 @@ import { McpResourceRuntime } from '@deepseek-ai/dsh-mcp-resources'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import ApprovalService from '@deepseek-ai/dsh-user-approval'
 import { defineTool } from '../plugins/assistant-policy/node_modules/@deepseek-ai/dsh-tools/lib/index.js'
+import { ToolStep } from '../plugins/assistant-policy/node_modules/@deepseek-ai/dsh-tools/lib/pipeline.js'
 import { AssistantPolicyService } from '@dsh-ray/assistant-policy'
 import {
   RESIDENT_RAY_TOOL_NAME_SET,
@@ -234,13 +235,12 @@ async function waitForMcpConnected(
   mcpManager: McpServerManager,
   serverName: string,
   expectedToolsCount: number,
-  ctx: Context,
+  _ctx: Context,
 ): Promise<void> {
   const deadline = Date.now() + 10_000
   while (Date.now() < deadline) {
     const view = mcpManager.list().find(s => s.name === serverName)
-    const mcpDefs = ctx.tools.definitions(undefined).filter(d => d.name.startsWith(`mcp__${serverName}__`))
-    if (view?.status.state === 'connected' && mcpDefs.length >= expectedToolsCount) {
+    if (view?.status.state === 'connected' && view.status.toolCount >= expectedToolsCount) {
       return
     }
     await new Promise(r => setTimeout(r, 25))
@@ -276,7 +276,7 @@ describe('Step 5: Offline MCP integration into Capability Catalog', () => {
     const serverScript = writeMockMcpStdioServer(tmpRoot, 15)
 
     const ctx = new Context()
-    await mountAgentLoopTestDependencies(ctx, { personaPrefix: 'You are a coding agent.' })
+    await mountAgentLoopTestDependencies(ctx, { systemPrompt: { personaPrefix: 'You are a coding agent.' } })
     await ctx.plugin(ApprovalService, { policy: 'ask' })
     await ctx.plugin(AgentLoop)
     await ctx.plugin(McpResourceRuntime)
@@ -425,7 +425,7 @@ describe('Step 5: Offline MCP integration into Capability Catalog', () => {
 
     // 1. Default off without mcpManager / mcpResources starts cleanly
     const bareCtx = new Context()
-    await mountAgentLoopTestDependencies(bareCtx, { personaPrefix: 'System.' })
+    await mountAgentLoopTestDependencies(bareCtx, { systemPrompt: { personaPrefix: 'System.' } })
     await bareCtx.plugin(AssistantPolicyService, {
       databasePath: join(tmpRoot, 'bare-policy.sqlite'),
       rayHome: join(tmpRoot, 'bare-ray-home'),
@@ -437,7 +437,7 @@ describe('Step 5: Offline MCP integration into Capability Catalog', () => {
 
     // 2. Boot order B: AssistantPolicyService first, then McpServerManager + McpResourceRuntime
     const ctx = new Context()
-    await mountAgentLoopTestDependencies(ctx, { personaPrefix: 'You are a coding agent.' })
+    await mountAgentLoopTestDependencies(ctx, { systemPrompt: { personaPrefix: 'You are a coding agent.' } })
     await ctx.plugin(ApprovalService, { policy: 'ask' })
     await ctx.plugin(AgentLoop)
 
@@ -555,11 +555,6 @@ describe('Step 5: Offline MCP integration into Capability Catalog', () => {
       agentOptions: { provider: 'probe-llm', model: 'claude-in-history' },
     })
     ctx.assistantPolicy.markSessionTaint(taintedSid, { source: 'web-fetch', seq: 1 })
-    const taintedToolSet = await ctx.tools.resolve({
-      agent: taintedHandle.agent,
-      modelSelection: { provider: 'probe-llm', model: 'claude-in-history' },
-      signal: new AbortController().signal,
-    })
     const refuseRes = await ctx.tools.execute({
       calls: [{
         type: 'tool-call',
@@ -568,21 +563,14 @@ describe('Step 5: Offline MCP integration into Capability Catalog', () => {
         arguments: JSON.stringify({ action: 'activate', names: ['mcp__blocked_srv__get_issue'] }),
       }],
       agent: taintedHandle.agent,
-      toolSet: taintedToolSet,
       signal: new AbortController().signal,
     })
-    taintedToolSet.dispose()
     expect(refuseRes.results[0]!.result.isError).toBe(true)
     expect(JSON.stringify(refuseRes.results[0]!.result.content)).toContain('mcp-tainted-denied')
     expect(ctx.assistantPolicy.capabilityCatalog!.getActivatedToolNames(taintedHandle.agent)).toEqual([])
 
     // Disposing McpServerManager unmounts McpClient cleanly and removes entries from catalog
     // and prunes stale cached server instructions & resource server notes
-    const preDisposeSet = await ctx.tools.resolve({
-      agent: taintedHandle.agent,
-      modelSelection: { provider: 'probe-llm', model: 'claude-in-history' },
-      signal: new AbortController().signal,
-    })
     const preDisposeDesc = await ctx.tools.execute({
       calls: [{
         type: 'tool-call',
@@ -591,10 +579,8 @@ describe('Step 5: Offline MCP integration into Capability Catalog', () => {
         arguments: JSON.stringify({ action: 'describe', name: 'mcp:my__corp_db' }),
       }],
       agent: taintedHandle.agent,
-      toolSet: preDisposeSet,
       signal: new AbortController().signal,
     })
-    preDisposeSet.dispose()
     expect(JSON.stringify(preDisposeDesc.results[0]!.result)).toContain('External server instructions:')
 
     // Minor A live resource note refresh: register temp_srv, cache mcp-resource-servers via assemble(),
@@ -614,11 +600,6 @@ describe('Step 5: Offline MCP integration into Capability Catalog', () => {
     } as never)
     expect(preTempAssemble.sections.some(s => s.name === 'mcp-resource-servers')).toBe(false)
     await tempDispose()
-    const midSet = await ctx.tools.resolve({
-      agent: taintedHandle.agent,
-      modelSelection: { provider: 'probe-llm', model: 'claude-in-history' },
-      signal: new AbortController().signal,
-    })
     const midResDesc = await ctx.tools.execute({
       calls: [{
         type: 'tool-call',
@@ -627,10 +608,8 @@ describe('Step 5: Offline MCP integration into Capability Catalog', () => {
         arguments: JSON.stringify({ action: 'describe', name: 'list_mcp_resources' }),
       }],
       agent: taintedHandle.agent,
-      toolSet: midSet,
       signal: new AbortController().signal,
     })
-    midSet.dispose()
     const midParsed = JSON.parse(
       ((midResDesc.results[0]!.result.content as Array<{ text?: string }>) ?? []).map(b => b.text ?? '').join('\n'),
     ) as { mcpResourceServers?: string }
@@ -641,11 +620,6 @@ describe('Step 5: Offline MCP integration into Capability Catalog', () => {
     await mcpManagerFork.dispose()
     expect(ctx.assistantPolicy.capabilityCatalog!.listEntries({ kind: 'mcp-tool', limit: 50 })).toHaveLength(0)
 
-    const postDisposeSet = await ctx.tools.resolve({
-      agent: taintedHandle.agent,
-      modelSelection: { provider: 'probe-llm', model: 'claude-in-history' },
-      signal: new AbortController().signal,
-    })
     const postDisposeDesc = await ctx.tools.execute({
       calls: [{
         type: 'tool-call',
@@ -654,10 +628,8 @@ describe('Step 5: Offline MCP integration into Capability Catalog', () => {
         arguments: JSON.stringify({ action: 'describe', name: 'mcp:my__corp_db' }),
       }],
       agent: taintedHandle.agent,
-      toolSet: postDisposeSet,
       signal: new AbortController().signal,
     })
-    postDisposeSet.dispose()
     const postDisposeParsed = JSON.parse(
       ((postDisposeDesc.results[0]!.result.content as Array<{ text?: string }>) ?? []).map(b => b.text ?? '').join('\n'),
     ) as { mcpServerInstructions?: unknown[] }
@@ -674,7 +646,7 @@ describe('Step 5: Offline MCP integration into Capability Catalog', () => {
     const serverScript = writeMockMcpStdioServer(tmpRoot, 5)
 
     const ctx = new Context()
-    await mountAgentLoopTestDependencies(ctx, { personaPrefix: 'System.' })
+    await mountAgentLoopTestDependencies(ctx, { systemPrompt: { personaPrefix: 'System.' } })
     await ctx.plugin(ApprovalService, { policy: 'ask' })
     await ctx.plugin(AgentLoop)
     ctx.llm.registerAdapter(['probe-llm'], new OfflineMcpMockLlmAdapter(
@@ -744,7 +716,7 @@ describe('Step 5: Offline MCP integration into Capability Catalog', () => {
 
     const ctx = new Context()
     ctx.provide('ptcRuntime' as never, { language: 'typescript', retainsState: false } as never)
-    await mountAgentLoopTestDependencies(ctx, { personaPrefix: 'System.', tools: { mode: 'ptc' } })
+    await mountAgentLoopTestDependencies(ctx, { systemPrompt: { personaPrefix: 'System.' }, tools: { mode: 'ptc' } })
     await ctx.plugin(ApprovalService, { policy: 'ask' })
     await ctx.plugin(AgentLoop)
     await ctx.plugin(McpResourceRuntime)
@@ -785,39 +757,29 @@ describe('Step 5: Offline MCP integration into Capability Catalog', () => {
     })
 
     const selection = { provider: 'probe-llm', model: 'deepseek-flash' }
-    const turn1Set = await ctx.tools.resolve({
-      agent: handle.agent,
-      modelSelection: selection,
-      signal: new AbortController().signal,
-    })
+    const turn1Step = ToolStep.capture(ctx.tools, handle.agent)
     const turn1Assembly = await ctx.systemPrompt.assemble({
       scope: handle.agent,
       modelSelection: selection,
-      toolSet: turn1Set,
+      toolStep: turn1Step,
     } as never)
     const turn1SdkSection = turn1Assembly.sections.find(s => s.name === 'tools:sdk')?.text ?? ''
     expect(turn1SdkSection).toContain('capability_catalog')
     expect(turn1SdkSection).not.toContain('mcp__ptcsrv__')
     expect(turn1SdkSection).not.toContain('read_mcp_resource')
-    turn1Set.dispose()
 
     // Activate one MCP tool -> tools:sdk includes only that activated MCP tool
     ctx.assistantPolicy.capabilityCatalog!.activateForAgent(handle.agent, ['mcp__ptcsrv__get_issue'])
-    const turn2Set = await ctx.tools.resolve({
-      agent: handle.agent,
-      modelSelection: selection,
-      signal: new AbortController().signal,
-    })
+    const turn2Step = ToolStep.capture(ctx.tools, handle.agent)
     const turn2Assembly = await ctx.systemPrompt.assemble({
       scope: handle.agent,
       modelSelection: selection,
-      toolSet: turn2Set,
+      toolStep: turn2Step,
     } as never)
     const turn2SdkSection = turn2Assembly.sections.find(s => s.name === 'tools:sdk')?.text ?? ''
     expect(turn2SdkSection).toContain('mcp__ptcsrv__get_issue')
     expect(turn2SdkSection).not.toContain('mcp__ptcsrv__create_issue')
     expect(turn2SdkSection).not.toContain('mcp__ptcsrv__extra_op_0')
-    turn2Set.dispose()
 
     await handle.dispose()
     await ctx.fiber.dispose()

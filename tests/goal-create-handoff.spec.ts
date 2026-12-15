@@ -1,8 +1,10 @@
 import { afterEach, describe, expect, test } from 'vitest'
 import { Context } from '../plugins/assistant-goals/node_modules/@deepseek-ai/cordis'
+import { MemorySessionDataService } from '../plugins/assistant-goals/node_modules/@deepseek-ai/dsh-agent-loop-testkit'
 import { ToolCallId } from '../plugins/assistant-goals/node_modules/@deepseek-ai/dsh-llm'
+import { SessionProjectionRegistry } from '../plugins/assistant-goals/node_modules/@deepseek-ai/dsh-session-projection'
 import ToolRuntime from '../plugins/assistant-goals/node_modules/@deepseek-ai/dsh-tools'
-import * as NativeToolExecutor from '../plugins/assistant-goals/node_modules/@deepseek-ai/dsh-tool-executor-native'
+import * as NativeToolRegistry from '../plugins/assistant-goals/node_modules/@deepseek-ai/dsh-tool-registry-native'
 import SystemPrompt from '../plugins/assistant-goals/node_modules/@deepseek-ai/dsh-system-prompt'
 import { registerGoalTools } from '../plugins/assistant-goals/src/tools.ts'
 import type { AssistantGoalsService } from '../plugins/assistant-goals/src/service.ts'
@@ -13,9 +15,11 @@ const contexts: Context[] = []
 async function tools(create: (objective: string, rounds?: number) => unknown) {
   const ctx = new Context()
   contexts.push(ctx)
+  await ctx.plugin(MemorySessionDataService)
+  await ctx.plugin(SessionProjectionRegistry)
   await ctx.plugin(SystemPrompt)
   await ctx.plugin(ToolRuntime)
-  await ctx.plugin(NativeToolExecutor)
+  await ctx.plugin(NativeToolRegistry)
   registerGoalTools(ctx, {
     strategyEnabled: false, preauthorizedScheduleEnabled: false, eventWaitsEnabled: false,
     preauthorizedCreateEnabled: false, create: (_agent, objective, rounds) => create(objective, rounds),
@@ -62,9 +66,11 @@ describe('goal_create native-round handoff', () => {
   test('routes creation through the owner-intent entry point', async () => {
     const ctx = new Context()
     contexts.push(ctx)
+    await ctx.plugin(MemorySessionDataService)
+    await ctx.plugin(SessionProjectionRegistry)
     await ctx.plugin(SystemPrompt)
     await ctx.plugin(ToolRuntime)
-    await ctx.plugin(NativeToolExecutor)
+    await ctx.plugin(NativeToolRegistry)
     let legacy = 0, guarded = 0
     registerGoalTools(ctx, {
       strategyEnabled: false, preauthorizedScheduleEnabled: false, eventWaitsEnabled: false,

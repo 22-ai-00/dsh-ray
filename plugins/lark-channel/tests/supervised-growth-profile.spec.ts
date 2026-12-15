@@ -433,23 +433,23 @@ describe('supervised-growth Recovery profile patch', () => {
 
     const policyConfigRay = omitted.replace(
       '    assistantPolicy:\n',
-      '    assistantPolicy:\n      rayHome: /opt/policy-ray\n',
+      '    assistantPolicy:\n      rayHome: /data/policy-ray\n',
     )
     expect(
       supervisedGrowthDatabasePaths(policyConfigRay, '/Users/test/.dsh', { HOME: '/Users/test', RAY_HOME: '/data/ignored' }),
     ).toEqual({
-      deliveryDatabasePath: '/opt/policy-ray/state/assistant-delivery/state.sqlite',
-      automationsDatabasePath: '/opt/policy-ray/state/assistant-automations/state.sqlite',
-      recoveryDatabasePath: '/opt/policy-ray/state/assistant-recovery/recovery.sqlite',
+      deliveryDatabasePath: '/data/policy-ray/state/assistant-delivery/state.sqlite',
+      automationsDatabasePath: '/data/policy-ray/state/assistant-automations/state.sqlite',
+      recoveryDatabasePath: '/data/policy-ray/state/assistant-recovery/recovery.sqlite',
     })
 
-    const standalonePolicyRay = `${omitted}\n- id: dsh-ray-assistant-policy\n  config:\n    rayHome: /opt/standalone-ray\n`
+    const standalonePolicyRay = `${omitted}\n- id: dsh-ray-assistant-policy\n  config:\n    rayHome: /data/standalone-ray\n`
     expect(
       supervisedGrowthDatabasePaths(standalonePolicyRay, '/Users/test/.dsh', { HOME: '/Users/test', RAY_HOME: '/data/ignored' }),
     ).toEqual({
-      deliveryDatabasePath: '/opt/standalone-ray/state/assistant-delivery/state.sqlite',
-      automationsDatabasePath: '/opt/standalone-ray/state/assistant-automations/state.sqlite',
-      recoveryDatabasePath: '/opt/standalone-ray/state/assistant-recovery/recovery.sqlite',
+      deliveryDatabasePath: '/data/standalone-ray/state/assistant-delivery/state.sqlite',
+      automationsDatabasePath: '/data/standalone-ray/state/assistant-automations/state.sqlite',
+      recoveryDatabasePath: '/data/standalone-ray/state/assistant-recovery/recovery.sqlite',
     })
 
     expect(

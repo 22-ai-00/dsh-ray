@@ -3,12 +3,14 @@ import { AgentRegistry, type Agent } from '@deepseek-ai/dsh-agent'
 import AgentLoop from '@deepseek-ai/dsh-agent-loop'
 import GoalService from '@deepseek-ai/dsh-goal'
 import { LlmRuntime } from '@deepseek-ai/dsh-llm'
-import { SessionStore, SessionId } from '@deepseek-ai/dsh-session'
+import { SessionId } from '@deepseek-ai/dsh-session'
+import PersistedSessionDataService from '@deepseek-ai/dsh-session-data-persisted'
 import { SessionProjectionRegistry } from '@deepseek-ai/dsh-session-projection'
+import { SessionStore } from '@deepseek-ai/dsh-session-store'
 import Loader from '@deepseek-ai/cordis-plugin-loader'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import ToolRuntime from '@deepseek-ai/dsh-tools'
-import * as NativeToolExecutor from '@deepseek-ai/dsh-tool-executor-native'
+import * as NativeToolRegistry from '@deepseek-ai/dsh-tool-registry-native'
 import { acceptanceCanonicalJson, acceptanceDigest, acceptanceProtocolForTask, createTaskAcceptanceContract } from '@dsh-ray/task-acceptance-contract'
 import type { AcceptanceCriterion, AcceptanceTaskIdentity, TaskAcceptanceContract } from '@dsh-ray/task-acceptance-contract'
 import type { AcceptanceHandle, TaskAcceptanceRegistration } from '@dsh-ray/assistant-verifier'
@@ -142,12 +144,12 @@ async function harness(options: { enabled?: boolean; profiles?: boolean } = {}) 
   const ctx = new Context()
   ctx.provide('workingDirectory' as never, { ensure: async () => root, set: async () => root } as never)
   cleanups.push(async () => { await ctx.fiber.dispose(); await rm(root, { recursive: true, force: true }) })
-  await ctx.plugin(LlmRuntime); await ctx.plugin(SessionStore); new SessionProjectionRegistry(ctx)
+  await ctx.plugin(LlmRuntime); await ctx.plugin(SessionStore); await ctx.plugin(PersistedSessionDataService); await ctx.plugin(SessionProjectionRegistry)
   await ctx.plugin(Loader, { baseUrl: import.meta.url })
   await ctx.loader.create({ name: '@deepseek-ai/dsh-session-persistence-jsonl', config: { root: join(root, 'sessions'), compression: 'none' } })
   await ctx.loader.await()
   await ctx.plugin(SystemPrompt, { includeHarnessIdentity: false, includeRuntimeContext: true, personaPrefix: '' })
-  await ctx.plugin(ToolRuntime); await ctx.plugin(NativeToolExecutor); await ctx.plugin(AgentRegistry); await ctx.plugin(AgentLoop, { agents: [] }); await ctx.plugin(GoalService)
+  await ctx.plugin(ToolRuntime); await ctx.plugin(NativeToolRegistry); await ctx.plugin(AgentRegistry); await ctx.plugin(AgentLoop, { agents: [] }); await ctx.plugin(GoalService)
   const owners = new Map<Agent, string>(); const human = new Set<Agent>()
   ctx.provide('assistantDelivery' as never, {
     preferencePrincipalForAgent: (agent: Agent) => {

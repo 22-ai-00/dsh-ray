@@ -1,11 +1,13 @@
 import { Context } from '@deepseek-ai/cordis'
-import { createInboxStub } from '@deepseek-ai/dsh-agent-loop-testkit'
+import { createInboxStub, MemorySessionDataService } from '@deepseek-ai/dsh-agent-loop-testkit'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { ToolCallId } from '@deepseek-ai/dsh-llm'
-import { Session, SessionId, SESSION_FORMAT_VERSION } from '@deepseek-ai/dsh-session'
+import { SessionId, SessionLogOffset, SESSION_FORMAT_VERSION } from '@deepseek-ai/dsh-session'
+import { SessionProjectionRegistry } from '@deepseek-ai/dsh-session-projection'
+import { Session } from '@deepseek-ai/dsh-session-store'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import ToolRuntime from '@deepseek-ai/dsh-tools'
-import * as NativeToolExecutor from '@deepseek-ai/dsh-tool-executor-native'
+import * as NativeToolRegistry from '@deepseek-ai/dsh-tool-registry-native'
 import { AssistantDeliveryService, type OwnerRouteAuthority } from '@dsh-ray/assistant-delivery'
 import { AssistantEvaluationService } from '@dsh-ray/assistant-evaluation'
 import { AssistantPolicyService } from '@dsh-ray/assistant-policy'
@@ -32,14 +34,22 @@ afterEach(async () => {
 
 function makeStubAgent(sessionId: string, cwd: string, preset = 'primary'): Agent {
   const id = SessionId(sessionId)
-  const session = Session.create(id, [], {
-    version: SESSION_FORMAT_VERSION,
-    id,
-    createdAt: 1,
-    cwd,
-    agentPreset: preset,
-    isSeeded: false,
-  })
+  const session = Session.fromData(
+    new MemorySessionDataService(new Context()).replayDecodedLog({
+      header: {
+        version: SESSION_FORMAT_VERSION,
+        id,
+        createdAt: 1,
+        cwd,
+        agentPreset: preset,
+        isSeeded: false,
+      },
+      events: [],
+      inheritedEventCount: SessionLogOffset(0),
+      eventState: 'detached',
+    }),
+    { mode: 'create' },
+  )
   session.append('approval/policy', { policy: 'never' })
   session.append('assistant-policy/approval-reviewer', { reviewer: 'none' })
   const append = session.append as unknown as (type: string, data: unknown) => unknown
@@ -72,9 +82,11 @@ describe('assoc_read(id) fail-closed security, live re-check, and untrusted fram
       await rm(root, { recursive: true, force: true })
     })
 
+    await ctx.plugin(MemorySessionDataService)
+    await ctx.plugin(SessionProjectionRegistry)
     await ctx.plugin(SystemPrompt)
     await ctx.plugin(ToolRuntime)
-    await ctx.plugin(NativeToolExecutor)
+    await ctx.plugin(NativeToolRegistry)
 
     const ownerPrincipal = { channel: 'lark', account: 'bot', tenant: 't1', user: 'ou_owner' }
     const ownerConv = { channel: 'lark', account: 'bot', tenant: 't1', kind: 'dm' as const, chat: 'chat_owner' }
@@ -436,9 +448,11 @@ describe('assoc_read(id) fail-closed security, live re-check, and untrusted fram
       await rm(root, { recursive: true, force: true })
     })
 
+    await ctx.plugin(MemorySessionDataService)
+    await ctx.plugin(SessionProjectionRegistry)
     await ctx.plugin(SystemPrompt)
     await ctx.plugin(ToolRuntime)
-    await ctx.plugin(NativeToolExecutor)
+    await ctx.plugin(NativeToolRegistry)
 
     const ownerPrincipal = { channel: 'lark', account: 'bot', tenant: 't1', user: 'ou_eval_err' }
     const ownerConv = { channel: 'lark', account: 'bot', tenant: 't1', kind: 'dm' as const, chat: 'chat_eval_err' }

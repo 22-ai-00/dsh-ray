@@ -437,6 +437,7 @@ describe('M4.2 persistent worker governance, rollup, wakeup and sync mirrors', (
     const childSession = {
       id: childSessionId,
       header: { origin: 'subagent', parentSession: workerSession.id, delegationDepth: 1 },
+      readonlyView() { return this },
       snapshotEvents: () => [{
         seq: 1,
         type: 'assistant/message',
@@ -446,6 +447,7 @@ describe('M4.2 persistent worker governance, rollup, wakeup and sync mirrors', (
     const grandchildSession = {
       id: grandchildSessionId,
       header: { origin: 'subagent', delegationDepth: 2 },
+      readonlyView() { return this },
       snapshotEvents: () => [{
         seq: 1,
         type: 'assistant/message',
@@ -1007,6 +1009,7 @@ try {
     const freeChild = {
       id: 'free-worker-sub-1',
       header: { origin: 'subagent', parentSession: freeTicket.sessionId, delegationDepth: 1 },
+      readonlyView() { return this },
       snapshotEvents: () => [{ seq: 1, type: 'assistant/message', data: { usage: { inputTokens: 15, outputTokens: 5 } } }],
     }
     emit('session/created', freeChild)

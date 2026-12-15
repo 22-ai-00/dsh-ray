@@ -1,7 +1,8 @@
-import { createInboxStub } from '@deepseek-ai/dsh-agent-loop-testkit'
+import { createInboxStub, MemorySessionDataService } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { Context } from '@deepseek-ai/cordis'
 import { type Agent } from '@deepseek-ai/dsh-agent'
-import { Session, SessionId, SESSION_FORMAT_VERSION } from '@deepseek-ai/dsh-session'
+import { SessionId, SessionLogOffset, SESSION_FORMAT_VERSION } from '@deepseek-ai/dsh-session'
+import { Session } from '@deepseek-ai/dsh-session-store'
 import { AssistantAutomationsService } from '@dsh-ray/assistant-automations'
 import { AssistantHealthService } from '@dsh-ray/assistant-health'
 import { AssistantHeartbeatService } from '@dsh-ray/assistant-heartbeat'
@@ -20,8 +21,12 @@ afterEach(async () => { await Promise.all(roots.splice(0).map(root => rm(root, {
 
 function foreground(): Agent {
   const id = SessionId('p1-foreground')
-  const session = Session.create(id, [], { version: SESSION_FORMAT_VERSION, id, createdAt: 1,
-    cwd: '/work/alpha', agentPreset: 'primary', isSeeded: false })
+  const session = Session.fromData(new MemorySessionDataService(new Context()).replayDecodedLog({
+    header: { version: SESSION_FORMAT_VERSION, id, createdAt: 1, cwd: '/work/alpha', agentPreset: 'primary', isSeeded: false },
+    events: [],
+    inheritedEventCount: SessionLogOffset(0),
+    eventState: 'detached',
+  }), { mode: 'create' })
   return { id, options: {}, session, inbox: createInboxStub(session),
     ctx: new Context(), status: 'idle', cancel() {}, whenIdle: async () => {},
     runMaintenance: task => task(new AbortController().signal), send() {}, followup() {}, steer() {}, inject() {} }

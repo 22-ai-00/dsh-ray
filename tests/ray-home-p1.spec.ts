@@ -1,10 +1,13 @@
 import { Context } from '@deepseek-ai/cordis'
+import { MemorySessionDataService } from '@deepseek-ai/dsh-agent-loop-testkit'
 import SystemPrompt, { renderContextSnapshot, renderPrompt } from '../plugins/assistant-policy/node_modules/@deepseek-ai/dsh-system-prompt/lib/index.js'
 import ToolRuntime from '../plugins/assistant-policy/node_modules/@deepseek-ai/dsh-tools/lib/index.js'
 import ApprovalService from '@deepseek-ai/dsh-user-approval'
-import * as NativeToolExecutor from '../plugins/assistant-policy/node_modules/@deepseek-ai/dsh-tool-executor-native/lib/index.js'
-import { Session, SessionId, SESSION_FORMAT_VERSION } from '@deepseek-ai/dsh-session'
-import { ToolCallId } from '@deepseek-ai/dsh-llm/brand'
+import * as NativeToolRegistry from '../plugins/assistant-policy/node_modules/@deepseek-ai/dsh-tool-registry-native/lib/index.js'
+import { SessionId, SessionLogOffset, SESSION_FORMAT_VERSION } from '@deepseek-ai/dsh-session'
+import { SessionProjectionRegistry } from '@deepseek-ai/dsh-session-projection'
+import { Session } from '@deepseek-ai/dsh-session-store'
+import { ToolCallId } from '@deepseek-ai/dsh-llm'
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -74,9 +77,11 @@ describe('Ray Home P1 end-to-end acceptance', () => {
 
     // 2. Boot Host services against migrated Ray Home on external disk
     const ctx = new Context()
+    await ctx.plugin(MemorySessionDataService)
+    await ctx.plugin(SessionProjectionRegistry)
     await ctx.plugin(SystemPrompt)
     await ctx.plugin(ToolRuntime)
-    await ctx.plugin(NativeToolExecutor)
+    await ctx.plugin(NativeToolRegistry)
     await ctx.plugin(ApprovalService, { policy: 'never' })
     ctx.provide('typert' as never, { register: () => () => {} } as never)
     ctx.provide('profileContext' as never, { home: dshHome, name: 'desktop', dir: profileDir } as never)
@@ -115,22 +120,32 @@ describe('Ray Home P1 end-to-end acceptance', () => {
     await consoleSvc.registerAssistantSession('desktop-ray-session-1', true)
 
     // 3. Lark and Desktop share the exact same Self Model + Panel + /status Card 2.0
-    const larkSession = Session.create(SessionId(larkSessionId), [], {
-      version: SESSION_FORMAT_VERSION,
-      id: SessionId(larkSessionId),
-      createdAt: 1,
-      isSeeded: false,
-      cwd: workspace,
-      agentPreset: 'standard',
-    })
-    const desktopSession = Session.create(SessionId('desktop-ray-session-1'), [], {
-      version: SESSION_FORMAT_VERSION,
-      id: SessionId('desktop-ray-session-1'),
-      createdAt: 1,
-      isSeeded: false,
-      cwd: workspace,
-      agentPreset: 'standard',
-    })
+    const larkSession = Session.fromData(new MemorySessionDataService(new Context()).replayDecodedLog({
+      header: {
+        version: SESSION_FORMAT_VERSION,
+        id: SessionId(larkSessionId),
+        createdAt: 1,
+        isSeeded: false,
+        cwd: workspace,
+        agentPreset: 'standard',
+      },
+      events: [],
+      inheritedEventCount: SessionLogOffset(0),
+      eventState: 'detached',
+    }), { mode: 'create' })
+    const desktopSession = Session.fromData(new MemorySessionDataService(new Context()).replayDecodedLog({
+      header: {
+        version: SESSION_FORMAT_VERSION,
+        id: SessionId('desktop-ray-session-1'),
+        createdAt: 1,
+        isSeeded: false,
+        cwd: workspace,
+        agentPreset: 'standard',
+      },
+      events: [],
+      inheritedEventCount: SessionLogOffset(0),
+      eventState: 'detached',
+    }), { mode: 'create' })
     const larkAssembly = await ctx.systemPrompt.assemble({ scope: { id: larkSession.id, session: larkSession } as never })
     const desktopAssembly = await ctx.systemPrompt.assemble({ scope: { id: desktopSession.id, session: desktopSession } as never })
 
@@ -219,6 +234,8 @@ describe('Ray Home P1 end-to-end acceptance', () => {
     expect(imported.missingCredentials.some(c => c.id === 'lark-app-secret')).toBe(true)
 
     const ctxB = new Context()
+    await ctxB.plugin(MemorySessionDataService)
+    await ctxB.plugin(SessionProjectionRegistry)
     await ctxB.plugin(SystemPrompt)
     ctxB.provide('assistantDelivery' as never, { ownsSession: (id: string) => id === larkSessionId } as never)
     const policyB = new AssistantPolicyService(ctxB, {
@@ -251,9 +268,11 @@ describe('Ray Home P1 end-to-end acceptance', () => {
 
     const ctx = new Context()
     try {
+      await ctx.plugin(MemorySessionDataService)
+      await ctx.plugin(SessionProjectionRegistry)
       await ctx.plugin(SystemPrompt)
       await ctx.plugin(ToolRuntime)
-      await ctx.plugin(NativeToolExecutor)
+      await ctx.plugin(NativeToolRegistry)
       await ctx.plugin(ApprovalService, { policy: 'never' })
       await ctx.plugin(AssistantPolicyService, { proposalMaintenanceIntervalMs: 0 })
       const policy = ctx.get('assistantPolicy' as never) as AssistantPolicyService

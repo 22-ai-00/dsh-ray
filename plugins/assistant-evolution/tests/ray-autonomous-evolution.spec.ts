@@ -1,7 +1,9 @@
 import { Context } from '@deepseek-ai/cordis'
-import { createInboxStub } from '@deepseek-ai/dsh-agent-loop-testkit'
+import { createInboxStub, MemorySessionDataService } from '@deepseek-ai/dsh-agent-loop-testkit'
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import { Session, SessionId, SESSION_FORMAT_VERSION } from '@deepseek-ai/dsh-session'
+import { SessionId, SessionLogOffset, SESSION_FORMAT_VERSION } from '@deepseek-ai/dsh-session'
+import { SessionProjectionRegistry } from '@deepseek-ai/dsh-session-projection'
+import { Session } from '@deepseek-ai/dsh-session-store'
 import SystemPrompt, { renderContextSections, renderPrompt } from '@deepseek-ai/dsh-system-prompt'
 import {
   AssistantEvaluationService,
@@ -89,14 +91,22 @@ class FakeAutomationQualityResolver {
 
 function makeAgent(workspace: string, preset = 'primary'): Agent {
   const id = SessionId(`evo-m31-agent-${crypto.randomUUID()}`)
-  const session = Session.create(id, [], {
-    version: SESSION_FORMAT_VERSION,
-    id,
-    createdAt: 1,
-    cwd: workspace,
-    agentPreset: preset,
-    isSeeded: false,
-  })
+  const session = Session.fromData(
+    new MemorySessionDataService(new Context()).replayDecodedLog({
+      header: {
+        version: SESSION_FORMAT_VERSION,
+        id,
+        createdAt: 1,
+        cwd: workspace,
+        agentPreset: preset,
+        isSeeded: false,
+      },
+      events: [],
+      inheritedEventCount: SessionLogOffset(0),
+      eventState: 'detached',
+    }),
+    { mode: 'create' },
+  )
   return {
     id,
     options: { provider: 'mock', model: 'ray-fast' },
@@ -158,6 +168,8 @@ describe('M3.1: Ray Home autonomous behavioral evolution & 1-turn /veto', () => 
 
     const ctx1 = new Context()
     cleanupContexts.push(ctx1)
+    await ctx1.plugin(MemorySessionDataService)
+    await ctx1.plugin(SessionProjectionRegistry)
     await ctx1.plugin(SystemPrompt)
     const policy1 = new AssistantPolicyService(ctx1, {
       databasePath: join(root, 'policy.sqlite'),
@@ -216,6 +228,8 @@ describe('M3.1: Ray Home autonomous behavioral evolution & 1-turn /veto', () => 
 
     const ctx2 = new Context()
     cleanupContexts.push(ctx2)
+    await ctx2.plugin(MemorySessionDataService)
+    await ctx2.plugin(SessionProjectionRegistry)
     await ctx2.plugin(SystemPrompt)
     const policy2 = new AssistantPolicyService(ctx2, {
       databasePath: join(root, 'policy.sqlite'),
@@ -275,6 +289,8 @@ describe('M3.1: Ray Home autonomous behavioral evolution & 1-turn /veto', () => 
 
     const ctx = new Context()
     cleanupContexts.push(ctx)
+    await ctx.plugin(MemorySessionDataService)
+    await ctx.plugin(SessionProjectionRegistry)
     await ctx.plugin(SystemPrompt)
     const policy = new AssistantPolicyService(ctx, {
       databasePath: join(root, 'policy.sqlite'),
@@ -433,6 +449,8 @@ describe('M3.1: Ray Home autonomous behavioral evolution & 1-turn /veto', () => 
 
     const ctx = new Context()
     cleanupContexts.push(ctx)
+    await ctx.plugin(MemorySessionDataService)
+    await ctx.plugin(SessionProjectionRegistry)
     await ctx.plugin(SystemPrompt)
     const policy = new AssistantPolicyService(ctx, {
       databasePath: join(root, 'policy.sqlite'),

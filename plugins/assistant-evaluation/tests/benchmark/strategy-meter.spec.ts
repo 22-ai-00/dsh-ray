@@ -1,10 +1,12 @@
 import { afterEach, describe, expect, test } from 'vitest'
 import type { Context } from '@deepseek-ai/cordis'
 import { Context as RealContext } from '@deepseek-ai/cordis'
+import { MemorySessionDataService } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { LlmAdapter, LlmRuntime, ToolCallId, type GenerateOptions, type StreamChunk } from '@deepseek-ai/dsh-llm'
+import { SessionProjectionRegistry } from '@deepseek-ai/dsh-session-projection'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import ToolRuntime, { defineTool } from '@deepseek-ai/dsh-tools'
-import * as NativeToolExecutor from '@deepseek-ai/dsh-tool-executor-native'
+import * as NativeToolRegistry from '@deepseek-ai/dsh-tool-registry-native'
 import { installStrategyBenchmarkMeter, type StrategyBenchmarkMeter } from '../../src/benchmark/strategy-meter.js'
 
 const meters: StrategyBenchmarkMeter[] = []
@@ -39,7 +41,7 @@ async function* complete(input = 3, output = 2): AsyncIterable<StreamChunk> {
 
 describe('strategy benchmark outer meter', () => {
   test('observes actual LlmRuntime streams and ToolRuntime dispatch in one Context', async () => {
-    const ctx = new RealContext(); contexts.push(ctx); await ctx.plugin(LlmRuntime); await ctx.plugin(SystemPrompt, { includeHarnessIdentity: false, includeRuntimeContext: false, personaPrefix: '' }); await ctx.plugin(ToolRuntime); await ctx.plugin(NativeToolExecutor)
+    const ctx = new RealContext(); contexts.push(ctx); await ctx.plugin(LlmRuntime); await ctx.plugin(MemorySessionDataService); await ctx.plugin(SessionProjectionRegistry); await ctx.plugin(SystemPrompt, { includeHarnessIdentity: false, includeRuntimeContext: false, personaPrefix: '' }); await ctx.plugin(ToolRuntime); await ctx.plugin(NativeToolRegistry)
     class Adapter extends LlmAdapter { override async *stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
       expect(options.signal?.aborted).toBe(false)
       yield { type: 'usage', usage: { inputTokens: 2, outputTokens: 1, totalTokens: 3 } }

@@ -1,4 +1,4 @@
-import { createInboxStub } from '@deepseek-ai/dsh-agent-loop-testkit'
+import { createInboxStub, MemorySessionDataService } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { Context, Service } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { AttachmentId } from '@deepseek-ai/dsh-attachment'
@@ -10,12 +10,13 @@ import {
   createToolResultMessage,
   createUserMessage,
 } from '@deepseek-ai/dsh-llm'
-import { Session, SessionId, SESSION_FORMAT_VERSION, type SessionSeq } from '@deepseek-ai/dsh-session'
+import { SessionId, SessionLogOffset, SESSION_FORMAT_VERSION, type SessionSeq } from '@deepseek-ai/dsh-session'
 import SessionProjections from '@deepseek-ai/dsh-session-projection'
+import { Session } from '@deepseek-ai/dsh-session-store'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import TokenMeter from '@deepseek-ai/dsh-token-meter'
 import Tools from '@deepseek-ai/dsh-tools'
-import * as NativeToolExecutor from '@deepseek-ai/dsh-tool-executor-native'
+import * as NativeToolRegistry from '@deepseek-ai/dsh-tool-registry-native'
 import { AssistantPolicyService } from '@dsh-ray/assistant-policy'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -38,15 +39,20 @@ function makeAgent(
   model: { provider: string; model: string } = { provider: 'mock', model: 'ray-fast' },
 ) {
   const sid = SessionId(id)
-  const session = Session.create(sid, [], {
-    version: SESSION_FORMAT_VERSION,
-    id: sid,
-    createdAt: 1,
-    isSeeded: false,
-    cwd: workspace,
-    agentPreset: 'standard',
-    ...meta,
-  })
+  const session = Session.fromData(new MemorySessionDataService(new Context()).replayDecodedLog({
+    header: {
+      version: SESSION_FORMAT_VERSION,
+      id: sid,
+      createdAt: 1,
+      isSeeded: false,
+      cwd: workspace,
+      agentPreset: 'standard',
+      ...meta,
+    },
+    events: [],
+    inheritedEventCount: SessionLogOffset(0),
+    eventState: 'detached',
+  }), { mode: 'create' })
   const agent: Agent = {
     id: sid,
     options: { provider: model.provider, model: model.model },
@@ -165,9 +171,11 @@ describe('RayEpisodicRuntime Feature 17 compaction suppression & coordination', 
       const ctx = new Context()
       contexts.push(ctx)
 
-      new SystemPrompt(ctx, {})
+      await ctx.plugin(MemorySessionDataService)
+      await ctx.plugin(SessionProjections)
+      await ctx.plugin(SystemPrompt)
       await ctx.plugin(Tools)
-      await ctx.plugin(NativeToolExecutor)
+      await ctx.plugin(NativeToolRegistry)
       provideTokenMeterAndLlm(ctx, { 'mock/ray-fast': 4096 })
 
       await ctx.plugin(AssistantPolicyService, {
@@ -245,9 +253,11 @@ describe('RayEpisodicRuntime Feature 17 compaction suppression & coordination', 
     const ctx = new Context()
     contexts.push(ctx)
 
-    new SystemPrompt(ctx, {})
+    await ctx.plugin(MemorySessionDataService)
+    await ctx.plugin(SessionProjections)
+    await ctx.plugin(SystemPrompt)
     await ctx.plugin(Tools)
-    await ctx.plugin(NativeToolExecutor)
+    await ctx.plugin(NativeToolRegistry)
     provideTokenMeterAndLlm(ctx, { 'mock/ray-large': 8192, 'mock/ray-small': 2048 })
 
     await ctx.plugin(MockCompactionService)
@@ -355,9 +365,11 @@ describe('RayEpisodicRuntime Feature 17 compaction suppression & coordination', 
     const ctx = new Context()
     contexts.push(ctx)
 
-    new SystemPrompt(ctx, {})
+    await ctx.plugin(MemorySessionDataService)
+    await ctx.plugin(SessionProjections)
+    await ctx.plugin(SystemPrompt)
     await ctx.plugin(Tools)
-    await ctx.plugin(NativeToolExecutor)
+    await ctx.plugin(NativeToolRegistry)
     provideTokenMeterAndLlm(ctx, { 'mock/ray-fast': 4096 })
 
     await ctx.plugin(AssistantPolicyService, {
@@ -407,10 +419,11 @@ describe('RayEpisodicRuntime Feature 17 compaction suppression & coordination', 
     const ctx = new Context()
     contexts.push(ctx)
 
-    new SystemPrompt(ctx, {})
-    await ctx.plugin(Tools)
-    await ctx.plugin(NativeToolExecutor)
+    await ctx.plugin(MemorySessionDataService)
     await ctx.plugin(SessionProjections)
+    await ctx.plugin(SystemPrompt)
+    await ctx.plugin(Tools)
+    await ctx.plugin(NativeToolRegistry)
     ctx.provide('llm' as never, {
       async resolveModelInfo() {
         return { context: { contextWindow: 2048 }, defaultMaxTokens: 256 }
@@ -523,9 +536,11 @@ describe('RayEpisodicRuntime Feature 17 compaction suppression & coordination', 
     const ctx = new Context()
     contexts.push(ctx)
 
-    new SystemPrompt(ctx, {})
+    await ctx.plugin(MemorySessionDataService)
+    await ctx.plugin(SessionProjections)
+    await ctx.plugin(SystemPrompt)
     await ctx.plugin(Tools)
-    await ctx.plugin(NativeToolExecutor)
+    await ctx.plugin(NativeToolRegistry)
     provideTokenMeterAndLlm(ctx, { 'mock/ray-fast': 4096 })
     await ctx.plugin(MockCompactionService)
 
@@ -620,9 +635,11 @@ describe('RayEpisodicRuntime Feature 17 compaction suppression & coordination', 
     const ctx = new Context()
     contexts.push(ctx)
 
-    new SystemPrompt(ctx, {})
+    await ctx.plugin(MemorySessionDataService)
+    await ctx.plugin(SessionProjections)
+    await ctx.plugin(SystemPrompt)
     await ctx.plugin(Tools)
-    await ctx.plugin(NativeToolExecutor)
+    await ctx.plugin(NativeToolRegistry)
     provideTokenMeterAndLlm(ctx, { 'mock/ray-fast': 4096, 'mock/ray-huge': 200_000 })
 
     // Notice: NO compaction and NO toolResultPruner on root `ctx` (matches dsh-web-app preset layout!).
@@ -716,9 +733,11 @@ describe('RayEpisodicRuntime Feature 17 compaction suppression & coordination', 
     const ctx = new Context()
     contexts.push(ctx)
 
-    new SystemPrompt(ctx, {})
+    await ctx.plugin(MemorySessionDataService)
+    await ctx.plugin(SessionProjections)
+    await ctx.plugin(SystemPrompt)
     await ctx.plugin(Tools)
-    await ctx.plugin(NativeToolExecutor)
+    await ctx.plugin(NativeToolRegistry)
     // Context window 4096, default threshold ratio 0.5 -> threshold = 2048 tokens (~4096 chars in test meter).
     provideTokenMeterAndLlm(ctx, { 'mock/ray-fast': 4096 })
 

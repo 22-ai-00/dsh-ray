@@ -1,9 +1,10 @@
-import { createInboxStub } from '@deepseek-ai/dsh-agent-loop-testkit'
+import { MemorySessionDataService, createInboxStub, createLiveSession } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { Context } from '@deepseek-ai/cordis'
 import AgentRegistry, { type Agent } from '@deepseek-ai/dsh-agent'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import { ToolCallId, createToolResultMessage, createUserMessage } from '@deepseek-ai/dsh-llm'
-import SessionStore, { SessionId } from '@deepseek-ai/dsh-session'
+import { SessionId } from '@deepseek-ai/dsh-session'
+import SessionStore from '@deepseek-ai/dsh-session-store'
 import { AssistantPolicyService } from '@dsh-ray/assistant-policy'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -35,8 +36,9 @@ async function fixture() {
   roots.push(root)
   const ctx = new Context()
   contexts.push(ctx)
-  await ctx.plugin(SessionStore)
+  await ctx.plugin(MemorySessionDataService)
   await ctx.plugin(SessionProjectionRegistry)
+  await ctx.plugin(SessionStore)
   await ctx.plugin(AgentRegistry)
   await ctx.plugin(AssistantPolicyService, { databasePath: join(root, 'policy.sqlite'), rules: [
     { id: 'issue', effect: 'allow', subject: { kind: 'external', id: 'local:test' },
@@ -61,7 +63,7 @@ async function fixture() {
     const binding = store.createBinding({ conversation, principal, workspace: authority.workspace,
       agentPreset: authority.agentPreset, sessionId, policyRef: authority.policyRef })
     const sid = SessionId(binding.sessionId)
-    const session = ctx.sessions.create(sid, { meta: { cwd: authority.workspace, agentPreset: authority.agentPreset } })
+    const session = await createLiveSession(ctx, { id: sid, meta: { cwd: authority.workspace, agentPreset: authority.agentPreset } })
     const agent: Agent = { id: sid, options: {}, session, inbox: createInboxStub(), ctx: new Context(), model: { current: () => ({ provider: 'fixture', model: 'fixture' }), select: () => {} },
       status: 'idle', cancel() {}, whenIdle: async () => {}, runMaintenance: task => task(new AbortController().signal),
       send() {}, followup() {}, steer() {}, inject() {} }

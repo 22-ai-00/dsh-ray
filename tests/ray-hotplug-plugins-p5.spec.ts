@@ -10,7 +10,7 @@ import { SessionId, type Session } from '@deepseek-ai/dsh-session'
 import ApprovalService from '@deepseek-ai/dsh-user-approval'
 import { AssistantPolicyService } from '@dsh-ray/assistant-policy'
 import { AssistantVerifierService } from '@dsh-ray/assistant-verifier'
-import { mountAgentLoopTestDependencies } from '../plugins/assistant-delivery/node_modules/@deepseek-ai/dsh-agent-loop-testkit/lib/index.js'
+import { createLiveSession, mountAgentLoopTestDependencies } from '../plugins/assistant-delivery/node_modules/@deepseek-ai/dsh-agent-loop-testkit/lib/index.js'
 import { AssistantProactiveService } from '../plugins/assistant-proactive/lib/index.js'
 import {
   RAY_SPINE_AND_KERNEL_PLUGIN_DENYLIST,
@@ -166,7 +166,8 @@ describe('Ray P5 end-to-end: staged stateful Cordis hotplug, live zero-restart p
     expect(existsSync(join(rayHome, 'plugins', 'hotplug.sqlite'))).toBe(true)
 
     // 3. Stage 2 live Cordis hot-load without Host restart (active host session/service remains untouched)
-    const activeSession = ctx.sessions.create(SessionId('desktop-p5-live'), {
+    const activeSession = await createLiveSession(ctx, {
+      id: SessionId('desktop-p5-live'),
       meta: { cwd: workspace, agentPreset: 'standard' },
     })
     const promoteV1 = await hotplug.promotePluginLive({
@@ -251,12 +252,7 @@ describe('Ray P5 end-to-end: staged stateful Cordis hotplug, live zero-restart p
     raySelf.setSessionRole('desktop-p5-live', 'front-consciousness')
     const leadAgent = { id: 'lead', session: activeSession }
     const signal = new AbortController().signal
-    const leadToolSet = await ctx.tools.resolve({
-      agent: leadAgent as never,
-      modelSelection: { provider: 'mock', model: 'ray-fast' } as never,
-      signal,
-    })
-    expect(leadToolSet.view(leadAgent as never).has('ray_plugin_list')).toBe(true)
+    expect(ctx.tools.get('ray_plugin_list', leadAgent as never)).toBeDefined()
     const listRes = await ctx.tools.execute({
       calls: [{
         type: 'tool-call',
@@ -265,21 +261,16 @@ describe('Ray P5 end-to-end: staged stateful Cordis hotplug, live zero-restart p
         arguments: JSON.stringify({ slug: 'stateful-notes' }),
       }],
       agent: leadAgent as never,
-      toolSet: leadToolSet,
       signal,
     })
     expect(listRes.results[0]?.result.isError, JSON.stringify(listRes.results[0])).toBeFalsy()
 
-    const subSession = ctx.sessions.create(SessionId('subagent-p5-deny'), {
+    const subSession = await createLiveSession(ctx, {
+      id: SessionId('subagent-p5-deny'),
       meta: { cwd: workspace, agentPreset: 'standard', origin: 'subagent' },
     })
     const subAgent = { id: 'sub', session: subSession as Session }
-    const subToolSet = await ctx.tools.resolve({
-      agent: subAgent as never,
-      modelSelection: { provider: 'mock', model: 'ray-fast' } as never,
-      signal,
-    })
-    expect(subToolSet.view(subAgent as never).has('ray_plugin_stage_trial')).toBe(false)
+    expect(ctx.tools.get('ray_plugin_stage_trial', subAgent as never)).toBeUndefined()
     const subDenied = await ctx.tools.execute({
       calls: [{
         type: 'tool-call',
@@ -288,7 +279,6 @@ describe('Ray P5 end-to-end: staged stateful Cordis hotplug, live zero-restart p
         arguments: JSON.stringify({ slug: 'x', version: '1.0.0', kind: 'service', files_json: '[]' }),
       }],
       agent: subAgent as never,
-      toolSet: subToolSet,
       signal,
     })
     expect(subDenied.results[0]?.result.isError).toBe(true)

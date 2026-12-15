@@ -337,6 +337,7 @@ describe('upgrade-probe & SelfUpgradeProber', () => {
       platform: 'darwin',
       now: () => 1_760_000_001_000,
       env: { HOME: home, PATH: '/usr/bin:/bin' },
+      execPath: join(root, 'node', 'bin', 'node'),
       spawnFn: spawnSpy,
       execFn: async (cmd, args, opts) => {
         execCalls.push({ cmd, args, timeoutMs: opts.timeoutMs })

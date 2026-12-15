@@ -1,8 +1,11 @@
 import { describe, expect, it } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
+import { MemorySessionDataService } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { createUserMessage, MessageId } from '@deepseek-ai/dsh-llm'
 import SystemPrompt, { renderPrompt } from '../plugins/assistant-policy/node_modules/@deepseek-ai/dsh-system-prompt/lib/index.js'
-import { Session, SessionId, SESSION_FORMAT_VERSION } from '@deepseek-ai/dsh-session'
+import { SessionId, SessionLogOffset, SESSION_FORMAT_VERSION } from '@deepseek-ai/dsh-session'
+import { SessionProjectionRegistry } from '@deepseek-ai/dsh-session-projection'
+import { Session } from '@deepseek-ai/dsh-session-store'
 import { AssistantPolicyService } from '@dsh-ray/assistant-policy'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
@@ -62,9 +65,11 @@ describe('FH2 prompt & cache offload + continuity baseline', () => {
     const tmpRoot = mkdtempSync(join(await resolveRayTmpBase(), 'fh2-scope-'))
     const ctx = new Context()
     try {
-      const sp = new SystemPrompt(ctx, {
+      await ctx.plugin(MemorySessionDataService)
+      await ctx.plugin(SessionProjectionRegistry)
+      const sp = new SystemPrompt(ctx, SystemPrompt.Config({
         personaPrefix: 'You are a coding agent powered by the {{model}} model.',
-      })
+      }))
       sp.variable('model', (arg: unknown) => {
         const rec = arg as { modelSelection?: { model?: string } } | undefined
         return rec?.modelSelection?.model
@@ -82,22 +87,32 @@ describe('FH2 prompt & cache offload + continuity baseline', () => {
       await ctx.assistantPolicy.raySelf!.whenReady()
       ctx.assistantPolicy.raySelf!.setSessionRole('ray-owned-1', 'front-consciousness')
 
-      const raySession = Session.create(SessionId('ray-owned-1'), [], {
-        version: SESSION_FORMAT_VERSION,
-        id: SessionId('ray-owned-1'),
-        createdAt: 1,
-        cwd: tmpRoot,
-        agentPreset: 'standard',
-        isSeeded: false,
-      })
-      const nonRaySession = Session.create(SessionId('non-ray-1'), [], {
-        version: SESSION_FORMAT_VERSION,
-        id: SessionId('non-ray-1'),
-        createdAt: 1,
-        cwd: tmpRoot,
-        agentPreset: 'standard',
-        isSeeded: false,
-      })
+      const raySession = Session.fromData(new MemorySessionDataService(new Context()).replayDecodedLog({
+        header: {
+          version: SESSION_FORMAT_VERSION,
+          id: SessionId('ray-owned-1'),
+          createdAt: 1,
+          cwd: tmpRoot,
+          agentPreset: 'standard',
+          isSeeded: false,
+        },
+        events: [],
+        inheritedEventCount: SessionLogOffset(0),
+        eventState: 'detached',
+      }), { mode: 'create' })
+      const nonRaySession = Session.fromData(new MemorySessionDataService(new Context()).replayDecodedLog({
+        header: {
+          version: SESSION_FORMAT_VERSION,
+          id: SessionId('non-ray-1'),
+          createdAt: 1,
+          cwd: tmpRoot,
+          agentPreset: 'standard',
+          isSeeded: false,
+        },
+        events: [],
+        inheritedEventCount: SessionLogOffset(0),
+        eventState: 'detached',
+      }), { mode: 'create' })
 
       const rayAssembly = await ctx.systemPrompt.assemble({
         scope: { id: raySession.id, session: raySession } as never,

@@ -1,7 +1,9 @@
 // @vitest-environment jsdom
 import { Context } from '@deepseek-ai/cordis'
+import { createUnpublishedSession, MemorySessionDataService } from '@deepseek-ai/dsh-agent-loop-testkit'
+import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import SystemPrompt, { renderPrompt } from '@deepseek-ai/dsh-system-prompt'
-import { Session, SessionId, SESSION_FORMAT_VERSION } from '@deepseek-ai/dsh-session'
+import { SessionId, SESSION_FORMAT_VERSION } from '@deepseek-ai/dsh-session'
 import { act, createElement } from 'react'
 import { createRoot } from 'react-dom/client'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -36,6 +38,8 @@ describe('owner-console Ray Self integration & path fences', () => {
     tempDirs.push(dshHome, rayHome)
 
     const ctx = new Context()
+    await ctx.plugin(MemorySessionDataService)
+    await ctx.plugin(SessionProjectionRegistry)
     await ctx.plugin(SystemPrompt)
     ctx.provide('typert' as never, { register: () => () => {} } as never)
     ctx.provide('profileContext' as never, { home: dshHome, name: 'desktop', dir: join(dshHome, 'profiles', 'desktop') } as never)
@@ -91,13 +95,16 @@ describe('owner-console Ray Self integration & path fences', () => {
 
     // When raySelf is active, owner-console suppresses its duplicate wenyao persona section
     await new Promise(resolve => setTimeout(resolve, 10))
-    const session = Session.create(SessionId('desktop-session-1'), [], {
-      version: SESSION_FORMAT_VERSION,
+    const session = await createUnpublishedSession(ctx, {
       id: SessionId('desktop-session-1'),
-      createdAt: 1,
-      isSeeded: false,
-      cwd: dshHome,
-      agentPreset: 'standard',
+      header: {
+        version: SESSION_FORMAT_VERSION,
+        id: SessionId('desktop-session-1'),
+        createdAt: 1,
+        isSeeded: false,
+        cwd: dshHome,
+        agentPreset: 'standard',
+      },
     })
     const assembly = await ctx.systemPrompt.assemble({ scope: { id: session.id, session } as never })
     expect(renderPrompt(assembly)).not.toContain('owner-console:wenyao-persona')

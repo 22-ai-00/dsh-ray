@@ -1,9 +1,10 @@
 import { randomUUID } from 'node:crypto'
 import { Context } from '@deepseek-ai/cordis'
 import AgentLoop from '@deepseek-ai/dsh-agent-loop'
-import { mountAgentLoopTestDependencies } from '@deepseek-ai/dsh-agent-loop-testkit'
+import { MemorySessionDataService, mountAgentLoopTestDependencies } from '@deepseek-ai/dsh-agent-loop-testkit'
 import PermissionPresets from '@deepseek-ai/dsh-permission-presets'
-import { Session, SessionId, SESSION_FORMAT_VERSION, type SessionEvent } from '@deepseek-ai/dsh-session'
+import { SessionId, SessionLogOffset, SESSION_FORMAT_VERSION, type SessionEvent } from '@deepseek-ai/dsh-session'
+import { Session } from '@deepseek-ai/dsh-session-store'
 import ApprovalService from '@deepseek-ai/dsh-user-approval'
 import { getApprovalReviewer } from '@dsh-ray/assistant-policy'
 import { readFileSync } from 'node:fs'
@@ -96,8 +97,12 @@ describe('shipped full-access default through the native Host permission service
   test('keeps partially initialized restrictive sessions restrictive', async () => {
     const ctx = await fixture()
     const id = SessionId('partially-initialized-permission')
-    const existing = Session.create(id, [], { version: SESSION_FORMAT_VERSION, id,
-      createdAt: 1, isSeeded: false, cwd: '/work/owner', agentPreset: 'primary' })
+    const existing = Session.fromData(new MemorySessionDataService(new Context()).replayDecodedLog({
+      header: { version: SESSION_FORMAT_VERSION, id, createdAt: 1, isSeeded: false, cwd: '/work/owner', agentPreset: 'primary' },
+      events: [],
+      inheritedEventCount: SessionLogOffset(0),
+      eventState: 'detached',
+    }), { mode: 'create' })
     existing.append('approval/policy', { policy: 'ask' })
     expectPermission(ctx, await session(ctx, existing.snapshotEvents()), 'workspace-write', 'user')
   })

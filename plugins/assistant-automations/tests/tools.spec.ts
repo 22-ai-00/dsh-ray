@@ -1,11 +1,13 @@
-import { createInboxStub } from '@deepseek-ai/dsh-agent-loop-testkit'
+import { createInboxStub, MemorySessionDataService } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { Context } from '@deepseek-ai/cordis'
 import { type Agent } from '@deepseek-ai/dsh-agent'
 import { ToolCallId } from '@deepseek-ai/dsh-llm'
-import { Session, SessionId, SESSION_FORMAT_VERSION } from '@deepseek-ai/dsh-session'
+import { SessionId, SessionLogOffset, SESSION_FORMAT_VERSION } from '@deepseek-ai/dsh-session'
+import { SessionProjectionRegistry } from '@deepseek-ai/dsh-session-projection'
+import { Session } from '@deepseek-ai/dsh-session-store'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
-import * as NativeToolExecutor from '@deepseek-ai/dsh-tool-executor-native'
-import ToolRuntime from '@deepseek-ai/dsh-tools'
+import * as NativeToolRegistry from '@deepseek-ai/dsh-tool-registry-native'
+import ToolRuntime, { projectToolSchema } from '@deepseek-ai/dsh-tools'
 import { AssistantPolicyService } from '@dsh-ray/assistant-policy'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -21,9 +23,17 @@ afterEach(async () => {
 
 function agent(): Agent {
   const id = SessionId(`automation-tool-agent-${Math.random()}`)
-  const session = Session.create(id, [], {
-    version: SESSION_FORMAT_VERSION, id, createdAt: 1, isSeeded: false, cwd: '/work/alpha', agentPreset: 'primary',
-  })
+  const session = Session.fromData(
+    new MemorySessionDataService(new Context()).replayDecodedLog({
+      header: {
+        version: SESSION_FORMAT_VERSION, id, createdAt: 1, isSeeded: false, cwd: '/work/alpha', agentPreset: 'primary',
+      },
+      events: [],
+      inheritedEventCount: SessionLogOffset(0),
+      eventState: 'detached',
+    }),
+    { mode: 'create' },
+  )
   session.append('approval/policy', { policy: 'never' })
   session.append('assistant-policy/approval-reviewer', { reviewer: 'none' })
   const append = session.append as unknown as (type: string, data: unknown) => unknown
@@ -53,9 +63,11 @@ async function harness() {
     principalVersion: 4,
   }))
   ctx.provide('assistantDelivery' as never, { prepareAgentApproval } as never)
+  await ctx.plugin(MemorySessionDataService)
+  await ctx.plugin(SessionProjectionRegistry)
   await ctx.plugin(SystemPrompt)
   await ctx.plugin(ToolRuntime)
-  await ctx.plugin(NativeToolExecutor)
+  await ctx.plugin(NativeToolRegistry)
   await ctx.plugin(AssistantPolicyService, {
     databasePath: join(root, 'policy.sqlite'),
     budgets: [{ id: 'proposal-budget', metric: 'automation-runs', limit: 100, periodMs: 60_000, scope: 'subject' }],
@@ -114,20 +126,20 @@ function createArgs() {
 describe('assistant automations rc.1 tools', () => {
   test('registers exactly six bounded automation tools without schedule name collisions', async () => {
     const { ctx } = await harness()
-    expect(ctx.tools.schemas().map(schema => schema.name).filter(name => name.startsWith('automation_')).sort())
+    expect(ctx.tools.getAll().map(def => def.name).filter(name => name.startsWith('automation_')).sort())
       .toEqual([
         'automation_create', 'automation_history', 'automation_list',
         'automation_manage', 'automation_pending', 'automation_run',
       ])
-    expect(ctx.tools.schemas().some(schema => schema.name.startsWith('schedule_'))).toBe(false)
-    const createParameters = ctx.tools.schemas().find(schema => schema.name === 'automation_create')!.parameters.properties
+    expect(ctx.tools.getAll().some(def => def.name.startsWith('schedule_'))).toBe(false)
+    const createParameters = projectToolSchema(ctx.tools.get('automation_create')!, false).parameters.properties
     expect(Object.keys(createParameters as object).sort()).toEqual([
       'allowed_tools', 'anchor_at', 'at', 'automation_id', 'cron', 'interval_ms',
       'name', 'prompt', 'schedule_kind', 'timezone',
     ])
-    const manageParameters = ctx.tools.schemas().find(schema => schema.name === 'automation_manage')!.parameters.properties
+    const manageParameters = projectToolSchema(ctx.tools.get('automation_manage')!, false).parameters.properties
     expect(Object.keys(manageParameters as object).sort()).toEqual(['automation_id', 'expected_version', 'operation'])
-    const historyParameters = ctx.tools.schemas().find(schema => schema.name === 'automation_history')!.parameters.properties
+    const historyParameters = projectToolSchema(ctx.tools.get('automation_history')!, false).parameters.properties
     expect(Object.keys(historyParameters as object).sort()).toEqual(['automation_id', 'limit', 'run_id'])
     await ctx.fiber.restart()
   })

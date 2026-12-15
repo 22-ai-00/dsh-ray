@@ -9,13 +9,14 @@ import LlmRuntime, {
   type LlmModelInfo,
   type LlmResolvedModelInfo,
   type StreamChunk,
+  ToolCallId,
 } from '@deepseek-ai/dsh-llm'
-import { ToolCallId } from '@deepseek-ai/dsh-llm/brand'
-import { Session, SessionId, SESSION_FORMAT_VERSION } from '@deepseek-ai/dsh-session'
+import { SessionId, SESSION_FORMAT_VERSION, type Session } from '@deepseek-ai/dsh-session'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
-import * as NativeToolExecutor from '@deepseek-ai/dsh-tool-executor-native'
-import * as PtcToolExecutor from '@deepseek-ai/dsh-tool-executor-ptc'
+import * as NativeToolRegistry from '@deepseek-ai/dsh-tool-registry-native'
+import * as PtcToolRegistry from '@deepseek-ai/dsh-tool-registry-ptc'
 import ToolRuntime, { defineTool } from '@deepseek-ai/dsh-tools'
+import { createDetachedTestSession } from './helpers/dsh-fixture.ts'
 import ApprovalService, { type ApprovalOutcome, type ApprovalRequest } from '@deepseek-ai/dsh-user-approval'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -91,7 +92,7 @@ const contexts = new Set<Context>()
 
 function createAgent(): Agent {
   const id = SessionId(`auto-review-${Math.random()}`)
-  const session = Session.create(id, undefined, {
+  const session = createDetachedTestSession(id, undefined, {
     version: SESSION_FORMAT_VERSION,
     id,
     createdAt: 1,
@@ -171,16 +172,16 @@ async function fixture(
   roots.push(root)
   const ctx = new Context()
   contexts.add(ctx)
-  await ctx.plugin(SystemPrompt)
   await provideSessionProjections(ctx)
+  await ctx.plugin(SystemPrompt)
   if (options.lateLlm !== true && options.missingLlm !== true) await ctx.plugin(LlmRuntime)
   await ctx.plugin(ApprovalService, { policy: 'ask' })
   await ctx.plugin(ToolRuntime)
   if (options.toolMode === 'ptc') {
     ctx.provide('ptcRuntime' as never, { language: 'typescript', retainsState: false } as never)
-    await ctx.plugin(PtcToolExecutor, {})
+    await ctx.plugin(PtcToolRegistry, {})
   } else {
-    await ctx.plugin(NativeToolExecutor)
+    await ctx.plugin(NativeToolRegistry)
   }
   const adapter = new ReviewerAdapter(scripts)
   if (options.lateLlm !== true && options.missingLlm !== true) ctx.llm.registerAdapter(['main', 'fixed-reviewer'], adapter)

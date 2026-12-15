@@ -8,9 +8,11 @@ import { pathToFileURL } from 'node:url'
 import { afterEach, describe, expect, it } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import { createInboxStub } from '@deepseek-ai/dsh-agent-loop-testkit'
-import { ToolCallId } from '@deepseek-ai/dsh-llm/brand'
-import { Session, SessionId, SESSION_FORMAT_VERSION } from '@deepseek-ai/dsh-session'
+import { createInboxStub, MemorySessionDataService } from '@deepseek-ai/dsh-agent-loop-testkit'
+import { ToolCallId } from '@deepseek-ai/dsh-llm'
+import { SessionId, SessionLogOffset, SESSION_FORMAT_VERSION } from '@deepseek-ai/dsh-session'
+import { SessionProjectionRegistry } from '@deepseek-ai/dsh-session-projection'
+import { Session } from '@deepseek-ai/dsh-session-store'
 import {
   ShellExecutor,
   parseExitStatus,
@@ -21,7 +23,7 @@ import {
   type ShellRunResult,
 } from '@deepseek-ai/dsh-shell'
 import SystemPrompt from '../plugins/assistant-policy/node_modules/@deepseek-ai/dsh-system-prompt/lib/index.js'
-import * as NativeToolExecutor from '../plugins/assistant-policy/node_modules/@deepseek-ai/dsh-tool-executor-native/lib/index.js'
+import * as NativeToolRegistry from '../plugins/assistant-policy/node_modules/@deepseek-ai/dsh-tool-registry-native/lib/index.js'
 import ToolRuntime, { defineTool } from '../plugins/assistant-policy/node_modules/@deepseek-ai/dsh-tools/lib/index.js'
 import { ToolExecutionPipeline } from '../plugins/assistant-policy/node_modules/@deepseek-ai/dsh-tools/lib/pipeline.js'
 import {
@@ -42,14 +44,19 @@ async function makeTempDir(prefix: string): Promise<string> {
 
 function makeAgent(cwd: string): Agent {
   const id = SessionId('session-fh4b-integration')
-  const session = Session.create(id, [], {
-    version: SESSION_FORMAT_VERSION,
-    id,
-    createdAt: 1,
-    isSeeded: false,
-    cwd,
-    agentPreset: 'primary',
-  })
+  const session = Session.fromData(new MemorySessionDataService(new Context()).replayDecodedLog({
+    header: {
+      version: SESSION_FORMAT_VERSION,
+      id,
+      createdAt: 1,
+      isSeeded: false,
+      cwd,
+      agentPreset: 'primary',
+    },
+    events: [],
+    inheritedEventCount: SessionLogOffset(0),
+    eventState: 'detached',
+  }), { mode: 'create' })
   return {
     id,
     options: { provider: 'test-provider', model: 'test-model' },
@@ -123,9 +130,11 @@ describe('FH4b shell truncation cross-package integration', () => {
       toolDefaultEffect: 'allow',
       rules: [],
     })
+    await ctx.plugin(MemorySessionDataService)
+    await ctx.plugin(SessionProjectionRegistry)
     await ctx.plugin(SystemPrompt)
     await ctx.plugin(ToolRuntime)
-    await ctx.plugin(NativeToolExecutor)
+    await ctx.plugin(NativeToolRegistry)
 
     let mode: 'text' | 'binary' = 'text'
     ctx.tools.register(defineTool({
@@ -193,7 +202,7 @@ describe('FH4b shell truncation cross-package integration', () => {
     ;(owner.session.append as unknown as (type: string, data: unknown) => unknown)('sandbox/mode', { mode: 'danger-full-access' })
     owner.session.append('approval/policy', { policy: 'never' })
     owner.session.append('assistant-policy/approval-reviewer', { reviewer: 'none' })
-    const pipeline = new ToolExecutionPipeline(ctx)
+    const pipeline = new ToolExecutionPipeline(ctx, { get: (n, s) => ctx.tools.get(n, s) })
 
     try {
       const prepText = await pipeline.prepare({
@@ -267,9 +276,11 @@ describe('FH4b shell truncation cross-package integration', () => {
       toolDefaultEffect: 'allow',
       rules: [],
     })
+    await ctx.plugin(MemorySessionDataService)
+    await ctx.plugin(SessionProjectionRegistry)
     await ctx.plugin(SystemPrompt)
     await ctx.plugin(ToolRuntime)
-    await ctx.plugin(NativeToolExecutor)
+    await ctx.plugin(NativeToolRegistry)
 
     class StubShell extends ShellExecutor {
       resolve(request: ShellExecRequest): ShellExecSpec {
@@ -317,7 +328,7 @@ describe('FH4b shell truncation cross-package integration', () => {
     ;(owner.session.append as unknown as (type: string, data: unknown) => unknown)('sandbox/mode', { mode: 'danger-full-access' })
     owner.session.append('approval/policy', { policy: 'never' })
     owner.session.append('assistant-policy/approval-reviewer', { reviewer: 'none' })
-    const pipeline = new ToolExecutionPipeline(ctx)
+    const pipeline = new ToolExecutionPipeline(ctx, { get: (n, s) => ctx.tools.get(n, s) })
 
     try {
       const prepared = await pipeline.prepare({

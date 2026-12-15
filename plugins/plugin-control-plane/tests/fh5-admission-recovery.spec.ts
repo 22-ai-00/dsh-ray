@@ -467,7 +467,7 @@ export default function apply(ctx) {
       serviceCtxHidden: true,
     })
 
-    // R3 regression: ctx[symbols.isolate] & ctx[symbols.intercept] are read-only and cannot DoS host credentials, while Cordis Service[symbols.filter]/[symbols.resolveConfig] keep working
+    // R3 regression: ctx[symbols.isolate] & ctx[symbols.intercept] are read-only and cannot DoS host credentials, while Cordis Service[symbols.filter]/[symbols.resolveIntercept] keep working
     const isoDoSStage = await runtime.stageAndTrialPlugin({
       slug: 'isolate-intercept-dos-probe',
       version: '1.0.0',
@@ -484,7 +484,7 @@ class AdmittedCordisService extends Service {
     super(ctx, 'admittedCordisReadSvc')
   }
   getResolved() {
-    return this[symbols.resolveConfig]({ baseFlag: true })
+    return { baseFlag: true, ...this[symbols.resolveIntercept]() }
   }
 }
 
@@ -983,7 +983,7 @@ export default class AdmittedClassSvc extends Service {
   }
 
   resolveCfg() {
-    return (this[symbols.resolveConfig] as any)({ baseFlag: true })
+    return { baseFlag: true, ...(this[symbols.resolveIntercept] as any)() }
   }
 
   getSubWithScopedCtx() {

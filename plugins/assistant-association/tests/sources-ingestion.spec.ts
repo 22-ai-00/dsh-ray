@@ -1,13 +1,14 @@
 import { Context } from '@deepseek-ai/cordis'
 import { AgentRegistry, type Agent } from '@deepseek-ai/dsh-agent'
 import AgentLoop from '@deepseek-ai/dsh-agent-loop'
-import { createInboxStub } from '@deepseek-ai/dsh-agent-loop-testkit'
+import { createInboxStub, MemorySessionDataService } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { LlmRuntime, ToolCallId, createUserMessage } from '@deepseek-ai/dsh-llm'
-import { Session, SessionId, SessionStore, SESSION_FORMAT_VERSION } from '@deepseek-ai/dsh-session'
+import { SessionId, SessionLogOffset, SESSION_FORMAT_VERSION } from '@deepseek-ai/dsh-session'
 import { SessionProjectionRegistry } from '@deepseek-ai/dsh-session-projection'
+import { Session, SessionStore } from '@deepseek-ai/dsh-session-store'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import ToolRuntime from '@deepseek-ai/dsh-tools'
-import * as NativeToolExecutor from '@deepseek-ai/dsh-tool-executor-native'
+import * as NativeToolRegistry from '@deepseek-ai/dsh-tool-registry-native'
 import { AssistantAutomationsService } from '@dsh-ray/assistant-automations'
 import { AssistantDeliveryService, type OwnerRouteAuthority } from '@dsh-ray/assistant-delivery'
 import { AssistantEvaluationService } from '@dsh-ray/assistant-evaluation'
@@ -35,14 +36,22 @@ afterEach(async () => {
 
 function stubAgent(sessionId: string, cwd: string, preset = 'primary'): Agent {
   const id = SessionId(sessionId)
-  const session = Session.create(id, [], {
-    version: SESSION_FORMAT_VERSION,
-    id,
-    createdAt: 1,
-    cwd,
-    agentPreset: preset,
-    isSeeded: false,
-  })
+  const session = Session.fromData(
+    new MemorySessionDataService(new Context()).replayDecodedLog({
+      header: {
+        version: SESSION_FORMAT_VERSION,
+        id,
+        createdAt: 1,
+        cwd,
+        agentPreset: preset,
+        isSeeded: false,
+      },
+      events: [],
+      inheritedEventCount: SessionLogOffset(0),
+      eventState: 'detached',
+    }),
+    { mode: 'create' },
+  )
   session.append('approval/policy', { policy: 'never' })
   session.append('assistant-policy/approval-reviewer', { reviewer: 'none' })
   const append = session.append as unknown as (type: string, data: unknown) => unknown
@@ -78,10 +87,11 @@ describe('sources ingestion across all 5 sources, Delivery+Evaluation episodes, 
     ctx.provide('workingDirectory' as never, { ensure: async () => workspace, set: async () => workspace } as never)
     await ctx.plugin(LlmRuntime)
     await ctx.plugin(SessionStore)
-    new SessionProjectionRegistry(ctx)
+    await ctx.plugin(MemorySessionDataService)
+    await ctx.plugin(SessionProjectionRegistry)
     await ctx.plugin(SystemPrompt)
     await ctx.plugin(ToolRuntime)
-    await ctx.plugin(NativeToolExecutor)
+    await ctx.plugin(NativeToolRegistry)
     await ctx.plugin(AgentRegistry)
     await ctx.plugin(AgentLoop, { agents: [] })
     const nativeGoals = new Map<
@@ -481,6 +491,8 @@ describe('sources ingestion across all 5 sources, Delivery+Evaluation episodes, 
       await rm(root, { recursive: true, force: true })
     })
 
+    await ctx.plugin(MemorySessionDataService)
+    await ctx.plugin(SessionProjectionRegistry)
     await ctx.plugin(SystemPrompt)
     await ctx.plugin(AssistantPolicyService, {
       databasePath: join(root, 'policy.sqlite'),

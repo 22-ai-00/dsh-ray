@@ -1,16 +1,24 @@
+import { Context } from '@deepseek-ai/cordis'
+import { MemorySessionDataService } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { createToolResultMessage, ToolCallId } from '@deepseek-ai/dsh-llm'
-import { SESSION_FORMAT_VERSION, Session, SessionId } from '@deepseek-ai/dsh-session'
+import { SESSION_FORMAT_VERSION, SessionId, SessionLogOffset } from '@deepseek-ai/dsh-session'
+import { Session } from '@deepseek-ai/dsh-session-store'
 import { describe, expect, test } from 'vitest'
 import { originalToolEvidence, pageToolEvidence } from '../src/evidence-runtime.ts'
 
 function session() {
   const id = SessionId('evidence-runtime')
-  return Session.create(id, [], {
-    version: SESSION_FORMAT_VERSION,
-    id,
-    createdAt: 1,
-    isSeeded: false,
-  })
+  return Session.fromData(new MemorySessionDataService(new Context()).replayDecodedLog({
+    header: {
+      version: SESSION_FORMAT_VERSION,
+      id,
+      createdAt: 1,
+      isSeeded: false,
+    },
+    events: [],
+    inheritedEventCount: SessionLogOffset(0),
+    eventState: 'detached',
+  }), { mode: 'create' })
 }
 
 function appendCallAndResult(target: Session, name = 'read_file', content = 'result') {
@@ -51,11 +59,21 @@ describe('tool evidence runtime', () => {
     const result = appendCallAndResult(target)
     const first = originalToolEvidence(target, result.seq)!
     const snapshot = JSON.parse(JSON.stringify(target.snapshotEvents()))
-    const cold = Session.create(target.id, snapshot, target.header)
+    const cold = Session.fromData(new MemorySessionDataService(new Context()).replayDecodedLog({
+      header: target.header,
+      events: snapshot,
+      inheritedEventCount: SessionLogOffset(0),
+      eventState: 'detached',
+    }), { mode: 'create' })
     expect(originalToolEvidence(cold, result.seq)?.contentDigest).toBe(first.contentDigest)
     const changed = JSON.parse(JSON.stringify(target.snapshotEvents()))
     changed.find((event: { seq: number }) => event.seq === result.seq).data.message.content[0].text = 'tampered'
-    const tampered = Session.create(target.id, changed, target.header)
+    const tampered = Session.fromData(new MemorySessionDataService(new Context()).replayDecodedLog({
+      header: target.header,
+      events: changed,
+      inheritedEventCount: SessionLogOffset(0),
+      eventState: 'detached',
+    }), { mode: 'create' })
     expect(originalToolEvidence(tampered, result.seq)?.contentDigest).not.toBe(first.contentDigest)
   })
 

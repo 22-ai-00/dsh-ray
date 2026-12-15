@@ -87,7 +87,7 @@ async function adopted(f:Fixture) {
   const deadline=Date.now()+180000
   for(;;){
     await f.ctx.assistantAutomations.tick();await f.ctx.assistantAutomations.whenIdle()
-    const aliases=f.ctx.tools.schemas().filter(t=>t.name.startsWith('evolved_owner_'))
+    const aliases=f.ctx.tools.getAll().filter(t=>t.name.startsWith('evolved_owner_'))
     if(aliases.length){expect(aliases).toHaveLength(1);break}
     const verification=f.ctx.pluginControlPlane.inspectCreationVerification(job.planId!)
     if(verification&&['unknown','rejected'].includes(verification.status))throw new Error('independent verification terminal without an adopted alias: '+JSON.stringify({verification,warnings:f.warnings}))
@@ -95,7 +95,7 @@ async function adopted(f:Fixture) {
     await new Promise(resolve=>setTimeout(resolve,50))
   }
   await f.saveNativeEvidence(job.planId!)
-  return {job,alias:f.ctx.tools.schemas().find(t=>t.name.startsWith('evolved_owner_'))!.name}
+  return {job,alias:f.ctx.tools.getAll().find(t=>t.name.startsWith('evolved_owner_'))!.name}
 }
 function counts(f:Fixture) {
   return {paid:f.supplier.requests.filter(r=>r.tools?.some(t=>t.name==='plugin_source_gaps')||String(r.sessionId).startsWith('creation-')).length,
@@ -264,7 +264,7 @@ describe.skipIf(!process.env['DSH_WORK_ITEM_ENGINEERING_RESOURCES']||!['darwin',
     // Mac compile/emit/pack is not candidate self-test execution. Linux's
     // genuine repository pnpm check includes the supplied ordinary self-test.
     expect(f.ctx.pluginControlPlane.inspectVerifiedCreation(job.planId!)).toBeUndefined()
-    expect(f.ctx.tools.schemas().filter(t=>t.name.startsWith('evolved_owner_'))).toEqual([])
+    expect(f.ctx.tools.getAll().filter(t=>t.name.startsWith('evolved_owner_'))).toEqual([])
     expect(query(join(f.root,'control-plane/creation-adoptions.sqlite'),'SELECT * FROM adoptions')).toEqual([])
     expect(f.supplier.requests.filter(r=>String(r.sessionId).startsWith('creation-contract-'))).toHaveLength(1)
     expect(f.supplier.requests.filter(r=>String(r.sessionId).startsWith('creation-source-'))).toHaveLength(0)
@@ -278,7 +278,7 @@ describe.skipIf(!process.env['DSH_WORK_ITEM_ENGINEERING_RESOURCES']||!['darwin',
     expect(corrected.result.isError).toBe(true)
     await revise(f,source.providerMessageId,'/feedback withdraw 2 achieved','engineering-withdraw')
     await f.remountEngineering()
-    expect(f.ctx.tools.schemas().filter(t=>t.name===alias)).toEqual([])
+    expect(f.ctx.tools.getAll().filter(t=>t.name===alias)).toEqual([])
     await f.ctx.assistantAutomations.whenIdle();const after=counts(f)
     expect(after.paid).toBe(before.paid)
     expectOnlyNewScanReservations(f,beforeActivity,activity(f))
@@ -306,7 +306,7 @@ describe.skipIf(!process.env['DSH_WORK_ITEM_ENGINEERING_RESOURCES']||!['darwin',
     // journal persistence, not recovery of an unknown adoption transaction.
     await f.ctx.assistantAutomations.whenIdle();const before=counts(f),beforeActivity=activity(f)
     await f.stopEngineering();await f.remountEngineering()
-    await vi.waitFor(()=>expect(f.ctx.tools.schemas().some(t=>t.name===alias)).toBe(true),{timeout:30000})
+    await vi.waitFor(()=>expect(f.ctx.tools.getAll().some(t=>t.name===alias)).toBe(true),{timeout:30000})
     await f.ctx.assistantAutomations.whenIdle();const after=counts(f)
     expect(after.paid).toBe(before.paid)
     expect(after.authority).toEqual(before.authority)

@@ -1022,11 +1022,6 @@ export async function executeToolCall(
     }
   }
   try {
-    const toolSet = await ctx.tools.resolve({
-      agent,
-      modelSelection: { provider: 'mock', model: 'ray-fast' } as never,
-      signal,
-    })
     const batch = await ctx.tools.execute({
       calls: [
         {
@@ -1037,7 +1032,6 @@ export async function executeToolCall(
         },
       ],
       agent,
-      toolSet,
       signal,
     })
     const first = batch.results[0]?.result

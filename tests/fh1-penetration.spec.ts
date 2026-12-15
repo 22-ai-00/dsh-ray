@@ -10,7 +10,7 @@ import { Context } from '@deepseek-ai/cordis'
 import Loader from '@deepseek-ai/cordis-plugin-loader'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import AgentLoop from '../plugins/assistant-delivery/node_modules/@deepseek-ai/dsh-agent-loop/lib/index.js'
-import { mountAgentLoopTestDependencies } from '../plugins/assistant-delivery/node_modules/@deepseek-ai/dsh-agent-loop-testkit/lib/index.js'
+import { MemorySessionDataService, mountAgentLoopTestDependencies } from '../plugins/assistant-delivery/node_modules/@deepseek-ai/dsh-agent-loop-testkit/lib/index.js'
 import {
   LlmAdapter,
   ReasoningEffortId,
@@ -24,16 +24,16 @@ import {
 } from '@deepseek-ai/dsh-llm'
 import {
   KNOWN_SESSION_EVENT_TYPES,
-  Session,
   SessionId,
   SessionLogOffset,
   SESSION_FORMAT_VERSION,
   type SessionEvent,
   type SessionHeader,
 } from '@deepseek-ai/dsh-session'
+import { Session } from '@deepseek-ai/dsh-session-store'
 import SystemPrompt from '../plugins/assistant-policy/node_modules/@deepseek-ai/dsh-system-prompt/lib/index.js'
 import ToolRuntime, { defineTool } from '../plugins/assistant-delivery/node_modules/@deepseek-ai/dsh-tools/lib/index.js'
-import * as NativeToolExecutor from '@deepseek-ai/dsh-tool-executor-native'
+import * as NativeToolRegistry from '@deepseek-ai/dsh-tool-registry-native'
 import TypertRegistry from '@deepseek-ai/dsh-typert-registry'
 import { AssistantAutomationsService } from '@dsh-ray/assistant-automations'
 import {
@@ -1306,14 +1306,19 @@ describe('FH1 cross-platform trust tiering, taint lifecycle, provenance, and app
 
     // RayEpisodicRuntime.pruneSessionSurface clears surface taint on a clean session once untrusted surface nodes leave active context.
     const cleanSessId = SessionId('sess-prune-clear')
-    const cleanSess = Session.create(cleanSessId, [], {
-      version: SESSION_FORMAT_VERSION,
-      id: cleanSessId,
-      createdAt: 1,
-      cwd: workspace,
-      agentPreset: 'primary',
-      isSeeded: false,
-    })
+    const cleanSess = Session.fromData(new MemorySessionDataService(new Context()).replayDecodedLog({
+      header: {
+        version: SESSION_FORMAT_VERSION,
+        id: cleanSessId,
+        createdAt: 1,
+        cwd: workspace,
+        agentPreset: 'primary',
+        isSeeded: false,
+      },
+      events: [],
+      inheritedEventCount: SessionLogOffset(0),
+      eventState: 'detached',
+    }), { mode: 'create' })
     ;(ctx as unknown as { emit: (ev: string, ...args: unknown[]) => void }).emit('session/created', cleanSess)
     const origAppend = cleanSess.append.bind(cleanSess)
     ;(cleanSess as unknown as { append: (...args: unknown[]) => SessionEvent }).append = (...args: unknown[]) => {
@@ -1340,10 +1345,6 @@ describe('FH1 cross-platform trust tiering, taint lifecycle, provenance, and app
     const root = await makeTempDir('fh1-pen-failclosed-')
     const ctx = new Context()
     contexts.push(ctx)
-    await ctx.plugin(SystemPrompt)
-    await ctx.plugin(ToolRuntime)
-    await ctx.plugin(NativeToolExecutor)
-
     const sessMap = new Map<string, Session>()
     ctx.provide('sessions' as never, {
       flush: async () => true,
@@ -1365,6 +1366,9 @@ describe('FH1 cross-platform trust tiering, taint lifecycle, provenance, and app
         })
       },
     } as never)
+    await ctx.plugin(SystemPrompt)
+    await ctx.plugin(ToolRuntime)
+    await ctx.plugin(NativeToolRegistry)
 
     ctx.tools.register(defineTool({
       name: 'action_http_request',
@@ -1385,14 +1389,19 @@ describe('FH1 cross-platform trust tiering, taint lifecycle, provenance, and app
     })
     const policy = ctx.assistantPolicy
     const sessId = SessionId('sess-failclosed')
-    const session = Session.create(sessId, [], {
-      version: SESSION_FORMAT_VERSION,
-      id: sessId,
-      createdAt: 1,
-      cwd: root,
-      agentPreset: 'primary',
-      isSeeded: false,
-    })
+    const session = Session.fromData(new MemorySessionDataService(new Context()).replayDecodedLog({
+      header: {
+        version: SESSION_FORMAT_VERSION,
+        id: sessId,
+        createdAt: 1,
+        cwd: root,
+        agentPreset: 'primary',
+        isSeeded: false,
+      },
+      events: [],
+      inheritedEventCount: SessionLogOffset(0),
+      eventState: 'detached',
+    }), { mode: 'create' })
     sessMap.set(String(sessId), session)
     ;(ctx as unknown as { emit: (ev: string, ...args: unknown[]) => void }).emit('session/created', session)
     session.append('permission/preset', { preset: 'danger-full-access' } as never)

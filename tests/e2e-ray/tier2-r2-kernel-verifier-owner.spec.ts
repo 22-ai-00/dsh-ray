@@ -264,11 +264,6 @@ async function execE2eTool(
     }
   }
   try {
-    const toolSet = await h.ctx.tools.resolve({
-      agent: agent as never,
-      modelSelection: { provider: 'mock', model: 'ray-fast' } as never,
-      signal,
-    })
     const batch = await h.ctx.tools.execute({
       calls: [
         {
@@ -279,7 +274,6 @@ async function execE2eTool(
         },
       ],
       agent: agent as never,
-      toolSet,
       signal,
     })
     const first = batch.results[0]?.result

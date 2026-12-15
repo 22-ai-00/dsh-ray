@@ -1,10 +1,12 @@
-import { createInboxStub } from '@deepseek-ai/dsh-agent-loop-testkit'
+import { createInboxStub, MemorySessionDataService } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { Context } from '@deepseek-ai/cordis'
 import { agentEvents, type Agent } from '@deepseek-ai/dsh-agent'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
+import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
+import { Session } from '@deepseek-ai/dsh-session-store'
 import SystemPrompt, { renderContextSnapshot } from '@deepseek-ai/dsh-system-prompt'
 import { AssistantPolicyService } from '@dsh-ray/assistant-policy'
-import { Session, SessionId, SESSION_FORMAT_VERSION, type UserMessage } from '@deepseek-ai/dsh-session'
+import { SessionId, SessionLogOffset, SESSION_FORMAT_VERSION, type UserMessage } from '@deepseek-ai/dsh-session'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -31,14 +33,19 @@ afterEach(async () => {
 
 function stubAgent(options: { cwd?: string; preset?: string } = {}) {
   const id = SessionId(`memory-agent-${Math.random()}`)
-  const session = Session.create(id, [], {
-    version: SESSION_FORMAT_VERSION,
-    id,
-    createdAt: 1,
-    isSeeded: false,
-    ...(options.cwd === undefined ? {} : { cwd: options.cwd }),
-    ...(options.preset === undefined ? {} : { agentPreset: options.preset }),
-  })
+  const session = Session.fromData(new MemorySessionDataService(new Context()).replayDecodedLog({
+    header: {
+      version: SESSION_FORMAT_VERSION,
+      id,
+      createdAt: 1,
+      isSeeded: false,
+      ...(options.cwd === undefined ? {} : { cwd: options.cwd }),
+      ...(options.preset === undefined ? {} : { agentPreset: options.preset }),
+    },
+    events: [],
+    inheritedEventCount: SessionLogOffset(0),
+    eventState: 'detached',
+  }), { mode: 'create' })
   const inbox = createInboxStub()
   const injections: UserMessage[] = []
   const agent: Agent = {
@@ -85,7 +92,11 @@ async function harness(options: {
   }
 } = {}) {
   const ctx = new Context()
-  if (options.runtimePrompt) new SystemPrompt(ctx, {})
+  if (options.runtimePrompt) {
+    await ctx.plugin(MemorySessionDataService)
+    await ctx.plugin(SessionProjectionRegistry)
+    await ctx.plugin(SystemPrompt)
+  }
   const databasePaths = await paths()
   const policy = new AssistantPolicyService(ctx, {
     databasePath: databasePaths.policy,

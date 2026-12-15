@@ -5,9 +5,11 @@ import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { afterEach, expect, test } from 'vitest'
 import { Context } from '../plugins/assistant-goals/node_modules/@deepseek-ai/cordis'
+import { MemorySessionDataService } from '../plugins/assistant-goals/node_modules/@deepseek-ai/dsh-agent-loop-testkit'
 import { ToolCallId } from '../plugins/assistant-goals/node_modules/@deepseek-ai/dsh-llm'
+import { SessionProjectionRegistry } from '../plugins/assistant-goals/node_modules/@deepseek-ai/dsh-session-projection'
 import SystemPrompt from '../plugins/assistant-goals/node_modules/@deepseek-ai/dsh-system-prompt'
-import * as NativeToolExecutor from '../plugins/assistant-goals/node_modules/@deepseek-ai/dsh-tool-executor-native'
+import * as NativeToolRegistry from '../plugins/assistant-goals/node_modules/@deepseek-ai/dsh-tool-registry-native'
 import ToolRuntime from '../plugins/assistant-goals/node_modules/@deepseek-ai/dsh-tools'
 
 const repo = resolve(dirname(fileURLToPath(import.meta.url)), '..')
@@ -37,7 +39,7 @@ async function generatedPackage() {
   const modules = join(plugin, 'node_modules')
   await mkdir(join(modules, '@deepseek-ai'), { recursive: true })
   await mkdir(join(modules, '@types'), { recursive: true })
-  for (const name of ['cordis', 'dsh-system-prompt', 'dsh-tool-executor-native', 'dsh-tools']) {
+  for (const name of ['cordis', 'dsh-agent-loop-testkit', 'dsh-session-projection', 'dsh-system-prompt', 'dsh-tool-registry-native', 'dsh-tools']) {
     await symlink(resolve(repo, 'plugins', 'assistant-goals', 'node_modules', '@deepseek-ai', name), join(modules, '@deepseek-ai', name), 'dir')
   }
   await symlink(resolve(repo, 'node_modules', '@types', 'node'), join(modules, '@types', 'node'), 'dir')
@@ -56,7 +58,7 @@ test('generated manifest pins the optional Host Tools contract and default entry
     peerDependenciesMeta: Record<string, { optional: boolean }>
     devDependencies: Record<string, string>
   }
-  expect(manifest.peerDependencies['@deepseek-ai/dsh-tools']).toBe('>=0.2.2-rc.5 <0.3.0')
+  expect(manifest.peerDependencies['@deepseek-ai/dsh-tools']).toBe('>=0.3.0-rc.2 <0.4.0')
   expect(manifest.peerDependenciesMeta['@deepseek-ai/dsh-tools']).toEqual({ optional: true })
   expect(manifest.devDependencies['@deepseek-ai/dsh-tools']).toBe('catalog:')
   expect(manifest.devDependencies['@deepseek-ai/dsh-system-prompt']).toBe('catalog:')
@@ -87,6 +89,8 @@ test('README example builds and registers a native tool only while its required 
   const { default: examplePlugin } = await import(pathToFileURL(join(plugin, 'lib', 'index.js')).href)
   const ctx = new Context()
   contexts.push(ctx)
+  await ctx.plugin(MemorySessionDataService)
+  await ctx.plugin(SessionProjectionRegistry)
   await ctx.plugin(SystemPrompt)
   const consumer = ctx.plugin(examplePlugin)
   await consumer.await()
@@ -94,7 +98,7 @@ test('README example builds and registers a native tool only while its required 
   expect((await ctx.systemPrompt.assemble()).tools.map(tool => tool.name)).not.toContain(toolName)
 
   let provider = await ctx.plugin(ToolRuntime)
-  let executor = await ctx.plugin(NativeToolExecutor)
+  let executor = await ctx.plugin(NativeToolRegistry)
   await consumer.await()
   expect(consumer.state).toBe(2)
   expect((await ctx.systemPrompt.assemble()).tools.map(tool => tool.name)).toContain(toolName)
@@ -116,7 +120,7 @@ test('README example builds and registers a native tool only while its required 
   expect((await ctx.systemPrompt.assemble()).tools.map(tool => tool.name)).not.toContain(toolName)
 
   provider = await ctx.plugin(ToolRuntime)
-  executor = await ctx.plugin(NativeToolExecutor)
+  executor = await ctx.plugin(NativeToolRegistry)
   await consumer.await()
   expect((await ctx.systemPrompt.assemble()).tools.map(tool => tool.name)).toContain(toolName)
   await consumer.dispose()

@@ -1,11 +1,14 @@
-import { createInboxStub } from '@deepseek-ai/dsh-agent-loop-testkit'
+import { createInboxStub, MemorySessionDataService } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { createAssistantMessage, createUserMessage } from '@deepseek-ai/dsh-llm'
-import { Session, SessionId, SESSION_FORMAT_VERSION } from '@deepseek-ai/dsh-session'
+import { SessionId, SessionLogOffset, SESSION_FORMAT_VERSION } from '@deepseek-ai/dsh-session'
+import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
+import { Session } from '@deepseek-ai/dsh-session-store'
 import SystemPrompt, { renderContextSections } from '@deepseek-ai/dsh-system-prompt'
-import * as NativeToolExecutor from '@deepseek-ai/dsh-tool-executor-native'
+import * as NativeToolRegistry from '@deepseek-ai/dsh-tool-registry-native'
 import Tools from '@deepseek-ai/dsh-tools'
+import { ToolStep } from '@deepseek-ai/dsh-tools/pipeline'
 import { AssistantPolicyService } from '@dsh-ray/assistant-policy'
 import { AssistantDeliveryService } from '@dsh-ray/assistant-delivery'
 import { DatabaseSync } from 'node:sqlite'
@@ -30,15 +33,20 @@ function makeSessionAndAgent(
   meta: Readonly<{ origin?: 'subagent'; delegationDepth?: number }> = {},
 ) {
   const sid = SessionId(id)
-  const session = Session.create(sid, [], {
-    version: SESSION_FORMAT_VERSION,
-    id: sid,
-    createdAt: 1,
-    isSeeded: false,
-    cwd: workspace,
-    agentPreset: 'standard',
-    ...meta,
-  })
+  const session = Session.fromData(new MemorySessionDataService(new Context()).replayDecodedLog({
+    header: {
+      version: SESSION_FORMAT_VERSION,
+      id: sid,
+      createdAt: 1,
+      isSeeded: false,
+      cwd: workspace,
+      agentPreset: 'standard',
+      ...meta,
+    },
+    events: [],
+    inheritedEventCount: SessionLogOffset(0),
+    eventState: 'detached',
+  }), { mode: 'create' })
   const agent: Agent = {
     id: sid,
     options: {},
@@ -87,9 +95,11 @@ describe('RayEpisodicRuntime owner isolation', () => {
     const ctx = new Context()
     contexts.push(ctx)
 
-    new SystemPrompt(ctx, {})
+    await ctx.plugin(MemorySessionDataService)
+    await ctx.plugin(SessionProjectionRegistry)
+    await ctx.plugin(SystemPrompt)
     await ctx.plugin(Tools)
-    await ctx.plugin(NativeToolExecutor)
+    await ctx.plugin(NativeToolRegistry)
     ctx.provide('assistantDelivery' as never, {
       ownsSession: (id: string) => id === 'owner-main',
       isOwnerSessionAgent: (a: { session?: { id?: unknown } }) => String(a?.session?.id ?? '') === 'owner-main',
@@ -148,20 +158,12 @@ describe('RayEpisodicRuntime owner isolation', () => {
       const assembled = await ctx.systemPrompt.assemble({ scope: { id: blocked.session.id, session: blocked.session } as never })
       expect(renderContextSections(assembled).map(s => s.text).join('\n')).not.toContain('OWNER_EPISODE_SECRET_XYZ')
 
-      const blockedToolSet = await ctx.tools.resolve({
-        agent: blocked.agent,
-        modelSelection: { provider: 'mock', model: 'mock' } as never,
-        signal: new AbortController().signal,
-      })
-      expect(blockedToolSet.view(blocked.agent).has('episode_recall')).toBe(false)
+      const blockedToolStep = ToolStep.capture(ctx.tools, blocked.agent)
+      expect(blockedToolStep.declarations.some(tool => tool.name === 'episode_recall')).toBe(false)
     }
 
-    const ownerToolSet = await ctx.tools.resolve({
-      agent: owner.agent,
-      modelSelection: { provider: 'mock', model: 'mock' } as never,
-      signal: new AbortController().signal,
-    })
-    expect(ownerToolSet.view(owner.agent).has('episode_recall')).toBe(true)
+    const ownerToolStep = ToolStep.capture(ctx.tools, owner.agent)
+    expect(ownerToolStep.declarations.some(tool => tool.name === 'episode_recall')).toBe(true)
 
     const turnsContent = existsSync(ep.turnsFilePath) ? readFileSync(ep.turnsFilePath, 'utf8') : ''
     expect(turnsContent).toContain('OWNER_EPISODE_SECRET_XYZ')
@@ -178,7 +180,9 @@ describe('RayEpisodicRuntime owner isolation', () => {
     const ctx = new Context()
     contexts.push(ctx)
 
-    new SystemPrompt(ctx, {})
+    await ctx.plugin(MemorySessionDataService)
+    await ctx.plugin(SessionProjectionRegistry)
+    await ctx.plugin(SystemPrompt)
     await ctx.plugin(AssistantPolicyService, {
       databasePath: join(root, 'policy.sqlite'),
       rayHome,
@@ -312,9 +316,11 @@ describe('RayEpisodicRuntime owner isolation', () => {
     // Case A: Direct ticket lane lookup blocks lane: 'free' worker even when raySelf.sessionRoles is unhydrated
     const ctxDirect = new Context()
     contexts.push(ctxDirect)
-    new SystemPrompt(ctxDirect, {})
+    await ctxDirect.plugin(MemorySessionDataService)
+    await ctxDirect.plugin(SessionProjectionRegistry)
+    await ctxDirect.plugin(SystemPrompt)
     await ctxDirect.plugin(Tools)
-    await ctxDirect.plugin(NativeToolExecutor)
+    await ctxDirect.plugin(NativeToolRegistry)
     ctxDirect.provide('assistantDelivery' as never, {
       ownsSession: (id: string) => id === 'owner-main',
       isOwnerSessionAgent: (a: { session?: { id?: unknown } }) => String(a?.session?.id ?? '') === 'owner-main',
@@ -399,9 +405,11 @@ describe('RayEpisodicRuntime owner isolation', () => {
     // Boot fresh Context WITHOUT attachRuntime (no agents/sessions/llm) or followupTicket
     const ctx2 = new Context()
     contexts.push(ctx2)
-    new SystemPrompt(ctx2, {})
+    await ctx2.plugin(MemorySessionDataService)
+    await ctx2.plugin(SessionProjectionRegistry)
+    await ctx2.plugin(SystemPrompt)
     await ctx2.plugin(Tools)
-    await ctx2.plugin(NativeToolExecutor)
+    await ctx2.plugin(NativeToolRegistry)
     await ctx2.plugin(AssistantPolicyService, {
       databasePath: join(root, 'policy-restart.sqlite'),
       rayHome: restartRayHome,
@@ -479,9 +487,11 @@ describe('RayEpisodicRuntime owner isolation', () => {
     const ctx = new Context()
     contexts.push(ctx)
 
-    new SystemPrompt(ctx, {})
+    await ctx.plugin(MemorySessionDataService)
+    await ctx.plugin(SessionProjectionRegistry)
+    await ctx.plugin(SystemPrompt)
     await ctx.plugin(Tools)
-    await ctx.plugin(NativeToolExecutor)
+    await ctx.plugin(NativeToolRegistry)
     await ctx.plugin(AssistantPolicyService, {
       databasePath: join(root, 'policy.sqlite'),
       rayHome,

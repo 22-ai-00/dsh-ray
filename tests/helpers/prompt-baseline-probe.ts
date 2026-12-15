@@ -3,7 +3,8 @@ import { createHash } from 'node:crypto'
 import { mkdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
-import type { Context } from '@deepseek-ai/cordis'
+import { Context } from '@deepseek-ai/cordis'
+import { MemorySessionDataService } from '@deepseek-ai/dsh-agent-loop-testkit'
 import {
   createAssistantMessage,
   createUserMessage,
@@ -11,7 +12,8 @@ import {
   type StreamChunk,
   type ToolSchema,
 } from '@deepseek-ai/dsh-llm'
-import { Session, SessionId, SESSION_FORMAT_VERSION } from '@deepseek-ai/dsh-session'
+import { SessionId, SessionLogOffset, SESSION_FORMAT_VERSION } from '@deepseek-ai/dsh-session'
+import { Session } from '@deepseek-ai/dsh-session-store'
 import {
   renderContextSections,
   renderPrompt,
@@ -146,12 +148,11 @@ function appendHistoricalEpisodeTurn(
 function registerRepresentativeBaselineTools(
   ctx: Context,
   targetCount: number,
-  probeAgent?: unknown,
 ): () => void {
   const disposers: Array<() => void> = []
   const toolsSvc = ctx.get('tools' as never) as unknown as {
     register: (def: ReturnType<typeof defineTool>) => () => void
-    schemas: (activation?: { agent?: unknown }) => readonly ToolSchema[]
+    getAll: (scope?: unknown) => readonly ToolSchema[]
   }
 
   disposers.push(toolsSvc.register(defineTool({
@@ -172,10 +173,8 @@ function registerRepresentativeBaselineTools(
     'goal_start', 'goal_update', 'goal_complete', 'subagent', 'subagent_fork', 'workflow',
     'ask_user_question', 'todo_write', 'web_search', 'web_fetch', 'present', 'office',
   ]
-  const visibleCount = () => (probeAgent !== undefined
-    ? toolsSvc.schemas({ agent: probeAgent }).length
-    : toolsSvc.schemas().length)
-  const existingNames = new Set(toolsSvc.schemas().map(s => s.name))
+  const visibleCount = () => toolsSvc.getAll().length
+  const existingNames = new Set(toolsSvc.getAll().map(s => s.name))
   const padDesc = (name: string) =>
     `Execute ${name} operation within the active workspace and Ray capability boundary; validate inputs, enforce limits, preserve provenance, and return structured diagnostics for the session.`
   let idx = 0
@@ -371,20 +370,8 @@ export async function runPromptBaselineProbe(
           databasePath: join(ws.rayHome, 'state', 'evolution.sqlite'),
         } as never)
 
-        const probeSession = Session.create(SessionId('fh2-tool-count-probe'), [], {
-          version: SESSION_FORMAT_VERSION,
-          id: SessionId('fh2-tool-count-probe'),
-          createdAt: 1,
-          cwd: ws.workspace,
-          agentPreset: 'standard',
-          isSeeded: false,
-        })
-        boot.policy!.raySelf!.setSessionRole('fh2-tool-count-probe', 'front-consciousness')
-        // +1 accounts for 1 worker/subagent-scoped tool counted on bare probe before delivery binds owner session
-        cleanupTools = registerRepresentativeBaselineTools(boot.ctx, targetToolCount + 1, {
-          id: SessionId('fh2-tool-count-probe'),
-          session: probeSession,
-        })
+        // +1 accounts for 1 worker/subagent-scoped tool (ticket_handback) included in unscoped getAll() before delivery binds owner session
+        cleanupTools = registerRepresentativeBaselineTools(boot.ctx, targetToolCount + 1)
       },
     })
 
@@ -421,14 +408,19 @@ export async function runPromptBaselineProbe(
     // Seed 10 episodes in RayEpisodicRuntime
     const seedSessionId = SessionId('fh2-probe-seed')
     harness.policy!.raySelf!.setSessionRole(String(seedSessionId), 'front-consciousness')
-    const seedSession = Session.create(seedSessionId, [], {
-      version: SESSION_FORMAT_VERSION,
-      id: seedSessionId,
-      createdAt: 1,
-      cwd: ws.workspace,
-      agentPreset: 'standard',
-      isSeeded: false,
-    })
+    const seedSession = Session.fromData(new MemorySessionDataService(new Context()).replayDecodedLog({
+      header: {
+        version: SESSION_FORMAT_VERSION,
+        id: seedSessionId,
+        createdAt: 1,
+        cwd: ws.workspace,
+        agentPreset: 'standard',
+        isSeeded: false,
+      },
+      events: [],
+      inheritedEventCount: SessionLogOffset(0),
+      eventState: 'detached',
+    }), { mode: 'create' })
     const epRuntime = harness.personalMemory!.episodicRuntime()!
     appendHistoricalEpisodeTurn(
       seedSession,
@@ -738,15 +730,19 @@ export async function runPromptBaselineProbe(
 
     // System prompt prefix invariance check across Turn 1 -> Turn 3 (/model switch)
     const sysNode1 = turn1Req.messages.find(m => m.role === 'system')!
-    const sysNode3 = turn3Req.messages.find(m => m.role === 'system')!
+    const sysNodes3 = turn3Req.messages.filter(m => m.role === 'system')
+    const sysNode3Head = sysNodes3[0]!
+    const sysNode3Tail = sysNodes3.at(-1)!
     const sysText1 = flattenMessagesText([sysNode1])
-    const sysText3 = flattenMessagesText([sysNode3])
+    const sysText3Head = flattenMessagesText([sysNode3Head])
+    const sysText3Tail = flattenMessagesText([sysNode3Tail])
     const tailMarker = 'Current runtime model: '
     const tailIdx1 = sysText1.indexOf(tailMarker)
-    const tailIdx3 = sysText3.indexOf(tailMarker)
+    const tailIdx3Head = sysText3Head.indexOf(tailMarker)
+    const tailIdx3 = sysText3Tail.indexOf(tailMarker)
     const prefix1 = tailIdx1 >= 0 ? sysText1.slice(0, tailIdx1) : sysText1
-    const prefix3 = tailIdx3 >= 0 ? sysText3.slice(0, tailIdx3) : sysText3
-    const systemPrefixIdenticalOnModelSwitch = tailIdx1 >= 0 && tailIdx3 >= 0 && prefix1 === prefix3
+    const prefix3 = tailIdx3Head >= 0 ? sysText3Head.slice(0, tailIdx3Head) : sysText3Head
+    const systemPrefixIdenticalOnModelSwitch = tailIdx1 >= 0 && tailIdx3Head >= 0 && prefix1 === prefix3
 
     // Base runtime-context snapshot checks (Turn 1 vs Turn 2)
     const assembledBase = await harness.ctx.systemPrompt.assemble({
@@ -792,13 +788,13 @@ export async function runPromptBaselineProbe(
     const statusMeterMaxTokens = nonEmptyStatusMsgs.reduce((max, m) => Math.max(max, estimateMessage(m)), 0)
     const statusMeterLine = nonEmptyStatusMsgs.at(-1) ? flattenMessagesText([nonEmptyStatusMsgs.at(-1)!]) : ''
 
-    // Node 0 must remain a system/message matching Turn 3's system prompt (not overwritten by status meter)
+    // Node 0 must remain a system/message matching Turn 3's head system prompt (not overwritten by status meter)
     const node0Event = ownerAgent.session.eventAt(ownerAgent.session.surface.nodes[0]!)
     const node0UntouchedAfterMultiStep = node0Event?.type === 'system/message'
-      && flattenMessagesText([node0Event.data.message]) === sysText3
+      && flattenMessagesText([node0Event.data.message]) === sysText3Head
 
     // Verify traex-acp-provider drops empty ray-status-meter tombstones on Turn 4's last request
-    const acpBuilt = buildPromptPayload({ ...turn4ReqLast, system: sysText3 }, 184_320, 'Antigravity')
+    const acpBuilt = buildPromptPayload({ ...turn4ReqLast, system: sysText3Head }, 184_320, 'Antigravity')
     const acpJson = JSON.parse(acpBuilt.prompt.slice(acpBuilt.prompt.indexOf('{'))) as {
       conversation: Array<{ role: string; content: Array<{ text?: string }> }>
     }
@@ -882,7 +878,7 @@ export async function runPromptBaselineProbe(
       systemPrefixBeforeTailBytes: utf8Bytes(prefix1),
       systemPrefixIdenticalOnModelSwitch,
       systemTailTurn1: tailIdx1 >= 0 ? sysText1.slice(tailIdx1) : '',
-      systemTailTurn3: tailIdx3 >= 0 ? sysText3.slice(tailIdx3) : '',
+      systemTailTurn3: tailIdx3 >= 0 ? sysText3Tail.slice(tailIdx3) : '',
       systemEstimatedTokens: estimateMessage(sysNode1),
       runtimeContextSnapshotsCount: Math.max(runtimeSnapshotsAfterTurn2.length, turn2RuntimeMsgCount),
       runtimeContextBaseBytesTurn1,

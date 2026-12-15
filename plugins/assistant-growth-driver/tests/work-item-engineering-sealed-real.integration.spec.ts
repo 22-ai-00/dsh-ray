@@ -193,7 +193,7 @@ describe.skipIf(!live)('sealed Docker-era tool re-adopts under a new plan with a
           const verification = planId ? f.ctx.pluginControlPlane.inspectCreationVerification(planId) : undefined
           if (verification && ['unknown', 'rejected'].includes(verification.status)) throw new Error('independent verification terminal: ' + verification.status)
         }
-        alias = f.ctx.tools.schemas().find(tool => tool.name.startsWith('evolved_owner_'))?.name
+        alias = f.ctx.tools.getAll().find(tool => tool.name.startsWith('evolved_owner_'))?.name
         if (!alias && Date.now() >= deadline) throw new Error('real re-adoption did not settle in its bounded window')
         if (!alias) await new Promise(resolve => setTimeout(resolve, 250))
       }

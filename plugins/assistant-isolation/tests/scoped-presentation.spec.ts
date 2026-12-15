@@ -1,12 +1,14 @@
 import { Context } from '@deepseek-ai/cordis'
 import { AgentRegistry, type Agent } from '@deepseek-ai/dsh-agent'
 import AgentLoop from '@deepseek-ai/dsh-agent-loop'
+import { MemorySessionDataService } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { LlmRuntime } from '@deepseek-ai/dsh-llm'
-import { SessionId, SessionStore } from '@deepseek-ai/dsh-session'
+import { SessionId } from '@deepseek-ai/dsh-session'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
+import { SessionStore } from '@deepseek-ai/dsh-session-store'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import ToolRuntime, { defineTool } from '@deepseek-ai/dsh-tools'
-import * as NativeToolExecutor from '@deepseek-ai/dsh-tool-executor-native'
+import * as NativeToolRegistry from '@deepseek-ai/dsh-tool-registry-native'
 import { AssistantPolicyService } from '@dsh-ray/assistant-policy'
 import { DatabaseSync } from 'node:sqlite'
 import { mkdtemp, mkdir, realpath, rm } from 'node:fs/promises'
@@ -33,8 +35,8 @@ async function fixture() {
   const root = await realpath(await mkdtemp(join(tmpdir(), 'isolation-scoped-presentation-'))); roots.push(root)
   const stateRoot = join(root, 'state'), workspace = join(root, 'workspace'), ordinaryWorkspace = join(root, 'ordinary')
   await Promise.all([mkdir(stateRoot, { recursive: true, mode: 0o700 }), mkdir(workspace), mkdir(ordinaryWorkspace)])
-  const ctx = new Context(); await ctx.plugin(LlmRuntime); await ctx.plugin(SessionStore); new SessionProjectionRegistry(ctx)
-  await ctx.plugin(SystemPrompt, { includeHarnessIdentity: false, includeRuntimeContext: true, personaPrefix: '' }); await ctx.plugin(ToolRuntime); await ctx.plugin(NativeToolExecutor); await ctx.plugin(AgentRegistry); await ctx.plugin(AgentLoop, { agents: [] })
+  const ctx = new Context(); await ctx.plugin(LlmRuntime); await ctx.plugin(MemorySessionDataService); await ctx.plugin(SessionStore); await ctx.plugin(SessionProjectionRegistry)
+  await ctx.plugin(SystemPrompt, { includeHarnessIdentity: false, includeRuntimeContext: true, personaPrefix: '' }); await ctx.plugin(ToolRuntime); await ctx.plugin(NativeToolRegistry); await ctx.plugin(AgentRegistry); await ctx.plugin(AgentLoop, { agents: [] })
   for (const name of ['glob', 'bash', 'read', 'goal_create', 'goal_context', 'goal_checkpoint', 'goal_control']) ctx.tools.register(nativeTool(name))
   ctx.systemPrompt.section({ name: 'tools:glob', order: 1000, text: 'glob instructions' })
   ctx.systemPrompt.section({ name: 'tools:goal_create', order: 1001, text: 'goal create instructions' })

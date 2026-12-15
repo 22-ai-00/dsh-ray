@@ -1,11 +1,12 @@
-import { createInboxStub } from '@deepseek-ai/dsh-agent-loop-testkit'
+import { MemorySessionDataService, createInboxStub, createLiveSession } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { Context } from '@deepseek-ai/cordis'
 import AgentRegistry, { type Agent } from '@deepseek-ai/dsh-agent'
 import { ToolCallId } from '@deepseek-ai/dsh-llm'
-import SessionStore, { SessionId } from '@deepseek-ai/dsh-session'
+import { SessionId } from '@deepseek-ai/dsh-session'
+import SessionStore from '@deepseek-ai/dsh-session-store'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
-import * as NativeToolExecutor from '@deepseek-ai/dsh-tool-executor-native'
+import * as NativeToolRegistry from '@deepseek-ai/dsh-tool-registry-native'
 import ToolRuntime, { defineTool, type ToolExecutionResult } from '@deepseek-ai/dsh-tools'
 import ApprovalService, { type ApprovalRequest } from '@deepseek-ai/dsh-user-approval'
 import { AssistantPolicyService, isAutoReviewEscalation as peerRecognizesEscalation } from '@dsh-ray/assistant-policy'
@@ -54,7 +55,7 @@ async function registerAgent(ctx: Context, sessionId: string, input: {
   argumentsJson: string
 }): Promise<Agent> {
   const id = SessionId(sessionId)
-  const session = ctx.sessions.create(id, { meta: { cwd: '/work/alpha', agentPreset: 'primary' } })
+  const session = await createLiveSession(ctx, { id, meta: { cwd: '/work/alpha', agentPreset: 'primary' } })
   const agent: Agent = {
     id,
     options: {},
@@ -92,13 +93,14 @@ async function fixture(adapterOutcome: DeliveryToolApprovalOutcome, options: {
   roots.push(root)
   const ctx = new Context()
   contexts.add(ctx)
-  await ctx.plugin(SystemPrompt)
-  await ctx.plugin(SessionStore)
+  await ctx.plugin(MemorySessionDataService)
   await ctx.plugin(SessionProjectionRegistry)
+  await ctx.plugin(SessionStore)
+  await ctx.plugin(SystemPrompt)
   await ctx.plugin(AgentRegistry)
   await ctx.plugin(ApprovalService, { policy: 'ask' })
   await ctx.plugin(ToolRuntime)
-  await ctx.plugin(NativeToolExecutor)
+  await ctx.plugin(NativeToolRegistry)
   const nativeAnswerer = vi.fn(async () => 'unavailable' as const)
   if (options.nativeFirst) ctx.on('approval/request', nativeAnswerer)
   // Variable imports keep this runtime duplication fixture out of Delivery's

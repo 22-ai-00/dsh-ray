@@ -1,11 +1,13 @@
-import { createInboxStub } from '@deepseek-ai/dsh-agent-loop-testkit'
+import { createInboxStub, MemorySessionDataService } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { Context } from '@deepseek-ai/cordis'
 import { agentEvents, type Agent } from '@deepseek-ai/dsh-agent'
 import { ToolCallId } from '@deepseek-ai/dsh-llm'
-import { Session, SessionId, SESSION_FORMAT_VERSION } from '@deepseek-ai/dsh-session'
+import { SessionId, SessionLogOffset, SESSION_FORMAT_VERSION } from '@deepseek-ai/dsh-session'
+import { SessionProjectionRegistry } from '@deepseek-ai/dsh-session-projection'
+import { Session } from '@deepseek-ai/dsh-session-store'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
-import ToolRuntime, { type ToolBatchInput } from '@deepseek-ai/dsh-tools'
-import * as NativeToolExecutor from '@deepseek-ai/dsh-tool-executor-native'
+import ToolRuntime, { projectToolSchema, type ToolBatchInput } from '@deepseek-ai/dsh-tools'
+import * as NativeToolRegistry from '@deepseek-ai/dsh-tool-registry-native'
 import { AssistantPolicyService, setApprovalReviewer } from '@dsh-ray/assistant-policy'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -26,14 +28,22 @@ afterEach(async () => {
 
 function agent(): Agent {
   const id = SessionId(`evolution-tool-agent-${Math.random()}`)
-  const session = Session.create(id, [], {
-    version: SESSION_FORMAT_VERSION,
-    id,
-    createdAt: 1,
-    cwd: '/work/alpha',
-    agentPreset: 'primary',
-    isSeeded: false,
-  })
+  const session = Session.fromData(
+    new MemorySessionDataService(new Context()).replayDecodedLog({
+      header: {
+        version: SESSION_FORMAT_VERSION,
+        id,
+        createdAt: 1,
+        cwd: '/work/alpha',
+        agentPreset: 'primary',
+        isSeeded: false,
+      },
+      events: [],
+      inheritedEventCount: SessionLogOffset(0),
+      eventState: 'detached',
+    }),
+    { mode: 'create' },
+  )
   setApprovalReviewer(session, 'none')
   session.append('approval/policy', { policy: 'never' })
   const append = session.append as unknown as (type: string, data: unknown) => unknown
@@ -61,9 +71,11 @@ async function harness(options: { autonomousRollback?: boolean } = {}) {
   const root = await mkdtemp(join(tmpdir(), 'assistant-evolution-tools-'))
   temporaryRoots.push(root)
   const ctx = new Context()
+  await ctx.plugin(MemorySessionDataService)
+  await ctx.plugin(SessionProjectionRegistry)
   await ctx.plugin(SystemPrompt)
   await ctx.plugin(ToolRuntime)
-  await ctx.plugin(NativeToolExecutor)
+  await ctx.plugin(NativeToolRegistry)
   await ctx.plugin(AssistantPolicyService, {
     databasePath: join(root, 'policy.sqlite'),
     rules: [
@@ -216,24 +228,24 @@ async function recordAttributedFailures(ctx: Context, rule: Awaited<ReturnType<t
 describe('assistant evolution tools', () => {
   test('registers seven bounded evolution tools', async () => {
     const { ctx } = await harness()
-    expect(ctx.tools.schemas().map(schema => schema.name).filter(name => name.startsWith('evolution_')).sort())
+    expect(ctx.tools.getAll().map(def => def.name).filter(name => name.startsWith('evolution_')).sort())
       .toEqual([
         'evolution_adoption_propose', 'evolution_adoption_review',
         'evolution_observe', 'evolution_propose', 'evolution_review', 'evolution_rollback', 'evolution_undo',
       ])
-    const rollback = ctx.tools.schemas().find(schema => schema.name === 'evolution_rollback')
-    const parameters = rollback!.parameters as { properties: Record<string, unknown> }
+    const rollback = projectToolSchema(ctx.tools.get('evolution_rollback')!, false)
+    const parameters = rollback.parameters as { properties: Record<string, unknown> }
     expect(Object.keys(parameters.properties).sort())
       .toEqual(['expected_version', 'rule_id'])
-    const undo = ctx.tools.schemas().find(schema => schema.name === 'evolution_undo')
-    const undoParameters = undo!.parameters as { properties: Record<string, unknown> }
+    const undo = projectToolSchema(ctx.tools.get('evolution_undo')!, false)
+    const undoParameters = undo.parameters as { properties: Record<string, unknown> }
     expect(Object.keys(undoParameters.properties).sort())
       .toEqual(['expected_version', 'operation_id', 'rule_id'])
-    const analystReview = ctx.tools.schemas().find(schema => schema.name === 'evolution_adoption_review')
-    const analystReviewParameters = analystReview!.parameters as { properties: Record<string, unknown> }
+    const analystReview = projectToolSchema(ctx.tools.get('evolution_adoption_review')!, false)
+    const analystReviewParameters = analystReview.parameters as { properties: Record<string, unknown> }
     expect(Object.keys(analystReviewParameters.properties)).toEqual([])
-    const analystPropose = ctx.tools.schemas().find(schema => schema.name === 'evolution_adoption_propose')
-    const analystProposeParameters = analystPropose!.parameters as { properties: Record<string, unknown> }
+    const analystPropose = projectToolSchema(ctx.tools.get('evolution_adoption_propose')!, false)
+    const analystProposeParameters = analystPropose.parameters as { properties: Record<string, unknown> }
     expect(Object.keys(analystProposeParameters.properties).sort()).toEqual(['guidance', 'review_token'])
     await ctx.fiber.restart()
   })

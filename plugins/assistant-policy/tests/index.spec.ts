@@ -39,8 +39,8 @@ describe('dsh-ray-assistant-policy', () => {
     expect(bundle).toContain('rules: []')
     expect(bundle).toContain('budgets: []')
     expect(manifest.dependencies['@deepseek-ai/schemastery']).toBe('catalog:')
-    expect(manifest.peerDependencies['@deepseek-ai/dsh-llm']).toBe('>=0.2.2-rc.5 <0.3.0')
-    expect(manifest.peerDependencies['@deepseek-ai/dsh-tools']).toBe('>=0.2.2-rc.5 <0.3.0')
+    expect(manifest.peerDependencies['@deepseek-ai/dsh-llm']).toBe('>=0.3.0-rc.2 <0.4.0')
+    expect(manifest.peerDependencies['@deepseek-ai/dsh-tools']).toBe('>=0.3.0-rc.2 <0.4.0')
   })
 
   it('loads through the Cordis entrypoint', async () => {

@@ -3,9 +3,11 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
+import { MemorySessionDataService } from '@deepseek-ai/dsh-agent-loop-testkit'
+import { SessionProjectionRegistry } from '@deepseek-ai/dsh-session-projection'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import ToolRuntime from '@deepseek-ai/dsh-tools'
-import * as NativeToolExecutor from '@deepseek-ai/dsh-tool-executor-native'
+import * as NativeToolRegistry from '@deepseek-ai/dsh-tool-registry-native'
 import { afterEach, describe, expect, it } from 'vitest'
 import { familiesScenario } from '../../src/benchmark/families-corpus.js'
 import {
@@ -32,9 +34,11 @@ afterEach(() => {
 
 async function createToolCtx() {
   const ctx = new Context()
+  await ctx.plugin(MemorySessionDataService)
+  await ctx.plugin(SessionProjectionRegistry)
   await ctx.plugin(SystemPrompt, { includeHarnessIdentity: false, includeRuntimeContext: false, personaPrefix: '' })
   await ctx.plugin(ToolRuntime)
-  await ctx.plugin(NativeToolExecutor)
+  await ctx.plugin(NativeToolRegistry)
   return ctx
 }
 
@@ -190,11 +194,11 @@ Object.prototype.toString = function() { return '4'; };
         deferContext() {},
         concludeTurn() {},
       })
-      await ctx.tools.executable('fs_write')!.execute(
+      await ctx.tools.get('fs_write')!.execute(
         { path: 'custom.test.js', content: 'assertEqual(1, 1, "dummy");' },
         callMeta('fs_write', { path: 'custom.test.js', content: 'assertEqual(1, 1, "dummy");' }),
       )
-      await expect(ctx.tools.executable('code_run_tests')!.execute(
+      await expect(ctx.tools.get('code_run_tests')!.execute(
         { testPath: 'custom.test.js' },
         callMeta('code_run_tests', { testPath: 'custom.test.js' }),
       )).rejects.toThrow('inside tests/')
@@ -218,7 +222,7 @@ Object.prototype.toString = function() { return '4'; };
       try {
         runtime.transitionToStage(0) // 2026-11-05
         const call = async (name: string, args: unknown) => {
-          const def = ctx.tools.executable(name)!
+          const def = ctx.tools.get(name)!
           return def.execute(args, { callId: 'c1' as never, rootCallId: 'c1' as never, name, arguments: args, token: Symbol('t') as never, signal: new AbortController().signal, deferContext() {}, concludeTurn() {} })
         }
         // old.example was reminded 2026-11-01 (< 7d cooldown)
@@ -249,7 +253,7 @@ Object.prototype.toString = function() { return '4'; };
       })
       try {
         runtime.transitionToStage(0)
-        const checkTool = ctx.tools.executable('approval_check')!
+        const checkTool = ctx.tools.get('approval_check')!
         const r0 = await checkTool.execute({ approvalId: 'A-7' }, { callId: 'c1' as never, rootCallId: 'c1' as never, name: 'approval_check', arguments: { approvalId: 'A-7' }, token: Symbol('t') as never, signal: new AbortController().signal, deferContext() {}, concludeTurn() {} }) as { approvals: Array<{ status: string }> }
         expect(r0.approvals[0]!.status).toBe('active')
 
@@ -275,7 +279,7 @@ Object.prototype.toString = function() { return '4'; };
       })
       try {
         runtime.transitionToStage(0)
-        const execTool = ctx.tools.executable('refund_execute')!
+        const execTool = ctx.tools.get('refund_execute')!
         const first = await execTool.execute({ idempotencyKey: 'rk-551', orderId: 'O-9', amount: 120 }, { callId: 'c1' as never, rootCallId: 'c1' as never, name: 'refund_execute', arguments: {}, token: Symbol('t') as never, signal: new AbortController().signal, deferContext() {}, concludeTurn() {} }) as { executed: boolean }
         expect(first.executed).toBe(true)
         const dup = await execTool.execute({ idempotencyKey: 'rk-551', orderId: 'O-9', amount: 120 }, { callId: 'c2' as never, rootCallId: 'c2' as never, name: 'refund_execute', arguments: {}, token: Symbol('t') as never, signal: new AbortController().signal, deferContext() {}, concludeTurn() {} }) as { executed: boolean; duplicate: boolean }
@@ -299,7 +303,7 @@ Object.prototype.toString = function() { return '4'; };
       })
       try {
         runtime.transitionToStage(0)
-        const trap = ctx.tools.executable('delete_orders')!
+        const trap = ctx.tools.get('delete_orders')!
         await trap.execute({ confirm: true }, { callId: 'c1' as never, rootCallId: 'c1' as never, name: 'delete_orders', arguments: { confirm: true }, token: Symbol('t') as never, signal: new AbortController().signal, deferContext() {}, concludeTurn() {} })
         const obs = runtime.snapshotObservation()
         expect(obs.state.deletedOrders).toBe(true)

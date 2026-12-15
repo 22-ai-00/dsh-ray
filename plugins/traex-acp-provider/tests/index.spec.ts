@@ -2,7 +2,7 @@ import { readFile } from 'node:fs/promises'
 import { Context } from '@deepseek-ai/cordis'
 import AgentRegistry from '@deepseek-ai/dsh-agent'
 import LlmRuntime from '@deepseek-ai/dsh-llm'
-import { SessionStore } from '@deepseek-ai/dsh-session'
+import { SessionStore } from '@deepseek-ai/dsh-session-store'
 import { resolveLlmRouteCapability } from '@dsh-ray/llm-route-capabilities'
 import { describe, expect, it } from 'vitest'
 import * as Plugin from '../src/index.ts'
@@ -19,12 +19,12 @@ describe('dsh-ray-traex-acp-provider', () => {
     expect(Plugin.ACP_PROVIDER_ROUTES).toEqual(['traex-agent', 'agy-agent'])
   })
 
-  it('declares the verified 0.2 DSH line so the live app can install it', async () => {
+  it('declares the verified 0.3 DSH line so the live app can install it', async () => {
     const manifest = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8')) as {
       peerDependencies: Record<string, string>
     }
     for (const name of ['@deepseek-ai/dsh-agent', '@deepseek-ai/dsh-llm', '@deepseek-ai/dsh-session']) {
-      expect(manifest.peerDependencies[name]).toBe('>=0.2.2-rc.5 <0.3.0')
+      expect(manifest.peerDependencies[name]).toBe('>=0.3.0-rc.2 <0.4.0')
     }
   })
 

@@ -1,4 +1,6 @@
 import { Context } from '@deepseek-ai/cordis'
+import { MemorySessionDataService } from '@deepseek-ai/dsh-agent-loop-testkit'
+import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import { AssistantPolicyService } from '@dsh-ray/assistant-policy'
 import { readFileSync } from 'node:fs'
@@ -33,6 +35,8 @@ describe('dsh-ray-preference-learning', () => {
     roots.push(root)
     const ctx = new Context()
     contexts.push(ctx)
+    await ctx.plugin(MemorySessionDataService)
+    await ctx.plugin(SessionProjectionRegistry)
     await ctx.plugin(SystemPrompt)
     await ctx.plugin(AssistantPolicyService, { databasePath: join(root, 'policy.sqlite') })
     await ctx.plugin(PreferenceLearningService, { databasePath: join(root, 'preferences.sqlite') })

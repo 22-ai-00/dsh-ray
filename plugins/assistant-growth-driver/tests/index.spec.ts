@@ -241,22 +241,22 @@ class FakePtcRuntime {
   }
   async release(): Promise<void> { this.releases += 1 }
   async run(spec: { program: string; bindings: ReadonlyArray<{ global: string; functions: Record<string, (args: unknown) => Promise<unknown>> }> }):
-  Promise<{ logs: string[]; value?: unknown; error?: { kind: string; message: string } }> {
+  Promise<{ output: Array<{ type: 'text'; text: string }>; value?: unknown; error?: { kind: string; message: string } }> {
     this.programs.push(spec.program)
     const tools = spec.bindings.find(namespace => namespace.global === 'tools')?.functions
     const match = /^await\s+tools\.([A-Za-z0-9_]+)\((.*)\)$/su.exec(spec.program.trim())
     if (tools === undefined || match === null) {
-      return { logs: [], error: { kind: 'exception', message: 'fake PTC runtime expects one awaited tools call' } }
+      return { output: [], error: { kind: 'exception', message: 'fake PTC runtime expects one awaited tools call' } }
     }
     let args: unknown
     try { args = match[2]!.trim() === '' ? {} : JSON.parse(match[2]!) } catch {
-      return { logs: [], error: { kind: 'exception', message: 'fake PTC runtime could not parse call arguments' } }
+      return { output: [], error: { kind: 'exception', message: 'fake PTC runtime could not parse call arguments' } }
     }
     try {
       const value = await tools[match[1]!]!(args)
-      return { logs: [], value: JSON.parse(JSON.stringify(value ?? null)) as unknown }
+      return { output: [], value: JSON.parse(JSON.stringify(value ?? null)) as unknown }
     } catch (error) {
-      return { logs: [], error: { kind: 'exception', message: error instanceof Error ? error.message : String(error) } }
+      return { output: [], error: { kind: 'exception', message: error instanceof Error ? error.message : String(error) } }
     }
   }
 }
@@ -404,8 +404,8 @@ async function mount(opts: MountOptions = {}): Promise<Harness> {
   // taken against the real post-plugin surface.
   if (opts.registerSkills !== false && opts.withPolicy !== false) {
     await vi.waitFor(() => {
-      const tools = ctx.get('tools' as never) as { schemas: () => Array<{ name: string }> } | undefined
-      if (tools === undefined || !tools.schemas().some(schema => schema.name === 'skill_save')) {
+      const tools = ctx.get('tools' as never) as { getAll: () => Array<{ name: string }> } | undefined
+      if (tools === undefined || !tools.getAll().some(schema => schema.name === 'skill_save')) {
         throw new Error('assistant-skills global tools not registered yet')
       }
     }, { timeout: 2_000 })

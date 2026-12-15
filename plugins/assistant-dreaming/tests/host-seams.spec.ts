@@ -58,7 +58,7 @@ describe('assistant-dreaming onIdeaChange host seam', () => {
     ctx.provide('assistantSkills' as never, { inspectOwnerActiveSkills: () => [], inspectOwnerSkillCandidates: () => [] } as never)
     ctx.provide('agents' as never, {} as never)
     ctx.provide('sessions' as never, { flush: async () => {} } as never)
-    ctx.provide('tools' as never, { schemas: () => [] } as never)
+    ctx.provide('tools' as never, { getAll: () => [] } as never)
 
     await ctx.plugin(AssistantDreamingService, { databasePath: join(workspace, 'dream.sqlite') } as never)
     const unsub = ctx.assistantDreaming.onIdeaChange(() => {})
@@ -116,7 +116,7 @@ describe('assistant-dreaming onIdeaChange host seam', () => {
           tools: {
             register: (definition: unknown) => { submit = definition as typeof submit },
             restrict: () => {},
-            schemas: () => [{ name: 'dream_submit_ideas' }],
+            getAll: () => [{ name: 'dream_submit_ideas' }],
             guard: () => {},
           },
         }
@@ -141,7 +141,7 @@ describe('assistant-dreaming onIdeaChange host seam', () => {
       },
     } as never)
     ctx.provide('sessions' as never, { flush: async () => {} } as never)
-    ctx.provide('tools' as never, { schemas: () => [] } as never)
+    ctx.provide('tools' as never, { getAll: () => [] } as never)
 
     await ctx.plugin(AssistantDreamingService, {
       enabled: true,

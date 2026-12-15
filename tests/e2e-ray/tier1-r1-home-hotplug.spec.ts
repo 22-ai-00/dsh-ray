@@ -6,6 +6,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { pathToFileURL } from 'node:url'
 import { promisify } from 'node:util'
 import { Context } from '@deepseek-ai/cordis'
+import { createLiveSession } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { createAssistantMessage, createUserMessage, ToolCallId } from '@deepseek-ai/dsh-llm'
 import { SessionId, type Session } from '@deepseek-ai/dsh-session'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -148,11 +149,6 @@ async function execE2eTool(
     }
   }
   try {
-    const toolSet = await h.ctx.tools.resolve({
-      agent: agent as never,
-      modelSelection: { provider: 'mock', model: 'ray-fast' } as never,
-      signal,
-    })
     const batch = await h.ctx.tools.execute({
       calls: [
         {
@@ -163,7 +159,6 @@ async function execE2eTool(
         },
       ],
       agent: agent as never,
-      toolSet,
       signal,
     })
     const first = batch.results[0]?.result
@@ -428,7 +423,8 @@ describe('Tier 1 R1: Repo-Independent Ray Home, Migration & Standalone Hotplug (
       })
       harnesses.push(h)
 
-      const session = h.ctx.sessions.create(SessionId('owner-snap-1'), {
+      const session = await createLiveSession(h.ctx, {
+        id: SessionId('owner-snap-1'),
         meta: { cwd: ws.workspace, agentPreset: 'standard' },
       })
       h.policy?.raySelf?.setSessionRole(String(session.id), 'front-consciousness')
@@ -1554,7 +1550,7 @@ describe('Tier 1 R1: Repo-Independent Ray Home, Migration & Standalone Hotplug (
       const hB = await createRayCordisHarness({ workspace: wsB, personalMemory: true })
       harnesses.push(hA, hB)
 
-      const sessA = hA.ctx.sessions.create(SessionId('sess-a-1'), { meta: { cwd: wsA.workspace, agentPreset: 'standard' } })
+      const sessA = await createLiveSession(hA.ctx, { id: SessionId('sess-a-1'), meta: { cwd: wsA.workspace, agentPreset: 'standard' } })
       hA.policy!.raySelf!.setSessionRole('sess-a-1', 'front-consciousness')
       hA.policy!.raySelf!.tryConsumeFreeEnergy(1_234, 'e2e-clone-energy', 'sess-a-1')
       appendE2eTurn(sessA, 1, '机器A秘密关键词-X99', '收到 X99')
@@ -1990,7 +1986,7 @@ describe('Tier 1 R1: Repo-Independent Ray Home, Migration & Standalone Hotplug (
       const hB = await createRayCordisHarness({ workspace: wsB, personalMemory: true })
       harnesses.push(hA, hB)
 
-      const sessA = hA.ctx.sessions.create(SessionId('teach-ep-a'), { meta: { cwd: wsA.workspace, agentPreset: 'standard' } })
+      const sessA = await createLiveSession(hA.ctx, { id: SessionId('teach-ep-a'), meta: { cwd: wsA.workspace, agentPreset: 'standard' } })
       hA.policy!.raySelf!.setSessionRole('teach-ep-a', 'front-consciousness')
       appendE2eTurn(sessA, 1, '老师传授关键词-Lotus77', '已掌握 Lotus77 经验')
       await hA.ctx.sessionPersistence.flush()

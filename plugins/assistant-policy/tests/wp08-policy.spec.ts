@@ -5,7 +5,8 @@ import { DatabaseSync } from 'node:sqlite'
 import { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { createInboxStub } from '@deepseek-ai/dsh-agent-loop-testkit'
-import { Session, SessionId, SESSION_FORMAT_VERSION } from '@deepseek-ai/dsh-session'
+import { SessionId, SESSION_FORMAT_VERSION } from '@deepseek-ai/dsh-session'
+import { createDetachedTestSession } from './helpers/dsh-fixture.ts'
 import type { ToolExecution } from '@deepseek-ai/dsh-tools'
 import { afterEach, describe, expect, test } from 'vitest'
 import * as entrypoint from '../src/index.ts'
@@ -41,7 +42,7 @@ const baseRequest: PolicyRequest = {
 
 function makeAgent(id = 'wp08-session', preset = 'primary', cwd = '/work/alpha'): Agent {
   const sid = SessionId(id)
-  const session = Session.create(sid, [], {
+  const session = createDetachedTestSession(sid, [], {
     version: SESSION_FORMAT_VERSION,
     id: sid,
     createdAt: 1,

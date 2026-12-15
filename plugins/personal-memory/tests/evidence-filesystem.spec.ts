@@ -195,7 +195,7 @@ describe('revalidateFileEvidence', () => {
     expect(h.executeCalls[0]!.arguments).toEqual({ file_path: PATH, offset: 10, limit: 20 })
     // Nested replay preserves rootCallId and parent token, and bypasses BatchSettlement logging.
     expect(h.executeCalls[0]!.rootCallId).toBe(h.exec.rootCallId)
-    expect(h.executeCalls[0]!.parent).toBe(h.exec.token)
+    expect(h.executeCalls[0]!.parent).toEqual({ token: h.exec.token, host: undefined })
   })
 
   test('read_image happy path replays read_image with only file_path and the shared read path gate', async () => {

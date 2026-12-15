@@ -1,13 +1,15 @@
-import { createInboxStub } from '@deepseek-ai/dsh-agent-loop-testkit'
+import { createInboxStub, MemorySessionDataService } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { Context, Service } from '@deepseek-ai/cordis'
 import { type Agent } from '@deepseek-ai/dsh-agent'
-import { ToolCallId } from '@deepseek-ai/dsh-llm/brand'
-import { Session, SessionId, SESSION_FORMAT_VERSION } from '@deepseek-ai/dsh-session'
+import { ToolCallId } from '@deepseek-ai/dsh-llm'
+import { SessionId, SessionLogOffset, SESSION_FORMAT_VERSION } from '@deepseek-ai/dsh-session'
+import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
+import { Session } from '@deepseek-ai/dsh-session-store'
 import { createScope } from '@deepseek-ai/dsh-scope'
 import SkillRegistry from '@deepseek-ai/dsh-skill'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import ToolRuntime, { defineTool, type ToolDefinition, type ToolExecution } from '@deepseek-ai/dsh-tools'
-import * as NativeToolExecutor from '@deepseek-ai/dsh-tool-executor-native'
+import * as NativeToolRegistry from '@deepseek-ai/dsh-tool-registry-native'
 import { chmod, mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises'
 import { execFile } from 'node:child_process'
 import { generateKeyPairSync } from 'node:crypto'
@@ -33,7 +35,13 @@ function runRows(root: string): number { const database = new DatabaseSync(join(
 /** Real comparison claims persisted by claimComparison, independent of native write counters. */
 function comparisonRows(root: string): number { const database = new DatabaseSync(join(root, 'skills.sqlite')); try { return (database.prepare('SELECT count(*) AS count FROM skill_comparisons').get() as { count: number }).count } finally { database.close() } }
 function makeAgent(ctx: Context, workspace: string, id: string, sessionId = id): Agent {
-  const sid = SessionId(sessionId), session = Session.create(sid, [], { version: SESSION_FORMAT_VERSION, id: sid, createdAt: 1, isSeeded: false, cwd: workspace, agentPreset: 'primary' })
+  const sid = SessionId(sessionId)
+  const session = Session.fromData(new MemorySessionDataService(new Context()).replayDecodedLog({
+    header: { version: SESSION_FORMAT_VERSION, id: sid, createdAt: 1, isSeeded: false, cwd: workspace, agentPreset: 'primary' },
+    events: [],
+    inheritedEventCount: SessionLogOffset(0),
+    eventState: 'detached',
+  }), { mode: 'create' })
   const value: Agent = { id: SessionId(id), options: { provider: 'fixture', model: 'fixture' }, model: { current: () => ({ provider: 'fixture', model: 'fixture' }), select: () => {} }, session,
     inbox: createInboxStub(), ctx: undefined as unknown as Context,
     status: 'idle', cancel() {}, whenIdle: async () => {}, runMaintenance: task => task(new AbortController().signal), send() {}, followup() {}, steer() {}, inject() {} }
@@ -125,7 +133,7 @@ async function fixture(twoSteps = false, comparison = false, ownerAgentId = 'own
     onTrustedTaskChange: (listener: (notice: unknown) => void) => { canonicalListeners.add(listener); return () => canonicalListeners.delete(listener) },
   } as never)
   await new Promise<void>(resolve => setImmediate(resolve))
-  await ctx.plugin(SystemPrompt); await ctx.plugin(ToolRuntime); await ctx.plugin(NativeToolExecutor); await ctx.plugin(SkillRegistry)
+  await ctx.plugin(MemorySessionDataService); await ctx.plugin(SessionProjectionRegistry); await ctx.plugin(SystemPrompt); await ctx.plugin(ToolRuntime); await ctx.plugin(NativeToolRegistry); await ctx.plugin(SkillRegistry)
   ctx.tools.register(defineTool({ name: 'write', description: 'Fixture filesystem writer', parameters: comparison ? { file_path: { type: 'string', required: true }, content: { type: 'string', required: true } } : { file: { type: 'string', required: true }, data: { type: 'string', required: true } },
     output: { schema: { type: 'string' }, render: (_args, value) => [{ type: 'text', text: value }] }, execute: async (args, runtime) => { count++; if (writeGate) await (ignoreWriteAbort ? writeGate : Promise.race([writeGate, new Promise<void>((_resolve, reject) => runtime.signal.addEventListener('abort', () => reject(runtime.signal.reason), { once: true }))])); await writeFile(join(root, comparison ? args.file_path as string : args.file as string), comparison ? args.content as string : args.data as string); if (revokeAfterWrite) live = false; return 'written' } }))
   if (sourceTool === 'isolation_run') ctx.tools.register(defineTool({ name: 'isolation_run', description: 'Fixture isolated execution marker', parameters: { data: { type: 'string', required: true } }, output: { schema: { type: 'string' }, render: (_args, value) => [{ type: 'text', text: value }] }, execute: async () => 'isolated' }))
@@ -2478,9 +2486,11 @@ test('M3.3b: defaults allowedTools to read/glob/grep/write/edit OOTB while prese
     }),
   } as never)
   await new Promise<void>(resolve => setImmediate(resolve))
+  await ctx.plugin(MemorySessionDataService)
+  await ctx.plugin(SessionProjectionRegistry)
   await ctx.plugin(SystemPrompt)
   await ctx.plugin(ToolRuntime)
-  await ctx.plugin(NativeToolExecutor)
+  await ctx.plugin(NativeToolRegistry)
   await ctx.plugin(SkillRegistry)
   const dispatches: string[] = []
   ctx.tools.register(defineTool({
@@ -2556,9 +2566,11 @@ test('M3.3b: defaults allowedTools to read/glob/grep/write/edit OOTB while prese
     inspectVerifiedWorkflowSource: () => ({ ...source, scope: roScope }),
   } as never)
   await new Promise<void>(resolve => setImmediate(resolve))
+  await readOnlyCtx.plugin(MemorySessionDataService)
+  await readOnlyCtx.plugin(SessionProjectionRegistry)
   await readOnlyCtx.plugin(SystemPrompt)
   await readOnlyCtx.plugin(ToolRuntime)
-  await readOnlyCtx.plugin(NativeToolExecutor)
+  await readOnlyCtx.plugin(NativeToolRegistry)
   await readOnlyCtx.plugin(SkillRegistry)
   await readOnlyCtx.plugin(AssistantSkillsService, { databasePath: join(readOnlyRoot, 'skills.sqlite'), allowedTools: ['read'] })
   await expect.poll(() => readOnlyCtx.tools.get('skill_save')).toBeDefined()

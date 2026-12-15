@@ -1,4 +1,3 @@
-import { createInboxStub } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -6,14 +5,19 @@ import { DatabaseSync } from 'node:sqlite'
 import { Context } from '@deepseek-ai/cordis'
 import { agentEvents, type Agent } from '@deepseek-ai/dsh-agent'
 import AgentLoop from '@deepseek-ai/dsh-agent-loop'
-import { mountAgentLoopTestDependencies } from '@deepseek-ai/dsh-agent-loop-testkit'
+import {
+  createInboxStub,
+  MemorySessionDataService,
+  mountAgentLoopTestDependencies,
+} from '@deepseek-ai/dsh-agent-loop-testkit'
 import {
   LlmAdapter,
   ToolCallId,
   type GenerateOptions,
   type StreamChunk,
 } from '@deepseek-ai/dsh-llm'
-import { Session, SessionId, SESSION_FORMAT_VERSION, type UserMessage } from '@deepseek-ai/dsh-session'
+import { SessionId, SessionLogOffset, SESSION_FORMAT_VERSION, type UserMessage } from '@deepseek-ai/dsh-session'
+import { Session } from '@deepseek-ai/dsh-session-store'
 import {
   acceptanceDigest,
   goalDefinitionSituation,
@@ -244,14 +248,22 @@ interface Target {
  */
 function foregroundSession(workspace: string, id: string): { agent: Agent; injections: UserMessage[] } {
   const sessionId = SessionId(`foreground-runner-${id}-${Math.random()}`)
-  const session = Session.create(sessionId, [], {
-    version: SESSION_FORMAT_VERSION,
-    id: sessionId,
-    createdAt: 1,
-    cwd: workspace,
-    agentPreset: PRESET,
-    isSeeded: false,
-  })
+  const session = Session.fromData(
+    new MemorySessionDataService(new Context()).replayDecodedLog({
+      header: {
+        version: SESSION_FORMAT_VERSION,
+        id: sessionId,
+        createdAt: 1,
+        cwd: workspace,
+        agentPreset: PRESET,
+        isSeeded: false,
+      },
+      events: [],
+      inheritedEventCount: SessionLogOffset(0),
+      eventState: 'detached',
+    }),
+    { mode: 'create' },
+  )
   const injections: UserMessage[] = []
   const agent: Agent = {
     id: sessionId,

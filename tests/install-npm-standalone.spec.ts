@@ -91,9 +91,23 @@ async function startAssetServer() {
 async function createStandaloneInstallerCopy(): Promise<string> {
   // Place only install-npm.sh in an empty directory outside the repo so
   // SCRIPT_DIRECTORY/common.sh is absent and the remote download path runs.
+  // Before release:prepare runs, install-npm.sh still carries the last released
+  // current.pinnedHostVersion while common.sh carries the next baseline; align
+  // the temp copy to common.sh so standalone download tests exercise the branch
+  // under test.
   const dir = await trackTempDir(tmpdir(), 'dsh-standalone-script-')
   const scriptPath = join(dir, 'install-npm.sh')
-  await copyFile(join(installDirectory, 'install-npm.sh'), scriptPath)
+  const commonSource = await readFile(join(installDirectory, 'common.sh'), 'utf8')
+  const pinnedVersion = /^DSH_RAY_SOURCE_PINNED_HOST_VERSION='([^']+)'/mu.exec(commonSource)?.[1]
+  const verifiedRange = /^\s*DSH_RAY_VERIFIED_HOST_RANGE='([^']+)'/mu.exec(commonSource)?.[1]
+  let scriptSource = await readFile(join(installDirectory, 'install-npm.sh'), 'utf8')
+  if (pinnedVersion !== undefined) {
+    scriptSource = scriptSource.replace(/^DSH_RAY_PINNED_HOST_VERSION='[^']+'/mu, `DSH_RAY_PINNED_HOST_VERSION='${pinnedVersion}'`)
+  }
+  if (verifiedRange !== undefined) {
+    scriptSource = scriptSource.replace(/^DSH_RAY_PINNED_VERIFIED_HOST_RANGE='[^']+'/mu, `DSH_RAY_PINNED_VERIFIED_HOST_RANGE='${verifiedRange}'`)
+  }
+  await writeFile(scriptPath, scriptSource, 'utf8')
   await chmod(scriptPath, 0o755)
   return scriptPath
 }
@@ -108,14 +122,14 @@ async function createFakeDshHost(root: string, binDir: string): Promise<string> 
   ])
   await writeFile(join(dshDir, 'package.json'), JSON.stringify({
     name: '@deepseek-ai/dsh',
-    version: '0.2.2-rc.5',
+    version: '0.3.0-rc.2',
     type: 'module',
     bin: { dsh: 'lib/bin.js' },
-    dependencies: { '@deepseek-ai/dsh-plugin-manager': '0.2.2-rc.5' },
+    dependencies: { '@deepseek-ai/dsh-plugin-manager': '0.3.0-rc.2' },
   }), 'utf8')
   await writeFile(join(managerDir, 'package.json'), JSON.stringify({
     name: '@deepseek-ai/dsh-plugin-manager',
-    version: '0.2.2-rc.5',
+    version: '0.3.0-rc.2',
     dependencies: { yaml: '^2.9.0' },
   }), 'utf8')
   await cp(yamlPackageRoot, join(managerDir, 'node_modules', 'yaml'), { recursive: true })
@@ -132,7 +146,7 @@ if (logPath) {
   appendFileSync(logPath, JSON.stringify({ args, ci: process.env.CI ?? null }) + '\\n')
 }
 if (args[0] === '--version') {
-  process.stdout.write('0.2.2-rc.5\\n')
+  process.stdout.write('0.3.0-rc.2\\n')
   process.exit(0)
 }
 if (args.includes('--dump-config')) {

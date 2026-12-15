@@ -242,7 +242,7 @@ test('a real frozen continuation rejects hidden raw TEXT tails before wake while
       inspectSystemOwned:()=>{if(!definition) throw Object.assign(new Error('not found'),{code:'not-found'});return {owner:CONTINUATION_OWNER,automationId:'continuation-worker',automationStatus:'active',definitionHash:continuationDefinitionHash(definition),definitionVersion:1}},
       inspectSystemOwnedActivation:()=>{if(!definition) throw new Error('definition unavailable');return {definitionHash:continuationDefinitionHash(definition),activationNonce:definition.execution.activationNonce,ownerRouteId:config.scope!.ownerRouteId}},
       inspectProductionOccurrence:()=>production}
-    const context={get:(name:string)=>({assistantAutomations:automations,assistantDelivery:{validateOwnerRoute:()=>owner},assistantPolicy:f.policy.service})[name as 'assistantAutomations'],tools:{schemas:()=>schemas}} as unknown as Context
+    const context={get:(name:string)=>({assistantAutomations:automations,assistantDelivery:{validateOwnerRoute:()=>owner},assistantPolicy:f.policy.service})[name as 'assistantAutomations'],tools:{getAll:()=>schemas}} as unknown as Context
     runtime=new WorkItemContinuation(context,config,f.store,{assertOwner:()=>owner,assertMandate:()=>{},wake:()=>false})
     runtime.start()
     const source={sourceDigest:'f'.repeat(64),inputText:'original\0input😀',modelSelection:{provider:'human-provider',model:'human-model',reasoningEffort:'high'}}

@@ -1,10 +1,9 @@
 import { createHash } from 'node:crypto'
 import { chmod, mkdir, mkdtemp, readFile, realpath, readdir, rename, rm, symlink, writeFile } from 'node:fs/promises'
-import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { describe, expect, test } from 'vitest'
-import { entryListSchema } from '@deepseek-ai/cordis-plugin-include'
+import { parseEntryYaml } from '@deepseek-ai/cordis-plugin-include'
 import { ControlPlaneStore, loadTrustConfig, runtimeConfigDigest, validateSourceAdoptionAuthorityConfig } from '@dsh-ray/plugin-control-plane'
 
 import { prepareRsiAuthorityResources } from '../src/rsi-authority-resources.ts'
@@ -12,10 +11,6 @@ import { compileRsiAuthorityConfigs } from '../src/rsi-authority-config.ts'
 import { collectRsiInstalledInputs, resolveInstalledRsiDsh, RsiInstalledInputsUnavailableError } from '../src/rsi-install-inputs.ts'
 import type { RsiSourceWorkspace } from '../src/rsi-source.ts'
 import { rsiBootstrapFixture } from './fixtures/rsi-bootstrap.ts'
-
-const require = createRequire(import.meta.url)
-const loaderRequire = createRequire(require.resolve('@deepseek-ai/cordis-plugin-include/package.json'))
-const loaderYaml = loaderRequire('js-yaml') as { load(source: string, options: { schema: unknown }): unknown }
 
 async function file(path: string, value: string, mode = 0o600): Promise<void> {
   await mkdir(dirname(path), { recursive: true })
@@ -113,7 +108,7 @@ describe('installed owner setup input capture', () => {
           `node_modules/@dsh-ray/${name}/cordis.patch.yml`, `node_modules/@dsh-ray/${name}/lib/entry.js`]),
         ...['personal-memory'].flatMap(name => [`node_modules/@dsh-ray/${name}/package.json`,
           `node_modules/@dsh-ray/${name}/cordis.patch.yml`, `node_modules/@dsh-ray/${name}/lib/entry.js`])])
-      const loader = loaderYaml.load(data.effective, { schema: entryListSchema }) as Array<{ id: string; config: unknown }>
+      const loader = parseEntryYaml(data.effective) as Array<{ id: string; config: unknown }>
       for (const target of result.observerTargets) {
         const raw = loader.find(row => row.id === target.entryId)!.config
         expect(target.configDigest).toBe(runtimeConfigDigest(raw))

@@ -1,18 +1,19 @@
 import { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import { createInboxStub } from '@deepseek-ai/dsh-agent-loop-testkit'
-import { ToolCallId } from '@deepseek-ai/dsh-llm/brand'
+import { createInboxStub, createLiveSession, MemorySessionDataService } from '@deepseek-ai/dsh-agent-loop-testkit'
+import { ToolCallId } from '@deepseek-ai/dsh-llm'
 import {
   KNOWN_SESSION_EVENT_TYPES,
-  Session,
   SessionId,
-  SessionStore,
   SESSION_FORMAT_VERSION,
+  type Session,
   type SessionEvent,
 } from '@deepseek-ai/dsh-session'
+import { SessionStore } from '@deepseek-ai/dsh-session-store'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
-import * as NativeToolExecutor from '@deepseek-ai/dsh-tool-executor-native'
+import * as NativeToolRegistry from '@deepseek-ai/dsh-tool-registry-native'
 import ToolRuntime, { defineTool, type ToolExecution, type ToolExecutionToken } from '@deepseek-ai/dsh-tools'
+import { createDetachedTestSession, mountSystemPromptDeps } from './helpers/dsh-fixture.ts'
 import ApprovalService from '@deepseek-ai/dsh-user-approval'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -48,7 +49,7 @@ async function serviceWithConfig(
 
 function agent(options: { cwd?: string; preset?: string } = {}): Agent {
   const id = SessionId('session-primary')
-  const session = Session.create(id, [], {
+  const session = createDetachedTestSession(id, [], {
     version: SESSION_FORMAT_VERSION,
     id,
     createdAt: 1,
@@ -149,9 +150,9 @@ describe('DSH 0.1.2-rc.1 tool guard', () => {
     const root = await mkdtemp(join(tmpdir(), 'assistant-policy-native-full-registration-'))
     temporaryRoots.push(root)
     const ctx = new Context()
-    await ctx.plugin(SystemPrompt)
-    await ctx.plugin(ToolRuntime); await ctx.plugin(NativeToolExecutor)
     provideSessionProjections(ctx)
+    await ctx.plugin(SystemPrompt)
+    await ctx.plugin(ToolRuntime); await ctx.plugin(NativeToolRegistry)
     await ctx.plugin(ApprovalService, { policy: 'ask' })
     const flush = vi.fn(async () => true)
     ctx.provide('sessions' as never, { flush, list: () => [] } as never)
@@ -201,9 +202,9 @@ describe('DSH 0.1.2-rc.1 tool guard', () => {
     const root = await mkdtemp(join(tmpdir(), 'assistant-policy-native-full-'))
     temporaryRoots.push(root)
     const ctx = new Context()
-    await ctx.plugin(SystemPrompt)
-    await ctx.plugin(ToolRuntime); await ctx.plugin(NativeToolExecutor)
     provideSessionProjections(ctx)
+    await ctx.plugin(SystemPrompt)
+    await ctx.plugin(ToolRuntime); await ctx.plugin(NativeToolRegistry)
     await ctx.plugin(ApprovalService, { policy: 'ask' })
     let startFlush!: () => void
     const flushStarted = new Promise<void>(resolve => { startFlush = resolve })
@@ -306,9 +307,9 @@ describe('DSH 0.1.2-rc.1 tool guard', () => {
 
     const createPolicyContext = async (root: string, flush: (session: Session) => Promise<boolean>) => {
       const ctx = new Context()
-      await ctx.plugin(SystemPrompt)
-      await ctx.plugin(ToolRuntime); await ctx.plugin(NativeToolExecutor)
       provideSessionProjections(ctx)
+      await ctx.plugin(SystemPrompt)
+      await ctx.plugin(ToolRuntime); await ctx.plugin(NativeToolRegistry)
       await ctx.plugin(ApprovalService, { policy: 'ask' })
       ctx.provide('sessions' as never, { flush, list: () => [] } as never)
       ctx.provide('permissionPresets' as never, {
@@ -373,9 +374,9 @@ describe('DSH 0.1.2-rc.1 tool guard', () => {
     const root = await mkdtemp(join(tmpdir(), 'assistant-policy-native-full-compensation-'))
     temporaryRoots.push(root)
     const ctx = new Context()
-    await ctx.plugin(SystemPrompt)
-    await ctx.plugin(ToolRuntime); await ctx.plugin(NativeToolExecutor)
     provideSessionProjections(ctx)
+    await ctx.plugin(SystemPrompt)
+    await ctx.plugin(ToolRuntime); await ctx.plugin(NativeToolRegistry)
     await ctx.plugin(ApprovalService, { policy: 'ask' })
     const persisted: Array<ReturnType<Session['snapshotEvents']>> = []
     const flush = vi.fn(async (session: Session) => {
@@ -433,6 +434,7 @@ describe('DSH 0.1.2-rc.1 tool guard', () => {
     const root = await mkdtemp(join(tmpdir(), 'assistant-policy-native-full-reader-loss-'))
     temporaryRoots.push(root)
     const ctx = new Context()
+    await ctx.plugin(MemorySessionDataService)
     new SessionStore(ctx)
     ctx.provide('permissionPresets' as never, {
       resolve: () => ({ sandbox: 'danger-full-access', approval: 'never', name: 'Full access' }),
@@ -443,7 +445,8 @@ describe('DSH 0.1.2-rc.1 tool guard', () => {
       databasePath: join(root, 'policy.sqlite'),
       rules: [],
     })
-    const session = ctx.sessions.create(SessionId('native-full-reader-loss'), {
+    const session = await createLiveSession(ctx, {
+      id: SessionId('native-full-reader-loss'),
       meta: { cwd: '/work/alpha', agentPreset: 'primary', delegationDepth: 0 },
     })
     session.append('permission/preset', { preset: 'legacy-full' })
@@ -483,9 +486,9 @@ describe('DSH 0.1.2-rc.1 tool guard', () => {
     const root = await mkdtemp(join(tmpdir(), 'assistant-policy-native-full-stale-compensation-'))
     temporaryRoots.push(root)
     const ctx = new Context()
-    await ctx.plugin(SystemPrompt)
-    await ctx.plugin(ToolRuntime); await ctx.plugin(NativeToolExecutor)
     provideSessionProjections(ctx)
+    await ctx.plugin(SystemPrompt)
+    await ctx.plugin(ToolRuntime); await ctx.plugin(NativeToolRegistry)
     await ctx.plugin(ApprovalService, { policy: 'ask' })
     const owner = agent({ cwd: '/work/alpha', preset: 'primary' })
     const flush = vi.fn(async () => {
@@ -544,9 +547,9 @@ describe('DSH 0.1.2-rc.1 tool guard', () => {
     const root = await mkdtemp(join(tmpdir(), 'assistant-policy-native-full-downgrade-'))
     temporaryRoots.push(root)
     const ctx = new Context()
-    await ctx.plugin(SystemPrompt)
-    await ctx.plugin(ToolRuntime); await ctx.plugin(NativeToolExecutor)
     provideSessionProjections(ctx)
+    await ctx.plugin(SystemPrompt)
+    await ctx.plugin(ToolRuntime); await ctx.plugin(NativeToolRegistry)
     await ctx.plugin(ApprovalService, { policy: 'ask' })
     let startFlush!: () => void
     const flushStarted = new Promise<void>(resolve => { startFlush = resolve })
@@ -625,9 +628,9 @@ describe('DSH 0.1.2-rc.1 tool guard', () => {
     const root = await mkdtemp(join(tmpdir(), 'assistant-policy-never-attribution-'))
     temporaryRoots.push(root)
     const ctx = new Context()
-    await ctx.plugin(SystemPrompt)
-    await ctx.plugin(ToolRuntime); await ctx.plugin(NativeToolExecutor)
     provideSessionProjections(ctx)
+    await ctx.plugin(SystemPrompt)
+    await ctx.plugin(ToolRuntime); await ctx.plugin(NativeToolRegistry)
     await ctx.plugin(ApprovalService, { policy: 'never' })
     let executions = 0
     ctx.tools.register(defineTool({
@@ -678,9 +681,9 @@ describe('DSH 0.1.2-rc.1 tool guard', () => {
     async approval => {
       const { ctx, service } = await serviceWithConfig({ toolDefaultEffect: 'allow', rules: [] })
       try {
-        await ctx.plugin(SystemPrompt)
-        await ctx.plugin(ToolRuntime); await ctx.plugin(NativeToolExecutor)
         provideSessionProjections(ctx)
+        await ctx.plugin(SystemPrompt)
+        await ctx.plugin(ToolRuntime); await ctx.plugin(NativeToolRegistry)
         await ctx.plugin(ApprovalService, { policy: 'ask' })
         let nativeAutoLive = true
         ctx.provide('permissionPresets' as never, {
@@ -735,9 +738,9 @@ describe('DSH 0.1.2-rc.1 tool guard', () => {
     async race => {
       const { ctx } = await serviceWithConfig({ toolDefaultEffect: 'allow', rules: [] })
       try {
-        await ctx.plugin(SystemPrompt)
-        await ctx.plugin(ToolRuntime); await ctx.plugin(NativeToolExecutor)
         provideSessionProjections(ctx)
+        await ctx.plugin(SystemPrompt)
+        await ctx.plugin(ToolRuntime); await ctx.plugin(NativeToolRegistry)
         await ctx.plugin(ApprovalService, { policy: 'ask' })
         const owner = agent({ cwd: '/work/alpha', preset: 'primary' })
         let native = false
@@ -811,9 +814,9 @@ describe('DSH 0.1.2-rc.1 tool guard', () => {
     const root = await mkdtemp(join(tmpdir(), 'assistant-policy-default-auto-tools-'))
     temporaryRoots.push(root)
     const ctx = new Context()
-    await ctx.plugin(SystemPrompt)
-    await ctx.plugin(ToolRuntime); await ctx.plugin(NativeToolExecutor)
     provideSessionProjections(ctx)
+    await ctx.plugin(SystemPrompt)
+    await ctx.plugin(ToolRuntime); await ctx.plugin(NativeToolRegistry)
     await ctx.plugin(ApprovalService, { policy: 'ask' })
     const executions: string[] = []
     for (const name of ['web_fetch', 'ask_user_question', 'read', 'glob', 'skill']) {
@@ -861,8 +864,9 @@ describe('DSH 0.1.2-rc.1 tool guard', () => {
     const root = await mkdtemp(join(tmpdir(), 'assistant-policy-risk-gate-'))
     temporaryRoots.push(root)
     const ctx = new Context()
+    await mountSystemPromptDeps(ctx)
     await ctx.plugin(SystemPrompt)
-    await ctx.plugin(ToolRuntime); await ctx.plugin(NativeToolExecutor)
+    await ctx.plugin(ToolRuntime); await ctx.plugin(NativeToolRegistry)
     const executions: string[] = []
     for (const name of ['read', 'future_external_tool']) {
       ctx.tools.register(defineTool({
@@ -991,8 +995,9 @@ describe('DSH 0.1.2-rc.1 tool guard', () => {
     const root = await mkdtemp(join(tmpdir(), 'assistant-policy-real-tools-'))
     temporaryRoots.push(root)
     const ctx = new Context()
+    await mountSystemPromptDeps(ctx)
     await ctx.plugin(SystemPrompt)
-    await ctx.plugin(ToolRuntime); await ctx.plugin(NativeToolExecutor)
+    await ctx.plugin(ToolRuntime); await ctx.plugin(NativeToolRegistry)
     let executions = 0
     ctx.tools.register(defineTool({
       name: 'probe',

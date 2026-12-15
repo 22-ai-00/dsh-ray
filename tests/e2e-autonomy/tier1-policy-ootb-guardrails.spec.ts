@@ -1759,11 +1759,12 @@ describe('Tier 1 — F10: Streamlined Env/Provider/Console/CLI/Installer Default
     }
   })
 
-  it('F10.6 CLI isSupportedCandidateVersion accepts >=0.2.2-rc.5 <0.3.0 and rejects out-of-range versions', () => {
-    expect(isSupportedCandidateVersion('0.2.2-rc.5')).toBe(true)
-    expect(isSupportedCandidateVersion('0.2.2-rc.6')).toBe(true)
-    expect(isSupportedCandidateVersion('0.2.3')).toBe(true)
-    expect(isSupportedCandidateVersion('0.2.2-rc.4')).toBe(false)
-    expect(isSupportedCandidateVersion('0.3.0')).toBe(false)
+  it('F10.6 CLI isSupportedCandidateVersion accepts >=0.3.0-rc.2 <0.4.0 and rejects out-of-range versions', () => {
+    expect(isSupportedCandidateVersion('0.3.0-rc.2')).toBe(true)
+    expect(isSupportedCandidateVersion('0.3.0-rc.3')).toBe(true)
+    expect(isSupportedCandidateVersion('0.3.1')).toBe(true)
+    expect(isSupportedCandidateVersion('0.2.2-rc.5')).toBe(false)
+    expect(isSupportedCandidateVersion('0.3.0-rc.1')).toBe(false)
+    expect(isSupportedCandidateVersion('0.4.0')).toBe(false)
   })
 })

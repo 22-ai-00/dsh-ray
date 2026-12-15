@@ -2,10 +2,11 @@ import { createInboxStub } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { Context } from '@deepseek-ai/cordis'
 import { type Agent } from '@deepseek-ai/dsh-agent'
 import { ToolCallId } from '@deepseek-ai/dsh-llm'
-import { Session, SessionId, SESSION_FORMAT_VERSION } from '@deepseek-ai/dsh-session'
+import { SessionId, SESSION_FORMAT_VERSION } from '@deepseek-ai/dsh-session'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
-import * as NativeToolExecutor from '@deepseek-ai/dsh-tool-executor-native'
+import * as NativeToolRegistry from '@deepseek-ai/dsh-tool-registry-native'
 import ToolRuntime from '@deepseek-ai/dsh-tools'
+import { createDetachedTestSession, mountSystemPromptDeps } from './helpers/dsh-fixture.ts'
 import { AssistantPolicyService } from '@dsh-ray/assistant-policy'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -24,7 +25,7 @@ afterEach(async () => {
 
 function agent(sessionId: string): Agent {
   const id = SessionId(sessionId)
-  const session = Session.create(id, [], { version: SESSION_FORMAT_VERSION, id, createdAt: 1,
+  const session = createDetachedTestSession(id, [], { version: SESSION_FORMAT_VERSION, id, createdAt: 1,
     cwd: '/work/alpha', isSeeded: false, agentPreset: 'primary' })
   session.append('approval/policy', { policy: 'never' })
   session.append('assistant-policy/approval-reviewer', { reviewer: 'none' })
@@ -41,9 +42,10 @@ async function harness() {
   const root = await mkdtemp(join(tmpdir(), 'assistant-delivery-reply-replay-'))
   roots.push(root)
   const ctx = new Context()
+  await mountSystemPromptDeps(ctx)
   await ctx.plugin(SystemPrompt)
   await ctx.plugin(ToolRuntime)
-  await ctx.plugin(NativeToolExecutor)
+  await ctx.plugin(NativeToolRegistry)
   await ctx.plugin(AssistantPolicyService, { databasePath: join(root, 'policy.sqlite'), rules: [
     { id: 'pair', effect: 'allow', subject: { kind: 'external', id: 'local:test' }, actions: ['pair.issue'],
       resource: { kind: 'message', id: 'pairing' }, context: { initiators: ['foreground'] } },

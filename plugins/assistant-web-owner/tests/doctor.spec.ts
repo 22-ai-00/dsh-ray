@@ -506,23 +506,23 @@ describe('autonomy doctor static readiness snapshot', () => {
   it('falls back to verified $DSH_HOME/.dsh-ray-host.json when PATH lacks dsh', async () => {
     const home = realpathSync(mkdtempSync(join(tmpdir(), 'autonomy-doctor-bound-'))); roots.push(home)
     const cacheRoot = realpathSync(mkdtempSync(join(tmpdir(), 'autonomy-doctor-cache-'))); roots.push(cacheRoot)
-    const hostRoot = join(cacheRoot, '0.2.2-rc.5', 'node_modules', '@deepseek-ai', 'dsh')
-    const bootRoot = join(cacheRoot, '0.2.2-rc.5', 'node_modules', '@deepseek-ai', 'dsh-app-boot')
-    const binDir = join(cacheRoot, '0.2.2-rc.5', 'node_modules', '.bin')
+    const hostRoot = join(cacheRoot, '0.3.0-rc.2', 'node_modules', '@deepseek-ai', 'dsh')
+    const bootRoot = join(cacheRoot, '0.3.0-rc.2', 'node_modules', '@deepseek-ai', 'dsh-app-boot')
+    const binDir = join(cacheRoot, '0.3.0-rc.2', 'node_modules', '.bin')
     mkdirSync(join(hostRoot, 'bin'), { recursive: true })
     mkdirSync(bootRoot, { recursive: true })
     mkdirSync(binDir, { recursive: true })
     const dumpPath = join(home, 'bound-dump.yml')
     writeFileSync(dumpPath, readinessBundles)
-    writeFileSync(join(hostRoot, 'package.json'), JSON.stringify({ name: '@deepseek-ai/dsh', version: '0.2.2-rc.5', bin: { dsh: 'bin/dsh.js' } }))
+    writeFileSync(join(hostRoot, 'package.json'), JSON.stringify({ name: '@deepseek-ai/dsh', version: '0.3.0-rc.2', bin: { dsh: 'bin/dsh.js' } }))
     writeFileSync(join(hostRoot, 'bin', 'dsh.js'), '#!/bin/bash\ncat "$BOUND_READINESS_FIXTURE"\n')
     chmodSync(join(hostRoot, 'bin', 'dsh.js'), 0o755)
-    writeFileSync(join(bootRoot, 'package.json'), JSON.stringify({ name: '@deepseek-ai/dsh-app-boot', version: '0.2.2-rc.5' }))
+    writeFileSync(join(bootRoot, 'package.json'), JSON.stringify({ name: '@deepseek-ai/dsh-app-boot', version: '0.3.0-rc.2' }))
     symlinkSync('../@deepseek-ai/dsh/bin/dsh.js', join(binDir, 'dsh'))
     writeFileSync(join(home, '.dsh-ray-host.json'), JSON.stringify({
       schemaVersion: 1,
       cacheRoot,
-      version: '0.2.2-rc.5',
+      version: '0.3.0-rc.2',
       receiptDigest: 'b'.repeat(64),
     }), { mode: 0o600 })
     chmodSync(join(home, '.dsh-ray-host.json'), 0o600)
@@ -549,14 +549,14 @@ describe('autonomy doctor static readiness snapshot', () => {
     }
   })
 
-  it('validates bound DSH host versions with the canonical >=0.2.2-rc.5 <0.3.0 SemVer range', () => {
-    for (const valid of ['0.2.2-rc.5', '0.2.2-rc.6', '0.2.2', '0.2.3-rc.1', '0.2.3', '0.2.10']) {
+  it('validates bound DSH host versions with the canonical >=0.3.0-rc.2 <0.4.0 SemVer range', () => {
+    for (const valid of ['0.3.0-rc.2', '0.3.0-rc.3', '0.3.0', '0.3.1-rc.1', '0.3.1', '0.3.10']) {
       expect(isSupportedHostVersion(valid), valid).toBe(true)
     }
     for (const invalid of [
-      '0.2.1-rc.2', '0.2.2-rc.1', '0.2.2-rc.4', '0.2.2-rc', '0.2.3-rc', '0.2.2-rc.a',
-      '0.2.2-rc.05', '0.02.2', '0.2.02', '0.2.2-rc.1.0', '0.2.2+build', '0.2.2-rc.5+build',
-      '0.2.3-alpha.1', '0.2.3-beta.1', '0.3.0-rc.1', '0.3.0', 'invalid',
+      '0.2.2-rc.5', '0.2.2', '0.3.0-rc.0', '0.3.0-rc.1', '0.3.0-rc', '0.3.1-rc', '0.3.0-rc.a',
+      '0.3.0-rc.02', '0.03.0', '0.3.00', '0.3.0-rc.2.0', '0.3.0+build', '0.3.0-rc.2+build',
+      '0.3.1-alpha.1', '0.3.1-beta.1', '0.4.0-rc.1', '0.4.0', 'invalid',
     ]) {
       expect(isSupportedHostVersion(invalid), invalid).toBe(false)
     }

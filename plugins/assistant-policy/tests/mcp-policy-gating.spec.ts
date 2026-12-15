@@ -14,10 +14,11 @@ import {
   type LlmResolvedModelInfo,
   type StreamChunk,
 } from '@deepseek-ai/dsh-llm'
-import { Session, SessionId, SESSION_FORMAT_VERSION, type SessionEvent } from '@deepseek-ai/dsh-session'
+import { SessionId, SESSION_FORMAT_VERSION, type Session, type SessionEvent } from '@deepseek-ai/dsh-session'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import ToolRuntime, { defineTool } from '@deepseek-ai/dsh-tools'
-import * as NativeToolExecutor from '@deepseek-ai/dsh-tool-executor-native'
+import * as NativeToolRegistry from '@deepseek-ai/dsh-tool-registry-native'
+import { createDetachedTestSession } from './helpers/dsh-fixture.ts'
 import ApprovalService from '@deepseek-ai/dsh-user-approval'
 import {
   createDefaultBodyKernel,
@@ -35,7 +36,7 @@ afterEach(async () => {
 
 function makeAgent(idStr: string, cwd: string): Agent {
   const id = SessionId(idStr)
-  const session = Session.create(id, [], {
+  const session = createDetachedTestSession(id, [], {
     version: SESSION_FORMAT_VERSION,
     id,
     createdAt: 1,
@@ -140,10 +141,10 @@ describe('Step 5: Per-server MCP policy gating, result tainting & fail-closed bo
     temporaryRoots.push(root)
 
     const ctx = new Context()
+    const bus = provideTestRuntimeDeps(ctx)
     await ctx.plugin(SystemPrompt)
     await ctx.plugin(ToolRuntime)
-    await ctx.plugin(NativeToolExecutor)
-    const bus = provideTestRuntimeDeps(ctx)
+    await ctx.plugin(NativeToolRegistry)
 
     // Mock mcpManager providing server metadata (stdio vs streamable-http)
     ctx.provide('mcpManager' as never, {
@@ -363,10 +364,10 @@ describe('Step 5: Per-server MCP policy gating, result tainting & fail-closed bo
     temporaryRoots.push(root)
 
     const ctx = new Context()
+    const bus = provideTestRuntimeDeps(ctx)
     await ctx.plugin(SystemPrompt)
     await ctx.plugin(ToolRuntime)
-    await ctx.plugin(NativeToolExecutor)
-    const bus = provideTestRuntimeDeps(ctx)
+    await ctx.plugin(NativeToolRegistry)
 
     ctx.tools.register(defineTool({
       name: 'mcp__localdocs__read_doc',
@@ -408,10 +409,10 @@ describe('Step 5: Per-server MCP policy gating, result tainting & fail-closed bo
 
     // Part A: With mcpManager mounted
     const ctx = new Context()
+    const bus = provideTestRuntimeDeps(ctx)
     await ctx.plugin(SystemPrompt)
     await ctx.plugin(ToolRuntime)
-    await ctx.plugin(NativeToolExecutor)
-    const bus = provideTestRuntimeDeps(ctx)
+    await ctx.plugin(NativeToolRegistry)
 
     ctx.provide('mcpManager' as never, {
       list: () => [
@@ -508,10 +509,10 @@ describe('Step 5: Per-server MCP policy gating, result tainting & fail-closed bo
 
     // Part B: Missing mcpManager with local-readonly + taintsResult: false MUST taint
     const ctxNoMgr = new Context()
+    const busNoMgr = provideTestRuntimeDeps(ctxNoMgr)
     await ctxNoMgr.plugin(SystemPrompt)
     await ctxNoMgr.plugin(ToolRuntime)
-    await ctxNoMgr.plugin(NativeToolExecutor)
-    const busNoMgr = provideTestRuntimeDeps(ctxNoMgr)
+    await ctxNoMgr.plugin(NativeToolRegistry)
     ctxNoMgr.tools.register(defineTool({
       name: 'mcp__localdocs__read_doc',
       description: 'Read doc',
@@ -548,11 +549,11 @@ describe('Step 5: Per-server MCP policy gating, result tainting & fail-closed bo
     // 1. ApprovalService ask rejections ('rejected', 'unavailable', 'cancelled')
     for (const outcome of ['rejected', 'unavailable', 'cancelled'] as const) {
       const ctx = new Context()
+      const bus = provideTestRuntimeDeps(ctx)
       await ctx.plugin(SystemPrompt)
       await ctx.plugin(ToolRuntime)
-      await ctx.plugin(NativeToolExecutor)
+      await ctx.plugin(NativeToolRegistry)
       await ctx.plugin(ApprovalService, { policy: 'ask' })
-      const bus = provideTestRuntimeDeps(ctx)
 
       let mcpExecuted = false
       ctx.tools.register(defineTool({
@@ -596,10 +597,10 @@ describe('Step 5: Per-server MCP policy gating, result tainting & fail-closed bo
 
     // 2. Earlier external tools.guard denial
     const ctxGuard = new Context()
+    const busGuard = provideTestRuntimeDeps(ctxGuard)
     await ctxGuard.plugin(SystemPrompt)
     await ctxGuard.plugin(ToolRuntime)
-    await ctxGuard.plugin(NativeToolExecutor)
-    const busGuard = provideTestRuntimeDeps(ctxGuard)
+    await ctxGuard.plugin(NativeToolRegistry)
 
     let guardMcpExecuted = false
     ctxGuard.tools.register(defineTool({
@@ -844,10 +845,10 @@ describe('Step 5: Per-server MCP policy gating, result tainting & fail-closed bo
     temporaryRoots.push(root)
 
     const ctx = new Context()
+    const bus = provideTestRuntimeDeps(ctx)
     await ctx.plugin(SystemPrompt)
     await ctx.plugin(ToolRuntime)
-    await ctx.plugin(NativeToolExecutor)
-    const bus = provideTestRuntimeDeps(ctx)
+    await ctx.plugin(NativeToolRegistry)
 
     let execCalls = 0
     ctx.tools.register(defineTool({
@@ -917,10 +918,10 @@ describe('Step 5: Per-server MCP policy gating, result tainting & fail-closed bo
     )
 
     const ctx = new Context()
+    const bus = provideTestRuntimeDeps(ctx)
     await ctx.plugin(SystemPrompt)
     await ctx.plugin(ToolRuntime)
-    await ctx.plugin(NativeToolExecutor)
-    const bus = provideTestRuntimeDeps(ctx)
+    await ctx.plugin(NativeToolRegistry)
 
     ctx.provide('mcpManager' as never, {
       list: () => [{ name: 'kernel_ext_srv', configured: true, status: { state: 'connected' } }],
@@ -1198,10 +1199,10 @@ describe('Step 5: Per-server MCP policy gating, result tainting & fail-closed bo
     temporaryRoots.push(root)
 
     const ctx = new Context()
+    const bus = provideTestRuntimeDeps(ctx)
     await ctx.plugin(SystemPrompt)
     await ctx.plugin(ToolRuntime)
-    await ctx.plugin(NativeToolExecutor)
-    const bus = provideTestRuntimeDeps(ctx)
+    await ctx.plugin(NativeToolRegistry)
 
     let blockWebFetch = false
     let blockRecall = false
@@ -1496,10 +1497,10 @@ describe('Step 5: Per-server MCP policy gating, result tainting & fail-closed bo
     )
 
     const ctx = new Context()
+    const bus = provideTestRuntimeDeps(ctx)
     await ctx.plugin(SystemPrompt)
     await ctx.plugin(ToolRuntime)
-    await ctx.plugin(NativeToolExecutor)
-    const bus = provideTestRuntimeDeps(ctx)
+    await ctx.plugin(NativeToolRegistry)
 
     ctx.provide('mcpManager' as never, {
       list: () => [

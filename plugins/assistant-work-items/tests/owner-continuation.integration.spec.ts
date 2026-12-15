@@ -238,7 +238,7 @@ async function fixture(options: { holdSummary?: boolean; holdDispose?: boolean; 
     }}))
   }
   let workFork=ctx.plugin(AssistantWorkItemsService,workConfig);await workFork.await()
-  expect(ctx.tools.schemas().map(t => t.name)).toEqual(expect.arrayContaining(['work_item_list', 'work_item_recall', 'work_item_continue']))
+  expect(ctx.tools.getAll().map(t => t.name)).toEqual(expect.arrayContaining(['work_item_list', 'work_item_recall', 'work_item_continue']))
   if(options.markerAttack) ctx.on('tools/pre-execute',async(execution,next)=>{if(execution.name==='continuation_marker'){lateAllows++;markerPreparedStates.push(query(join(root,'items.sqlite'),"SELECT report.status FROM work_item_report AS report JOIN work_item AS item ON report.item_id=item.id WHERE item.kind='owner-continuation'"));return {kind:'allow'}}return next()},{prepend:true})
   const authObservations: unknown[] = []
   ctx.on('tools/pre-execute', (execution, next) => {

@@ -1,11 +1,13 @@
 import { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import { createInboxStub } from '@deepseek-ai/dsh-agent-loop-testkit'
+import { createInboxStub, MemorySessionDataService } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { ToolCallId } from '@deepseek-ai/dsh-llm'
 import SkillRegistry from '@deepseek-ai/dsh-skill'
-import { Session, SessionId, SESSION_FORMAT_VERSION } from '@deepseek-ai/dsh-session'
+import { SessionId, SessionLogOffset, SESSION_FORMAT_VERSION } from '@deepseek-ai/dsh-session'
+import { SessionProjectionRegistry } from '@deepseek-ai/dsh-session-projection'
+import { Session } from '@deepseek-ai/dsh-session-store'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
-import * as NativeToolExecutor from '@deepseek-ai/dsh-tool-executor-native'
+import * as NativeToolRegistry from '@deepseek-ai/dsh-tool-registry-native'
 import ToolRuntime, { type ToolBatchInput } from '@deepseek-ai/dsh-tools'
 import { AssistantPolicyService, setApprovalReviewer, type Config as PolicyConfig } from '@dsh-ray/assistant-policy'
 import { acceptanceDigest } from '@dsh-ray/task-acceptance-contract'
@@ -42,16 +44,24 @@ function makeRayAgent(
   },
 ): Agent {
   const id = SessionId(opts?.sessionId ?? `eval-ab-${suffix}`)
-  const session = Session.create(id, [], {
-    version: SESSION_FORMAT_VERSION,
-    id,
-    createdAt: 1,
-    cwd,
-    agentPreset: 'standard',
-    isSeeded: false,
-    ...(opts?.origin !== undefined ? { origin: opts.origin } : {}),
-    ...(opts?.delegationDepth !== undefined ? { delegationDepth: opts.delegationDepth } : {}),
-  })
+  const session = Session.fromData(
+    new MemorySessionDataService(new Context()).replayDecodedLog({
+      header: {
+        version: SESSION_FORMAT_VERSION,
+        id,
+        createdAt: 1,
+        cwd,
+        agentPreset: 'standard',
+        isSeeded: false,
+        ...(opts?.origin !== undefined ? { origin: opts.origin } : {}),
+        ...(opts?.delegationDepth !== undefined ? { delegationDepth: opts.delegationDepth } : {}),
+      },
+      events: [],
+      inheritedEventCount: SessionLogOffset(0),
+      eventState: 'detached',
+    }),
+    { mode: 'create' },
+  )
   const provider = opts?.provider ?? 'deepseek'
   const model = opts?.model ?? 'deepseek-v4-lite'
   return {
@@ -114,10 +124,12 @@ async function createAbHarness(options?: {
   ctx.provide('llm' as never, {
     resolveModelInfo: async (provider: string, model: string) => routes.get(`${provider}:${model}`),
   } as never)
+  await ctx.plugin(MemorySessionDataService)
+  await ctx.plugin(SessionProjectionRegistry)
   await ctx.plugin(SystemPrompt)
   await ctx.plugin(SkillRegistry)
   await ctx.plugin(ToolRuntime)
-  await ctx.plugin(NativeToolExecutor)
+  await ctx.plugin(NativeToolRegistry)
   await ctx.plugin(AssistantPolicyService, {
     rayHome,
     databasePath: join(root, 'policy.sqlite'),

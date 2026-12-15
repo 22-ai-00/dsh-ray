@@ -14,7 +14,7 @@ import {
   type SessionEvent,
   type SessionHeader,
 } from '@deepseek-ai/dsh-session'
-import { mountAgentLoopTestDependencies } from '../plugins/assistant-delivery/node_modules/@deepseek-ai/dsh-agent-loop-testkit/lib/index.js'
+import { createLiveSession, mountAgentLoopTestDependencies } from '../plugins/assistant-delivery/node_modules/@deepseek-ai/dsh-agent-loop-testkit/lib/index.js'
 import { renderContextSections } from '../plugins/assistant-policy/node_modules/@deepseek-ai/dsh-system-prompt/lib/index.js'
 import ApprovalService from '@deepseek-ai/dsh-user-approval'
 import { AssistantPolicyService } from '@dsh-ray/assistant-policy'
@@ -207,7 +207,8 @@ describe('Ray P4 end-to-end: Kernel energy ledger, 4-cadence reflection, aspirat
 
     // Assemble runtime context on active conversation mentioning Rust -> ray:proactive-mentions surfaces mention!
     raySelf.setSessionRole('desktop-p4-main', 'front-consciousness')
-    const fakeSession = ctx.sessions.create(SessionId('desktop-p4-main'), {
+    const fakeSession = await createLiveSession(ctx, {
+      id: SessionId('desktop-p4-main'),
       meta: { cwd: workspace, agentPreset: 'standard' },
     })
     ;(fakeSession as unknown as { append(t: string, d: unknown, o?: unknown): void }).append('user/message', createUserMessage({
@@ -336,13 +337,8 @@ describe('Ray P4 end-to-end: Kernel energy ledger, 4-cadence reflection, aspirat
     // 7. Tool authorization & subagent boundary check for ray_idea_pool & ray_reflect
     raySelf.setSessionRole('desktop-p4-main', 'front-consciousness')
     const signal = new AbortController().signal
-    const leadToolSet = await ctx.tools.resolve({
-      agent: fakeAgent as never,
-      modelSelection: { provider: 'mock', model: 'ray-fast' } as never,
-      signal,
-    })
-    expect(leadToolSet.view(fakeAgent as never).has('ray_idea_pool')).toBe(true)
-    expect(leadToolSet.view(fakeAgent as never).has('ray_reflect')).toBe(true)
+    expect(ctx.tools.get('ray_idea_pool', fakeAgent as never)).toBeDefined()
+    expect(ctx.tools.get('ray_reflect', fakeAgent as never)).toBeDefined()
     const allowedToolCall = await ctx.tools.execute({
       calls: [{
         type: 'tool-call',
@@ -351,21 +347,16 @@ describe('Ray P4 end-to-end: Kernel energy ledger, 4-cadence reflection, aspirat
         arguments: JSON.stringify({ action: 'list', limit: 5 }),
       }],
       agent: fakeAgent as never,
-      toolSet: leadToolSet,
       signal,
     })
     expect(allowedToolCall.results[0]?.result.isError, JSON.stringify(allowedToolCall.results[0])).toBeFalsy()
 
-    const subSession = ctx.sessions.create(SessionId('subagent-p4-deny'), {
+    const subSession = await createLiveSession(ctx, {
+      id: SessionId('subagent-p4-deny'),
       meta: { cwd: workspace, agentPreset: 'standard', origin: 'subagent' },
     })
     const subAgent = { id: 'sub', session: subSession as Session }
-    const subToolSet = await ctx.tools.resolve({
-      agent: subAgent as never,
-      modelSelection: { provider: 'mock', model: 'ray-fast' } as never,
-      signal,
-    })
-    expect(subToolSet.view(subAgent as never).has('ray_reflect')).toBe(false)
+    expect(ctx.tools.get('ray_reflect', subAgent as never)).toBeUndefined()
     const subDenied = await ctx.tools.execute({
       calls: [{
         type: 'tool-call',
@@ -374,7 +365,6 @@ describe('Ray P4 end-to-end: Kernel energy ledger, 4-cadence reflection, aspirat
         arguments: JSON.stringify({ cadence: 'daily-diary' }),
       }],
       agent: subAgent as never,
-      toolSet: subToolSet,
       signal,
     })
     expect(subDenied.results[0]?.result.isError).toBe(true)

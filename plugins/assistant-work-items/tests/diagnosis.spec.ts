@@ -56,7 +56,7 @@ async function component() {
     readOwnerForegroundTaskInput: () => undefined,
     listOwnerForegroundTaskSources: ({ after }: { after?: unknown }) => { cursors.push(after); return page } }
   const schemas = DIAGNOSIS_TOOLS.map(name => ({ name, description: name, parameters: { type: 'object', additionalProperties: false } }))
-  const context = { get: (name: string) => ({ assistantAutomations: automations, assistantDelivery: delivery, assistantPolicy: f.policy.service })[name as 'assistantAutomations'], tools: { schemas: () => schemas } } as unknown as Context
+  const context = { get: (name: string) => ({ assistantAutomations: automations, assistantDelivery: delivery, assistantPolicy: f.policy.service })[name as 'assistantAutomations'], tools: { getAll: () => schemas } } as unknown as Context
   const ledger = new WorkItemLedger({ store: f.store, workspace: f.ledger.workspace, limits: config.limits, diagnosis: true, now: f.now })
   let mint: ((item: WorkItemRecord) => Readonly<WorkItemDiagnosisPlan>) | undefined
   const admission = new WorkItemAdmission({ config, store: f.store, ledger, workspace: f.ledger.workspace, policy: f.policy.service, delivery, now: f.now,

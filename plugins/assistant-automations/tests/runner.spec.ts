@@ -456,7 +456,7 @@ describe('fresh rc.1 automation Agent runner', () => {
     const fixture = await harness()
     const release = vi.spyOn(fixture.ctx.assistantPolicy, 'release')
     const finalize = vi.spyOn(fixture.ctx.assistantPolicy, 'finalize')
-    vi.spyOn(fixture.ctx.tools, 'schemas').mockImplementationOnce(() => {
+    vi.spyOn(fixture.ctx.tools, 'getAll').mockImplementationOnce(() => {
       throw new Error('pre-submit schema failure')
     })
 

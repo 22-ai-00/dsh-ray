@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import { createInboxStub, mountAgentLoopTestDependencies } from '@deepseek-ai/dsh-agent-loop-testkit'
+import { createInboxStub, createLiveSession, mountAgentLoopTestDependencies } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { ToolCallId, createUserMessage } from '@deepseek-ai/dsh-llm'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { AssistantDeliveryService } from '@dsh-ray/assistant-delivery'
@@ -51,7 +51,7 @@ async function fixture() {
   delivery.confirmPairing({ challengeId: pairing.challenge.id, principal, code: pairing.code })
   const binding = store.createBinding({ conversation, principal, workspace: root, agentPreset: 'primary',
     sessionId: 'same-owner-session', policyRef: 'owner-dm' })
-  const session = ctx.sessions.create(SessionId(binding.sessionId), { meta: { cwd: root, agentPreset: 'primary' } })
+  const session = await createLiveSession(ctx, { id: SessionId(binding.sessionId), meta: { cwd: root, agentPreset: 'primary' } })
   const agent: Agent = { id: SessionId(binding.sessionId), options: {}, session, inbox: createInboxStub(), ctx: new Context(),
     status: 'idle', model: { current: () => ({ provider: 'fixture', model: 'fixture' }), select: () => {} }, cancel() {}, whenIdle: async () => {}, runMaintenance: task => task(new AbortController().signal),
     send() {}, followup() {}, steer() {}, inject() {} }

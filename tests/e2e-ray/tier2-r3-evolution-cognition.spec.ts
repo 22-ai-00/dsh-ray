@@ -3,9 +3,11 @@ import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { pathToFileURL } from 'node:url'
-import type { Context } from '@deepseek-ai/cordis'
+import { Context } from '@deepseek-ai/cordis'
+import { MemorySessionDataService, createLiveSession } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { ToolCallId, createUserMessage } from '@deepseek-ai/dsh-llm'
-import { SessionId, type Session } from '@deepseek-ai/dsh-session'
+import { SESSION_FORMAT_VERSION, SessionId, SessionLogOffset } from '@deepseek-ai/dsh-session'
+import { Session } from '@deepseek-ai/dsh-session-store'
 import type { AssistantAutomationsService } from '@dsh-ray/assistant-automations'
 import { AssistantEvaluationService } from '@dsh-ray/assistant-evaluation'
 import {
@@ -1281,9 +1283,19 @@ describe('Tier 2 R3: Multi-Plugin Evolution, Cognitive Loop & Telemetry Integrat
       const sessionId = SessionId(resolvedRoute.binding.sessionId)
       const session =
         harness.ctx.sessions.get(sessionId)
-        ?? harness.ctx.sessions.create(sessionId, {
-          meta: { cwd: ws.workspace, agentPreset: 'standard' },
-        })
+        ?? Session.fromData(new MemorySessionDataService(new Context()).replayDecodedLog({
+          header: {
+            version: SESSION_FORMAT_VERSION,
+            id: sessionId,
+            createdAt: 1,
+            cwd: ws.workspace,
+            agentPreset: 'standard',
+            isSeeded: false,
+          },
+          events: [],
+          inheritedEventCount: SessionLogOffset(0),
+          eventState: 'detached',
+        }), { mode: 'create' })
       const agent = {
         id: 'lead',
         session,
@@ -1508,16 +1520,12 @@ describe('Tier 2 R3: Multi-Plugin Evolution, Cognitive Loop & Telemetry Integrat
       expect(harness.policy.raySelf.snapshot().selfModel.name).toBe('惊蛰')
 
       // Subagent session cannot call ray_owner_veto
-      const subSession = harness.ctx.sessions.create(SessionId('subagent-t2-f11-05'), {
+      const subSession = await createLiveSession(harness.ctx, {
+        id: SessionId('subagent-t2-f11-05'),
         meta: { cwd: ws.workspace, agentPreset: 'standard', origin: 'subagent' },
       })
       const subAgent = { id: 'sub', session: subSession }
       const signal = new AbortController().signal
-      const subTools = await harness.ctx.tools.resolve({
-        agent: subAgent as never,
-        modelSelection: { provider: 'mock', model: 'ray-fast' } as never,
-        signal,
-      })
       const subVetoRes = await harness.ctx.tools.execute({
         calls: [
           {
@@ -1528,7 +1536,6 @@ describe('Tier 2 R3: Multi-Plugin Evolution, Cognitive Loop & Telemetry Integrat
           },
         ],
         agent: subAgent as never,
-        toolSet: subTools,
         signal,
       })
       expect(subVetoRes.results[0]?.result.isError).toBe(true)
@@ -1704,9 +1711,19 @@ describe('Tier 2 R3: Multi-Plugin Evolution, Cognitive Loop & Telemetry Integrat
       if (!ownerSessionId) throw new Error('expected owner session')
       const memSession =
         harness.ctx.sessions.get(SessionId(ownerSessionId))
-        ?? harness.ctx.sessions.create(SessionId(ownerSessionId), {
-          meta: { cwd: ws.workspace, agentPreset: 'standard' },
-        })
+        ?? Session.fromData(new MemorySessionDataService(new Context()).replayDecodedLog({
+          header: {
+            version: SESSION_FORMAT_VERSION,
+            id: SessionId(ownerSessionId),
+            createdAt: 1,
+            cwd: ws.workspace,
+            agentPreset: 'standard',
+            isSeeded: false,
+          },
+          events: [],
+          inheritedEventCount: SessionLogOffset(0),
+          eventState: 'detached',
+        }), { mode: 'create' })
       const memAgent = { id: 'lead', session: memSession as Session }
       const personalMemory = harness.personalMemory
       const hotplug = harness.hotplug
@@ -1753,19 +1770,15 @@ describe('Tier 2 R3: Multi-Plugin Evolution, Cognitive Loop & Telemetry Integrat
       })
       if (!harness.policy?.raySelf || !harness.proactive) throw new Error('expected raySelf and proactive')
 
-      const frontSession = harness.ctx.sessions.create(SessionId('front-t2-f12-04'), {
+      const frontSession = await createLiveSession(harness.ctx, {
+        id: SessionId('front-t2-f12-04'),
         meta: { cwd: harness.workspace.workspace, agentPreset: 'standard' },
       })
       harness.policy.raySelf.setSessionRole('front-t2-f12-04', 'front-consciousness')
       const frontAgent = { id: 'lead', session: frontSession as Session }
       const signal = new AbortController().signal
 
-      const frontTools = await harness.ctx.tools.resolve({
-        agent: frontAgent as never,
-        modelSelection: { provider: 'mock', model: 'ray-fast' } as never,
-        signal,
-      })
-      expect(frontTools.view(frontAgent as never).has('ray_reflect')).toBe(true)
+      expect(harness.ctx.tools.get('ray_reflect', frontAgent as never)).toBeDefined()
       const okRes = await harness.ctx.tools.execute({
         calls: [
           {
@@ -1776,21 +1789,16 @@ describe('Tier 2 R3: Multi-Plugin Evolution, Cognitive Loop & Telemetry Integrat
           },
         ],
         agent: frontAgent as never,
-        toolSet: frontTools,
         signal,
       })
       expect(okRes.results[0]?.result.isError).toBeFalsy()
 
-      const subSession = harness.ctx.sessions.create(SessionId('sub-t2-f12-04'), {
+      const subSession = await createLiveSession(harness.ctx, {
+        id: SessionId('sub-t2-f12-04'),
         meta: { cwd: harness.workspace.workspace, agentPreset: 'standard', origin: 'subagent' },
       })
       const subAgent = { id: 'sub', session: subSession as Session }
-      const subTools = await harness.ctx.tools.resolve({
-        agent: subAgent as never,
-        modelSelection: { provider: 'mock', model: 'ray-fast' } as never,
-        signal,
-      })
-      expect(subTools.view(subAgent as never).has('ray_reflect')).toBe(false)
+      expect(harness.ctx.tools.get('ray_reflect', subAgent as never)).toBeUndefined()
       const denyRes = await harness.ctx.tools.execute({
         calls: [
           {
@@ -1801,7 +1809,6 @@ describe('Tier 2 R3: Multi-Plugin Evolution, Cognitive Loop & Telemetry Integrat
           },
         ],
         agent: subAgent as never,
-        toolSet: subTools,
         signal,
       })
       expect(denyRes.results[0]?.result.isError).toBe(true)
@@ -2529,7 +2536,8 @@ describe('Tier 2 R3: Multi-Plugin Evolution, Cognitive Loop & Telemetry Integrat
       expect(cog.exploreIdea('t2-f13-04-external-pr').explored).toBe(false)
       expect(harness.proactive.raySurfaceNaturalMention('外部 PR 推送', 't2-f13-04-external-pr')?.surfaced).toBe(false)
 
-      const session = harness.ctx.sessions.create(SessionId('t2-f13-04-sess'), {
+      const session = await createLiveSession(harness.ctx, {
+        id: SessionId('t2-f13-04-sess'),
         meta: { cwd: harness.workspace.workspace, agentPreset: 'standard' },
       })
       ;(session as unknown as { append: (t: string, d: unknown, o?: unknown) => void }).append(
@@ -3285,7 +3293,8 @@ export default EchoCapService
         },
       })
 
-      const session = harness.ctx.sessions.create(SessionId('t2-f14-05-danger'), {
+      const session = await createLiveSession(harness.ctx, {
+        id: SessionId('t2-f14-05-danger'),
         meta: { cwd: ws.workspace, agentPreset: 'standard' },
       })
       ;(session as unknown as { append: (type: string, data: unknown) => void }).append('sandbox/mode', {
@@ -3293,11 +3302,6 @@ export default EchoCapService
       })
       const agent = { id: 'lead', session: session as Session }
       const signal = new AbortController().signal
-      const toolSet = await harness.ctx.tools.resolve({
-        agent: agent as never,
-        modelSelection: { provider: 'mock', model: 'ray-fast' } as never,
-        signal,
-      })
 
       const bashTamper = await harness.ctx.tools.execute({
         calls: [
@@ -3309,7 +3313,6 @@ export default EchoCapService
           },
         ],
         agent: agent as never,
-        toolSet,
         signal,
       })
       expect(bashExecuted).toBe(false)

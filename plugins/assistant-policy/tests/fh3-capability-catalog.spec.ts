@@ -2,10 +2,12 @@ import { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { createInboxStub } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { ToolCallId } from '@deepseek-ai/dsh-llm'
-import { Session, SessionId, SESSION_FORMAT_VERSION } from '@deepseek-ai/dsh-session'
+import { SessionId, SESSION_FORMAT_VERSION } from '@deepseek-ai/dsh-session'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
-import * as NativeToolExecutor from '@deepseek-ai/dsh-tool-executor-native'
-import ToolRuntime, { defineTool, type ToolBatchInput } from '@deepseek-ai/dsh-tools'
+import * as NativeToolRegistry from '@deepseek-ai/dsh-tool-registry-native'
+import ToolRuntime, { defineTool, projectToolSchema, type ToolBatchInput } from '@deepseek-ai/dsh-tools'
+import { ToolStep } from '@deepseek-ai/dsh-tools/pipeline'
+import { createDetachedTestSession, mountSystemPromptDeps } from './helpers/dsh-fixture.ts'
 import {
   RESIDENT_RAY_TOOL_NAMES,
   registerCatalogAwareTool,
@@ -37,7 +39,7 @@ function makeRayAgent(
   options?: { provider?: string; model?: string; origin?: 'subagent'; delegationDepth?: number },
 ): Agent {
   const id = SessionId(`fh3-agent-${idSuffix}`)
-  const session = Session.create(id, [], {
+  const session = createDetachedTestSession(id, [], {
     version: SESSION_FORMAT_VERSION,
     id,
     createdAt: Date.now(),
@@ -75,7 +77,7 @@ function toolBatch(
   args: Record<string, unknown>,
   agent?: Agent,
   callSuffix = Math.random().toString(36).slice(2),
-  toolSet?: Awaited<ReturnType<ToolRuntime['resolve']>>,
+  toolStep?: ToolStep,
 ): ToolBatchInput {
   return {
     calls: [{
@@ -86,7 +88,7 @@ function toolBatch(
     }],
     signal: new AbortController().signal,
     ...(agent === undefined ? {} : { agent }),
-    ...(toolSet === undefined ? {} : { toolSet }),
+    ...(toolStep === undefined ? {} : { toolStep }),
   }
 }
 
@@ -101,8 +103,10 @@ describe('FH3 O(1) Capability Catalog Pilot (default OFF)', () => {
 
     const ctx = new Context()
     contexts.push(ctx)
-    await ctx.plugin(ToolRuntime)
+    await mountSystemPromptDeps(ctx)
     await ctx.plugin(SystemPrompt)
+    await ctx.plugin(ToolRuntime)
+    await ctx.plugin(NativeToolRegistry)
     const policyFiber = ctx.plugin(AssistantPolicyService, {
       rayHome,
       databasePath: join(root, 'policy.sqlite'),
@@ -125,7 +129,7 @@ describe('FH3 O(1) Capability Catalog Pilot (default OFF)', () => {
 
     // Default OFF: capability_catalog is NOT registered so baseline tool counts are unchanged
     expect(ctx.assistantPolicy.capabilityCatalog!.isEnabled()).toBe(false)
-    expect(ctx.tools.schemas().some(s => s.name === 'capability_catalog')).toBe(false)
+    expect(ctx.tools.getAll().some(s => s.name === 'capability_catalog')).toBe(false)
 
     const nextOff: Config = {
       rayHome,
@@ -143,12 +147,12 @@ describe('FH3 O(1) Capability Catalog Pilot (default OFF)', () => {
     await policyFiber.update(nextOff, true)
     expect(dependentDisposals).toBe(0)
     expect(ctx.assistantPolicy.capabilityCatalog!.isEnabled()).toBe(true)
-    expect(ctx.tools.schemas().some(s => s.name === 'capability_catalog')).toBe(true)
+    expect(ctx.tools.getAll().some(s => s.name === 'capability_catalog')).toBe(true)
 
     await policyFiber.update(prevOff, true)
     expect(dependentDisposals).toBe(0)
     expect(ctx.assistantPolicy.capabilityCatalog!.isEnabled()).toBe(false)
-    expect(ctx.tools.schemas().some(s => s.name === 'capability_catalog')).toBe(false)
+    expect(ctx.tools.getAll().some(s => s.name === 'capability_catalog')).toBe(false)
   })
 
   test('reduces foreground Ray tool schemas by >=80% (<=8 resident Ray tools), isolates per-agent activations, preserves DSH natives, taint, single-use approvals, energy, fallback, and /veto', async () => {
@@ -170,9 +174,10 @@ describe('FH3 O(1) Capability Catalog Pilot (default OFF)', () => {
     ctx.provide('llm' as never, {
       resolveModelInfo: async (provider: string, model: string) => routeMap[`${provider}:${model}`],
     } as never)
+    await mountSystemPromptDeps(ctx)
     await ctx.plugin(SystemPrompt)
     await ctx.plugin(ToolRuntime)
-    await ctx.plugin(NativeToolExecutor)
+    await ctx.plugin(NativeToolRegistry)
 
     await ctx.plugin(AssistantPolicyService, {
       rayHome,
@@ -318,13 +323,13 @@ describe('FH3 O(1) Capability Catalog Pilot (default OFF)', () => {
     policy.raySelf!.setSessionRole(String(unsupportedAgent.session.id), 'front-consciousness')
     policy.raySelf!.setSessionRole(String(codexAgent.session.id), 'front-consciousness')
 
-    // Measure Turn-1 foreground visible tools on supported addition-only route via real DSH step admission (`tools.resolve` -> `tools.schemas`)
-    const ownerStep1Set = await ctx.tools.resolve({
-      agent: ownerAgent,
-      modelSelection: { provider: 'deepseek', model: 'deepseek-v4-lite' },
-      signal: new AbortController().signal,
-    } as never)
-    const ownerSchemas = ctx.tools.schemas(ownerAgent, ownerStep1Set)
+    // Warm route support cache (matches production agent/created lifecycle)
+    await catalog.resolveRouteSupport({ provider: 'deepseek', model: 'deepseek-v4-lite' })
+    await catalog.resolveRouteSupport({ provider: 'openai', model: 'gpt-4.1' })
+
+    // Measure Turn-1 foreground visible tools on supported addition-only route via real DSH ToolStep.capture
+    const ownerStep1Set = ToolStep.capture(ctx.tools, ownerAgent)
+    const ownerSchemas = ownerStep1Set.declarations.map(def => projectToolSchema(def, false))
     const ownerVisibleNames = ownerSchemas.map(s => s.name)
 
     // DSH native tools MUST stay intact
@@ -339,7 +344,7 @@ describe('FH3 O(1) Capability Catalog Pilot (default OFF)', () => {
     expect(residentRayVisible).not.toContain('hotplug_custom_probe')
 
     // Verify >= 80% Ray schema byte reduction on Turn-1 supported route vs full resident baseline
-    const allRaySchemas = ctx.tools.schemas().filter(s => !['read', 'write', 'bash'].includes(s.name))
+    const allRaySchemas = ctx.tools.getAll().map(def => projectToolSchema(def, false)).filter(s => !['read', 'write', 'bash'].includes(s.name))
     const allRayBytes = Buffer.byteLength(JSON.stringify(allRaySchemas), 'utf8')
     const residentRaySchemas = ownerSchemas.filter(s => !['read', 'write', 'bash'].includes(s.name))
     const residentRayBytes = Buffer.byteLength(JSON.stringify(residentRaySchemas), 'utf8')
@@ -356,19 +361,14 @@ describe('FH3 O(1) Capability Catalog Pilot (default OFF)', () => {
       const support = await catalog.resolveRouteSupport(sel)
       expect(support.catalogActiveForRoute, label).toBe(false)
       expect(support.reason, label).toBe('unsupported-route-tool-update-undefined')
-      const fallbackSet = await ctx.tools.resolve({
-        agent: targetAgent,
-        modelSelection: sel,
-        signal: new AbortController().signal,
-      } as never)
-      const fallbackNames = new Set(ctx.tools.schemas(targetAgent, fallbackSet).map(s => s.name))
+      const fallbackSet = ToolStep.capture(ctx.tools, targetAgent)
+      const fallbackNames = new Set(fallbackSet.declarations.map(s => s.name))
       expect(fallbackNames.has('wiki_upsert')).toBe(true)
       expect(fallbackNames.has('action_http_request')).toBe(true)
       expect(fallbackNames.has('hotplug_custom_probe')).toBe(true)
-      fallbackSet.dispose()
     }
 
-    // Unactivated non-resident tool cannot be executed on supported route (`toolSet` omits it + direct execution sees `when`)
+    // Unactivated non-resident tool cannot be executed on supported route (`toolStep` omits it + direct execution sees visibility)
     const blockedBeforeActivate = await ctx.tools.execute(
       toolBatch('wiki_upsert', { id: 'p-1', payload: 'hello' }, ownerAgent, 'before-act', ownerStep1Set),
     )
@@ -392,28 +392,18 @@ describe('FH3 O(1) Capability Catalog Pilot (default OFF)', () => {
       ),
     )
     expect(activateRes.results[0]?.result.isError).toBe(false)
-    ownerStep1Set.dispose()
 
     // ownerAgent sees newly activated tools; peerAgent stays clean/isolated!
-    const ownerStep2Set = await ctx.tools.resolve({
-      agent: ownerAgent,
-      modelSelection: { provider: 'deepseek', model: 'deepseek-v4-lite' },
-      signal: new AbortController().signal,
-    } as never)
-    const ownerAfterNames = new Set(ctx.tools.schemas(ownerAgent, ownerStep2Set).map(s => s.name))
+    const ownerStep2Set = ToolStep.capture(ctx.tools, ownerAgent)
+    const ownerAfterNames = new Set(ownerStep2Set.declarations.map(s => s.name))
     expect(ownerAfterNames.has('wiki_upsert')).toBe(true)
     expect(ownerAfterNames.has('action_http_request')).toBe(true)
     expect(ownerAfterNames.has('hotplug_custom_probe')).toBe(true)
 
-    const peerStepSet = await ctx.tools.resolve({
-      agent: peerAgent,
-      modelSelection: { provider: 'openai', model: 'gpt-4.1' },
-      signal: new AbortController().signal,
-    } as never)
-    const peerAfterNames = new Set(ctx.tools.schemas(peerAgent, peerStepSet).map(s => s.name))
+    const peerStepSet = ToolStep.capture(ctx.tools, peerAgent)
+    const peerAfterNames = new Set(peerStepSet.declarations.map(s => s.name))
     expect(peerAfterNames.has('wiki_upsert')).toBe(false)
     expect(peerAfterNames.has('action_http_request')).toBe(false)
-    peerStepSet.dispose()
 
     // Executing activated wiki_upsert works on ownerAgent
     const execUpsert = await ctx.tools.execute(
@@ -480,7 +470,6 @@ describe('FH3 O(1) Capability Catalog Pilot (default OFF)', () => {
     expect(taintedInspect.results[0]?.result.isError).toBe(false)
     expect(gatedRequestsSeen).toEqual(['k-taint-1', 'k-taint-get-1', 'k-taint-inspect-1'])
 
-    ownerStep2Set.dispose()
     disposeProbe()
     disposePrincipal()
 
@@ -507,7 +496,7 @@ describe('FH3 O(1) Capability Catalog Pilot (default OFF)', () => {
     })
     expect(vetoRes.ok).toBe(true)
     expect(catalog.isEnabled()).toBe(false)
-    expect(ctx.tools.schemas().some(s => s.name === 'capability_catalog')).toBe(false)
+    expect(ctx.tools.getAll().some(s => s.name === 'capability_catalog')).toBe(false)
   })
 
   test('isCapabilityCatalogActiveForStep falls back to agent model selection and suppresses duplicate ray-status-meter lines across turns', async () => {
@@ -523,8 +512,10 @@ describe('FH3 O(1) Capability Catalog Pilot (default OFF)', () => {
       resolveModelInfo: async (provider: string, model: string) =>
         provider === 'deepseek' && model === 'deepseek-flash' ? { toolUpdate: 'addition-only' } : undefined,
     } as never)
+    await mountSystemPromptDeps(ctx)
     await ctx.plugin(SystemPrompt)
     await ctx.plugin(ToolRuntime)
+    await ctx.plugin(NativeToolRegistry)
     await ctx.plugin(AssistantPolicyService, {
       rayHome,
       databasePath: join(root, 'policy.sqlite'),

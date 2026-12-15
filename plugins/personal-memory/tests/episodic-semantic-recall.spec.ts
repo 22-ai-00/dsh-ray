@@ -1,11 +1,13 @@
-import { createInboxStub } from '@deepseek-ai/dsh-agent-loop-testkit'
+import { createInboxStub, MemorySessionDataService } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { createAssistantMessage, createUserMessage } from '@deepseek-ai/dsh-llm'
-import { Session, SessionId, SESSION_FORMAT_VERSION } from '@deepseek-ai/dsh-session'
+import { SessionId, SessionLogOffset, SESSION_FORMAT_VERSION } from '@deepseek-ai/dsh-session'
+import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
+import { Session } from '@deepseek-ai/dsh-session-store'
 import SystemPrompt, { renderContextSections } from '@deepseek-ai/dsh-system-prompt'
 import Tools from '@deepseek-ai/dsh-tools'
-import * as NativeToolExecutor from '@deepseek-ai/dsh-tool-executor-native'
+import * as NativeToolRegistry from '@deepseek-ai/dsh-tool-registry-native'
 import { AssistantPolicyService } from '@dsh-ray/assistant-policy'
 import { createHash } from 'node:crypto'
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
@@ -29,15 +31,20 @@ function makeAgent(
   meta: Readonly<{ origin?: 'subagent'; delegationDepth?: number }> = {},
 ) {
   const sid = SessionId(id)
-  const session = Session.create(sid, [], {
-    version: SESSION_FORMAT_VERSION,
-    id: sid,
-    createdAt: 1,
-    isSeeded: false,
-    cwd: workspace,
-    agentPreset: 'standard',
-    ...meta,
-  })
+  const session = Session.fromData(new MemorySessionDataService(new Context()).replayDecodedLog({
+    header: {
+      version: SESSION_FORMAT_VERSION,
+      id: sid,
+      createdAt: 1,
+      isSeeded: false,
+      cwd: workspace,
+      agentPreset: 'standard',
+      ...meta,
+    },
+    events: [],
+    inheritedEventCount: SessionLogOffset(0),
+    eventState: 'detached',
+  }), { mode: 'create' })
   const agent: Agent = {
     id: sid,
     options: {},
@@ -90,9 +97,11 @@ describe('RayEpisodicRuntime Feature 18 semantic auto-recall & taught artifact s
     const ctx = new Context()
     contexts.push(ctx)
 
-    new SystemPrompt(ctx, {})
+    await ctx.plugin(MemorySessionDataService)
+    await ctx.plugin(SessionProjectionRegistry)
+    await ctx.plugin(SystemPrompt)
     await ctx.plugin(Tools)
-    await ctx.plugin(NativeToolExecutor)
+    await ctx.plugin(NativeToolRegistry)
     await ctx.plugin(AssistantPolicyService, {
       databasePath: join(root, 'policy.sqlite'),
       rayHome,
@@ -246,9 +255,11 @@ describe('RayEpisodicRuntime Feature 18 semantic auto-recall & taught artifact s
     const ctx = new Context()
     contexts.push(ctx)
 
-    new SystemPrompt(ctx, {})
+    await ctx.plugin(MemorySessionDataService)
+    await ctx.plugin(SessionProjectionRegistry)
+    await ctx.plugin(SystemPrompt)
     await ctx.plugin(Tools)
-    await ctx.plugin(NativeToolExecutor)
+    await ctx.plugin(NativeToolRegistry)
     await ctx.plugin(AssistantPolicyService, {
       databasePath: join(root, 'policy.sqlite'),
       rayHome,
@@ -318,9 +329,11 @@ describe('RayEpisodicRuntime Feature 18 semantic auto-recall & taught artifact s
     const ctx = new Context()
     contexts.push(ctx)
 
-    new SystemPrompt(ctx, {})
+    await ctx.plugin(MemorySessionDataService)
+    await ctx.plugin(SessionProjectionRegistry)
+    await ctx.plugin(SystemPrompt)
     await ctx.plugin(Tools)
-    await ctx.plugin(NativeToolExecutor)
+    await ctx.plugin(NativeToolRegistry)
     await ctx.plugin(AssistantPolicyService, {
       databasePath: join(root, 'policy.sqlite'),
       rayHome,
@@ -408,9 +421,11 @@ describe('RayEpisodicRuntime Feature 18 semantic auto-recall & taught artifact s
     const ctx = new Context()
     contexts.push(ctx)
 
-    new SystemPrompt(ctx, {})
+    await ctx.plugin(MemorySessionDataService)
+    await ctx.plugin(SessionProjectionRegistry)
+    await ctx.plugin(SystemPrompt)
     await ctx.plugin(Tools)
-    await ctx.plugin(NativeToolExecutor)
+    await ctx.plugin(NativeToolRegistry)
     await ctx.plugin(AssistantPolicyService, {
       databasePath: join(root, 'policy.sqlite'),
       rayHome,
@@ -473,9 +488,11 @@ describe('RayEpisodicRuntime Feature 18 semantic auto-recall & taught artifact s
     const ctx = new Context()
     contexts.push(ctx)
 
-    new SystemPrompt(ctx, {})
+    await ctx.plugin(MemorySessionDataService)
+    await ctx.plugin(SessionProjectionRegistry)
+    await ctx.plugin(SystemPrompt)
     await ctx.plugin(Tools)
-    await ctx.plugin(NativeToolExecutor)
+    await ctx.plugin(NativeToolRegistry)
     await ctx.plugin(AssistantPolicyService, {
       databasePath: join(root, 'policy.sqlite'),
       rayHome,
@@ -556,9 +573,11 @@ describe('RayEpisodicRuntime Feature 18 semantic auto-recall & taught artifact s
     const ctx = new Context()
     contexts.push(ctx)
 
-    new SystemPrompt(ctx, {})
+    await ctx.plugin(MemorySessionDataService)
+    await ctx.plugin(SessionProjectionRegistry)
+    await ctx.plugin(SystemPrompt)
     await ctx.plugin(Tools)
-    await ctx.plugin(NativeToolExecutor)
+    await ctx.plugin(NativeToolRegistry)
     await ctx.plugin(AssistantPolicyService, {
       databasePath: join(root, 'policy.sqlite'),
       rayHome,
@@ -612,9 +631,11 @@ describe('RayEpisodicRuntime Feature 18 semantic auto-recall & taught artifact s
     // Part A: 1-episode DB + 46-char particle-bounded query (>= 13 particle-split subRuns)
     const ctxSolo = new Context()
     contexts.push(ctxSolo)
-    new SystemPrompt(ctxSolo, {})
+    await ctxSolo.plugin(MemorySessionDataService)
+    await ctxSolo.plugin(SessionProjectionRegistry)
+    await ctxSolo.plugin(SystemPrompt)
     await ctxSolo.plugin(Tools)
-    await ctxSolo.plugin(NativeToolExecutor)
+    await ctxSolo.plugin(NativeToolRegistry)
     await ctxSolo.plugin(AssistantPolicyService, {
       databasePath: join(root, 'policy-solo.sqlite'),
       rayHome: join(rayHome, 'solo'),
@@ -641,9 +662,11 @@ describe('RayEpisodicRuntime Feature 18 semantic auto-recall & taught artifact s
     // Part B: Multi-episode DB across 40%-80% positions on 138-char particle query + 140/225-char non-particle queries
     const ctxMulti = new Context()
     contexts.push(ctxMulti)
-    new SystemPrompt(ctxMulti, {})
+    await ctxMulti.plugin(MemorySessionDataService)
+    await ctxMulti.plugin(SessionProjectionRegistry)
+    await ctxMulti.plugin(SystemPrompt)
     await ctxMulti.plugin(Tools)
-    await ctxMulti.plugin(NativeToolExecutor)
+    await ctxMulti.plugin(NativeToolRegistry)
     await ctxMulti.plugin(AssistantPolicyService, {
       databasePath: join(root, 'policy-multi.sqlite'),
       rayHome: join(rayHome, 'multi'),
@@ -714,9 +737,11 @@ describe('RayEpisodicRuntime Feature 18 semantic auto-recall & taught artifact s
     const ctx = new Context()
     contexts.push(ctx)
 
-    new SystemPrompt(ctx, {})
+    await ctx.plugin(MemorySessionDataService)
+    await ctx.plugin(SessionProjectionRegistry)
+    await ctx.plugin(SystemPrompt)
     await ctx.plugin(Tools)
-    await ctx.plugin(NativeToolExecutor)
+    await ctx.plugin(NativeToolRegistry)
     await ctx.plugin(AssistantPolicyService, {
       databasePath: join(root, 'policy.sqlite'),
       rayHome,

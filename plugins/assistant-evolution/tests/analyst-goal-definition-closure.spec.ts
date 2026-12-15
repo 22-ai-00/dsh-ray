@@ -1,4 +1,4 @@
-import { createInboxStub } from '@deepseek-ai/dsh-agent-loop-testkit'
+import { createInboxStub, MemorySessionDataService } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -6,10 +6,12 @@ import { DatabaseSync } from 'node:sqlite'
 import { Context } from '@deepseek-ai/cordis'
 import { agentEvents, type Agent } from '@deepseek-ai/dsh-agent'
 import { ToolCallId } from '@deepseek-ai/dsh-llm'
-import { Session, SessionId, SESSION_FORMAT_VERSION, type UserMessage } from '@deepseek-ai/dsh-session'
+import { SessionId, SessionLogOffset, SESSION_FORMAT_VERSION, type UserMessage } from '@deepseek-ai/dsh-session'
+import { SessionProjectionRegistry } from '@deepseek-ai/dsh-session-projection'
+import { Session } from '@deepseek-ai/dsh-session-store'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import ToolRuntime, { type ToolBatchInput } from '@deepseek-ai/dsh-tools'
-import * as NativeToolExecutor from '@deepseek-ai/dsh-tool-executor-native'
+import * as NativeToolRegistry from '@deepseek-ai/dsh-tool-registry-native'
 import {
   acceptanceDigest,
   goalDefinitionSituation,
@@ -125,14 +127,22 @@ class GoalOutcomeProducer implements TaskAcceptanceProducer {
  * real inbox and an inject() that records what the evolution plugin pushes. */
 function foregroundSession(workspace: string, id: string): { agent: Agent; injections: UserMessage[] } {
   const sessionId = SessionId(`foreground-goal-${id}-${Math.random()}`)
-  const session = Session.create(sessionId, [], {
-    version: SESSION_FORMAT_VERSION,
-    id: sessionId,
-    createdAt: 1,
-    cwd: workspace,
-    agentPreset: PRESET,
-    isSeeded: false,
-  })
+  const session = Session.fromData(
+    new MemorySessionDataService(new Context()).replayDecodedLog({
+      header: {
+        version: SESSION_FORMAT_VERSION,
+        id: sessionId,
+        createdAt: 1,
+        cwd: workspace,
+        agentPreset: PRESET,
+        isSeeded: false,
+      },
+      events: [],
+      inheritedEventCount: SessionLogOffset(0),
+      eventState: 'detached',
+    }),
+    { mode: 'create' },
+  )
   const injections: UserMessage[] = []
   const agent: Agent = {
     id: sessionId,
@@ -163,14 +173,22 @@ function analystAgent(
   options: { automationExecution?: boolean } = {},
 ): Agent {
   const id = SessionId(`analyst-agent-${Math.random()}`)
-  const session = Session.create(id, [], {
-    version: SESSION_FORMAT_VERSION,
-    id,
-    createdAt: 1,
-    cwd: workspace,
-    agentPreset: PRESET,
-    isSeeded: false,
-  })
+  const session = Session.fromData(
+    new MemorySessionDataService(new Context()).replayDecodedLog({
+      header: {
+        version: SESSION_FORMAT_VERSION,
+        id,
+        createdAt: 1,
+        cwd: workspace,
+        agentPreset: PRESET,
+        isSeeded: false,
+      },
+      events: [],
+      inheritedEventCount: SessionLogOffset(0),
+      eventState: 'detached',
+    }),
+    { mode: 'create' },
+  )
   setApprovalReviewer(session, 'none')
   session.append('approval/policy', { policy: 'never' })
   // A background heartbeat agent can never ask an interactive user, so its
@@ -230,9 +248,11 @@ async function fixture(): Promise<Target> {
   // The real tool runtime the production analyst heartbeat actually dispatches
   // through: evolution tools are registered by the Evolution plugin on this
   // runtime, and execute() enforces the per-tool `execute` policy below.
+  await ctx.plugin(MemorySessionDataService)
+  await ctx.plugin(SessionProjectionRegistry)
   await ctx.plugin(SystemPrompt)
   await ctx.plugin(ToolRuntime)
-  await ctx.plugin(NativeToolExecutor)
+  await ctx.plugin(NativeToolRegistry)
 
   // The document the goal produces deliberately OMITS the verifier's required
   // text, so the whole-goal objective is judged not-achieved (a real local

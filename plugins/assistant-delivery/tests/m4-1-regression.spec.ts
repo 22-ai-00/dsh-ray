@@ -16,9 +16,9 @@ import {
 } from '@deepseek-ai/dsh-llm'
 import {
   SESSION_FORMAT_VERSION,
-  Session,
   SessionId,
 } from '@deepseek-ai/dsh-session'
+import { createDetachedTestSession } from './helpers/dsh-fixture.ts'
 import { AssistantPolicyService } from '@dsh-ray/assistant-policy'
 import { existsSync } from 'node:fs'
 import { mkdtemp, rm } from 'node:fs/promises'
@@ -438,7 +438,7 @@ describe('M4.1 regression suite', () => {
       },
     }
     const leases = new DeliverySessionLeases(hookCtx, port)
-    const session = Session.create(SessionId('canon-permit-1'), [], {
+    const session = createDetachedTestSession(SessionId('canon-permit-1'), [], {
       version: SESSION_FORMAT_VERSION,
       id: SessionId('canon-permit-1'),
       createdAt: 1,

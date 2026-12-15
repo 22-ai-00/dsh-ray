@@ -1,18 +1,19 @@
-import { createInboxStub } from '@deepseek-ai/dsh-agent-loop-testkit'
+import { createInboxStub, MemorySessionDataService } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { Context } from '@deepseek-ai/cordis'
 import { type Agent } from '@deepseek-ai/dsh-agent'
 import LocalFileSystem from '@deepseek-ai/dsh-fs-local'
 import * as FsPolicy from '@deepseek-ai/dsh-fs-observation-policy'
-import { ToolCallId } from '@deepseek-ai/dsh-llm/brand'
+import { ToolCallId } from '@deepseek-ai/dsh-llm'
 import { acceptanceDigest } from '@dsh-ray/task-acceptance-contract'
-import { Session, SessionId, SESSION_FORMAT_VERSION } from '@deepseek-ai/dsh-session'
+import { SessionId, SessionLogOffset, SESSION_FORMAT_VERSION } from '@deepseek-ai/dsh-session'
 import { SessionProjectionRegistry } from '@deepseek-ai/dsh-session-projection'
+import { Session } from '@deepseek-ai/dsh-session-store'
 import { createScope } from '@deepseek-ai/dsh-scope'
 import SkillRegistry from '@deepseek-ai/dsh-skill'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import * as FileTools from '@deepseek-ai/dsh-tool-fs'
 import ToolRuntime from '@deepseek-ai/dsh-tools'
-import * as NativeToolExecutor from '@deepseek-ai/dsh-tool-executor-native'
+import * as NativeToolRegistry from '@deepseek-ai/dsh-tool-registry-native'
 import WorkingDirectoryService from '@deepseek-ai/dsh-working-directory'
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -26,7 +27,12 @@ afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) awai
 
 function agent(ctx: Context, workspace: string): Agent {
   const id = SessionId('owner-session')
-  const session = Session.create(id, [], { version: SESSION_FORMAT_VERSION, id, createdAt: 1, isSeeded: false, cwd: workspace, agentPreset: 'primary' })
+  const session = Session.fromData(new MemorySessionDataService(new Context()).replayDecodedLog({
+    header: { version: SESSION_FORMAT_VERSION, id, createdAt: 1, isSeeded: false, cwd: workspace, agentPreset: 'primary' },
+    events: [],
+    inheritedEventCount: SessionLogOffset(0),
+    eventState: 'detached',
+  }), { mode: 'create' })
   const value: Agent = { id, options: { provider: 'fixture', model: 'fixture' }, model: { current: () => ({ provider: 'fixture', model: 'fixture' }), select: () => {} }, session,
     inbox: createInboxStub(), ctx: undefined as unknown as Context,
     status: 'idle', cancel() {}, whenIdle: async () => {}, runMaintenance: task => task(new AbortController().signal), send() {}, followup() {}, steer() {}, inject() {} }
@@ -39,7 +45,7 @@ async function fixture(options: { existing?: string; denyRead?: boolean; changeA
   const root = await mkdtemp(join(tmpdir(), 'assistant-skills-file-observation-'))
   cleanups.push(() => rm(root, { recursive: true, force: true }))
   if (options.existing !== undefined) await writeFile(join(root, 'artifact.txt'), options.existing)
-  const ctx = new Context(); new SessionProjectionRegistry(ctx); cleanups.push(() => ctx.fiber.restart())
+  const ctx = new Context(); await ctx.plugin(MemorySessionDataService); await ctx.plugin(SessionProjectionRegistry); cleanups.push(() => ctx.fiber.restart())
   const owner = agent(ctx, root)
   const scope = { principalId: 'owner', principalRecordId: 'owner-record', principalVersion: 1, workspace: root, preset: 'primary' }
   const source = { protocol: 'assistant-goals/verified-workflow-source/v1' as const, scope,
@@ -53,7 +59,7 @@ async function fixture(options: { existing?: string; denyRead?: boolean; changeA
   ctx.provide('assistantVerifier' as never, {} as never)
   ctx.provide('assistantGoals' as never, { inspectVerifiedWorkflowSource: () => source,
     inspectWorkflowRunContext: (_agent: Agent, goalId: string) => ({ scope, goalId, sessionId: String(owner.session.id), goalExecutionRunId: `execution-${goalId}`, nativeGoalId: `native-${goalId}`, definition: { version: 1, digest: 'd'.repeat(64) } }) } as never)
-  await ctx.plugin(SystemPrompt); await ctx.plugin(ToolRuntime); await ctx.plugin(NativeToolExecutor); await ctx.plugin(LocalFileSystem, { cwd: root }); await ctx.plugin(WorkingDirectoryService, { defaultDirectory: root }); await ctx.plugin(FsPolicy); await ctx.plugin(FileTools); await ctx.plugin(SkillRegistry)
+  await ctx.plugin(SystemPrompt); await ctx.plugin(ToolRuntime); await ctx.plugin(NativeToolRegistry); await ctx.plugin(LocalFileSystem, { cwd: root }); await ctx.plugin(WorkingDirectoryService, { defaultDirectory: root }); await ctx.plugin(FsPolicy); await ctx.plugin(FileTools); await ctx.plugin(SkillRegistry)
   await ctx.plugin(AssistantSkillsService, { databasePath: join(root, 'skills.sqlite'), allowedTools: [...(options.allowedTools ?? ['read', 'write', 'edit'])] })
   const calls: { name: string; callId: string; rootCallId: string; arguments: unknown; token: unknown; parent: unknown }[] = []
   const prepared: string[] = []
@@ -92,7 +98,7 @@ test('uses a native absent read before creating and checkpoints it under the ski
   const read = f.calls.find(call => call.name === 'read')!, write = f.calls.find(call => call.name === 'write')!
   expect(read).toMatchObject({ callId: 'root-create:skill-observation:1', rootCallId: 'root-create', arguments: { file_path: 'artifact.txt', limit: 1 } })
   expect(write).toMatchObject({ callId: 'root-create:skill:1', rootCallId: 'root-create', arguments: { file_path: 'artifact.txt', content: 'skill-content' } })
-  expect(read.parent).toBe(root.token); expect(write.parent).toBe(root.token)
+  expect(read.parent).toEqual({ token: root.token, host: undefined }); expect(write.parent).toEqual({ token: root.token, host: undefined })
 })
 
 test('reads an existing file then uses the real observed-version CAS write', async () => {

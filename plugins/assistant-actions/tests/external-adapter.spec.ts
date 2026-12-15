@@ -1,11 +1,13 @@
-import { createInboxStub } from '@deepseek-ai/dsh-agent-loop-testkit'
+import { createInboxStub, MemorySessionDataService } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { Context } from '@deepseek-ai/cordis'
 import { type Agent } from '@deepseek-ai/dsh-agent'
-import { ToolCallId } from '@deepseek-ai/dsh-llm/brand'
-import { Session, SessionId, SESSION_FORMAT_VERSION } from '@deepseek-ai/dsh-session'
+import { ToolCallId } from '@deepseek-ai/dsh-llm'
+import { SessionId, SessionLogOffset, SESSION_FORMAT_VERSION } from '@deepseek-ai/dsh-session'
+import { SessionProjectionRegistry } from '@deepseek-ai/dsh-session-projection'
+import { Session } from '@deepseek-ai/dsh-session-store'
 import { createScope } from '@deepseek-ai/dsh-scope'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
-import * as NativeToolExecutor from '@deepseek-ai/dsh-tool-executor-native'
+import * as NativeToolRegistry from '@deepseek-ai/dsh-tool-registry-native'
 import ToolRuntime from '@deepseek-ai/dsh-tools'
 import { createHash, generateKeyPairSync } from 'node:crypto'
 import { mkdirSync, renameSync, writeFileSync } from 'node:fs'
@@ -35,7 +37,15 @@ async function privateFixtureRoot(prefix: string): Promise<string> {
 
 function ownerAgent(ctx: Context, workspace: string): Agent {
   const id = SessionId('external-owner-session')
-  const session = Session.create(id, [], { version: SESSION_FORMAT_VERSION, id, createdAt: 1, isSeeded: false, cwd: workspace, agentPreset: 'primary' })
+  const session = Session.fromData(
+    new MemorySessionDataService(new Context()).replayDecodedLog({
+      header: { version: SESSION_FORMAT_VERSION, id, createdAt: 1, isSeeded: false, cwd: workspace, agentPreset: 'primary' },
+      events: [],
+      inheritedEventCount: SessionLogOffset(0),
+      eventState: 'detached',
+    }),
+    { mode: 'create' },
+  )
   const agent: Agent = { id, options: { provider: 'test', model: 'test' }, model: { current: () => ({ provider: 'test', model: 'test' }), select: () => {} }, session, inbox: createInboxStub(), ctx: undefined as unknown as Context, status: 'idle', cancel() {}, whenIdle: async () => {}, runMaintenance: task => task(new AbortController().signal), send() {}, followup() {}, steer() {}, inject() {} }
   ;(agent as unknown as { ctx: Context }).ctx = createScope(ctx, agent).ctx
   session.append('turn/start', { turn: 1 }); session.append('approval/policy', { policy: 'ask' })
@@ -87,7 +97,7 @@ async function externalFixture(dispatch: MockExternalDispatch = vi.fn<ExternalDi
   const delivery = { preferencePrincipalForAgent: () => ({ principalId: 'owner', principalLineage: { principalRecordId: 'record', principalVersion: 1 }, scope: { workspace: root, preset: 'primary' }, bindingId: 'binding', bindingVersion: currentBinding, bindingGeneration: 1, sessionId: String(agent.id) }),
     validateOwnerRoute: () => ({ principalRecordId: 'record', principalVersion: 1, bindingVersion: currentBinding, generation: 1 }),
     resolveOwnerRoute: () => ({ binding: { id: 'binding', sessionId: String(agent.id) } }) }
-  await ctx.plugin(SystemPrompt); await ctx.plugin(ToolRuntime); await ctx.plugin(NativeToolExecutor)
+  await ctx.plugin(MemorySessionDataService); await ctx.plugin(SessionProjectionRegistry); await ctx.plugin(SystemPrompt); await ctx.plugin(ToolRuntime); await ctx.plugin(NativeToolRegistry)
   ctx.provide('agents' as never, { get: (id: string) => id === agent.id ? agent : undefined } as never)
   ctx.provide('assistantPolicy' as never, policy as never); ctx.provide('assistantDelivery' as never, delivery as never)
   const config = await externalConfig(root, [projection(root, grantOverrides?.(root))])
@@ -201,7 +211,7 @@ describe('external broker Host facade', () => {
       return response(intent.actionId, 'succeeded', intent.operation)
     })
     const f = await externalFixture(dispatch)
-    expect(f.ctx.tools.schemas().filter(tool => tool.name.startsWith('action_github_')).map(tool => tool.name).sort()).toEqual(['action_github_commit', 'action_github_grants', 'action_github_inspect'])
+    expect(f.ctx.tools.getAll().filter(tool => tool.name.startsWith('action_github_')).map(tool => tool.name).sort()).toEqual(['action_github_commit', 'action_github_grants', 'action_github_inspect'])
     const request = { grantId: 'external', idempotencyKey: 'same', expectedHeadOid: 'c'.repeat(40), headline: 'Commit', files: [{ path: 'a.txt', content: 'safe' }] }
     const first = await f.service.run(f.agent, request, new AbortController().signal)
     const second = await f.service.run(f.agent, request, new AbortController().signal)

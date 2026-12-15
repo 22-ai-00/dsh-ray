@@ -1,10 +1,11 @@
-import { createInboxStub } from '@deepseek-ai/dsh-agent-loop-testkit'
+import { createInboxStub, MemorySessionDataService } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { type Agent } from '@deepseek-ai/dsh-agent'
-import { Session, SessionId, SESSION_FORMAT_VERSION } from '@deepseek-ai/dsh-session'
+import { SessionId, SessionLogOffset, SESSION_FORMAT_VERSION } from '@deepseek-ai/dsh-session'
+import { Session } from '@deepseek-ai/dsh-session-store'
 import { AssistantPolicyService, type ApprovalDispatchRouteV2 } from '@dsh-ray/assistant-policy'
 import {
   AssistantDeliveryService,
@@ -143,10 +144,15 @@ function proposalInput(index: number, ownerGeneration = 1, principalVersion = 1)
 
 function agent(sessionId = `memory-promotion-integration-${Math.random()}`): Agent {
   const id = SessionId(sessionId)
-  const session = Session.create(id, [], {
-    version: SESSION_FORMAT_VERSION, id, createdAt: 1,
-    cwd: scope.workspace, agentPreset: scope.preset, isSeeded: false,
-  })
+  const session = Session.fromData(new MemorySessionDataService(new Context()).replayDecodedLog({
+    header: {
+      version: SESSION_FORMAT_VERSION, id, createdAt: 1,
+      cwd: scope.workspace, agentPreset: scope.preset, isSeeded: false,
+    },
+    events: [],
+    inheritedEventCount: SessionLogOffset(0),
+    eventState: 'detached',
+  }), { mode: 'create' })
   return {
     id, options: {}, session,
     inbox: createInboxStub(),

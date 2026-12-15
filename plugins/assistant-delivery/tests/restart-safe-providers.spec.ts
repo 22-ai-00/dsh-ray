@@ -1,7 +1,9 @@
 import { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
+import * as NativeToolRegistry from '@deepseek-ai/dsh-tool-registry-native'
 import ToolRuntime from '@deepseek-ai/dsh-tools'
+import { mountSystemPromptDeps } from './helpers/dsh-fixture.ts'
 import { AssistantPolicyService } from '@dsh-ray/assistant-policy'
 import { PersonalMemoryService } from '../../personal-memory/lib/index.js'
 import { PersonalWikiService } from '../../personal-wiki/lib/index.js'
@@ -15,8 +17,10 @@ test('real Wiki and Memory providers register exact restart-safe definitions and
   const root = await mkdtemp(join(tmpdir(), 'delivery-restart-safe-providers-'))
   const ctx = new Context()
   try {
+    await mountSystemPromptDeps(ctx)
     await ctx.plugin(SystemPrompt)
     await ctx.plugin(ToolRuntime)
+    await ctx.plugin(NativeToolRegistry)
     await ctx.plugin(AssistantPolicyService, { databasePath: join(root, 'policy.sqlite'), rules: [] })
     await ctx.plugin(AssistantDeliveryService, {
       databasePath: join(root, 'delivery.sqlite'), spoolPath: join(root, 'spool'), schedulerEnabled: false,

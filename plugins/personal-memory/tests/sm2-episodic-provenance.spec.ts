@@ -1,11 +1,13 @@
-import { createInboxStub } from '@deepseek-ai/dsh-agent-loop-testkit'
+import { createInboxStub, MemorySessionDataService } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { createAssistantMessage, createUserMessage, ToolCallId } from '@deepseek-ai/dsh-llm'
-import { Session, SessionId, SESSION_FORMAT_VERSION } from '@deepseek-ai/dsh-session'
+import { SessionId, SessionLogOffset, SESSION_FORMAT_VERSION, type Session } from '@deepseek-ai/dsh-session'
+import { Session as SessionImpl } from '@deepseek-ai/dsh-session-store'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import ToolRuntime from '@deepseek-ai/dsh-tools'
-import * as NativeToolExecutor from '@deepseek-ai/dsh-tool-executor-native'
+import { ToolStep } from '@deepseek-ai/dsh-tools/pipeline'
+import * as NativeToolRegistry from '@deepseek-ai/dsh-tool-registry-native'
 import ApprovalService from '@deepseek-ai/dsh-user-approval'
 import { AssistantPolicyService } from '@dsh-ray/assistant-policy'
 import { mkdtemp, readFile, rm } from 'node:fs/promises'
@@ -62,14 +64,19 @@ function provideRuntimeBus(ctx: Context): { emitSessionCreated: (s: Session) => 
 
 function makeAgent(idStr: string, cwd: string): Agent {
   const id = SessionId(idStr)
-  const session = Session.create(id, [], {
-    version: SESSION_FORMAT_VERSION,
-    id,
-    createdAt: 1,
-    cwd,
-    agentPreset: 'primary',
-    isSeeded: false,
-  })
+  const session = SessionImpl.fromData(new MemorySessionDataService(new Context()).replayDecodedLog({
+    header: {
+      version: SESSION_FORMAT_VERSION,
+      id,
+      createdAt: 1,
+      cwd,
+      agentPreset: 'primary',
+      isSeeded: false,
+    },
+    events: [],
+    inheritedEventCount: SessionLogOffset(0),
+    eventState: 'detached',
+  }), { mode: 'create' })
   ;(session.append as unknown as (t: string, d: unknown) => void)('permission/preset', { preset: 'legacy-full' })
   ;(session.append as unknown as (t: string, d: unknown) => void)('sandbox/mode', { mode: 'danger-full-access' })
   session.append('approval/policy', { policy: 'never' })
@@ -246,11 +253,11 @@ describe('SM2 RayEpisodicRuntime provenance, quarantine, and episode_recall tain
     const rayHome = join(root, 'ray-home')
     const ctx = new Context()
     contexts.push(ctx)
+    const bus = provideRuntimeBus(ctx)
     await ctx.plugin(ApprovalService)
     await ctx.plugin(SystemPrompt)
     await ctx.plugin(ToolRuntime)
-    await ctx.plugin(NativeToolExecutor)
-    const bus = provideRuntimeBus(ctx)
+    await ctx.plugin(NativeToolRegistry)
     await ctx.plugin(AssistantPolicyService, {
       databasePath: join(root, 'policy.sqlite'),
       rayHome,
@@ -275,13 +282,9 @@ describe('SM2 RayEpisodicRuntime provenance, quarantine, and episode_recall tain
     const caller = makeAgent('sess-caller-ep', root)
     bus.emitSessionCreated(caller.session)
     caller.session.append('turn/start', { turn: 1 })
-    const toolSet = await ctx.tools.resolve({
-      agent: caller,
-      modelSelection: { provider: 'mock', model: 'mock' } as never,
-      signal: new AbortController().signal,
-    })
+    const toolStep = ToolStep.capture(ctx.tools, caller)
     expect(ctx.personalMemory.isRayEpisodicAuthorized(caller)).toBe(true)
-    expect(toolSet.view(caller).has('episode_recall')).toBe(true)
+    expect(toolStep.declarations.some(tool => tool.name === 'episode_recall')).toBe(true)
     const result = await ctx.tools.execute({
       calls: [{
         type: 'tool-call',
@@ -290,7 +293,7 @@ describe('SM2 RayEpisodicRuntime provenance, quarantine, and episode_recall tain
         arguments: JSON.stringify({ query: 'TaintedRecallKeyword' }),
       }],
       agent: caller,
-      toolSet,
+      toolStep,
       signal: new AbortController().signal,
     })
     caller.session.append('tool/result', {
@@ -316,11 +319,11 @@ describe('SM2 RayEpisodicRuntime provenance, quarantine, and episode_recall tain
     const rayHome = join(root, 'ray-home')
     const ctx = new Context()
     contexts.push(ctx)
+    const bus = provideRuntimeBus(ctx)
     await ctx.plugin(ApprovalService)
     await ctx.plugin(SystemPrompt)
     await ctx.plugin(ToolRuntime)
-    await ctx.plugin(NativeToolExecutor)
-    const bus = provideRuntimeBus(ctx)
+    await ctx.plugin(NativeToolRegistry)
     await ctx.plugin(AssistantPolicyService, {
       databasePath: join(root, 'policy.sqlite'),
       rayHome,

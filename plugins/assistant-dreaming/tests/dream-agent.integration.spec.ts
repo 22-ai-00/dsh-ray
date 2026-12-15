@@ -1,8 +1,7 @@
 import { Context } from '@deepseek-ai/cordis'
 import AgentLoop from '@deepseek-ai/dsh-agent-loop'
 import { mountAgentLoopTestDependencies } from '@deepseek-ai/dsh-agent-loop-testkit'
-import { LlmAdapter, type GenerateOptions, type StreamChunk } from '@deepseek-ai/dsh-llm'
-import { ToolCallId } from '@deepseek-ai/dsh-llm/brand'
+import { LlmAdapter, ToolCallId, type GenerateOptions, type StreamChunk } from '@deepseek-ai/dsh-llm'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { setApprovalReviewer } from '@dsh-ray/assistant-policy'
 import { afterEach, expect, test } from 'vitest'
@@ -38,7 +37,7 @@ test('dream agent exposes exactly one submit tool and records only cited ideas',
       const agent = ctx.agents.get(SessionId(options.sessionId!))!
       agent.session.append('approval/policy', { policy: 'ask' }); setApprovalReviewer(agent.session, 'user')
       if (requests === 1) {
-        surface = agent.ctx.tools.schemas(agent).map(schema => schema.name).sort()
+        surface = agent.ctx.tools.getAll(agent).map(def => def.name).sort()
         const batch = await ctx.tools.execute({
           calls: [{
             type: 'tool-call',
@@ -194,7 +193,7 @@ test('dream agent registers dream_consolidate_memories when onConsolidate is pro
         signal: new AbortController().signal,
       })).results[0]!.result
       if (requests === 1) {
-        surface = agent.ctx.tools.schemas(agent).map(schema => schema.name).sort()
+        surface = agent.ctx.tools.getAll(agent).map(def => def.name).sort()
         // 1. Reject uncited evidence_ref without poisoning consolidation state
         const badRef = await call('dream_consolidate_memories', {
           actions: [{ action: 'retire', reason: 'uncited', evidence_refs: ['f'.repeat(64)] }],

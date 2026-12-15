@@ -12,7 +12,7 @@ import ApprovalService from '@deepseek-ai/dsh-user-approval'
 import { AssistantPolicyService } from '@dsh-ray/assistant-policy'
 import { AssistantVerifierService } from '@dsh-ray/assistant-verifier'
 import { PersonalMemoryService } from '@dsh-ray/personal-memory'
-import { mountAgentLoopTestDependencies } from '../plugins/assistant-delivery/node_modules/@deepseek-ai/dsh-agent-loop-testkit/lib/index.js'
+import { createLiveSession, mountAgentLoopTestDependencies } from '../plugins/assistant-delivery/node_modules/@deepseek-ai/dsh-agent-loop-testkit/lib/index.js'
 import { AssistantDeliveryService } from '../plugins/assistant-delivery/lib/index.js'
 import { RayStatefulHotplugService, type RayStatefulHotplugRuntime } from '../plugins/plugin-control-plane/lib/index.js'
 import { main as cliMain } from '../packages/cli/src/index.ts'
@@ -141,7 +141,7 @@ describe('Ray P6 end-to-end: full-content ray-teaching-pack/v1 export, recipient
       agentModel: 'ray-fast',
     })
     const deliveryA = ctxA.get('assistantDelivery' as never) as AssistantDeliveryService
-    const sessA = ctxA.sessions.create(SessionId('owner-a-main'), { meta: { cwd: workspace, agentPreset: 'standard' } })
+    const sessA = await createLiveSession(ctxA, { id: SessionId('owner-a-main'), meta: { cwd: workspace, agentPreset: 'standard' } })
     const agentA = { id: 'lead', session: sessA }
     const origIsOwnerA = deliveryA.isOwnerSessionAgent.bind(deliveryA)
     deliveryA.isOwnerSessionAgent = (agent) => agent?.session?.id === sessA.id || origIsOwnerA(agent)
@@ -210,11 +210,6 @@ describe('Ray P6 end-to-end: full-content ray-teaching-pack/v1 export, recipient
     // Export teaching pack via ray_teach_export tool
     const packDir = join(root, 'usb-teach-pack')
     const sig = new AbortController().signal
-    const toolSetA = await ctxA.tools.resolve({
-      agent: agentA as never,
-      modelSelection: { provider: 'mock', model: 'ray-fast' } as never,
-      signal: sig,
-    })
     const expCall = await ctxA.tools.execute({
       calls: [{
         type: 'tool-call',
@@ -223,7 +218,6 @@ describe('Ray P6 end-to-end: full-content ray-teaching-pack/v1 export, recipient
         arguments: JSON.stringify({ destination: packDir }),
       }],
       agent: agentA as never,
-      toolSet: toolSetA,
       signal: sig,
     })
     expect(expCall.results[0]?.result.isError, JSON.stringify(expCall.results[0])).toBeFalsy()
@@ -301,18 +295,13 @@ describe('Ray P6 end-to-end: full-content ray-teaching-pack/v1 export, recipient
       agentModel: 'ray-fast',
     })
     const deliveryB = ctxB.get('assistantDelivery' as never) as AssistantDeliveryService
-    const sessB = ctxB.sessions.create(SessionId('owner-b-main'), { meta: { cwd: workspace, agentPreset: 'standard' } })
+    const sessB = await createLiveSession(ctxB, { id: SessionId('owner-b-main'), meta: { cwd: workspace, agentPreset: 'standard' } })
     const agentB = { id: 'lead', session: sessB }
     const origIsOwnerB = deliveryB.isOwnerSessionAgent.bind(deliveryB)
     deliveryB.isOwnerSessionAgent = (agent) => agent?.session?.id === sessB.id || origIsOwnerB(agent)
     raySelfB.setSessionRole('owner-b-main', 'front-consciousness')
 
     // Natural conversational import via ray_home_import auto-detecting teaching-pack.json
-    const toolSetB = await ctxB.tools.resolve({
-      agent: agentB as never,
-      modelSelection: { provider: 'mock', model: 'ray-fast' } as never,
-      signal: sig,
-    })
     const autoImportRes = await ctxB.tools.execute({
       calls: [{
         type: 'tool-call',
@@ -321,7 +310,6 @@ describe('Ray P6 end-to-end: full-content ray-teaching-pack/v1 export, recipient
         arguments: JSON.stringify({ source_dir: packDir }),
       }],
       agent: agentB as never,
-      toolSet: toolSetB,
       signal: sig,
     })
     expect(autoImportRes.results[0]?.result.isError, JSON.stringify(autoImportRes.results[0])).toBeFalsy()

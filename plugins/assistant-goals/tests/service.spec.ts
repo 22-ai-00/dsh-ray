@@ -3,15 +3,17 @@ import { AgentRegistry, type Agent } from '@deepseek-ai/dsh-agent'
 import AgentLoop from '@deepseek-ai/dsh-agent-loop'
 import GoalService from '@deepseek-ai/dsh-goal'
 import { LlmRuntime, LlmAdapter, ToolCallId, createUserMessage, type StreamChunk, type GenerateOptions } from '@deepseek-ai/dsh-llm'
-import { SessionStore, SessionId } from '@deepseek-ai/dsh-session'
+import { SessionId } from '@deepseek-ai/dsh-session'
+import PersistedSessionDataService from '@deepseek-ai/dsh-session-data-persisted'
 import SessionQueryEngine from '@deepseek-ai/dsh-session-query'
 import { SessionProjectionRegistry } from '@deepseek-ai/dsh-session-projection'
+import { SessionStore } from '@deepseek-ai/dsh-session-store'
 import Loader from '@deepseek-ai/cordis-plugin-loader'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import { SubagentRuntime } from '@deepseek-ai/dsh-subagent'
 import ToolRuntime, { defineTool } from '@deepseek-ai/dsh-tools'
-import * as NativeToolExecutor from '@deepseek-ai/dsh-tool-executor-native'
-import * as PtcExecutor from '@deepseek-ai/dsh-tool-executor-ptc'
+import * as NativeToolRegistry from '@deepseek-ai/dsh-tool-registry-native'
+import * as PtcToolRegistry from '@deepseek-ai/dsh-tool-registry-ptc'
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { createHash } from 'node:crypto'
 import { join } from 'node:path'
@@ -35,15 +37,15 @@ async function harness(databasePath?: string, maxContextChars?: number, duringGo
   const ctx = new Context()
   ctx.provide('workingDirectory' as never, { ensure: async () => root, set: async () => root } as never)
   cleanups.push(async () => { await ctx.fiber.dispose(); await rm(root, { recursive: true, force: true }) })
-  await ctx.plugin(LlmRuntime); await ctx.plugin(SessionStore); new SessionProjectionRegistry(ctx)
+  await ctx.plugin(LlmRuntime); await ctx.plugin(SessionStore); await ctx.plugin(PersistedSessionDataService); await ctx.plugin(SessionProjectionRegistry)
   await ctx.plugin(Loader, { baseUrl: import.meta.url })
   await ctx.loader.create({ name: '@deepseek-ai/dsh-session-persistence-jsonl', config: { root: join(root, 'sessions'),
     ...(productionPersistence ? {} : { compression: 'none' }) } })
   await ctx.loader.await()
   await ctx.plugin(SystemPrompt, { includeHarnessIdentity: false, includeRuntimeContext: true, personaPrefix: '' })
   await ctx.plugin(ToolRuntime)
-  if (ptcRuntime !== undefined) { ctx.provide('ptcRuntime' as never, ptcRuntime as never); await ctx.plugin(PtcExecutor) }
-  else await ctx.plugin(NativeToolExecutor)
+  if (ptcRuntime !== undefined) { ctx.provide('ptcRuntime' as never, ptcRuntime as never); await ctx.plugin(PtcToolRegistry) }
+  else await ctx.plugin(NativeToolRegistry)
   await ctx.plugin(AgentRegistry); await ctx.plugin(AgentLoop, { agents: [] }); await ctx.plugin(GoalService)
   const owners = new Map<Agent, string>(); const handles = new Map<Agent, { dispose(): Promise<void> }>(); const human = new Set<Agent>(); let allowed = true; let routeAvailable = true; let routeBinding: { id: string; version: number; generation: number; sessionId: string; workspace: string; agentPreset: string } | undefined; const deniedActions = new Set<string>()
   const attestation = (agent: Agent) => {

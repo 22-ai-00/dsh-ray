@@ -2,12 +2,14 @@ import { Context } from '@deepseek-ai/cordis'
 import { AgentRegistry } from '@deepseek-ai/dsh-agent'
 import AgentLoop from '@deepseek-ai/dsh-agent-loop'
 import { LlmAdapter, LlmRuntime, ToolCallId, createUserMessage, type StreamChunk, type GenerateOptions } from '@deepseek-ai/dsh-llm'
-import { SessionId, SessionStore } from '@deepseek-ai/dsh-session'
+import { SessionId } from '@deepseek-ai/dsh-session'
+import PersistedSessionDataService from '@deepseek-ai/dsh-session-data-persisted'
 import { SessionProjectionRegistry } from '@deepseek-ai/dsh-session-projection'
+import { SessionStore } from '@deepseek-ai/dsh-session-store'
 import Loader from '@deepseek-ai/cordis-plugin-loader'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import ToolRuntime, { defineTool } from '@deepseek-ai/dsh-tools'
-import * as NativeToolExecutor from '@deepseek-ai/dsh-tool-executor-native'
+import * as NativeToolRegistry from '@deepseek-ai/dsh-tool-registry-native'
 import { AssistantGoalsService } from '@dsh-ray/assistant-goals'
 import { AssistantVerifierService, createVerifierAuthorities, type AcceptanceProfile } from '@dsh-ray/assistant-verifier'
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
@@ -27,7 +29,7 @@ afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) awai
 test('starts a real background native goal round, executes its tool, and records independent outcome acceptance', async () => {
   const root = await mkdtemp(join(tmpdir(), 'repair-native-')), ctx = new Context(), scope = { principalId: 'owner', principalRecordId: 'record-owner', principalVersion: 1, workspace: root, preset: 'repair' }
   cleanups.push(async () => { await ctx.fiber.dispose(); await rm(root, { recursive: true, force: true }) })
-  await ctx.plugin(LlmRuntime); await ctx.plugin(SessionStore); new SessionProjectionRegistry(ctx); await ctx.plugin(Loader, { baseUrl: import.meta.url }); await ctx.loader.create({ name: '@deepseek-ai/dsh-session-persistence-jsonl', config: { root: join(root, 'sessions'), compression: 'none' } }); await ctx.loader.await(); await ctx.plugin(SystemPrompt, { includeHarnessIdentity: false, includeRuntimeContext: true, personaPrefix: '' }); await ctx.plugin(ToolRuntime); await ctx.plugin(NativeToolExecutor); await ctx.plugin(AgentRegistry); await ctx.plugin(AgentLoop, { agents: [] }); await ctx.plugin(GoalService)
+  await ctx.plugin(LlmRuntime); await ctx.plugin(PersistedSessionDataService); await ctx.plugin(SessionStore); await ctx.plugin(SessionProjectionRegistry); await ctx.plugin(Loader, { baseUrl: import.meta.url }); await ctx.loader.create({ name: '@deepseek-ai/dsh-session-persistence-jsonl', config: { root: join(root, 'sessions'), compression: 'none' } }); await ctx.loader.await(); await ctx.plugin(SystemPrompt, { includeHarnessIdentity: false, includeRuntimeContext: true, personaPrefix: '' }); await ctx.plugin(ToolRuntime); await ctx.plugin(NativeToolRegistry); await ctx.plugin(AgentRegistry); await ctx.plugin(AgentLoop, { agents: [] }); await ctx.plugin(GoalService)
   const driver = await import(pathToFileURL(goalsRequire.resolve('@deepseek-ai/dsh-goal-round-driver')).href)
   await ctx.plugin({ inject: driver.inject, apply: driver.apply } as never, {} as never)
   let current = true
@@ -49,7 +51,7 @@ test('starts a real background native goal round, executes its tool, and records
       output: { schema: { type: 'object', additionalProperties: false, properties: { ok: { type: 'boolean', required: true } } }, render: () => [] },
       async execute() { if (name === 'preset_shell') { forbiddenCalls++; throw new Error('denied preset tool executed') } return { ok: true } } }))
   } } as never)
-  expect(ctx.tools.schemas().map(tool => tool.name)).not.toContain('preset_shell')
+  expect(ctx.tools.getAll().map(tool => tool.name)).not.toContain('preset_shell')
   await writeFile(join(root, 'report.md'), 'Step verified\nGoal verified\n')
   let releaseRepairSecond!: () => void
   const repairSecond = new Promise<void>(resolve => { releaseRepairSecond = resolve })
@@ -78,7 +80,7 @@ test('starts a real background native goal round, executes its tool, and records
   const started = await runtime.create(input)
   const agent = runtime.get(started.sessionId)!
   const repairCancel = vi.spyOn(agent, 'cancel')
-  expect(agent.ctx.tools.schemas(agent).map(tool => tool.name)).toContain('preset_shell')
+  expect(agent.ctx.tools.getAll(agent).map(tool => tool.name)).toEqual(['read_report'])
   await vi.waitFor(() => expect((ctx as any).goals.get(agent)?.roundsStarted).toBe(1), { timeout: 3_000 })
   try { await vi.waitFor(() => expect(adapter.repairCalls).toBe(2), { timeout: 3_000 }) } catch (error) {
     const events = (agent.session.snapshotEvents() as any[]).filter(event => event.type === 'turn/end' || event.type === 'agent/error' || event.type === 'goal/change')
@@ -110,7 +112,7 @@ test('starts a real background native goal round, executes its tool, and records
 test('rejects and cancels an unadvertised preset-local tool call before its execution body starts', async () => {
   const root = await mkdtemp(join(tmpdir(), 'repair-native-unadvertised-')), ctx = new Context(), scope = { principalId: 'owner', principalRecordId: 'record-owner', principalVersion: 1, workspace: root, preset: 'repair' }
   cleanups.push(async () => { await ctx.fiber.dispose(); await rm(root, { recursive: true, force: true }) })
-  await ctx.plugin(LlmRuntime); await ctx.plugin(SessionStore); new SessionProjectionRegistry(ctx); await ctx.plugin(Loader, { baseUrl: import.meta.url }); await ctx.loader.create({ name: '@deepseek-ai/dsh-session-persistence-jsonl', config: { root: join(root, 'sessions'), compression: 'none' } }); await ctx.loader.await(); await ctx.plugin(SystemPrompt, { includeHarnessIdentity: false, includeRuntimeContext: true, personaPrefix: '' }); await ctx.plugin(ToolRuntime); await ctx.plugin(NativeToolExecutor); await ctx.plugin(AgentRegistry); await ctx.plugin(AgentLoop, { agents: [] }); await ctx.plugin(GoalService)
+  await ctx.plugin(LlmRuntime); await ctx.plugin(PersistedSessionDataService); await ctx.plugin(SessionStore); await ctx.plugin(SessionProjectionRegistry); await ctx.plugin(Loader, { baseUrl: import.meta.url }); await ctx.loader.create({ name: '@deepseek-ai/dsh-session-persistence-jsonl', config: { root: join(root, 'sessions'), compression: 'none' } }); await ctx.loader.await(); await ctx.plugin(SystemPrompt, { includeHarnessIdentity: false, includeRuntimeContext: true, personaPrefix: '' }); await ctx.plugin(ToolRuntime); await ctx.plugin(NativeToolRegistry); await ctx.plugin(AgentRegistry); await ctx.plugin(AgentLoop, { agents: [] }); await ctx.plugin(GoalService)
   const driver = await import(pathToFileURL(goalsRequire.resolve('@deepseek-ai/dsh-goal-round-driver')).href)
   await ctx.plugin({ inject: driver.inject, apply: driver.apply } as never, {} as never)
   let current = true
@@ -166,7 +168,7 @@ test('rejects and cancels an unadvertised preset-local tool call before its exec
 test('revocation prevents the queued native background round from reaching the model', async () => {
   const root = await mkdtemp(join(tmpdir(), 'repair-native-revoke-')), ctx = new Context(), scope = { principalId: 'owner', principalRecordId: 'record-owner', principalVersion: 1, workspace: root, preset: 'repair' }
   cleanups.push(async () => { await ctx.fiber.dispose(); await rm(root, { recursive: true, force: true }) })
-  await ctx.plugin(LlmRuntime); await ctx.plugin(SessionStore); new SessionProjectionRegistry(ctx); await ctx.plugin(Loader, { baseUrl: import.meta.url }); await ctx.loader.create({ name: '@deepseek-ai/dsh-session-persistence-jsonl', config: { root: join(root, 'sessions'), compression: 'none' } }); await ctx.loader.await(); await ctx.plugin(SystemPrompt, { includeHarnessIdentity: false, includeRuntimeContext: true, personaPrefix: '' }); await ctx.plugin(ToolRuntime); await ctx.plugin(NativeToolExecutor); await ctx.plugin(AgentRegistry); await ctx.plugin(AgentLoop, { agents: [] }); await ctx.plugin(GoalService)
+  await ctx.plugin(LlmRuntime); await ctx.plugin(PersistedSessionDataService); await ctx.plugin(SessionStore); await ctx.plugin(SessionProjectionRegistry); await ctx.plugin(Loader, { baseUrl: import.meta.url }); await ctx.loader.create({ name: '@deepseek-ai/dsh-session-persistence-jsonl', config: { root: join(root, 'sessions'), compression: 'none' } }); await ctx.loader.await(); await ctx.plugin(SystemPrompt, { includeHarnessIdentity: false, includeRuntimeContext: true, personaPrefix: '' }); await ctx.plugin(ToolRuntime); await ctx.plugin(NativeToolRegistry); await ctx.plugin(AgentRegistry); await ctx.plugin(AgentLoop, { agents: [] }); await ctx.plugin(GoalService)
   const driver = await import(pathToFileURL(goalsRequire.resolve('@deepseek-ai/dsh-goal-round-driver')).href)
   await ctx.plugin({ inject: driver.inject, apply: driver.apply } as never, {} as never)
   let current = true

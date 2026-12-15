@@ -1,8 +1,9 @@
-import { createInboxStub } from '@deepseek-ai/dsh-agent-loop-testkit'
+import { createInboxStub, MemorySessionDataService } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { Context } from '@deepseek-ai/cordis'
 import { type Agent } from '@deepseek-ai/dsh-agent'
 import SkillRegistry from '@deepseek-ai/dsh-skill'
-import { Session, SessionId, SESSION_FORMAT_VERSION } from '@deepseek-ai/dsh-session'
+import { SessionId, SessionLogOffset, SESSION_FORMAT_VERSION } from '@deepseek-ai/dsh-session'
+import { Session } from '@deepseek-ai/dsh-session-store'
 import { AssistantPolicyService } from '@dsh-ray/assistant-policy'
 import { mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -14,14 +15,19 @@ const temporaryRoots: string[] = []
 
 function agent(options: { cwd?: string; preset?: string } = {}): Agent {
   const id = SessionId(`wiki-agent-${Math.random()}`)
-  const session = Session.create(id, [], {
-    version: SESSION_FORMAT_VERSION,
-    id,
-    createdAt: 1,
-    isSeeded: false,
-    ...(options.cwd === undefined ? {} : { cwd: options.cwd }),
-    ...(options.preset === undefined ? {} : { agentPreset: options.preset }),
-  })
+  const session = Session.fromData(new MemorySessionDataService(new Context()).replayDecodedLog({
+    header: {
+      version: SESSION_FORMAT_VERSION,
+      id,
+      createdAt: 1,
+      isSeeded: false,
+      ...(options.cwd === undefined ? {} : { cwd: options.cwd }),
+      ...(options.preset === undefined ? {} : { agentPreset: options.preset }),
+    },
+    events: [],
+    inheritedEventCount: SessionLogOffset(0),
+    eventState: 'detached',
+  }), { mode: 'create' })
   return {
     id,
     options: {},

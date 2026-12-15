@@ -169,7 +169,7 @@ describe('ACP native session controls', () => {
     expect(requests[0]).toMatchObject({ provider: 'alpha', model: 'chat' })
     expect(JSON.stringify(requests[0]?.messages[0])).toContain('MODEL=alpha/chat')
     expect(requests[1]).toMatchObject({ provider: 'alpha', model: 'reasoner' })
-    expect(JSON.stringify(requests[1]?.messages[0])).toContain('MODEL=alpha/reasoner')
+    expect(JSON.stringify(requests[1]?.messages)).toContain('MODEL=alpha/reasoner')
     expect(JSON.stringify(requests[1]?.messages)).toContain('model changed')
     await handle.dispose()
     await ctx.fiber.dispose()

@@ -2200,40 +2200,19 @@ describe('TraeX ACP LLM adapter', () => {
       const workspace = join(root, 'workspace')
       await mkdir(workspace)
       const COMPACTION_INSTRUCTION = [
-        'You are now acting as a compaction engine for this AI coding assistant. Condense the conversation ABOVE into a structured checkpoint that lets another model resume the work with no loss of essential context.',
+        'You are performing a CONTEXT CHECKPOINT COMPACTION. Create a handoff summary for another LLM that will resume the task.',
         '',
-        'Output EXACTLY the Markdown structure below: keep every section, in order. Use terse bullets, not prose paragraphs. Write "(none)" for an empty section — never drop a section.',
+        'Include:',
+        '- Current progress and key decisions made',
+        '- Important context, constraints, or user preferences',
+        '- What remains to be done (clear next steps)',
+        '- Any critical data, examples, or references needed to continue',
         '',
-        '## Primary Request and Intent',
-        '- [the user\'s original and evolving goals; quote verbatim where the exact wording matters]',
+        'Be concise, structured, and focused on helping the next LLM seamlessly continue the work.',
         '',
-        '## Key Technical Concepts',
-        '- [technologies, frameworks, patterns, and conventions in play]',
+        '- Output only the checkpoint text: do not call any tool.',
+        '- If the conversation contains an earlier <compacted-summary> block, preserve facts that are still true and merge newer information into this summary instead of copying it forward.',
         '',
-        '## Files and Code',
-        '- [exact path: why it matters, key changes or snippets]',
-        '',
-        '## Errors and Fixes',
-        '- [error: how it was resolved, plus any related user feedback]',
-        '',
-        '## Pending Jobs',
-        '- [explicitly requested work not yet completed]',
-        '',
-        '## Current Work',
-        '- [precisely what was in progress at this checkpoint]',
-        '',
-        '## Next Step',
-        '- [the single next action, directly in line with the most recent request, or "(none)"]',
-        '',
-        '## Critical Context',
-        '- [decisions and their rationale, constraints, user preferences, open questions, data needed to continue]',
-        '',
-        'Rules:',
-        '- Write concise English engineering prose. Preserve exact file paths, commands, error strings, identifiers, numeric values, function signatures, and syntax fragments.',
-        '- Capture user feedback and explicit instructions faithfully, especially corrections.',
-        '- Do NOT mention this summarization request or that the context was compacted.',
-        '- Output only the checkpoint text: do not call any tool or take any other action.',
-        '- If the conversation already contains a <compacted-summary> block, it is a PRIOR checkpoint. Do not copy it forward verbatim: preserve still-true facts, drop stale ones, and merge newer information into a single consolidated summary under the same structure.',
       ].join('\n')
       const ctx = new Context()
       ctx.provide('sessionProjections', {
@@ -2361,7 +2340,7 @@ describe('TraeX ACP LLM adapter', () => {
       expect(capturedInvocation?.reasoningEffort).toBe('medium')
       expect(Buffer.byteLength(capturedInvocation!.prompt, 'utf8')).toBeLessThanOrEqual(184_320)
       expect(capturedInvocation?.prompt).toContain('…[truncated for compaction]')
-      expect(capturedInvocation?.prompt).toContain('You are now acting as a compaction engine')
+      expect(capturedInvocation?.prompt).toContain('You are performing a CONTEXT CHECKPOINT COMPACTION')
       expect(chunks.at(-1)).toEqual({ type: 'finish', reason: { kind: 'stop' } })
       await ctx.fiber.dispose()
     } finally {
@@ -3019,40 +2998,19 @@ describe('TraeX ACP LLM adapter', () => {
       // Verify claimCompaction with ImageBlocks in history: no readImage calls, history descriptions emitted.
       readImage.mockClear()
       const COMPACTION_INSTRUCTION = [
-        'You are now acting as a compaction engine for this AI coding assistant. Condense the conversation ABOVE into a structured checkpoint that lets another model resume the work with no loss of essential context.',
+        'You are performing a CONTEXT CHECKPOINT COMPACTION. Create a handoff summary for another LLM that will resume the task.',
         '',
-        'Output EXACTLY the Markdown structure below: keep every section, in order. Use terse bullets, not prose paragraphs. Write "(none)" for an empty section — never drop a section.',
+        'Include:',
+        '- Current progress and key decisions made',
+        '- Important context, constraints, or user preferences',
+        '- What remains to be done (clear next steps)',
+        '- Any critical data, examples, or references needed to continue',
         '',
-        '## Primary Request and Intent',
-        '- [the user\'s original and evolving goals; quote verbatim where the exact wording matters]',
+        'Be concise, structured, and focused on helping the next LLM seamlessly continue the work.',
         '',
-        '## Key Technical Concepts',
-        '- [technologies, frameworks, patterns, and conventions in play]',
+        '- Output only the checkpoint text: do not call any tool.',
+        '- If the conversation contains an earlier <compacted-summary> block, preserve facts that are still true and merge newer information into this summary instead of copying it forward.',
         '',
-        '## Files and Code',
-        '- [exact path: why it matters, key changes or snippets]',
-        '',
-        '## Errors and Fixes',
-        '- [error: how it was resolved, plus any related user feedback]',
-        '',
-        '## Pending Jobs',
-        '- [explicitly requested work not yet completed]',
-        '',
-        '## Current Work',
-        '- [precisely what was in progress at this checkpoint]',
-        '',
-        '## Next Step',
-        '- [the single next action, directly in line with the most recent request, or "(none)"]',
-        '',
-        '## Critical Context',
-        '- [decisions and their rationale, constraints, user preferences, open questions, data needed to continue]',
-        '',
-        'Rules:',
-        '- Write concise English engineering prose. Preserve exact file paths, commands, error strings, identifiers, numeric values, function signatures, and syntax fragments.',
-        '- Capture user feedback and explicit instructions faithfully, especially corrections.',
-        '- Do NOT mention this summarization request or that the context was compacted.',
-        '- Output only the checkpoint text: do not call any tool or take any other action.',
-        '- If the conversation already contains a <compacted-summary> block, it is a PRIOR checkpoint. Do not copy it forward verbatim: preserve still-true facts, drop stale ones, and merge newer information into a single consolidated summary under the same structure.',
       ].join('\n')
       const latestUser = createMessage({ role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'trailing turn' }] })
       derivedMessages = [system, userMessage, assistant2, tool2, latestUser]

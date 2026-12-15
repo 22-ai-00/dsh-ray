@@ -1,11 +1,13 @@
 import { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import { createInboxStub } from '@deepseek-ai/dsh-agent-loop-testkit'
-import { Session, SessionId, SESSION_FORMAT_VERSION } from '@deepseek-ai/dsh-session'
+import { createInboxStub, MemorySessionDataService } from '@deepseek-ai/dsh-agent-loop-testkit'
+import { SessionId, SessionLogOffset, SESSION_FORMAT_VERSION } from '@deepseek-ai/dsh-session'
+import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
+import { Session } from '@deepseek-ai/dsh-session-store'
 import { createScope } from '@deepseek-ai/dsh-scope'
 import SkillRegistry from '@deepseek-ai/dsh-skill'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
-import * as NativeToolExecutor from '@deepseek-ai/dsh-tool-executor-native'
+import * as NativeToolRegistry from '@deepseek-ai/dsh-tool-registry-native'
 import ToolRuntime from '@deepseek-ai/dsh-tools'
 import { AssistantPolicyService } from '@dsh-ray/assistant-policy'
 import { existsSync, mkdirSync, realpathSync, writeFileSync } from 'node:fs'
@@ -33,14 +35,19 @@ afterEach(async () => {
 
 function makeAgent(ctx: Context, workspace: string, sessionIdStr: string): Agent {
   const id = SessionId(sessionIdStr)
-  const session = Session.create(id, [], {
-    version: SESSION_FORMAT_VERSION,
-    id,
-    createdAt: 1,
-    isSeeded: false,
-    cwd: workspace,
-    agentPreset: 'primary',
-  })
+  const session = Session.fromData(new MemorySessionDataService(new Context()).replayDecodedLog({
+    header: {
+      version: SESSION_FORMAT_VERSION,
+      id,
+      createdAt: 1,
+      isSeeded: false,
+      cwd: workspace,
+      agentPreset: 'primary',
+    },
+    events: [],
+    inheritedEventCount: SessionLogOffset(0),
+    eventState: 'detached',
+  }), { mode: 'create' })
   const agent: Agent = {
     id,
     options: { provider: 'fixture', model: 'fixture' },
@@ -81,9 +88,11 @@ describe('R1 Feature 7: Ray Home open SKILL.md discovery and SkillRegistry inval
 
     const ctx = new Context()
     cleanupContexts.push(ctx)
+    await ctx.plugin(MemorySessionDataService)
+    await ctx.plugin(SessionProjectionRegistry)
     await ctx.plugin(SystemPrompt)
     await ctx.plugin(ToolRuntime)
-    await ctx.plugin(NativeToolExecutor)
+    await ctx.plugin(NativeToolRegistry)
     await ctx.plugin(SkillRegistry)
 
     const rayAgent = makeAgent(ctx, root, 'ray-owner-session')
@@ -192,9 +201,11 @@ describe('R1 Feature 7: Ray Home open SKILL.md discovery and SkillRegistry inval
 
     const ctx = new Context()
     cleanupContexts.push(ctx)
+    await ctx.plugin(MemorySessionDataService)
+    await ctx.plugin(SessionProjectionRegistry)
     await ctx.plugin(SystemPrompt)
     await ctx.plugin(ToolRuntime)
-    await ctx.plugin(NativeToolExecutor)
+    await ctx.plugin(NativeToolRegistry)
     await ctx.plugin(SkillRegistry)
 
     const rayAgent = makeAgent(ctx, root, 'ray-owner-session')
@@ -287,9 +298,11 @@ describe('R1 Feature 7: Ray Home open SKILL.md discovery and SkillRegistry inval
 
     const ctx = new Context()
     cleanupContexts.push(ctx)
+    await ctx.plugin(MemorySessionDataService)
+    await ctx.plugin(SessionProjectionRegistry)
     await ctx.plugin(SystemPrompt)
     await ctx.plugin(ToolRuntime)
-    await ctx.plugin(NativeToolExecutor)
+    await ctx.plugin(NativeToolRegistry)
     await ctx.plugin(SkillRegistry)
 
     const rayAgent = makeAgent(ctx, root, 'ray-owner-session')
@@ -369,9 +382,11 @@ describe('R1 Feature 7: Ray Home open SKILL.md discovery and SkillRegistry inval
 
     const ctx = new Context()
     cleanupContexts.push(ctx)
+    await ctx.plugin(MemorySessionDataService)
+    await ctx.plugin(SessionProjectionRegistry)
     await ctx.plugin(SystemPrompt)
     await ctx.plugin(ToolRuntime)
-    await ctx.plugin(NativeToolExecutor)
+    await ctx.plugin(NativeToolRegistry)
     await ctx.plugin(SkillRegistry)
 
     const rayAgent = makeAgent(ctx, root, 'ray-owner-session')
@@ -520,9 +535,11 @@ describe('R1 Feature 7: Ray Home open SKILL.md discovery and SkillRegistry inval
 
     const ctx = new Context()
     cleanupContexts.push(ctx)
+    await ctx.plugin(MemorySessionDataService)
+    await ctx.plugin(SessionProjectionRegistry)
     await ctx.plugin(SystemPrompt)
     await ctx.plugin(ToolRuntime)
-    await ctx.plugin(NativeToolExecutor)
+    await ctx.plugin(NativeToolRegistry)
     await ctx.plugin(SkillRegistry)
 
     const rayAgent = makeAgent(ctx, root, 'ray-owner-session')

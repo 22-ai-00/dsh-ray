@@ -1,4 +1,4 @@
-import { createInboxStub } from '@deepseek-ai/dsh-agent-loop-testkit'
+import { MemorySessionDataService, createInboxStub, createLiveSession } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { Context, Service } from '@deepseek-ai/cordis'
 import AgentRegistry, { type Agent } from '@deepseek-ai/dsh-agent'
 import LlmRuntime, {
@@ -12,8 +12,10 @@ import LlmRuntime, {
   type LlmResolvedModelInfo,
   type StreamChunk,
 } from '@deepseek-ai/dsh-llm'
-import SessionStore, { Session, SessionId, SESSION_FORMAT_VERSION } from '@deepseek-ai/dsh-session'
+import { SessionId, SESSION_FORMAT_VERSION, type Session } from '@deepseek-ai/dsh-session'
+import SessionStore from '@deepseek-ai/dsh-session-store'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
+import { createDetachedTestSession } from './helpers/dsh-fixture.ts'
 import ApprovalService from '@deepseek-ai/dsh-user-approval'
 import {
   AUTO_REVIEW_APPROVAL_REASON,
@@ -48,7 +50,7 @@ afterEach(async () => {
 
 function foreground(sessionId: string): Agent {
   const id = SessionId(sessionId)
-  const session = Session.create(id, [], { version: SESSION_FORMAT_VERSION, id, createdAt: 1,
+  const session = createDetachedTestSession(id, [], { version: SESSION_FORMAT_VERSION, id, createdAt: 1,
     cwd: '/work/alpha', isSeeded: false, agentPreset: 'primary' })
   return { id, options: {}, session, inbox: createInboxStub(),
     ctx: new Context(), status: 'idle', model: { current: () => ({ provider: 'fixture', model: 'fixture' }), select: () => {} },
@@ -58,7 +60,7 @@ function foreground(sessionId: string): Agent {
 
 function foregroundWithHeader(sessionId: string, cwd: string, agentPreset: string): Agent {
   const id = SessionId(sessionId)
-  const session = Session.create(id, [], {
+  const session = createDetachedTestSession(id, [], {
     version: SESSION_FORMAT_VERSION, id, createdAt: 1, cwd, isSeeded: false, agentPreset,
   })
   return { id, options: {}, session, inbox: createInboxStub(),
@@ -126,8 +128,9 @@ function reviewerAssessment(outcome: 'allow' | 'escalate'): string {
 async function mountHarness(root: string, allow = true, options: MountHarnessOptions = {}) {
   const ctx = new Context()
   if (options.approval === true) {
-    await ctx.plugin(SessionStore)
+    await ctx.plugin(MemorySessionDataService)
     await ctx.plugin(SessionProjectionRegistry)
+    await ctx.plugin(SessionStore)
     await ctx.plugin(AgentRegistry)
     await ctx.plugin(ApprovalService)
     if (options.reviewer !== undefined && options.reviewerMountOrder !== 'after-delivery') {
@@ -231,7 +234,7 @@ async function registerApprovalAgent(ctx: Context, sessionId: string, input: {
   arguments: string
 }): Promise<Agent> {
   const id = SessionId(sessionId)
-  const session = ctx.sessions.create(id, { meta: { cwd: '/work/alpha', agentPreset: 'primary' } })
+  const session = await createLiveSession(ctx, { id, meta: { cwd: '/work/alpha', agentPreset: 'primary' } })
   const agent: Agent = { id, options: {}, session,
     inbox: createInboxStub(),
     ctx: new Context(), status: 'idle', model: { current: () => ({ provider: 'fixture', model: 'fixture' }), select: () => {} },

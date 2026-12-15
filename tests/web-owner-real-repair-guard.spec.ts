@@ -3,8 +3,10 @@ import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { describe, expect, test, vi } from 'vitest'
 import { Context } from '../plugins/assistant-goals/node_modules/@deepseek-ai/cordis'
+import { MemorySessionDataService } from '../plugins/assistant-goals/node_modules/@deepseek-ai/dsh-agent-loop-testkit'
+import { SessionProjectionRegistry } from '../plugins/assistant-goals/node_modules/@deepseek-ai/dsh-session-projection'
 import ToolRuntime, { defineTool } from '../plugins/assistant-goals/node_modules/@deepseek-ai/dsh-tools'
-import * as NativeToolExecutor from '../plugins/assistant-goals/node_modules/@deepseek-ai/dsh-tool-executor-native'
+import * as NativeToolRegistry from '../plugins/assistant-goals/node_modules/@deepseek-ai/dsh-tool-registry-native'
 import { ToolCallId } from '../plugins/assistant-goals/node_modules/@deepseek-ai/dsh-llm'
 import SystemPrompt from '../plugins/assistant-goals/node_modules/@deepseek-ai/dsh-system-prompt'
 
@@ -194,7 +196,7 @@ describe('real repair guard', () => {
     const repair = await fixture({ phase: 'repair', ownerSessionId: 'owner', repairSessionId: 'repair', ownerArm: { name: 'skill_repair_arm', arguments: {} }, artifactPath: 'render.mjs' })
     const contexts: Context[] = []
     const execute = async (item: Awaited<ReturnType<typeof fixture>>, sessionId: string, name: 'skill_save' | 'skill_repair_arm' | 'edit', fails = false) => {
-      const ctx = new Context(); contexts.push(ctx); await ctx.plugin(SystemPrompt); await ctx.plugin(ToolRuntime); await ctx.plugin(NativeToolExecutor)
+      const ctx = new Context(); contexts.push(ctx); await ctx.plugin(MemorySessionDataService); await ctx.plugin(SessionProjectionRegistry); await ctx.plugin(SystemPrompt); await ctx.plugin(ToolRuntime); await ctx.plugin(NativeToolRegistry)
       const parameters = name === 'edit' ? { file_path: { type: 'string', required: true }, old_string: { type: 'string', required: true }, new_string: { type: 'string', required: true } } : {}
       const tools = ctx.get('tools')!
       tools.register(defineTool({ name, description: name, parameters, output: { schema: { type: 'object', additionalProperties: true }, render: () => [] }, execute: async () => { if (fails) throw new Error('tool body rejected'); return { name } } }))

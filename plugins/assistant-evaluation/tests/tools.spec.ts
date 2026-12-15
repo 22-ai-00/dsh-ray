@@ -1,12 +1,14 @@
-import { createInboxStub } from '@deepseek-ai/dsh-agent-loop-testkit'
+import { createInboxStub, MemorySessionDataService } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { Context } from '@deepseek-ai/cordis'
 import { type Agent } from '@deepseek-ai/dsh-agent'
 import { ToolCallId } from '@deepseek-ai/dsh-llm'
 import SkillRegistry from '@deepseek-ai/dsh-skill'
-import { Session, SessionId, SESSION_FORMAT_VERSION } from '@deepseek-ai/dsh-session'
+import { SessionId, SessionLogOffset, SESSION_FORMAT_VERSION } from '@deepseek-ai/dsh-session'
+import { SessionProjectionRegistry } from '@deepseek-ai/dsh-session-projection'
+import { Session } from '@deepseek-ai/dsh-session-store'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import ToolRuntime, { type ToolBatchInput } from '@deepseek-ai/dsh-tools'
-import * as NativeToolExecutor from '@deepseek-ai/dsh-tool-executor-native'
+import * as NativeToolRegistry from '@deepseek-ai/dsh-tool-registry-native'
 import { afterEach, describe, expect, test } from 'vitest'
 import { ASSISTANT_EVALUATION_SKILL, AssistantEvaluationService } from '../src/service.ts'
 import { installTrustedTestProducers } from './trusted-producer-fixture.ts'
@@ -16,9 +18,17 @@ afterEach(async () => { await Promise.all(contexts.splice(0).map(ctx => ctx.fibe
 
 function agent(workspace = '/work/alpha'): Agent {
   const id = SessionId(`evaluation-agent-${Math.random()}`)
-  const session = Session.create(id, [], {
-    version: SESSION_FORMAT_VERSION, id, createdAt: 1, cwd: workspace, agentPreset: 'primary', isSeeded: false,
-  })
+  const session = Session.fromData(
+    new MemorySessionDataService(new Context()).replayDecodedLog({
+      header: {
+        version: SESSION_FORMAT_VERSION, id, createdAt: 1, cwd: workspace, agentPreset: 'primary', isSeeded: false,
+      },
+      events: [],
+      inheritedEventCount: SessionLogOffset(0),
+      eventState: 'detached',
+    }),
+    { mode: 'create' },
+  )
   return {
     id, options: {}, session,
     inbox: createInboxStub(),
@@ -43,10 +53,12 @@ function call(name: string, args: Record<string, unknown>, target?: Agent): Tool
 
 async function harness() {
   const ctx = new Context(); contexts.push(ctx)
+  await ctx.plugin(MemorySessionDataService)
+  await ctx.plugin(SessionProjectionRegistry)
   await ctx.plugin(SystemPrompt)
   await ctx.plugin(SkillRegistry)
   await ctx.plugin(ToolRuntime)
-  await ctx.plugin(NativeToolExecutor)
+  await ctx.plugin(NativeToolRegistry)
   const producers = installTrustedTestProducers(ctx)
   const fiber = await ctx.plugin(AssistantEvaluationService, { databasePath: ':memory:', maxReviewOutcomes: 5 })
   return { ctx, service: ctx.assistantEvaluation, fiber, ...producers }
@@ -55,10 +67,10 @@ async function harness() {
 describe('evaluation review tool', () => {
   test('registers review plus a constrained self-reported assessment tool and disposes both', async () => {
     const { ctx, fiber } = await harness()
-    expect(ctx.tools.schemas().map(item => item.name).filter(name => name.startsWith('evaluation_')))
+    expect(ctx.tools.getAll().map(item => item.name).filter(name => name.startsWith('evaluation_')))
       .toEqual(['evaluation_review', 'evaluation_self_assess', 'evaluation_capability_ab'])
     await fiber.dispose()
-    expect(ctx.tools.schemas().map(item => item.name).filter(name => name.startsWith('evaluation_'))).toEqual([])
+    expect(ctx.tools.getAll().map(item => item.name).filter(name => name.startsWith('evaluation_'))).toEqual([])
   })
 
   test('ships a bounded self-evaluation workflow that keeps self-reports below trusted evidence', async () => {

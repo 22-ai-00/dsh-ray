@@ -426,8 +426,8 @@ describe('WP04 and Goal verification preservation', () => {
     })
     await ctx.plugin(AssistantSkillsService, { databasePath: join(root, 'skills.sqlite'), allowedTools: ['write'] })
     await vi.waitFor(() => {
-      const tools = ctx.get('tools' as never) as { schemas: () => Array<{ name: string }> } | undefined
-      if (tools === undefined || !tools.schemas().some(schema => schema.name === 'skill_save')) {
+      const tools = ctx.get('tools' as never) as { getAll: () => Array<{ name: string }> } | undefined
+      if (tools === undefined || !tools.getAll().some(schema => schema.name === 'skill_save')) {
         throw new Error('assistant-skills global tools not ready')
       }
     }, { timeout: 2_000 })
@@ -578,8 +578,8 @@ describe('WP04 and Goal verification preservation', () => {
     })
     await ctx.plugin(AssistantSkillsService, { databasePath: join(root, 'skills.sqlite'), allowedTools: ['write'] })
     await vi.waitFor(() => {
-      const tools = ctx.get('tools' as never) as { schemas: () => Array<{ name: string }> } | undefined
-      if (tools === undefined || !tools.schemas().some(schema => schema.name === 'skill_save')) {
+      const tools = ctx.get('tools' as never) as { getAll: () => Array<{ name: string }> } | undefined
+      if (tools === undefined || !tools.getAll().some(schema => schema.name === 'skill_save')) {
         throw new Error('assistant-skills global tools not ready')
       }
     }, { timeout: 2_000 })

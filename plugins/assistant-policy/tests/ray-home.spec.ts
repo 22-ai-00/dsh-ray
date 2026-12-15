@@ -1,12 +1,13 @@
 import { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { createInboxStub } from '@deepseek-ai/dsh-agent-loop-testkit'
-import { ToolCallId } from '@deepseek-ai/dsh-llm/brand'
-import { Session, SessionId, SESSION_FORMAT_VERSION } from '@deepseek-ai/dsh-session'
+import { ToolCallId } from '@deepseek-ai/dsh-llm'
+import { SessionId, SESSION_FORMAT_VERSION } from '@deepseek-ai/dsh-session'
 import { createScope } from '@deepseek-ai/dsh-scope'
 import SystemPrompt, { renderContextSnapshot, renderPrompt } from '@deepseek-ai/dsh-system-prompt'
-import * as NativeToolExecutor from '@deepseek-ai/dsh-tool-executor-native'
+import * as NativeToolRegistry from '@deepseek-ai/dsh-tool-registry-native'
 import ToolRuntime, { defineTool } from '@deepseek-ai/dsh-tools'
+import { createDetachedTestSession, mountSystemPromptDeps } from './helpers/dsh-fixture.ts'
 import ApprovalService from '@deepseek-ai/dsh-user-approval'
 import { createHash } from 'node:crypto'
 import { existsSync, lstatSync, mkdirSync, statSync, symlinkSync } from 'node:fs'
@@ -26,7 +27,7 @@ afterEach(async () => {
 
 function makeAgent(ctx: Context, sessionIdStr: string, cwd: string): Agent {
   const id = SessionId(sessionIdStr)
-  const session = Session.create(id, [], {
+  const session = createDetachedTestSession(id, [], {
     version: SESSION_FORMAT_VERSION,
     id,
     createdAt: 1,
@@ -66,9 +67,10 @@ describe('RayHomeRuntime & Body Kernel', () => {
     const workspace = join(root, 'workspace')
 
     const ctx = new Context()
+    await mountSystemPromptDeps(ctx)
     await ctx.plugin(SystemPrompt)
     await ctx.plugin(ToolRuntime)
-    await ctx.plugin(NativeToolExecutor)
+    await ctx.plugin(NativeToolRegistry)
     await ctx.plugin(ApprovalService, { policy: 'never' })
     ctx.provide('personalMemory' as never, {
       listLearningTargets: () => [{ content: '喜欢先给结论再展开细节' }],
@@ -454,9 +456,10 @@ describe('RayHomeRuntime & Body Kernel', () => {
     await writeFile(join(rayHome, 'credentials', 'token.json'), '{"token":"secret"}', { mode: 0o644 })
 
     const ctx = new Context()
+    await mountSystemPromptDeps(ctx)
     await ctx.plugin(SystemPrompt)
     await ctx.plugin(ToolRuntime)
-    await ctx.plugin(NativeToolExecutor)
+    await ctx.plugin(NativeToolRegistry)
     await ctx.plugin(ApprovalService, { policy: 'never' })
     const service = new AssistantPolicyService(ctx, {
       databasePath: join(root, 'policy.sqlite'),
@@ -534,9 +537,10 @@ describe('RayHomeRuntime & Body Kernel', () => {
     try {
       for (const [label, rayHome] of [['default', defaultRay], ['custom', customRay]] as const) {
         const ctx = new Context()
+        await mountSystemPromptDeps(ctx)
         await ctx.plugin(SystemPrompt)
         await ctx.plugin(ToolRuntime)
-        await ctx.plugin(NativeToolExecutor)
+        await ctx.plugin(NativeToolRegistry)
         await ctx.plugin(ApprovalService, { policy: 'never' })
         const service = new AssistantPolicyService(ctx, {
           databasePath: join(root, `policy-${label}.sqlite`),
@@ -1037,13 +1041,14 @@ describe('RayHomeRuntime & Body Kernel', () => {
       'Custom assistant powered by {{model}}. Fallback {{model}}.',
     ]) {
       const ctx = new Context()
-      const sp = new SystemPrompt(ctx, { personaPrefix: prefix })
-      sp.variable('model', (arg: unknown) => {
+      await mountSystemPromptDeps(ctx)
+      await ctx.plugin(SystemPrompt, { personaPrefix: prefix })
+      ctx.systemPrompt.variable('model', (arg: unknown) => {
         const rec = arg as { modelSelection?: { model?: string } } | undefined
         return rec?.modelSelection?.model
       })
       await ctx.plugin(ToolRuntime)
-      await ctx.plugin(NativeToolExecutor)
+      await ctx.plugin(NativeToolRegistry)
       await ctx.plugin(ApprovalService, { policy: 'never' })
       const service = new AssistantPolicyService(ctx, {
         databasePath: join(root, `policy-${Math.random().toString(36).slice(2)}.sqlite`),
@@ -1080,9 +1085,10 @@ describe('RayHomeRuntime & Body Kernel', () => {
     const workspace = join(root, 'workspace')
 
     const ctx = new Context()
+    await mountSystemPromptDeps(ctx)
     await ctx.plugin(SystemPrompt, { personaPrefix: 'You are Ray.' })
     await ctx.plugin(ToolRuntime)
-    await ctx.plugin(NativeToolExecutor)
+    await ctx.plugin(NativeToolRegistry)
     await ctx.plugin(ApprovalService, { policy: 'never' })
     const service = new AssistantPolicyService(ctx, {
       databasePath: join(root, 'policy.sqlite'),
@@ -1115,9 +1121,10 @@ describe('RayHomeRuntime & Body Kernel', () => {
     symlinkSync(join(rayHome, 'kernel', 'kernel.json'), symlinkIntoKernel)
 
     const ctx = new Context()
+    await mountSystemPromptDeps(ctx)
     await ctx.plugin(SystemPrompt)
     await ctx.plugin(ToolRuntime)
-    await ctx.plugin(NativeToolExecutor)
+    await ctx.plugin(NativeToolRegistry)
     await ctx.plugin(ApprovalService, { policy: 'never' })
     await ctx.plugin(AssistantPolicyService, {
       databasePath: join(root, 'policy.sqlite'),

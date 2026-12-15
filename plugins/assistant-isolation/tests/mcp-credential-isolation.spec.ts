@@ -2,9 +2,12 @@ import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, w
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
+import { MemorySessionDataService } from '@deepseek-ai/dsh-agent-loop-testkit'
 import McpServerManager from '@deepseek-ai/dsh-mcp-manager'
+import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import ToolRuntime from '@deepseek-ai/dsh-tools'
+import * as NativeToolRegistry from '@deepseek-ai/dsh-tool-registry-native'
 import { probeLinuxBwrapUsernsSync } from '@dsh-ray/assistant-growth-contract'
 import { afterEach, describe, expect, it } from 'vitest'
 import { resolveUnifiedDenyPaths } from '../src/deny-paths.ts'
@@ -180,8 +183,11 @@ describe('Step 5: MCP credential isolation, profile config deny masking, and dia
 
     const ctx = new Context()
     try {
+      await ctx.plugin(MemorySessionDataService)
+      await ctx.plugin(SessionProjectionRegistry)
       await ctx.plugin(SystemPrompt)
       await ctx.plugin(ToolRuntime)
+      await ctx.plugin(NativeToolRegistry)
       ctx.provide('credentials' as never, {
         resolve: async (ref: string) => {
           if (ref === 'MCP_SECRET_A') return { value: secretA }

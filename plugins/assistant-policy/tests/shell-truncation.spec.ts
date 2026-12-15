@@ -2,11 +2,11 @@ import { Buffer } from 'node:buffer'
 import { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { createInboxStub } from '@deepseek-ai/dsh-agent-loop-testkit'
-import { ToolCallId } from '@deepseek-ai/dsh-llm/brand'
-import { Session, SessionId, SESSION_FORMAT_VERSION } from '@deepseek-ai/dsh-session'
+import { ToolCallId } from '@deepseek-ai/dsh-llm'
+import { SessionId, SESSION_FORMAT_VERSION } from '@deepseek-ai/dsh-session'
 import { parseExitStatus, type CollectedOutput } from '@deepseek-ai/dsh-shell'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
-import * as NativeToolExecutor from '@deepseek-ai/dsh-tool-executor-native'
+import * as NativeToolRegistry from '@deepseek-ai/dsh-tool-registry-native'
 import ToolRuntime, {
   defineTool,
   type ToolDefinition,
@@ -15,6 +15,7 @@ import ToolRuntime, {
   type ToolResultView,
 } from '@deepseek-ai/dsh-tools'
 import { ToolExecutionPipeline } from '@deepseek-ai/dsh-tools/pipeline'
+import { createDetachedTestSession, mountSystemPromptDeps } from './helpers/dsh-fixture.ts'
 import { chmod, mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -41,7 +42,7 @@ async function makeTempDir(prefix: string): Promise<string> {
 
 function makeAgent(cwd: string): Agent {
   const id = SessionId('session-shell-truncation')
-  const session = Session.create(id, [], {
+  const session = createDetachedTestSession(id, [], {
     version: SESSION_FORMAT_VERSION,
     id,
     createdAt: 1,
@@ -193,9 +194,10 @@ async function createPipelineHarness(workspace: string) {
     toolDefaultEffect: 'allow',
     rules: [],
   })
+  await mountSystemPromptDeps(ctx)
   await ctx.plugin(SystemPrompt)
   await ctx.plugin(ToolRuntime)
-  await ctx.plugin(NativeToolExecutor)
+  await ctx.plugin(NativeToolRegistry)
   const owner = makeAgent(workspace)
   ;(owner.session.append as unknown as (type: string, data: unknown) => unknown)('sandbox/mode', { mode: 'danger-full-access' })
   owner.session.append('approval/policy', { policy: 'never' })
@@ -323,7 +325,7 @@ describe('ToolExecutionPipeline + AssistantPolicyService shell truncation integr
         stderr: { text: '', truncated: false },
       })))
 
-      const pipeline = new ToolExecutionPipeline(harness.ctx)
+      const pipeline = new ToolExecutionPipeline(harness.ctx, { get: (name, scope) => harness.ctx.tools.get(name, scope) })
       const prepared = await pipeline.prepare({
         callId: ToolCallId('call-untruncated'),
         name: 'bash',
@@ -374,7 +376,7 @@ describe('ToolExecutionPipeline + AssistantPolicyService shell truncation integr
           stderr: { text: 'warn: trailing err\n', truncated: false },
         })))
 
-        const pipeline = new ToolExecutionPipeline(harness.ctx)
+        const pipeline = new ToolExecutionPipeline(harness.ctx, { get: (name, scope) => harness.ctx.tools.get(name, scope) })
         const prepared = await pipeline.prepare({
           callId: ToolCallId(`call-${toolName}-trunc`),
           name: toolName,
@@ -439,7 +441,7 @@ describe('ToolExecutionPipeline + AssistantPolicyService shell truncation integr
         stderr: { text: '', truncated: false },
       })))
 
-      const pipeline = new ToolExecutionPipeline(harness.ctx)
+      const pipeline = new ToolExecutionPipeline(harness.ctx, { get: (name, scope) => harness.ctx.tools.get(name, scope) })
       const prepared = await pipeline.prepare({
         callId: ToolCallId('call-utf8'),
         name: 'bash',
@@ -490,7 +492,7 @@ describe('ToolExecutionPipeline + AssistantPolicyService shell truncation integr
         stderr: { text: '', truncated: false },
       })))
 
-      const pipeline = new ToolExecutionPipeline(harness.ctx)
+      const pipeline = new ToolExecutionPipeline(harness.ctx, { get: (name, scope) => harness.ctx.tools.get(name, scope) })
       const prepared = await pipeline.prepare({
         callId: ToolCallId('call-binary'),
         name: 'bash',
@@ -542,7 +544,7 @@ describe('ToolExecutionPipeline + AssistantPolicyService shell truncation integr
         stderr: { text: '', truncated: false },
       })))
 
-      const pipeline = new ToolExecutionPipeline(harness.ctx)
+      const pipeline = new ToolExecutionPipeline(harness.ctx, { get: (name, scope) => harness.ctx.tools.get(name, scope) })
       const prep1 = await pipeline.prepare({
         callId: ToolCallId('call-symlink'),
         name: 'bash',
@@ -638,7 +640,7 @@ describe('ToolExecutionPipeline + AssistantPolicyService shell truncation integr
         execute: async () => ({ stdout: { text: 'keep-raw', truncated: true, spillPath: stderrSpill } }),
       }))
 
-      const pipeline = new ToolExecutionPipeline(harness.ctx)
+      const pipeline = new ToolExecutionPipeline(harness.ctx, { get: (name, scope) => harness.ctx.tools.get(name, scope) })
 
       // 1. stderr truncation + finalizeContent sees already-updated value & content
       const prepBash = await pipeline.prepare({

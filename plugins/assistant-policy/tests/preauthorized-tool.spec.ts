@@ -1,12 +1,13 @@
 import { Context, Service } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { createInboxStub } from '@deepseek-ai/dsh-agent-loop-testkit'
-import { ToolCallId } from '@deepseek-ai/dsh-llm/brand'
-import { Session, SessionId, SESSION_FORMAT_VERSION } from '@deepseek-ai/dsh-session'
+import { ToolCallId } from '@deepseek-ai/dsh-llm'
+import { SessionId, SESSION_FORMAT_VERSION, type Session } from '@deepseek-ai/dsh-session'
 import { createScope } from '@deepseek-ai/dsh-scope'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
-import * as NativeToolExecutor from '@deepseek-ai/dsh-tool-executor-native'
+import * as NativeToolRegistry from '@deepseek-ai/dsh-tool-registry-native'
 import ToolRuntime, { defineTool, type ToolDefinition } from '@deepseek-ai/dsh-tools'
+import { createDetachedTestSession } from './helpers/dsh-fixture.ts'
 import ApprovalService from '@deepseek-ai/dsh-user-approval'
 import { generateKeyPairSync, sign } from 'node:crypto'
 import { mkdtemp, rm } from 'node:fs/promises'
@@ -31,7 +32,7 @@ const roots: string[] = []
 
 function createAgent(ctx: Context): Agent {
   const id = SessionId(`preauthorized-${Math.random()}`)
-  const session = Session.create(id, [], {
+  const session = createDetachedTestSession(id, [], {
     version: SESSION_FORMAT_VERSION,
     id,
     createdAt: 1,
@@ -97,10 +98,10 @@ async function fixture(policy: Pick<Config, 'rules' | 'toolDefaultEffect' | 'bud
   const root = await mkdtemp(join(tmpdir(), 'assistant-policy-preauthorized-'))
   roots.push(root)
   const ctx = new Context()
-  await ctx.plugin(SystemPrompt)
   provideSessionProjections(ctx)
+  await ctx.plugin(SystemPrompt)
   await ctx.plugin(ToolRuntime)
-  await ctx.plugin(NativeToolExecutor)
+  await ctx.plugin(NativeToolRegistry)
   await ctx.plugin(ApprovalService, { policy: 'ask' })
   await ctx.plugin(AssistantPolicyService, {
     databasePath: join(root, 'policy.sqlite'),

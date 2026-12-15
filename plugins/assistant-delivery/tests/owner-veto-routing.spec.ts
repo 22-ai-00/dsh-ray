@@ -4,7 +4,8 @@ import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { createInboxStub } from '@deepseek-ai/dsh-agent-loop-testkit'
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import { Session, SessionId, SESSION_FORMAT_VERSION } from '@deepseek-ai/dsh-session'
+import { SessionId, SESSION_FORMAT_VERSION } from '@deepseek-ai/dsh-session'
+import { createDetachedTestSession } from './helpers/dsh-fixture.ts'
 import { AssistantPolicyService } from '@dsh-ray/assistant-policy'
 import { afterEach, describe, expect, test, vi } from 'vitest'
 import { parseOwnerVetoArgs } from '../src/session-commands.ts'
@@ -92,7 +93,7 @@ describe('M3.1: /veto target parsing and Web/Desktop NativeWebOwner 1-turn routi
     }
 
     const sessionId = SessionId('web-owner-veto-session')
-    const session = Session.create(sessionId, [], {
+    const session = createDetachedTestSession(sessionId, [], {
       version: SESSION_FORMAT_VERSION,
       id: sessionId,
       createdAt: 1,

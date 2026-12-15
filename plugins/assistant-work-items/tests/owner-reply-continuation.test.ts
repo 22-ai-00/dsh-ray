@@ -81,7 +81,7 @@ async function fixture() {
       return{owner:CONTINUATION_OWNER,automationId:'continuation-worker',automationStatus:'active',definitionHash:continuationDefinitionHash(definition),definitionVersion:1}
     },inspectSystemOwnedActivation:()=>({definitionHash:continuationDefinitionHash(definition!),activationNonce:definition!.execution.activationNonce,ownerRouteId:config.scope!.ownerRouteId}),
     inspectProductionOccurrence:(input:{occurrenceId:string})=>proofs.get(input.occurrenceId)}
-  const context={get:(name:string)=>({assistantAutomations:automations,assistantDelivery:delivery,assistantPolicy:f.policy.service})[name as 'assistantAutomations'],tools:{schemas:()=>schemas}} as unknown as Context
+  const context={get:(name:string)=>({assistantAutomations:automations,assistantDelivery:delivery,assistantPolicy:f.policy.service})[name as 'assistantAutomations'],tools:{getAll:()=>schemas}} as unknown as Context
   const proof=(item:WorkItemRecord,occurrenceId:string):ContinuationProductionProof=>({protocol:'assistant-automations/production-occurrence/v1',
     automationId:item.workerAutomationId,occurrenceId,taskId:`task-${occurrenceId}`,attemptId:`attempt-${occurrenceId}`,runId:`run-${occurrenceId}`,
     executionMode:'production',status:'succeeded',completedAt:f.now(),quiescent:true,budgetSettlementState:item.workerAutomationId==='continuation-worker'?'finalized':'not-required',

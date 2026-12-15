@@ -3,9 +3,11 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { Context } from '@deepseek-ai/cordis'
-import { createInboxStub } from '@deepseek-ai/dsh-agent-loop-testkit'
+import { createInboxStub, MemorySessionDataService } from '@deepseek-ai/dsh-agent-loop-testkit'
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import { Session, SessionId, SESSION_FORMAT_VERSION } from '@deepseek-ai/dsh-session'
+import { SessionId, SessionLogOffset, SESSION_FORMAT_VERSION } from '@deepseek-ai/dsh-session'
+import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
+import { Session } from '@deepseek-ai/dsh-session-store'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import SystemPrompt, { renderContextSnapshot } from '@deepseek-ai/dsh-system-prompt'
 import { AssistantPolicyService } from '@dsh-ray/assistant-policy'
@@ -44,8 +46,15 @@ function reviewReceipt(request: MemoryLearningReviewRequest, grant: MemoryLearni
 
 function agentFor(sessionId: string, workspace: string, preset: string): Agent {
   const id = SessionId(sessionId)
-  const session = Session.create(id, [], { version: SESSION_FORMAT_VERSION, id, createdAt: 1,
-    isSeeded: false, cwd: workspace, agentPreset: preset })
+  const session = Session.fromData(new MemorySessionDataService(new Context()).replayDecodedLog({
+    header: {
+      version: SESSION_FORMAT_VERSION, id, createdAt: 1,
+      isSeeded: false, cwd: workspace, agentPreset: preset,
+    },
+    events: [],
+    inheritedEventCount: SessionLogOffset(0),
+    eventState: 'detached',
+  }), { mode: 'create' })
   session.append('user/message', createUserMessage({ source: { kind: 'user' },
     content: [{ type: 'text', text: 'pnpm project' }] }), { surfaceOp: 'append' })
   return { id, options: {}, session, inbox: createInboxStub(), ctx: new Context(), status: 'idle',
@@ -82,7 +91,9 @@ async function fixture() {
     expiresAt: Date.now() + 60_000, maxMutations: 10, maxTotalContentBytes: 10_000,
     maxRecordTtlMs: 60_000, kinds: ['fact', 'experience'], operations: ['add', 'replace', 'remove'] }
   const ctx = new Context(); contexts.push(ctx)
-  new SystemPrompt(ctx, {})
+  await ctx.plugin(MemorySessionDataService)
+  await ctx.plugin(SessionProjectionRegistry)
+  await ctx.plugin(SystemPrompt)
   await ctx.plugin(AssistantPolicyService, { databasePath: join(root, 'policy.sqlite'), rules: [
     { id: 'learning-adopt', effect: 'allow', subject: { kind: 'background', id: 'assistant-memory-learning',
       workspace: root, principal: owner.principalId }, actions: ['adopt'],

@@ -65,7 +65,7 @@ test('production repair runtime confines native file tools before their delegate
   const agent = { session: { id: 'repair-files' }, model: { current: () => undefined, select: vi.fn() }, cancel: vi.fn() }
   const agentCtx = {
     effect: (acquire: () => unknown) => acquire(),
-    tools: { schemas: () => [{ name: 'read' }, { name: 'write' }, { name: 'edit' }, { name: 'read_image' }], guard: () => {} },
+    tools: { getAll: () => ['read', 'write', 'edit', 'read_image'].map(name => ({ name, description: name, parameters: { type: 'object' } })), guard: () => {} },
     on: (name: string, listener: typeof dispatch) => { if (name === 'tools/execute') dispatch = listener; return () => {} },
   }
   const ctx = { effect: () => {}, get: (name: string) => {
@@ -115,7 +115,7 @@ test.each(['native', 'repair'] as const)('a %s abort at normal provider return k
   let stream!: (options: GenerateOptions, next: () => AsyncIterable<StreamChunk>) => AsyncIterable<StreamChunk>
   const create = async ({ sessionId, setup }: { sessionId: string; setup: (ctx: unknown, agent?: unknown) => Promise<void> }) => {
     const agent = { session: { id: sessionId }, model: { current: () => undefined, select: vi.fn() }, cancel: vi.fn() }
-    const runtime = { effect: (acquire: () => unknown) => acquire(), tools: { schemas: () => [], guard: () => {} },
+    const runtime = { effect: (acquire: () => unknown) => acquire(), tools: { getAll: () => [], guard: () => {} },
       on: (name: string, listener: typeof stream) => { if (name === 'llm/stream') stream = listener; return () => {} } }
     const agentCtx = new Proxy(runtime, { get(target, key, receiver) {
       if (key === 'agent') throw new Error('Agent setup must use its prepared Agent')

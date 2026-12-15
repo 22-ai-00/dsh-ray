@@ -32,7 +32,11 @@ const readSchema = { name: 'read', description: 'read a file', parameters: { typ
 
 type StreamListener = (options: GenerateOptions, next: () => AsyncIterable<StreamChunk>) => AsyncIterable<StreamChunk>
 type Guard = (execution: { name: string }) => string | undefined
-type Executor = { describe(definitions: Array<{ name: string; description?: string; parameters?: unknown }>): { schemas: Array<{ name: string }> } }
+type RootRegistry = {
+  include(source: { get(name: string, scope?: unknown): { name: string; description?: string; parameters?: unknown } | undefined; getAll(scope?: unknown): ReadonlyArray<{ name: string; description?: string; parameters?: unknown }> }): () => void
+  get(name: string, scope?: unknown): { name: string; description?: string; parameters?: unknown } | undefined
+  getAll(scope?: unknown): ReadonlyArray<{ name: string; description?: string; parameters?: unknown }>
+}
 
 interface Harness {
   sessionId: string
@@ -40,23 +44,23 @@ interface Harness {
   cancel: ReturnType<typeof vi.fn>
   stream: StreamListener
   guard: Guard
-  executor: Executor
+  root: RootRegistry
   restrict: ReturnType<typeof vi.fn>
 }
 
 /** Mounts the real runtime against a stub Agent factory and captures its hooks. */
 async function mount(overrides: Partial<OwnerRepairAgentInput> = {}, mounted: Array<{ name: string; description?: string; parameters?: unknown }> = [readSchema]): Promise<{ runtime: OwnerRepairAgentRuntime; harness: Harness }> {
-  let stream!: StreamListener, guard!: Guard, executor!: Executor
+  let stream!: StreamListener, guard!: Guard, root!: RootRegistry
   const cancel = vi.fn()
   const restrict = vi.fn()
   const agent = { session: { id: '' }, model: { current: () => undefined, select: vi.fn() }, cancel }
   const agentCtx = {
     effect: (acquire: () => unknown) => acquire(),
     tools: {
-      // Real API: schemas() lists globals, schemas(agent) lists mounted tools.
-      schemas: (target?: unknown) => (target === undefined ? [...mounted, { name: 'bash', description: 'bash', parameters: { type: 'object' } }] : mounted),
+      // Real API: getAll() lists globals, getAll(agent) lists mounted tools.
+      getAll: (target?: unknown) => (target === undefined ? [...mounted, { name: 'bash', description: 'bash', parameters: { type: 'object' } }] : mounted),
       restrict,
-      setExecutor: (value: Executor) => { executor = value; return () => {} },
+      setRoot: (value: RootRegistry) => { root = value; return () => {} },
       guard: (callback: Guard) => { guard = callback },
     },
     on: (name: string, listener: unknown) => {
@@ -76,7 +80,7 @@ async function mount(overrides: Partial<OwnerRepairAgentInput> = {}, mounted: Ar
   } } as unknown as Context
   const runtime = new OwnerRepairAgentRuntime(ctx)
   const made = await runtime.create({ ...baseInput(), ...overrides })
-  return { runtime, harness: { sessionId: made.sessionId, agent, cancel, stream, guard, executor, restrict } }
+  return { runtime, harness: { sessionId: made.sessionId, agent, cancel, stream, guard, root, restrict } }
 }
 
 async function finishOnce(next: () => AsyncIterable<StreamChunk>): Promise<void> {
@@ -180,19 +184,23 @@ test('the tool guard rejects calls beyond maxToolCalls', async () => {
   } finally { await runtime.dispose() }
 })
 
-test('the repair tool scope restricts globals and filters executor descriptions to the allowlist', async () => {
-  // `bash` exists only as a global in this stub (schemas(undefined)), never as a
-  // mounted preset tool, so it lands in restrict({deny}); the scoped executor's
-  // describe() also enforces the frozen allowlist for any preset-local tools.
+test('the repair tool scope restricts globals and filters root registry entries to the allowlist', async () => {
+  // `bash` exists only as a global in this stub (getAll(undefined)), never as a
+  // mounted preset tool, so it lands in restrict({deny}); the scoped root registry
+  // also enforces the frozen allowlist for any preset-local tools.
   const mountedTools = [{ name: 'write', description: 'write a file', parameters: { type: 'object' } }, readSchema]
   const { runtime, harness } = await mount({ allowedTools: ['read', 'write'] }, mountedTools)
   try {
     expect(harness.restrict).toHaveBeenCalledWith({ deny: ['bash'] })
-    const described = harness.executor.describe([
+    const offered = [
       { name: 'bash', description: 'bash', parameters: { type: 'object' } },
       mountedTools[0]!,
       readSchema,
-    ])
-    expect(described.schemas.map(tool => tool.name)).toEqual(['write', 'read'])
+    ]
+    harness.root.include({
+      get: name => offered.find(tool => tool.name === name),
+      getAll: () => offered,
+    })
+    expect(harness.root.getAll().map(tool => tool.name)).toEqual(['write', 'read'])
   } finally { await runtime.dispose() }
 })

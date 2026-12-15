@@ -1,8 +1,10 @@
-import { createInboxStub } from '@deepseek-ai/dsh-agent-loop-testkit'
+import { createInboxStub, MemorySessionDataService } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { createHash } from 'node:crypto'
 import { Context } from '@deepseek-ai/cordis'
 import { agentEvents, type Agent } from '@deepseek-ai/dsh-agent'
-import { Session, SessionId, SESSION_FORMAT_VERSION, type UserMessage } from '@deepseek-ai/dsh-session'
+import { SessionId, SessionLogOffset, SESSION_FORMAT_VERSION, type UserMessage } from '@deepseek-ai/dsh-session'
+import { SessionProjectionRegistry } from '@deepseek-ai/dsh-session-projection'
+import { Session } from '@deepseek-ai/dsh-session-store'
 import SystemPrompt, { renderContextSections } from '@deepseek-ai/dsh-system-prompt'
 import { goalDefinitionSituation } from '@dsh-ray/task-acceptance-contract'
 import {
@@ -45,14 +47,22 @@ function stubAgent(options: {
   inject?: (message: UserMessage) => void
 } = {}) {
   const id = SessionId(options.id ?? `evolution-agent-${Math.random()}`)
-  const session = Session.create(id, [], {
-    version: SESSION_FORMAT_VERSION,
-    id,
-    createdAt: 1,
-    cwd: options.cwd ?? '/work/alpha',
-    agentPreset: options.preset ?? 'primary',
-    isSeeded: false,
-  })
+  const session = Session.fromData(
+    new MemorySessionDataService(new Context()).replayDecodedLog({
+      header: {
+        version: SESSION_FORMAT_VERSION,
+        id,
+        createdAt: 1,
+        cwd: options.cwd ?? '/work/alpha',
+        agentPreset: options.preset ?? 'primary',
+        isSeeded: false,
+      },
+      events: [],
+      inheritedEventCount: SessionLogOffset(0),
+      eventState: 'detached',
+    }),
+    { mode: 'create' },
+  )
   const inbox = createInboxStub()
   const injections: UserMessage[] = []
   const agent: Agent = {
@@ -1105,6 +1115,8 @@ describe('assistant evolution service', () => {
 
     const legacyAuthorize = vi.fn(() => ({ effect: 'allow' as const }))
     const ctxLegacy = new Context()
+    await ctxLegacy.plugin(MemorySessionDataService)
+    await ctxLegacy.plugin(SessionProjectionRegistry)
     await ctxLegacy.plugin(SystemPrompt)
     ctxLegacy.provide('assistantPolicy' as never, { authorizeAgent: legacyAuthorize } as never)
     ctxLegacy.provide('assistantEvaluation' as never, {} as never)
@@ -1153,6 +1165,8 @@ describe('assistant evolution service', () => {
     await ctxEmptyPolicy.fiber.restart()
 
     const ctxThrowingPolicy = new Context()
+    await ctxThrowingPolicy.plugin(MemorySessionDataService)
+    await ctxThrowingPolicy.plugin(SessionProjectionRegistry)
     await ctxThrowingPolicy.plugin(SystemPrompt)
     let evalShouldThrow = false
     const throwingEval = vi.fn(() => {

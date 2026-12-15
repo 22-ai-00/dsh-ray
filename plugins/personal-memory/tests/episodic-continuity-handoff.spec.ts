@@ -1,8 +1,11 @@
 import { Context } from '@deepseek-ai/cordis'
+import { MemorySessionDataService } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { createAssistantMessage, createToolResultMessage, createUserMessage, ToolCallId } from '@deepseek-ai/dsh-llm'
-import { Session, SessionId, SESSION_FORMAT_VERSION } from '@deepseek-ai/dsh-session'
+import { SessionId, SessionLogOffset, SESSION_FORMAT_VERSION } from '@deepseek-ai/dsh-session'
+import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
+import { Session } from '@deepseek-ai/dsh-session-store'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
-import * as NativeToolExecutor from '@deepseek-ai/dsh-tool-executor-native'
+import * as NativeToolRegistry from '@deepseek-ai/dsh-tool-registry-native'
 import Tools from '@deepseek-ai/dsh-tools'
 import { AssistantPolicyService } from '@dsh-ray/assistant-policy'
 import { existsSync, readFileSync } from 'node:fs'
@@ -23,14 +26,19 @@ afterEach(async () => {
 
 function makeSession(id: string, workspace: string): Session {
   const sid = SessionId(id)
-  return Session.create(sid, [], {
-    version: SESSION_FORMAT_VERSION,
-    id: sid,
-    createdAt: 1,
-    isSeeded: false,
-    cwd: workspace,
-    agentPreset: 'standard',
-  })
+  return Session.fromData(new MemorySessionDataService(new Context()).replayDecodedLog({
+    header: {
+      version: SESSION_FORMAT_VERSION,
+      id: sid,
+      createdAt: 1,
+      isSeeded: false,
+      cwd: workspace,
+      agentPreset: 'standard',
+    },
+    events: [],
+    inheritedEventCount: SessionLogOffset(0),
+    eventState: 'detached',
+  }), { mode: 'create' })
 }
 
 function appendCompletedTurn(
@@ -92,9 +100,11 @@ async function mountPersonalMemory(
   const ctx = new Context()
   contexts.push(ctx)
 
-  new SystemPrompt(ctx, {})
+  await ctx.plugin(MemorySessionDataService)
+  await ctx.plugin(SessionProjectionRegistry)
+  await ctx.plugin(SystemPrompt)
   await ctx.plugin(Tools)
-  await ctx.plugin(NativeToolExecutor)
+  await ctx.plugin(NativeToolRegistry)
   ctx.provide('assistantDelivery' as never, {
     ownsSession: (id: string) => ownedSessionIds.has(id),
     isOwnerSessionAgent: (a: { session?: { id?: unknown } }) => ownedSessionIds.has(String(a?.session?.id ?? '')),

@@ -1,17 +1,18 @@
-import { createInboxStub } from '@deepseek-ai/dsh-agent-loop-testkit'
+import { createInboxStub, MemorySessionDataService } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { FsError } from '@deepseek-ai/dsh-fs'
 import { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import { ToolCallId } from '@deepseek-ai/dsh-llm/brand'
-import { Session, SessionId, SESSION_FORMAT_VERSION } from '@deepseek-ai/dsh-session'
+import { ToolCallId } from '@deepseek-ai/dsh-llm'
+import { SessionId, SessionLogOffset, SESSION_FORMAT_VERSION } from '@deepseek-ai/dsh-session'
 import { SessionProjectionRegistry } from '@deepseek-ai/dsh-session-projection'
+import { Session } from '@deepseek-ai/dsh-session-store'
 import { createScope } from '@deepseek-ai/dsh-scope'
 import LocalFileSystem from '@deepseek-ai/dsh-fs-local'
 import SkillRegistry from '@deepseek-ai/dsh-skill'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import * as FileTools from '@deepseek-ai/dsh-tool-fs'
 import ToolRuntime, { defineTool } from '@deepseek-ai/dsh-tools'
-import * as NativeToolExecutor from '@deepseek-ai/dsh-tool-executor-native'
+import * as NativeToolRegistry from '@deepseek-ai/dsh-tool-registry-native'
 import WorkingDirectoryService from '@deepseek-ai/dsh-working-directory'
 import { AssistantCompensationService } from '@dsh-ray/assistant-recovery'
 import { acceptanceDigest } from '@dsh-ray/task-acceptance-contract'
@@ -68,14 +69,19 @@ async function makeTempDir(prefix: string): Promise<string> {
 
 function makeAgent(ctx: Context, workspace: string, id = 'owner-agent'): Agent {
   const sid = SessionId(id)
-  const session = Session.create(sid, [], {
-    version: SESSION_FORMAT_VERSION,
-    id: sid,
-    createdAt: 1,
-    isSeeded: false,
-    cwd: workspace,
-    agentPreset: 'primary',
-  })
+  const session = Session.fromData(new MemorySessionDataService(new Context()).replayDecodedLog({
+    header: {
+      version: SESSION_FORMAT_VERSION,
+      id: sid,
+      createdAt: 1,
+      isSeeded: false,
+      cwd: workspace,
+      agentPreset: 'primary',
+    },
+    events: [],
+    inheritedEventCount: SessionLogOffset(0),
+    eventState: 'detached',
+  }), { mode: 'create' })
   const agent: Agent = {
     id: sid,
     options: { provider: 'fixture', model: 'fixture' },
@@ -170,9 +176,11 @@ async function setupServiceFixture(options: {
   } as never)
 
   await new Promise<void>(resolve => setImmediate(resolve))
+  await ctx.plugin(MemorySessionDataService)
+  await ctx.plugin(SessionProjectionRegistry)
   await ctx.plugin(SystemPrompt)
   await ctx.plugin(ToolRuntime)
-  await ctx.plugin(NativeToolExecutor)
+  await ctx.plugin(NativeToolRegistry)
   await ctx.plugin(SkillRegistry)
 
   let compensationService: AssistantCompensationService | undefined
@@ -1598,9 +1606,11 @@ describe('WP13 / F18 real workflow skill coverage', () => {
       } as never)
 
       await new Promise<void>(resolve => setImmediate(resolve))
+      await ctx.plugin(MemorySessionDataService)
+      await ctx.plugin(SessionProjectionRegistry)
       await ctx.plugin(SystemPrompt)
       await ctx.plugin(ToolRuntime)
-      await ctx.plugin(NativeToolExecutor)
+      await ctx.plugin(NativeToolRegistry)
       await ctx.plugin(SkillRegistry)
       await ctx.plugin(LocalFileSystem, { cwd: root })
       await ctx.plugin(WorkingDirectoryService, { defaultDirectory: root })
@@ -1769,9 +1779,11 @@ describe('WP13 / F18 real workflow skill coverage', () => {
       } as never)
 
       await new Promise<void>(resolve => setImmediate(resolve))
+      await ctx.plugin(MemorySessionDataService)
+      await ctx.plugin(SessionProjectionRegistry)
       await ctx.plugin(SystemPrompt)
       await ctx.plugin(ToolRuntime)
-      await ctx.plugin(NativeToolExecutor)
+      await ctx.plugin(NativeToolRegistry)
       await ctx.plugin(SkillRegistry)
       ctx.tools.register(defineTool({
         name: 'apply_patch',
@@ -1965,10 +1977,11 @@ describe('WP13 / F18 real workflow skill coverage', () => {
     } as never)
 
     await new Promise<void>(resolve => setImmediate(resolve))
-    new SessionProjectionRegistry(ctx)
+    await ctx.plugin(MemorySessionDataService)
+    await ctx.plugin(SessionProjectionRegistry)
     await ctx.plugin(SystemPrompt)
     await ctx.plugin(ToolRuntime)
-    await ctx.plugin(NativeToolExecutor)
+    await ctx.plugin(NativeToolRegistry)
     await ctx.plugin(SkillRegistry)
     await ctx.plugin(LocalFileSystem, { cwd: root })
     await ctx.plugin(WorkingDirectoryService, { defaultDirectory: root })
@@ -2101,10 +2114,11 @@ describe('WP13 / F18 real workflow skill coverage', () => {
       } as never)
 
       await new Promise<void>(resolve => setImmediate(resolve))
-      new SessionProjectionRegistry(ctx)
+      await ctx.plugin(MemorySessionDataService)
+      await ctx.plugin(SessionProjectionRegistry)
       await ctx.plugin(SystemPrompt)
       await ctx.plugin(ToolRuntime)
-      await ctx.plugin(NativeToolExecutor)
+      await ctx.plugin(NativeToolRegistry)
       await ctx.plugin(SkillRegistry)
       await ctx.plugin(LocalFileSystem, { cwd: root })
       await ctx.plugin(WorkingDirectoryService, { defaultDirectory: root })

@@ -1,12 +1,13 @@
 import { Context } from '@deepseek-ai/cordis'
-import { createInboxStub } from '@deepseek-ai/dsh-agent-loop-testkit'
+import { createInboxStub, MemorySessionDataService } from '@deepseek-ai/dsh-agent-loop-testkit'
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import { createUserMessage } from '@deepseek-ai/dsh-llm'
-import { Session, SessionId, SESSION_FORMAT_VERSION } from '@deepseek-ai/dsh-session'
+import { createUserMessage, ToolCallId } from '@deepseek-ai/dsh-llm'
+import { SessionId, SessionLogOffset, SESSION_FORMAT_VERSION } from '@deepseek-ai/dsh-session'
+import { SessionProjectionRegistry } from '@deepseek-ai/dsh-session-projection'
+import { Session } from '@deepseek-ai/dsh-session-store'
 import SystemPrompt, { renderContextSnapshot } from '@deepseek-ai/dsh-system-prompt'
 import ToolRuntime from '@deepseek-ai/dsh-tools'
-import * as NativeToolExecutor from '@deepseek-ai/dsh-tool-executor-native'
-import { ToolCallId } from '@deepseek-ai/dsh-llm'
+import * as NativeToolRegistry from '@deepseek-ai/dsh-tool-registry-native'
 import { AssistantPolicyService } from '@dsh-ray/assistant-policy'
 import { PersonalMemoryService } from '@dsh-ray/personal-memory'
 import { mkdtemp, rm } from 'node:fs/promises'
@@ -30,14 +31,22 @@ afterEach(async () => {
 
 function stubAgent(sessionId: string, cwd: string, preset = 'primary'): Agent {
   const id = SessionId(sessionId)
-  const session = Session.create(id, [], {
-    version: SESSION_FORMAT_VERSION,
-    id,
-    createdAt: 1,
-    cwd,
-    agentPreset: preset,
-    isSeeded: false,
-  })
+  const session = Session.fromData(
+    new MemorySessionDataService(new Context()).replayDecodedLog({
+      header: {
+        version: SESSION_FORMAT_VERSION,
+        id,
+        createdAt: 1,
+        cwd,
+        agentPreset: preset,
+        isSeeded: false,
+      },
+      events: [],
+      inheritedEventCount: SessionLogOffset(0),
+      eventState: 'detached',
+    }),
+    { mode: 'create' },
+  )
   return {
     id,
     options: {},
@@ -105,6 +114,8 @@ describe('personal-memory recall parity, Step-1 standing retention, and automati
     // 1. Baseline context: PersonalMemoryService WITHOUT AssistantAssociationService
     const baselineCtx = new Context()
     cleanups.push(() => baselineCtx.fiber.dispose())
+    await baselineCtx.plugin(MemorySessionDataService)
+    await baselineCtx.plugin(SessionProjectionRegistry)
     await baselineCtx.plugin(SystemPrompt)
     await baselineCtx.plugin(AssistantPolicyService, {
       databasePath: join(root, 'policy-base.sqlite'),
@@ -127,6 +138,8 @@ describe('personal-memory recall parity, Step-1 standing retention, and automati
     // 2. Integrated context: PersonalMemoryService + AssistantAssociationService
     const intCtx = new Context()
     cleanups.push(() => intCtx.fiber.dispose())
+    await intCtx.plugin(MemorySessionDataService)
+    await intCtx.plugin(SessionProjectionRegistry)
     await intCtx.plugin(SystemPrompt)
     await intCtx.plugin(AssistantPolicyService, {
       databasePath: join(root, 'policy-int.sqlite'),
@@ -302,6 +315,8 @@ describe('personal-memory recall parity, Step-1 standing retention, and automati
     // 3. Automatic fallback when assistantAssociation is disabled (enabled: false)
     const fallbackCtx = new Context()
     cleanups.push(() => fallbackCtx.fiber.dispose())
+    await fallbackCtx.plugin(MemorySessionDataService)
+    await fallbackCtx.plugin(SessionProjectionRegistry)
     await fallbackCtx.plugin(SystemPrompt)
     await fallbackCtx.plugin(AssistantPolicyService, {
       databasePath: join(root, 'policy-fb.sqlite'),
@@ -353,9 +368,11 @@ describe('personal-memory recall parity, Step-1 standing retention, and automati
       await rm(root, { recursive: true, force: true })
     })
 
+    await ctx.plugin(MemorySessionDataService)
+    await ctx.plugin(SessionProjectionRegistry)
     await ctx.plugin(SystemPrompt)
     await ctx.plugin(ToolRuntime)
-    await ctx.plugin(NativeToolExecutor)
+    await ctx.plugin(NativeToolRegistry)
     await ctx.plugin(AssistantPolicyService, {
       databasePath: join(root, 'policy.sqlite'),
       rules: [

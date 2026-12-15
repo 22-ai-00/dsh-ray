@@ -1761,11 +1761,6 @@ describe('Tier 2 — F18: Semantic Auto-Recall & Taught Consumption Boundaries',
       expect(Array.isArray(res.turns)).toBe(true)
 
       const sig = new AbortController().signal
-      const toolSet = await harness.ctx.tools.resolve({
-        agent: handle.agent,
-        modelSelection: { provider: 'mock', model: 'ray-fast' } as never,
-        signal: sig,
-      })
       const toolRes = await harness.ctx.tools.execute({
         calls: [{
           type: 'tool-call',
@@ -1774,7 +1769,6 @@ describe('Tier 2 — F18: Semantic Auto-Recall & Taught Consumption Boundaries',
           arguments: JSON.stringify({ query: evilQuery }),
         }],
         agent: handle.agent,
-        toolSet,
         signal: sig,
       })
       expect(toolRes.results[0]?.result.isError).toBeFalsy()

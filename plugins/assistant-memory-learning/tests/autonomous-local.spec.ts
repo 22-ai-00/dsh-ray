@@ -4,9 +4,10 @@ import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { Context } from '@deepseek-ai/cordis'
 import AgentLoop from '@deepseek-ai/dsh-agent-loop'
-import { mountAgentLoopTestDependencies } from '@deepseek-ai/dsh-agent-loop-testkit'
+import { MemorySessionDataService, mountAgentLoopTestDependencies } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { createUserMessage, LlmAdapter, ReasoningEffortId, type GenerateOptions, type StreamChunk } from '@deepseek-ai/dsh-llm'
-import { Session, SessionId, SESSION_FORMAT_VERSION } from '@deepseek-ai/dsh-session'
+import { SessionId, SessionLogOffset, SESSION_FORMAT_VERSION } from '@deepseek-ai/dsh-session'
+import { Session } from '@deepseek-ai/dsh-session-store'
 import { AssistantAutomationsService } from '@dsh-ray/assistant-automations'
 import { AssistantDeliveryService, externalPrincipalId, ownerRouteAuthorityHash } from '@dsh-ray/assistant-delivery'
 import { AssistantEvaluationService, EvaluationStore } from '@dsh-ray/assistant-evaluation'
@@ -123,14 +124,19 @@ function emitTurnEnd(
 ) {
   ctx.assistantPolicy.raySelf?.setSessionRole(input.sessionId, 'front-consciousness')
   const id = SessionId(input.sessionId)
-  const session = Session.create(id, [], {
-    version: SESSION_FORMAT_VERSION,
-    id,
-    createdAt: Date.now(),
-    isSeeded: false,
-    cwd: input.workspace,
-    agentPreset: 'primary',
-  })
+  const session = Session.fromData(new MemorySessionDataService(new Context()).replayDecodedLog({
+    header: {
+      version: SESSION_FORMAT_VERSION,
+      id,
+      createdAt: Date.now(),
+      isSeeded: false,
+      cwd: input.workspace,
+      agentPreset: 'primary',
+    },
+    events: [],
+    inheritedEventCount: SessionLogOffset(0),
+    eventState: 'detached',
+  }), { mode: 'create' })
   session.append('turn/start', { turn: input.turn } as never)
   session.append('user/message', createUserMessage({
     source: { kind: 'user', ...(input.tainted ? { tainted: true } : {}) } as never,
@@ -262,14 +268,19 @@ describe('autonomous-local memory learning', () => {
     const f = await createAutonomyStack()
     const taintedId = SessionId('tainted-session-1')
     f.policy.raySelf?.setSessionRole(taintedId, 'front-consciousness')
-    const session = Session.create(taintedId, [], {
-      version: SESSION_FORMAT_VERSION,
-      id: taintedId,
-      createdAt: Date.now(),
-      isSeeded: false,
-      cwd: f.workspace,
-      agentPreset: 'primary',
-    })
+    const session = Session.fromData(new MemorySessionDataService(new Context()).replayDecodedLog({
+      header: {
+        version: SESSION_FORMAT_VERSION,
+        id: taintedId,
+        createdAt: Date.now(),
+        isSeeded: false,
+        cwd: f.workspace,
+        agentPreset: 'primary',
+      },
+      events: [],
+      inheritedEventCount: SessionLogOffset(0),
+      eventState: 'detached',
+    }), { mode: 'create' })
     f.ctx.emit('session/created' as never, session as never)
     f.policy.markSessionTaint(taintedId, { source: 'web-fetch', seq: 1 })
 

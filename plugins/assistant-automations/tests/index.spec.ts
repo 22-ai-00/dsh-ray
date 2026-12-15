@@ -29,8 +29,8 @@ describe('dsh-ray-assistant-automations', () => {
     expect(bundle).toContain('schedulerEnabled: true')
     expect(bundle).toContain('allowUnbudgetedExecution: false')
     expect(manifest.dependencies['@deepseek-ai/schemastery']).toBe('catalog:')
-    expect(manifest.peerDependencies['@deepseek-ai/dsh-agent']).toBe('>=0.2.2-rc.5 <0.3.0')
-    expect(manifest.peerDependencies['@dsh-ray/assistant-policy']).toBe('>=0.1.0 <0.3.0')
+    expect(manifest.peerDependencies['@deepseek-ai/dsh-agent']).toBe('>=0.3.0-rc.2 <0.4.0')
+    expect(manifest.peerDependencies['@dsh-ray/assistant-policy']).toBe('>=0.1.0 <0.4.0')
 
     const parsed = entrypoint.AssistantAutomationsService.Config({
       databasePath: join(tmpdir(), 'automations.sqlite'),

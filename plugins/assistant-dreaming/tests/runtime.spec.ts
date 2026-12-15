@@ -172,7 +172,7 @@ function fakeContext(options: FakeContextOptions = {}): { ctx: Context; fakes: F
   } as never)
   ctx.provide('agents' as never, fakes.agents as never)
   ctx.provide('sessions' as never, { flush: async () => {}, list: () => [] } as never)
-  ctx.provide('tools' as never, { schemas: () => [] } as never)
+  ctx.provide('tools' as never, { getAll: () => [] } as never)
   return { ctx, fakes }
 }
 
@@ -253,7 +253,7 @@ function dreamingAgents(input: { workspace: string; preset: string; evidenceRef:
         tools: {
           register: (definition: unknown) => { submit = definition as typeof submit },
           restrict: () => {},
-          schemas: () => [{ name: 'dream_submit_ideas' }],
+          getAll: () => [{ name: 'dream_submit_ideas' }],
           guard: () => {},
         },
       }
@@ -778,7 +778,7 @@ describe('cold start, pre-gates, personalMemory recall and owner idea transition
         tools: {
           register: (definition: unknown) => { submit = definition as typeof submit },
           restrict: () => {},
-          schemas: () => [{ name: 'dream_submit_ideas' }],
+          getAll: () => [{ name: 'dream_submit_ideas' }],
           guard: () => {},
         },
       }
@@ -1221,7 +1221,7 @@ describe('cold start, pre-gates, personalMemory recall and owner idea transition
             registeredTools.set(definition.name, definition)
           },
           restrict: () => {},
-          schemas: () => [...registeredTools.keys()].map(name => ({ name })),
+          getAll: () => [...registeredTools.keys()].map(name => ({ name })),
           guard: () => {},
         },
       }

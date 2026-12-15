@@ -1,11 +1,13 @@
-import { createInboxStub } from '@deepseek-ai/dsh-agent-loop-testkit'
+import { createInboxStub, MemorySessionDataService } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { Context } from '@deepseek-ai/cordis'
 import { type Agent } from '@deepseek-ai/dsh-agent'
 import { ToolCallId } from '@deepseek-ai/dsh-llm'
-import { Session, SessionId, SESSION_FORMAT_VERSION } from '@deepseek-ai/dsh-session'
+import { SessionId, SessionLogOffset, SESSION_FORMAT_VERSION } from '@deepseek-ai/dsh-session'
+import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
+import { Session } from '@deepseek-ai/dsh-session-store'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
-import ToolRuntime, { type ToolBatchInput } from '@deepseek-ai/dsh-tools'
-import * as NativeToolExecutor from '@deepseek-ai/dsh-tool-executor-native'
+import ToolRuntime, { projectToolSchema, type ToolBatchInput } from '@deepseek-ai/dsh-tools'
+import * as NativeToolRegistry from '@deepseek-ai/dsh-tool-registry-native'
 import { AssistantPolicyService } from '@dsh-ray/assistant-policy'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -21,14 +23,19 @@ afterEach(async () => {
 
 function agent(cwd = '/work/alpha', agentPreset = 'primary'): Agent {
   const id = SessionId(`memory-tool-agent-${Math.random()}`)
-  const session = Session.create(id, [], {
-    version: SESSION_FORMAT_VERSION,
-    id,
-    createdAt: 1,
-    cwd,
-    agentPreset,
-    isSeeded: false,
-  })
+  const session = Session.fromData(new MemorySessionDataService(new Context()).replayDecodedLog({
+    header: {
+      version: SESSION_FORMAT_VERSION,
+      id,
+      createdAt: 1,
+      cwd,
+      agentPreset,
+      isSeeded: false,
+    },
+    events: [],
+    inheritedEventCount: SessionLogOffset(0),
+    eventState: 'detached',
+  }), { mode: 'create' })
   session.append('approval/policy', { policy: 'never' })
   session.append('assistant-policy/approval-reviewer', { reviewer: 'none' })
   const append = session.append as unknown as (type: string, data: unknown) => unknown
@@ -78,9 +85,11 @@ async function harness(ownerRequest?: {
     yield { type: 'block-end', index: 0, block: { type: 'text', text } }
     yield { type: 'finish', reason: { kind: 'stop' } }
   } } as never)
+  await ctx.plugin(MemorySessionDataService)
+  await ctx.plugin(SessionProjectionRegistry)
   await ctx.plugin(SystemPrompt)
   await ctx.plugin(ToolRuntime)
-  await ctx.plugin(NativeToolExecutor)
+  await ctx.plugin(NativeToolRegistry)
   const workspaces = ownerRequest?.workspaces ?? ['/work/alpha']
   const agentPresets = ownerRequest?.agentPresets ?? ['primary']
   await ctx.plugin(AssistantPolicyService, {
@@ -636,7 +645,9 @@ describe('personal memory autonomous tools', () => {
   test('registers search, historical evidence read, manage, and consolidate tools', async () => {
     const { ctx } = await harness()
 
-    const schemas = ctx.tools.schemas().filter(schema => schema.name.startsWith('memory_'))
+    const schemas = ctx.tools.getAll()
+      .filter(definition => definition.name.startsWith('memory_'))
+      .map(definition => projectToolSchema(definition, false))
     expect(schemas.map(schema => schema.name).sort())
       .toEqual(['memory_consolidate', 'memory_manage', 'memory_read_evidence', 'memory_search', 'memory_search_confirmed'])
     expect(schemas.find(schema => schema.name === 'memory_manage')?.parameters.properties)
@@ -1081,9 +1092,11 @@ describe('explicit approvalMode: delivery-required opt-in tools', () => {
     const root = await mkdtemp(join(tmpdir(), 'personal-memory-preauth-consolidate-'))
     temporaryRoots.push(root)
     const ctx = new Context()
+    await ctx.plugin(MemorySessionDataService)
+    await ctx.plugin(SessionProjectionRegistry)
     await ctx.plugin(SystemPrompt)
     await ctx.plugin(ToolRuntime)
-    await ctx.plugin(NativeToolExecutor)
+    await ctx.plugin(NativeToolRegistry)
     await ctx.plugin(AssistantPolicyService, {
       rayHome: join(root, 'ray-home'),
       databasePath: join(root, 'policy.sqlite'),

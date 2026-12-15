@@ -3,10 +3,12 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { Context } from '@deepseek-ai/cordis'
-import { createInboxStub } from '@deepseek-ai/dsh-agent-loop-testkit'
+import { createInboxStub, MemorySessionDataService } from '@deepseek-ai/dsh-agent-loop-testkit'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
-import { Session, SessionId, SESSION_FORMAT_VERSION } from '@deepseek-ai/dsh-session'
+import { SessionId, SessionLogOffset, SESSION_FORMAT_VERSION } from '@deepseek-ai/dsh-session'
+import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
+import { Session } from '@deepseek-ai/dsh-session-store'
 import SystemPrompt, { renderContextSnapshot } from '@deepseek-ai/dsh-system-prompt'
 import { AssistantAutomationsService } from '@dsh-ray/assistant-automations'
 import { AssistantDeliveryService, externalPrincipalId, ownerRouteAuthorityHash } from '@dsh-ray/assistant-delivery'
@@ -66,7 +68,9 @@ async function fixture(options: { verdict?: 'approved' | 'rejected' | 'unknown';
     { id: 'memory-read', effect: 'allow', subject: { kind: 'agent', id: 'primary', workspace: root },
       actions: ['search', 'read', 'export', 'snapshot'], resource: { kind: 'memory', id: '*' }, context: { initiators: ['foreground'] } },
   ] })
-  new SystemPrompt(ctx, {})
+  await ctx.plugin(MemorySessionDataService)
+  await ctx.plugin(SessionProjectionRegistry)
+  await ctx.plugin(SystemPrompt)
   await ctx.plugin(AssistantDeliveryService, { databasePath: deliveryPath, spoolPath: join(root, 'spool'),
     schedulerEnabled: false, ownerRoutes: [authority] })
   let evaluationFiber = await ctx.plugin(AssistantEvaluationService, { databasePath: evaluationPath, projectionIntervalMs: 0 })
@@ -120,8 +124,16 @@ async function fixture(options: { verdict?: 'approved' | 'rejected' | 'unknown';
     runtimes.push(instance); return instance
   }
   const runtime = createRuntime()
-  const id = SessionId('owner-session'), session = Session.create(id, [], { version: SESSION_FORMAT_VERSION,
-    id, createdAt: Date.now(), isSeeded: false, cwd: root, agentPreset: 'primary' })
+  const id = SessionId('owner-session')
+  const session = Session.fromData(new MemorySessionDataService(new Context()).replayDecodedLog({
+    header: {
+      version: SESSION_FORMAT_VERSION,
+      id, createdAt: Date.now(), isSeeded: false, cwd: root, agentPreset: 'primary',
+    },
+    events: [],
+    inheritedEventCount: SessionLogOffset(0),
+    eventState: 'detached',
+  }), { mode: 'create' })
   session.append('user/message', createUserMessage({ source: { kind: 'user' },
     content: [{ type: 'text', text: 'What package manager does Atlas use?' }] }), { surfaceOp: 'append' })
   const agent: Agent = { id, session, options: {}, inbox: createInboxStub(), ctx, status: 'idle',

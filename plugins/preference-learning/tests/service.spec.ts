@@ -1,11 +1,13 @@
-import { createInboxStub } from '@deepseek-ai/dsh-agent-loop-testkit'
+import { createInboxStub, MemorySessionDataService } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { Context, symbols } from '@deepseek-ai/cordis'
 import { type Agent } from '@deepseek-ai/dsh-agent'
 import { ToolCallId, createUserMessage } from '@deepseek-ai/dsh-llm'
-import { Session, SessionId, SESSION_FORMAT_VERSION } from '@deepseek-ai/dsh-session'
+import { SessionId, SessionLogOffset, SESSION_FORMAT_VERSION } from '@deepseek-ai/dsh-session'
+import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
+import { Session } from '@deepseek-ai/dsh-session-store'
 import SystemPrompt, { renderContextSnapshot } from '@deepseek-ai/dsh-system-prompt'
 import ToolRuntime, { type ToolBatchInput } from '@deepseek-ai/dsh-tools'
-import * as NativeToolExecutor from '@deepseek-ai/dsh-tool-executor-native'
+import * as NativeToolRegistry from '@deepseek-ai/dsh-tool-registry-native'
 import type {
   DeliveryPreferenceCompletion,
   DeliveryPreferenceFeedback,
@@ -64,14 +66,19 @@ afterEach(async () => {
 
 function agent(workspace = '/work/alpha', preset = 'primary'): Agent {
   const id = SessionId(`preference-agent-${Math.random()}`)
-  const session = Session.create(id, [], {
-    version: SESSION_FORMAT_VERSION,
-    id,
-    createdAt: 1,
-    cwd: workspace,
-    agentPreset: preset,
-    isSeeded: false,
-  })
+  const session = Session.fromData(new MemorySessionDataService(new Context()).replayDecodedLog({
+    header: {
+      version: SESSION_FORMAT_VERSION,
+      id,
+      createdAt: 1,
+      cwd: workspace,
+      agentPreset: preset,
+      isSeeded: false,
+    },
+    events: [],
+    inheritedEventCount: SessionLogOffset(0),
+    eventState: 'detached',
+  }), { mode: 'create' })
   setApprovalReviewer(session, 'none')
   session.append('approval/policy', { policy: 'never' })
   const append = session.append as unknown as (type: string, data: unknown) => unknown
@@ -109,9 +116,11 @@ async function harness(options: {
   const ctx = new Context()
   contexts.push(ctx)
   const turns = new WeakMap<Agent, Readonly<DeliveryPreferenceTurnAttestation>>()
+  await ctx.plugin(MemorySessionDataService)
+  await ctx.plugin(SessionProjectionRegistry)
   await ctx.plugin(SystemPrompt)
   await ctx.plugin(ToolRuntime)
-  await ctx.plugin(NativeToolExecutor)
+  await ctx.plugin(NativeToolRegistry)
   await ctx.plugin(AssistantPolicyService, {
     databasePath: join(root, 'policy.sqlite'),
     rules: options.allow === false ? [] : [
@@ -344,8 +353,12 @@ describe('preference learning service', () => {
   test('registers tools once per Cordis runtime generation and releases them on replacement', async () => {
     const root = await mkdtemp(join(tmpdir(), 'preference-tool-registration-')); roots.push(root)
     const ctx = new Context(); contexts.push(ctx)
+    await ctx.plugin(MemorySessionDataService)
+    await ctx.plugin(SessionProjectionRegistry)
     await ctx.plugin(SystemPrompt)
     let toolsFiber = await ctx.plugin(ToolRuntime)
+    const firstRoot = new NativeToolRegistry.NativeToolRegistry()
+    ctx.tools.setRoot(firstRoot)
     await ctx.plugin(AssistantPolicyService, { databasePath: join(root, 'policy.sqlite'), rules: [] })
     const tools = Reflect.get(ctx.tools, symbols.original) as ToolRuntime
     const registerTools = vi.spyOn(tools, 'register')
@@ -353,20 +366,23 @@ describe('preference learning service', () => {
       databasePath: join(root, 'preferences.sqlite'), autonomousT1Enabled: false,
     })
     expect(registerTools).toHaveBeenCalledTimes(3)
-    expect(ctx.tools.schemas().filter(schema => schema.name.startsWith('preference_'))).toHaveLength(3)
+    expect(ctx.tools.getAll().filter(schema => schema.name.startsWith('preference_'))).toHaveLength(3)
 
     await toolsFiber.dispose()
-    expect(tools.schemas().filter(schema => schema.name.startsWith('preference_'))).toHaveLength(0)
+    expect(firstRoot.getAll().filter(schema => schema.name.startsWith('preference_'))).toHaveLength(0)
     toolsFiber = await ctx.plugin(ToolRuntime)
-    expect(ctx.tools.schemas().filter(schema => schema.name.startsWith('preference_'))).toHaveLength(3)
+    await ctx.plugin(NativeToolRegistry)
+    expect(ctx.tools.getAll().filter(schema => schema.name.startsWith('preference_'))).toHaveLength(3)
 
     await preferenceFiber.dispose()
-    expect(ctx.tools.schemas().filter(schema => schema.name.startsWith('preference_'))).toHaveLength(0)
+    expect(ctx.tools.getAll().filter(schema => schema.name.startsWith('preference_'))).toHaveLength(0)
   })
 
   test('binds Tools when they appear after Preference starts', async () => {
     const root = await mkdtemp(join(tmpdir(), 'preference-late-tools-')); roots.push(root)
     const ctx = new Context(); contexts.push(ctx)
+    await ctx.plugin(MemorySessionDataService)
+    await ctx.plugin(SessionProjectionRegistry)
     await ctx.plugin(SystemPrompt)
     await ctx.plugin(AssistantPolicyService, { databasePath: join(root, 'policy.sqlite'), rules: [] })
     const preferenceFiber = await ctx.plugin(PreferenceLearningService, {
@@ -374,9 +390,10 @@ describe('preference learning service', () => {
     })
     expect(ctx.get('tools')).toBeUndefined()
     await ctx.plugin(ToolRuntime)
-    expect(ctx.tools.schemas().filter(schema => schema.name.startsWith('preference_'))).toHaveLength(3)
+    await ctx.plugin(NativeToolRegistry)
+    expect(ctx.tools.getAll().filter(schema => schema.name.startsWith('preference_'))).toHaveLength(3)
     await preferenceFiber.dispose()
-    expect(ctx.tools.schemas().filter(schema => schema.name.startsWith('preference_'))).toHaveLength(0)
+    expect(ctx.tools.getAll().filter(schema => schema.name.startsWith('preference_'))).toHaveLength(0)
   })
 
   test('compensates confirmed Memory after lost ACK, then reconciles cancellation before result', async () => {
@@ -1335,7 +1352,7 @@ describe('preference learning service', () => {
   })
   test('registers exactly three tools and accepts owner feedback only through Delivery attestation', async () => {
     const { ctx, agent: target, feedback } = await harness()
-    expect(ctx.tools.schemas().map(schema => schema.name).filter(name => name.startsWith('preference_')).sort())
+    expect(ctx.tools.getAll().map(schema => schema.name).filter(name => name.startsWith('preference_')).sort())
       .toEqual(['preference_activate', 'preference_review', 'preference_rollback'])
     appendReady(feedback)
     expect(ctx.assistantPreferenceLearning.review(target).hypotheses[0]).toMatchObject({
@@ -1549,7 +1566,7 @@ describe('preference learning service', () => {
     )
     expect(forgotten).toMatchObject({ deletedSignals: 2, deletedHypotheses: 1 })
     expect(ctx.assistantPreferenceLearning.review(target).hypotheses).toEqual([])
-    expect(ctx.tools.schemas().some(schema => /forget|confirm|observe/u.test(schema.name))).toBe(false)
+    expect(ctx.tools.getAll().some(schema => /forget|confirm|observe/u.test(schema.name))).toBe(false)
   })
 
   test('rebuilds the runtime overlay on every assembly and clears rollback or forget immediately', async () => {
@@ -1581,9 +1598,11 @@ describe('preference learning service', () => {
     const databasePath = join(root, 'preferences.sqlite')
     const ctx = new Context(); contexts.push(ctx)
     const turns = new WeakMap<Agent, Readonly<DeliveryPreferenceTurnAttestation>>()
+    await ctx.plugin(MemorySessionDataService)
+    await ctx.plugin(SessionProjectionRegistry)
     await ctx.plugin(SystemPrompt)
     await ctx.plugin(ToolRuntime)
-    await ctx.plugin(NativeToolExecutor)
+    await ctx.plugin(NativeToolRegistry)
     await ctx.plugin(AssistantPolicyService, {
       databasePath: join(root, 'policy.sqlite'),
       rules: [
@@ -1733,6 +1752,8 @@ describe('preference learning service', () => {
 
     await ctx.fiber.restart()
     const restarted = new Context(); contexts.push(restarted)
+    await restarted.plugin(MemorySessionDataService)
+    await restarted.plugin(SessionProjectionRegistry)
     await restarted.plugin(SystemPrompt)
     await restarted.plugin(AssistantPolicyService, {
       databasePath: join(root, 'policy-restarted.sqlite'),

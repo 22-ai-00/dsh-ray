@@ -1,9 +1,11 @@
-import { createInboxStub } from '@deepseek-ai/dsh-agent-loop-testkit'
+import { MemorySessionDataService, createInboxStub, createLiveSession } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { Context } from '@deepseek-ai/cordis'
 import AgentRegistry, { type Agent } from '@deepseek-ai/dsh-agent'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
-import SessionStore, { SessionId } from '@deepseek-ai/dsh-session'
+import { SessionId } from '@deepseek-ai/dsh-session'
+import SessionStore from '@deepseek-ai/dsh-session-store'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
+import * as NativeToolRegistry from '@deepseek-ai/dsh-tool-registry-native'
 import Tools from '@deepseek-ai/dsh-tools'
 import ApprovalService from '@deepseek-ai/dsh-user-approval'
 import { AssistantPolicyService } from '@dsh-ray/assistant-policy'
@@ -32,11 +34,13 @@ describe('strict single-owner isolation (role === owner)', () => {
     const ctx = new Context()
     contexts.push(ctx)
 
-    await ctx.plugin(SessionStore)
+    await ctx.plugin(MemorySessionDataService)
     await ctx.plugin(SessionProjectionRegistry)
+    await ctx.plugin(SessionStore)
     await ctx.plugin(AgentRegistry)
     await ctx.plugin(SystemPrompt)
     await ctx.plugin(Tools)
+    await ctx.plugin(NativeToolRegistry)
     await ctx.plugin(ApprovalService, { policy: 'ask' })
 
     const ownerKey: ExternalPrincipalKey = { channel: 'lark', account: 'bot', tenant: 't', user: 'owner-u' }
@@ -122,9 +126,10 @@ describe('strict single-owner isolation (role === owner)', () => {
     expect(service.ownsSession('MEMORY-REVIEW-1')).toBe(false)
     expect(service.hasNonOwnerOrRevokedBinding('unbound-desktop-session')).toBe(false)
 
-    const makeAgent = (id: string, extraMeta: Record<string, unknown> = {}): Agent => {
+    const makeAgent = async (id: string, extraMeta: Record<string, unknown> = {}): Promise<Agent> => {
       const sid = SessionId(id)
-      const session = ctx.sessions.create(sid, {
+      const session = await createLiveSession(ctx, {
+        id: sid,
         meta: { cwd: workspace, agentPreset: 'standard', ...extraMeta },
       })
       return {
@@ -145,13 +150,13 @@ describe('strict single-owner isolation (role === owner)', () => {
       }
     }
 
-    const ownerAgent = makeAgent(ownerBinding.sessionId)
-    const linkedAgent = makeAgent(linkedBinding.sessionId)
-    const subAgent = makeAgent('sub-owner-1', { origin: 'subagent' })
-    const delegatedAgent = makeAgent('del-owner-1', { delegationDepth: 1 })
-    const memExtractAgent = makeAgent('memory-extract-abc')
-    const memExtractMixedAgent = makeAgent(' Memory-Extract-1 ')
-    const memReviewUpperAgent = makeAgent('MEMORY-REVIEW-1')
+    const ownerAgent = await makeAgent(ownerBinding.sessionId)
+    const linkedAgent = await makeAgent(linkedBinding.sessionId)
+    const subAgent = await makeAgent('sub-owner-1', { origin: 'subagent' })
+    const delegatedAgent = await makeAgent('del-owner-1', { delegationDepth: 1 })
+    const memExtractAgent = await makeAgent('memory-extract-abc')
+    const memExtractMixedAgent = await makeAgent(' Memory-Extract-1 ')
+    const memReviewUpperAgent = await makeAgent('MEMORY-REVIEW-1')
 
     expect(service.isOwnerSessionAgent(ownerAgent)).toBe(true)
     expect(service.isOwnerSessionAgent(linkedAgent)).toBe(false)
@@ -162,24 +167,15 @@ describe('strict single-owner isolation (role === owner)', () => {
     expect(service.isOwnerSessionAgent(memReviewUpperAgent)).toBe(false)
 
     // Tool visibility via { when }
-    const signal = new AbortController().signal
-    const ownerTools = await ctx.tools.resolve({
-      agent: ownerAgent,
-      modelSelection: { provider: 'mock', model: 'mock' } as never,
-      signal,
-    })
-    expect(ownerTools.view(ownerAgent).has('ray_owner_veto')).toBe(true)
-    expect(ownerTools.view(ownerAgent).has('ticket_dispatch')).toBe(true)
+    const ownerTools = new Set(ctx.tools.getAll(ownerAgent).map(tool => tool.name))
+    expect(ownerTools.has('ray_owner_veto')).toBe(true)
+    expect(ownerTools.has('ticket_dispatch')).toBe(true)
 
-    const linkedTools = await ctx.tools.resolve({
-      agent: linkedAgent,
-      modelSelection: { provider: 'mock', model: 'mock' } as never,
-      signal,
-    })
-    expect(linkedTools.view(linkedAgent).has('ray_owner_veto')).toBe(false)
-    expect(linkedTools.view(linkedAgent).has('ray_home_import')).toBe(false)
-    expect(linkedTools.view(linkedAgent).has('ticket_dispatch')).toBe(false)
-    expect(linkedTools.view(linkedAgent).has('ticket_list')).toBe(false)
+    const linkedTools = new Set(ctx.tools.getAll(linkedAgent).map(tool => tool.name))
+    expect(linkedTools.has('ray_owner_veto')).toBe(false)
+    expect(linkedTools.has('ray_home_import')).toBe(false)
+    expect(linkedTools.has('ticket_dispatch')).toBe(false)
+    expect(linkedTools.has('ticket_list')).toBe(false)
 
     // Rotate owner binding -> old session becomes revoked and must fail ownsSession & isOwnerSessionAgent
     const rotated = store.rotateBinding({

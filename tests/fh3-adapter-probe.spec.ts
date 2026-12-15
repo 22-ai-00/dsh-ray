@@ -213,7 +213,7 @@ async function createProbeLoopContext(
   },
 ) {
   const ctx = new Context()
-  await mountAgentLoopTestDependencies(ctx, { personaPrefix: 'You are a helpful assistant.' })
+  await mountAgentLoopTestDependencies(ctx, { systemPrompt: { personaPrefix: 'You are a helpful assistant.' } })
   await ctx.plugin(ApprovalService, { policy: 'ask' })
   await ctx.plugin(AgentLoop)
   const adapter = new ProbeMockLlmAdapter(options.routes, options.responder)
@@ -348,7 +348,11 @@ describe('FH3 empirical adapter probe (offline, zero live LLM calls)', () => {
           return { activated: true } as unknown as Record<string, never>
         },
       }))
-      ctx.tools.register(makePilotTool('probe_pilot', 'Pilot tool'), { when: () => pilotActive })
+      const pilotTool = makePilotTool('probe_pilot', 'Pilot tool')
+      ctx.tools.include({
+        get: name => (name === 'probe_pilot' && pilotActive ? pilotTool : undefined),
+        getAll: () => (pilotActive ? [pilotTool] : []),
+      })
 
       const handle = await ctx.agents.create({
         sessionId: SessionId('probe-2-add'),

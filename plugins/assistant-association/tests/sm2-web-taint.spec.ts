@@ -1,8 +1,9 @@
 import { Context } from '@deepseek-ai/cordis'
-import { createInboxStub } from '@deepseek-ai/dsh-agent-loop-testkit'
+import { createInboxStub, MemorySessionDataService } from '@deepseek-ai/dsh-agent-loop-testkit'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
-import { Session, SessionId, SESSION_FORMAT_VERSION } from '@deepseek-ai/dsh-session'
+import { SessionId, SessionLogOffset, SESSION_FORMAT_VERSION } from '@deepseek-ai/dsh-session'
+import { Session } from '@deepseek-ai/dsh-session-store'
 import { AssistantPolicyService } from '@dsh-ray/assistant-policy'
 import { PersonalMemoryService } from '@dsh-ray/personal-memory'
 import { mkdtemp, rm } from 'node:fs/promises'
@@ -28,14 +29,22 @@ afterEach(async () => {
 
 function makeAgent(idStr: string, cwd: string): Agent {
   const id = SessionId(idStr)
-  const session = Session.create(id, [], {
-    version: SESSION_FORMAT_VERSION,
-    id,
-    createdAt: 1,
-    cwd,
-    agentPreset: 'primary',
-    isSeeded: false,
-  })
+  const session = Session.fromData(
+    new MemorySessionDataService(new Context()).replayDecodedLog({
+      header: {
+        version: SESSION_FORMAT_VERSION,
+        id,
+        createdAt: 1,
+        cwd,
+        agentPreset: 'primary',
+        isSeeded: false,
+      },
+      events: [],
+      inheritedEventCount: SessionLogOffset(0),
+      eventState: 'detached',
+    }),
+    { mode: 'create' },
+  )
   return {
     id,
     options: { provider: 'mock', model: 'mock' },
@@ -159,7 +168,7 @@ describe('SM2 assistant-association web-learning quarantine & taint', () => {
     const ctx = new Context()
     cleanups.push(() => ctx.fiber.dispose())
 
-    const sessions = new Map<string, Session>()
+    const sessions = new Map<string, Agent['session']>()
     ctx.provide('sessions' as never, {
       flush: async () => true,
       list: () => [...sessions.values()],

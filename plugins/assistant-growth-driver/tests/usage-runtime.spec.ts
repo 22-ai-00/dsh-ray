@@ -5,7 +5,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { Context } from '@deepseek-ai/cordis'
 import AgentLoop from '@deepseek-ai/dsh-agent-loop'
 import { mountAgentLoopTestDependencies } from '@deepseek-ai/dsh-agent-loop-testkit'
-import { LlmAdapter, ReasoningEffortId, type GenerateOptions, type StreamChunk } from '@deepseek-ai/dsh-llm'
+import { LlmAdapter, ReasoningEffortId, ToolCallId, type GenerateOptions, type StreamChunk } from '@deepseek-ai/dsh-llm'
 import { runGrowthAgent } from '../src/growth-agent.ts'
 import { mintGrowthAuthority } from '../src/deposit.ts'
 import type { GrowthSourcePlanePort } from '../src/source-port.ts'
@@ -21,7 +21,6 @@ import GrowthPlugin from '../src/index.ts'
 import { normalizeConfig } from '../src/config.ts'
 import { UsageLearningRuntime, type UsageReviewInput, type WorkItemUsageReviewInput, type UsageReviewResult } from '../src/usage-runtime.ts'
 import { defineTool, type ToolExecutionResult } from '@deepseek-ai/dsh-tools'
-import { ToolCallId } from '@deepseek-ai/dsh-llm/brand'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { workItemTextDigest, type WorkItemCreationReadiness, type WorkItemRevisionReadiness } from '../src/work-item-source.ts'
 import type { RevisionTargetCandidate } from '../src/revision-target-matcher.ts'
@@ -1105,7 +1104,7 @@ test('real Policy revise-created WorkItem lane exposes exactly the six revision 
           agent, signal: new AbortController().signal,
         })
         expect(batch.results[0]!.result.isError).toBe(false)
-        capturedSurface = agent.ctx.tools.schemas(agent).map(schema => schema.name).sort()
+        capturedSurface = agent.ctx.tools.getAll(agent).map(schema => schema.name).sort()
       }
       yield { type: 'block-start', index: 0, blockType: 'text' }
       yield { type: 'block-end', index: 0, block: { type: 'text', text: 'Revision lane complete.' } }

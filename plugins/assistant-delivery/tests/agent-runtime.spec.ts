@@ -32,13 +32,14 @@ import {
 import {
   KNOWN_SESSION_EVENT_TYPES,
   SESSION_FORMAT_VERSION,
-  Session,
   SessionLogOffset,
   SessionSeq,
+  type Session,
   type SessionEvent,
   type SessionHeader,
   type SessionId,
 } from '@deepseek-ai/dsh-session'
+import { createDetachedTestSession } from './helpers/dsh-fixture.ts'
 import SessionQueryEngine from '@deepseek-ai/dsh-session-query'
 import TypertRegistry from '@deepseek-ai/dsh-typert-registry'
 import { defineTool, type ToolExecution, type ToolExecutionResult } from '@deepseek-ai/dsh-tools'
@@ -523,7 +524,7 @@ async function runtimeHarness(
     const presetResolve = vi.fn(async (id?: string) => ({ id: id ?? agentPreset }))
     const presetMount = vi.fn(async (agentCtx: Agent['ctx'], id?: string) => {
       if (presetToolMode === 'empty') {
-        agentCtx.tools.restrict({ deny: agentCtx.tools.schemas().map(schema => schema.name) })
+        agentCtx.tools.restrict({ deny: agentCtx.tools.getAll().map(schema => schema.name) })
         return { id: id ?? agentPreset }
       }
       agentCtx.tools.register(defineTool({
@@ -938,7 +939,7 @@ async function scheduledGoalHarness(root: string, saved: Map<string, SavedSessio
   })
   const native = await nativeGoalPlugins()
   if (withSkills) {
-    fixture.ctx.provide('workingDirectory' as never, { get: () => root, ensure: async () => root, set: async (_agent: unknown, path: string) => path } as never)
+    fixture.ctx.provide('workingDirectory' as never, { get: () => root, host: () => undefined, ensure: async () => root, set: async (_agent: unknown, path: string) => path } as never)
     await fixture.ctx.plugin(SkillRegistry)
     fixture.ctx.skills.register({ name: 'repository-work', description: 'Inspect and repair a repository.', content: 'Use repository evidence.', source: 'runtime' })
     await fixture.ctx.plugin(ToolSkill, {})
@@ -8589,7 +8590,7 @@ describe('real native Delivery Agent runtime', () => {
 
     const binding = runtimeStore(fixture.service).getActiveBinding(conversation)!
     const persisted = saved.get(binding.sessionId)!
-    const session = Session.create(persisted.header.id, persisted.events, persisted.header)
+    const session = createDetachedTestSession(persisted.header.id, persisted.events, persisted.header)
     fixture.permissionPresets!.set(session, 'auto')
     if (stale) session.append('sandbox/mode', { mode: 'workspace-write' })
     saved.set(binding.sessionId, { ...persisted, events: session.snapshotEvents() })
@@ -13111,7 +13112,7 @@ describe('real native Delivery Agent runtime', () => {
     await fixture.ctx.plugin(native.GoalService as never, {} as never)
     await fixture.ctx.plugin(native.goalTools as never, {} as never)
     await fixture.ctx.plugin(native.goalRoundDriver as never, {} as never)
-    fixture.ctx.provide('workingDirectory' as never, { get: () => root, ensure: async () => root, set: async (_agent: unknown, path: string) => path } as never)
+    fixture.ctx.provide('workingDirectory' as never, { get: () => root, host: () => undefined, ensure: async () => root, set: async (_agent: unknown, path: string) => path } as never)
     await fixture.ctx.plugin(SubagentRuntime as never, {} as never)
     await fixture.ctx.plugin(AssistantGoalsPlugin, { databasePath: join(root, 'goals.sqlite'), verifyNativeRounds: true, strategy: { maxDurationMs: mode === 'late-start' ? 5_000 : 30_000 },
       stepMaxDurationMs: mode === 'late-start' ? 15_000 : 5_000,
