@@ -684,7 +684,13 @@ export async function* runTraexAcpText(
       const update = notification.update
       if (fatal !== undefined) return Promise.resolve()
       if (sessionId === undefined) {
-        stop(new TraexAcpError('protocol'))
+        // Tolerate startup session/update notifications emitted while `session/new` is in flight
+        // (e.g. TraeX emitting a git/marketplace warning chunk before replying to `session/new`).
+        // AcpJsonRpcGuard already verified `session/new` was sent and binds the advertised
+        // sessionId to the eventual `session/new` response; never forward pre-prompt text.
+        if (phase !== 'new-session' || notification.sessionId.length === 0) {
+          stop(new TraexAcpError('protocol'))
+        }
         return Promise.resolve()
       }
       if (notification.sessionId !== sessionId) {
@@ -694,7 +700,16 @@ export async function* runTraexAcpText(
       if (update.sessionUpdate !== 'agent_message_chunk' || update.content.type !== 'text') {
         return Promise.resolve()
       }
-      if (!promptActive || turnFinished) {
+      if (!promptActive) {
+        // Discard pre-prompt startup warning chunks (e.g. a TraeX warning coalesced in the same
+        // stdout chunk as the `session/new` response or emitted before `session/prompt`), while
+        // still failing closed on assistant text arriving after `session/prompt` finishes.
+        if (turnFinished || promptSubmissionState !== 'not-submitted') {
+          stop(new TraexAcpError('protocol'))
+        }
+        return Promise.resolve()
+      }
+      if (turnFinished) {
         stop(new TraexAcpError('protocol'))
         return Promise.resolve()
       }
@@ -1315,6 +1330,9 @@ const clientRequestMethods = new Set([
 class AcpJsonRpcGuard {
   private readonly pendingClientRequests = new Map<string, string>()
   private readonly pendingAgentRequests = new Map<string, string>()
+  private newSessionRequested = false
+  private preResponseSessionId: string | undefined
+  private createdSessionId: string | undefined
 
   constructor(
     private readonly backend: AcpBackend = 'traex',
@@ -1346,9 +1364,14 @@ class AcpJsonRpcGuard {
       if (!validClientResponse(method, envelope.result, this.backend)) throw new TraexAcpError('protocol')
       if (method === 'session/new') {
         const created = jsonObject(envelope.result)?.sessionId
-        if (typeof created === 'string' && created.length > 0) {
-          this.onSessionCreated?.(created)
+        if (typeof created !== 'string' || created.length === 0) {
+          throw new TraexAcpError('protocol')
         }
+        if (this.preResponseSessionId !== undefined && this.preResponseSessionId !== created) {
+          throw new TraexAcpError('protocol')
+        }
+        this.createdSessionId = created
+        this.onSessionCreated?.(created)
       }
     } else if (!validJsonRpcError(envelope.error)) {
       throw new TraexAcpError('protocol')
@@ -1371,6 +1394,7 @@ class AcpJsonRpcGuard {
           ? ['jsonrpc', 'id', 'method', 'params']
           : ['jsonrpc', 'id', 'method'])
         if (!clientRequestMethods.has(envelope.method)) throw new TraexAcpError('protocol')
+        if (envelope.method === 'session/new') this.newSessionRequested = true
         const key = rpcIdKey(envelope.id)
         if (this.pendingClientRequests.has(key)) throw new TraexAcpError('protocol')
         this.pendingClientRequests.set(key, envelope.method)
@@ -1403,6 +1427,18 @@ class AcpJsonRpcGuard {
       || !zSessionNotification.safeParse(envelope.params).success) {
       throw new TraexAcpError('protocol')
     }
+    const notifSessionId = jsonObject(envelope.params)?.sessionId
+    if (!this.newSessionRequested || typeof notifSessionId !== 'string' || notifSessionId.length === 0) {
+      throw new TraexAcpError('protocol')
+    }
+    if (this.createdSessionId !== undefined) {
+      if (notifSessionId !== this.createdSessionId) throw new TraexAcpError('protocol')
+      return
+    }
+    if (this.preResponseSessionId !== undefined && this.preResponseSessionId !== notifSessionId) {
+      throw new TraexAcpError('protocol')
+    }
+    this.preResponseSessionId = notifSessionId
   }
 
   private acceptAgentRequest(envelope: JsonObject): void {

@@ -1918,4 +1918,195 @@ describe('Antigravity ACP subprocess transport', () => {
       traexMode: 'plan',
     }, { spawn: promptHarness.spawn })).rejects.toMatchObject({ cause: 'protocol' })
   })
+
+  it('tolerates and discards pre-response session/new warning chunks for both discovery and prompt while keeping sessionId and post-prompt checks fail-closed', async () => {
+    const createPreResponseWarningSpawn = (options: {
+      readonly coalesceWithNewSessionResponse?: boolean
+      readonly warningSessionIds?: readonly string[]
+      readonly trailingChunkOnClose?: boolean
+    } = {}): SpawnProcess => {
+      return () => {
+        const state: FakeState = {
+          initialize: [],
+          sessions: [],
+          prompts: [],
+          modelSelections: [],
+          closedSessions: [],
+          wireMethods: [],
+          wireMessages: [],
+          kills: [],
+        }
+        const child = new FakeProcess(state, true, true)
+        let currentModel = 'Seed-Code-UltraFast'
+        let currentEffort = 'high'
+        const buildConfigOptions = () => [
+          {
+            id: 'model',
+            name: 'Model',
+            category: 'model' as const,
+            type: 'select' as const,
+            currentValue: currentModel,
+            options: [
+              { value: 'Seed-Code-UltraFast', name: 'Seed-Code-UltraFast' },
+              { value: 'DeepSeek-V4.1-Flash', name: 'DeepSeek-V4.1-Flash' },
+            ],
+          },
+          ...(currentModel === 'DeepSeek-V4.1-Flash'
+            ? [{
+                id: 'reasoning_effort',
+                name: 'Reasoning effort',
+                category: 'thought_level' as const,
+                type: 'select' as const,
+                currentValue: currentEffort,
+                options: [
+                  { value: 'low', name: 'Low' },
+                  { value: 'high', name: 'High' },
+                  { value: 'max', name: 'Max' },
+                ],
+              }]
+            : []),
+        ]
+        let buf = ''
+        child.stdin.on('data', (chunk: Buffer) => {
+          buf += chunk.toString('utf8')
+          while (true) {
+            const idx = buf.indexOf('\n')
+            if (idx < 0) return
+            const line = buf.slice(0, idx)
+            buf = buf.slice(idx + 1)
+            const msg = JSON.parse(line) as { id?: number | string; method?: string; params?: Record<string, unknown> }
+            if (msg.method === 'initialize') {
+              child.stdout.write(`${JSON.stringify({
+                jsonrpc: '2.0',
+                id: msg.id,
+                result: {
+                  protocolVersion: PROTOCOL_VERSION,
+                  agentInfo: { name: 'traecli-acp', title: 'TRAE CLI', version: '0.220.0' },
+                  authMethods: [{ id: 'trae-sso', name: 'Login with Trae' }],
+                  agentCapabilities: { sessionCapabilities: { close: {} } },
+                },
+              })}\n`)
+            } else if (msg.method === 'session/new') {
+              const sid = 'sess-warning-1'
+              const warningSids = options.warningSessionIds ?? [sid]
+              const warnings = warningSids.map(warningSid => `${JSON.stringify({
+                jsonrpc: '2.0',
+                method: 'session/update',
+                params: {
+                  sessionId: warningSid,
+                  update: {
+                    sessionUpdate: 'agent_message_chunk',
+                    content: { type: 'text', text: 'Warning: 无法访问 Git 仓库 `git@code.byted.org`\n\n' },
+                  },
+                },
+              })}\n`)
+              const response = `${JSON.stringify({
+                jsonrpc: '2.0',
+                id: msg.id,
+                result: { sessionId: sid, configOptions: buildConfigOptions() },
+              })}\n`
+              if (options.coalesceWithNewSessionResponse) {
+                child.stdout.write(`${warnings.join('')}${response}`)
+              } else {
+                for (const warning of warnings) child.stdout.write(warning)
+                setTimeout(() => {
+                  if (!child.stdout.destroyed) child.stdout.write(response)
+                }, 5)
+              }
+            } else if (msg.method === 'session/set_config_option') {
+              const configId = String(msg.params?.['configId'] ?? '')
+              const value = String(msg.params?.['value'] ?? '')
+              if (configId === 'model') currentModel = value
+              if (configId === 'reasoning_effort') currentEffort = value
+              child.stdout.write(`${JSON.stringify({
+                jsonrpc: '2.0',
+                id: msg.id,
+                result: { configOptions: buildConfigOptions() },
+              })}\n`)
+            } else if (msg.method === 'session/prompt') {
+              child.stdout.write(`${JSON.stringify({
+                jsonrpc: '2.0',
+                method: 'session/update',
+                params: {
+                  sessionId: 'sess-warning-1',
+                  update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'real-answer' } },
+                },
+              })}\n${JSON.stringify({
+                jsonrpc: '2.0',
+                id: msg.id,
+                result: { stopReason: 'end_turn' },
+              })}\n`)
+            } else if (msg.method === 'session/close') {
+              if (options.trailingChunkOnClose) {
+                child.stdout.write(`${JSON.stringify({
+                  jsonrpc: '2.0',
+                  method: 'session/update',
+                  params: {
+                    sessionId: 'sess-warning-1',
+                    update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'late-after-turn' } },
+                  },
+                })}\n`)
+              }
+              child.stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: {} })}\n`)
+            }
+          }
+        })
+        return child
+      }
+    }
+
+    // 1. Separate-chunk pre-response warning during session/new: catalog discovery and prompt both succeed without leaking warning text.
+    const sepCatalog = await discoverTraexAcpModels({
+      command: 'traex',
+      args: safeArgs,
+      cwd: process.cwd(),
+    }, { spawn: createPreResponseWarningSpawn({ coalesceWithNewSessionResponse: false }) })
+    expect(sepCatalog.completeReasoning).toBe(true)
+    expect(sepCatalog.modelValues).toEqual(['Seed-Code-UltraFast', 'DeepSeek-V4.1-Flash'])
+    expect(sepCatalog.models.find(m => m.id === 'DeepSeek-V4.1-Flash')?.reasoning?.efforts.map(e => e.id))
+      .toEqual(['low', 'high', 'max'])
+
+    const sepReply = await collect({
+      ...invocation,
+      model: 'DeepSeek-V4.1-Flash',
+      reasoningEffort: 'max',
+    }, { spawn: createPreResponseWarningSpawn({ coalesceWithNewSessionResponse: false }) })
+    expect(sepReply).toEqual(['real-answer'])
+
+    // 2. Coalesced same-chunk pre-response warning + session/new response: both catalog discovery and prompt succeed cleanly.
+    const coalescedCatalog = await discoverTraexAcpModels({
+      command: 'traex',
+      args: safeArgs,
+      cwd: process.cwd(),
+    }, { spawn: createPreResponseWarningSpawn({ coalesceWithNewSessionResponse: true }) })
+    expect(coalescedCatalog.completeReasoning).toBe(true)
+    expect(coalescedCatalog.models.find(m => m.id === 'DeepSeek-V4.1-Flash')?.reasoning?.efforts.map(e => e.id))
+      .toEqual(['low', 'high', 'max'])
+
+    const coalescedReply = await collect(invocation, {
+      spawn: createPreResponseWarningSpawn({ coalesceWithNewSessionResponse: true }),
+    })
+    expect(coalescedReply).toEqual(['real-answer'])
+
+    // 3. Mismatched sessionId in pre-response session/update fails closed with protocol error.
+    await expect(discoverTraexAcpModels({
+      command: 'traex',
+      args: safeArgs,
+      cwd: process.cwd(),
+    }, { spawn: createPreResponseWarningSpawn({ warningSessionIds: ['sess-other'] }) }))
+      .rejects.toMatchObject({ cause: 'protocol' })
+
+    // 4. Conflicting sessionIds across multiple pre-response updates fail closed with protocol error.
+    await expect(discoverTraexAcpModels({
+      command: 'traex',
+      args: safeArgs,
+      cwd: process.cwd(),
+    }, { spawn: createPreResponseWarningSpawn({ warningSessionIds: ['sess-warning-1', 'sess-second'] }) }))
+      .rejects.toMatchObject({ cause: 'protocol' })
+
+    // 5. Post-prompt agent_message_chunk arriving after terminal stopReason still fails closed with protocol error.
+    await expect(collect(invocation, {
+      spawn: createPreResponseWarningSpawn({ trailingChunkOnClose: true }),
+    })).rejects.toMatchObject({ cause: 'protocol' })
+  })
 })

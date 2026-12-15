@@ -33,7 +33,7 @@ agy acp --help
 agy models
 ```
 
-`agy` 没有 `login status` 子命令，也没有独立 `acp serve` 子命令；未登录时 `agy models` 会以非零退出并提示登录，而 `agy acp` 会在 `session/new` 返回 JSON-RPC `-32000 Authentication required`（映射为 `ACP_AUTH_REQUIRED`）。首次登录请在 DSH 外运行交互式 `agy`（或 `agy acp --login`）完成 Google 账号认证；插件不会启动交互式登录或自动读取 API key 环境变量。只有 `initialize` 返回 ACP protocol v1 且 `agentInfo.name = "Antigravity ACP Server"` 的实现会被接受。
+`agy` 没有 `login status` 子命令，也没有独立 `acp serve` 子命令；未登录时 `agy models` 会以非零退出并提示登录，而 `agy acp` 会在 `session/new` 返回 JSON-RPC `-32000 Authentication required`（映射为 `ACP_AUTH_REQUIRED`）。首次登录请在 DSH 外运行交互式 `agy`（或 `agy acp --login`）完成 Google 账号认证；插件不会启动交互式登录或自动读取 API key 环境变量。在启用 `bwrap` 隔离的 Linux 桌面/宿主环境下，由于插件按安全边界屏蔽了 D-Bus 会话总线（`/run/user/<uid>/bus`）且不转发 `DBUS_SESSION_BUS_ADDRESS`，仅保存在 Linux OS keyring（`gnome-keyring`）中的登录态无法被隔离内的 `agy acp` 读取；若宿主机 `agy models` 正常而 DSH 内报 `ACP_AUTH_REQUIRED`，请在无 D-Bus 环境下执行一次文件态登录（例如 `DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent agy login --no-browser` 或 `DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent agy acp --login`），让 `agy` 将 token 写入已隔离挂载的 `~/.gemini/antigravity-cli/antigravity-oauth-token`。只有 `initialize` 返回 ACP protocol v1 且 `agentInfo.name = "Antigravity ACP Server"` 的实现会被接受。
 
 ## 安装
 
@@ -168,7 +168,7 @@ agy acp --sandbox [--include-default-customizations=false] [--disable-telemetry]
 
 | 错误码 | 含义 | 处理 |
 |---|---|---|
-| `ACP_AUTH_REQUIRED` | 每次调用前的 `traex login status` 未精确报告 `Logged in using Trae` | 在同一 OS 用户下重新 `traex login`；ChatGPT/API key/access token/未登录都会被拒。 |
+| `ACP_AUTH_REQUIRED` | `traex login status` 未精确报告 `Logged in using Trae`，或 `agy acp` `session/new` 返回 `-32000 Authentication required` | TraeX 在同一 OS 用户下重新 `traex login`（ChatGPT/API key/access token/未登录均拒）；Linux 下若 `agy` 凭据仅存于 OS keyring 而非文件态，需在无 D-Bus 环境下执行一次 `DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent agy login --no-browser` 写入 `~/.gemini/antigravity-cli/antigravity-oauth-token`。 |
 | `LOCAL_SESSION_CWD_REQUIRED` | 请求没有匹配的 live loop session，或其 canonical cwd 与配置 cwd 不完全一致 | 从真实 DSH Agent Loop 发起调用；确认 session header cwd 与插件 `cwd` 指向同一 realpath，且不要通过 symlink 跨出该目录。 |
 | `ACP_ENTITLEMENT_REQUIRED` | 握手成功但当前 Trae 账号没有任何可用模型 | 确认账号权益/套餐，必要时在 TraeX 侧切换账号。 |
 | `ACP_MODEL_UNAVAILABLE` | 请求的模型不在本次 ACP 会话的 model selector 中 | 刷新模型列表或用 `default`；账号权益或 TraeX 目录可能已经变化。 |

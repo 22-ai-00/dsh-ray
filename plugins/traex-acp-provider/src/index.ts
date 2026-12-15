@@ -147,6 +147,9 @@ export function apply(ctx: Context, input?: TraexAcpProviderConfig): void {
           : undefined
         return resolveInvocationSandboxMode(ctx, session)
       },
+      onCatalogDiagnostic(diagnostic) {
+        ctx.logger.warn(`${name}: ${diagnostic}`)
+      },
       onDiagnostic(diagnostic) {
         if (currentConfig.logDiagnostics) {
           ctx.logger.warn(`${name} diagnostic: ${redactDiagnostic(diagnostic)}`)

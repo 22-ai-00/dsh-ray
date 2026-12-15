@@ -157,6 +157,8 @@ export interface AdapterDependencies {
   resolveCommand?: AcpCommandResolver
   /** Receives bounded stderr tails or fixed, credential-free adapter diagnostics. */
   onDiagnostic?: (diagnostic: string) => void
+  /** Receives fixed, credential-free catalog discovery diagnostics (falls back to onDiagnostic). */
+  onCatalogDiagnostic?: (diagnostic: string) => void
   /** Receives credential-free lifecycle facts once per invocation (success or failure); never affects the stream. */
   onSettled?: (context: RouteFailureContext) => void
   /** Receives non-authoritative model catalog observations for diagnostics/display only. */
@@ -403,6 +405,7 @@ export class TraexAcpAdapter extends LlmAdapter {
   private readonly verifyAuthOverride: TraexAuthVerifier | undefined
   private readonly resolveCommand: AcpCommandResolver
   private readonly onDiagnostic: AdapterDependencies['onDiagnostic']
+  private readonly onCatalogDiagnostic: AdapterDependencies['onCatalogDiagnostic']
   private readonly onSettled: AdapterDependencies['onSettled']
   private readonly onCatalogObserved: AdapterDependencies['onCatalogObserved']
   private readonly catalogCache: CatalogObservationCache
@@ -426,6 +429,7 @@ export class TraexAcpAdapter extends LlmAdapter {
     this.verifyAuthOverride = dependencies.verifyAuth
     this.resolveCommand = dependencies.resolveCommand ?? resolveAcpCommand
     this.onDiagnostic = dependencies.onDiagnostic
+    this.onCatalogDiagnostic = dependencies.onCatalogDiagnostic
     this.onSettled = dependencies.onSettled
     this.onCatalogObserved = dependencies.onCatalogObserved
     const catalogCacheOptions = {
@@ -532,6 +536,16 @@ export class TraexAcpAdapter extends LlmAdapter {
     }
   }
 
+  private reportCatalogDiagnostic(diagnostic: string): void {
+    const sink = this.onCatalogDiagnostic ?? this.onDiagnostic
+    if (sink === undefined) return
+    try {
+      sink(diagnostic)
+    } catch {
+      // A diagnostic sink must never change model listing or call settlement.
+    }
+  }
+
   /**
    * A cold model picker may issue several list calls at once. Share one prompt-free readiness
    * probe per route so callers do not start duplicate login checks or ACP discovery sessions.
@@ -552,7 +566,7 @@ export class TraexAcpAdapter extends LlmAdapter {
         // Shutdown is intentionally quiet.
         if (!this.lifecycle.signal.aborted) {
           const hasLiveFallback = this.peekObservedCatalog(spec.route) !== undefined
-          this.reportDiagnostic(catalogFallbackDiagnostic(spec.label, outcomeFor(error), hasLiveFallback))
+          this.reportCatalogDiagnostic(catalogFallbackDiagnostic(spec.label, outcomeFor(error), hasLiveFallback))
         }
         return undefined
       })
@@ -665,7 +679,7 @@ export class TraexAcpAdapter extends LlmAdapter {
         // Directory discovery never forwards child stderr, even if bounded. Its contents may
         // include credentials or identity; callers receive only this fixed diagnostic.
         onDiagnostic: () => {
-          if (!effectiveSignal.aborted) this.reportDiagnostic(catalogStderrDiagnostic(spec.label))
+          if (!effectiveSignal.aborted) this.reportCatalogDiagnostic(catalogStderrDiagnostic(spec.label))
         },
         signal: effectiveSignal,
       }), effectiveSignal, spec.label)

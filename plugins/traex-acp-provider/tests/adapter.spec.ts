@@ -3334,4 +3334,33 @@ describe('TraeX ACP LLM adapter', () => {
     adapter.updateConfig(Config({ enabled: true, traexMode: 'default' } as never))
     expect(adapter.peekObservedCatalog(TRAEX_PROVIDER_ROUTE)).toBeUndefined()
   })
+
+  it('routes fixed credential-free catalog diagnostics to onCatalogDiagnostic without letting stream stderr forge them', async () => {
+    const onDiagnostic = vi.fn()
+    const onCatalogDiagnostic = vi.fn()
+    const adapter = new TraexAcpAdapter(Config({ enabled: true, agyEnabled: true } as never), {
+      verifyAuth: async () => {},
+      discoverModels: async () => {
+        throw new Error('auth failed', { cause: 'auth' })
+      },
+      runText: (_inv, opts) => (async function* () {
+        opts?.onDiagnostic?.('Antigravity model catalog refresh failed (outcome=auth-required)')
+        yield 'ok'
+        opts?.onStopReason?.('end_turn')
+      })(),
+      onDiagnostic,
+      onCatalogDiagnostic,
+    })
+
+    await adapter.listModels(AGY_PROVIDER_ROUTE)
+    expect(onCatalogDiagnostic).toHaveBeenCalledWith(
+      'Antigravity model catalog refresh failed (outcome=auth-required); using configured model aliases',
+    )
+    expect(onDiagnostic).not.toHaveBeenCalled()
+
+    onCatalogDiagnostic.mockClear()
+    for await (const _chunk of adapter.stream(request())) { /* drain */ }
+    expect(onCatalogDiagnostic).not.toHaveBeenCalled()
+    expect(onDiagnostic).toHaveBeenCalledOnce()
+  })
 })
