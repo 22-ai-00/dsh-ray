@@ -77,13 +77,15 @@ jobs:
           set -euo pipefail
           test "$(node --version)" = "v$(cat .node-version)"
           test "$(/usr/bin/node --version)" = 'v22.23.2'
-          # Pre-cached /opt/hostedtoolcache Node binaries on ubuntu-24.04 runners are
-          # baked as 0777 owned by runner; strip group/other write bits while preserving
-          # runner ownership so both local-source pinning and authority dir checks pass.
+          # Pre-cached /opt/hostedtoolcache Node directories and binaries on ubuntu-24.04
+          # runners are baked as 0777 owned by runner; strip group/other write bits from
+          # both bin/ and bin/node while preserving runner ownership so both local-source
+          # runtime pinning and openTrustedExecutable parent-dir checks pass.
           workspace_node="$(node -p 'process.execPath')"
-          ls -ln "${workspace_node}"
-          chmod go-w "${workspace_node}"
-          ls -ln "${workspace_node}"
+          workspace_node_dir="$(dirname "${workspace_node}")"
+          ls -ldn "${workspace_node_dir}" "${workspace_node}"
+          chmod go-w "${workspace_node_dir}" "${workspace_node}"
+          ls -ldn "${workspace_node_dir}" "${workspace_node}"
           sudo apt-get update
           sudo env DEBIAN_FRONTEND=noninteractive apt-get install --yes --no-install-recommends \
             bubblewrap \
@@ -248,13 +250,15 @@ jobs:
           set -euo pipefail
           test "$(node --version)" = "v$(cat .node-version)"
           test "$(/usr/bin/node --version)" = 'v22.23.2'
-          # Pre-cached /opt/hostedtoolcache Node binaries on ubuntu-24.04 runners are
-          # baked as 0777 owned by runner; strip group/other write bits while preserving
-          # runner ownership so both local-source pinning and authority dir checks pass.
+          # Pre-cached /opt/hostedtoolcache Node directories and binaries on ubuntu-24.04
+          # runners are baked as 0777 owned by runner; strip group/other write bits from
+          # both bin/ and bin/node while preserving runner ownership so both local-source
+          # runtime pinning and openTrustedExecutable parent-dir checks pass.
           workspace_node="$(node -p 'process.execPath')"
-          ls -ln "${workspace_node}"
-          chmod go-w "${workspace_node}"
-          ls -ln "${workspace_node}"
+          workspace_node_dir="$(dirname "${workspace_node}")"
+          ls -ldn "${workspace_node_dir}" "${workspace_node}"
+          chmod go-w "${workspace_node_dir}" "${workspace_node}"
+          ls -ldn "${workspace_node_dir}" "${workspace_node}"
           sudo apt-get update
           sudo env DEBIAN_FRONTEND=noninteractive apt-get install --yes --no-install-recommends \
             bubblewrap \
@@ -390,13 +394,15 @@ jobs:
           set -euo pipefail
           test "$(node --version)" = "v$(cat .node-version)"
           test "$(/usr/bin/node --version)" = 'v22.23.2'
-          # Pre-cached /opt/hostedtoolcache Node binaries on ubuntu-24.04 runners are
-          # baked as 0777 owned by runner; strip group/other write bits while preserving
-          # runner ownership so both local-source pinning and authority dir checks pass.
+          # Pre-cached /opt/hostedtoolcache Node directories and binaries on ubuntu-24.04
+          # runners are baked as 0777 owned by runner; strip group/other write bits from
+          # both bin/ and bin/node while preserving runner ownership so both local-source
+          # runtime pinning and openTrustedExecutable parent-dir checks pass.
           workspace_node="$(node -p 'process.execPath')"
-          ls -ln "${workspace_node}"
-          chmod go-w "${workspace_node}"
-          ls -ln "${workspace_node}"
+          workspace_node_dir="$(dirname "${workspace_node}")"
+          ls -ldn "${workspace_node_dir}" "${workspace_node}"
+          chmod go-w "${workspace_node_dir}" "${workspace_node}"
+          ls -ldn "${workspace_node_dir}" "${workspace_node}"
           sudo apt-get update
           sudo env DEBIAN_FRONTEND=noninteractive apt-get install --yes --no-install-recommends \
             bubblewrap \
