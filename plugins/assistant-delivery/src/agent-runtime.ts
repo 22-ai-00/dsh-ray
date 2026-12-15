@@ -3510,7 +3510,7 @@ export class DshDeliveryRuntime implements DeliveryInboundRuntime {
           )
           const llm = this.ctx.get('llm')
           if (llm === undefined) throw new Error('assistant-delivery: llm service is required')
-          requireAdapterToolCallProtocol(llm, selected.provider, selected.model, presetId, agentCtx.tools.schemas(preparedAgent).length)
+          requireAdapterToolCallProtocol(llm, selected.provider, selected.model, presetId, agentCtx.tools.getAll(preparedAgent).length)
         },
       })
       const agent = handle.agent
@@ -5465,7 +5465,7 @@ export class DshDeliveryRuntime implements DeliveryInboundRuntime {
             selected.provider,
             selected.model,
             presetId,
-            agentCtx.tools.schemas(preparedAgent).length,
+            agentCtx.tools.getAll(preparedAgent).length,
           )
         } })
       const agent = handle.agent

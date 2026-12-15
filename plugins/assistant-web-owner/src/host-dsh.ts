@@ -10,7 +10,7 @@ import { isMap, isScalar, isSeq, type Node, type YAMLMap, type YAMLSeq } from 'y
 const execFileAsync = promisify(execFile)
 const SEMVER_HOST_RE = /^(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})(?:-rc\.(0|[1-9][0-9]{0,5}))?$/u
 
-/** Check whether a DSH host version satisfies `>=0.2.2-rc.5 <0.3.0` on the stable or `rc` channel. */
+/** Check whether a DSH host version satisfies `>=0.3.0-rc.2 <0.4.0` on the stable or `rc` channel. */
 export function isSupportedHostVersion(version: string): boolean {
   const match = SEMVER_HOST_RE.exec(version)
   if (match === null) return false
@@ -18,8 +18,8 @@ export function isSupportedHostVersion(version: string): boolean {
   const minor = Number(match[2])
   const patch = Number(match[3])
   const rc = match[4] === undefined ? undefined : Number(match[4])
-  if (major !== 0 || minor !== 2 || patch < 2) return false
-  if (patch === 2) return rc === undefined || rc >= 5
+  if (major !== 0 || minor !== 3) return false
+  if (patch === 0) return rc === undefined || rc >= 2
   return true
 }
 

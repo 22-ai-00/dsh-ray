@@ -131,20 +131,29 @@ async function hostBoot(dshPath, homePath) {
     || parsed((await stable(includeManifestPath, 65_536, false)).toString('utf8'), 'DSH Include package').name
       !== '@deepseek-ai/cordis-plugin-include') fail('DSH native Include escapes selected Host')
   const includeRequire = createRequire(includePath)
-  const yamlPath = await realpath(includeRequire.resolve('js-yaml'))
-  if (!inside(installRoot, yamlPath)) fail('DSH native YAML parser escapes selected Host')
   const include = await import(pathToFileURL(includePath).href)
-  if (!include.entryListSchema) fail('DSH native Include has no entry-list schema')
+  let parseOriginalPatch
+  if (typeof include.parseEntryYaml === 'function') {
+    const yamlPath = await realpath(includeRequire.resolve('yaml'))
+    if (!inside(installRoot, yamlPath)) fail('DSH native YAML parser escapes selected Host')
+    parseOriginalPatch = source => include.parseEntryYaml(source)
+  } else {
+    const yamlPath = await realpath(includeRequire.resolve('js-yaml'))
+    if (!inside(installRoot, yamlPath)) fail('DSH native YAML parser escapes selected Host')
+    if (!include.entryListSchema) fail('DSH native Include has no entry-list schema')
+    const yaml = includeRequire('js-yaml')
+    parseOriginalPatch = source => yaml.load(source, { schema: include.entryListSchema })
+  }
   const cordis = await import(pathToFileURL(cordisPath).href)
   if (typeof cordis.Context !== 'function') fail('DSH native Cordis Context is missing')
-  return { boot, yaml: includeRequire('js-yaml'), entryListSchema: include.entryListSchema,
+  return { boot, parseOriginalPatch,
     Context: cordis.Context, cordisPackageRoot: dirname(cordisManifestPath),
     manifestPath, version: manifest.version,
     dshDigest: hash(await stable(dshPath, 268_435_456, false)) }
 }
 
 function originalPatchList(host, source, patchPath) {
-  const parsed = host.yaml.load(source, { schema: host.entryListSchema })
+  const parsed = host.parseOriginalPatch(source)
   if (!Array.isArray(parsed) || parsed.some(item => !item || typeof item !== 'object' || Array.isArray(item))) {
     fail('original profile patch is not a native patch list')
   }

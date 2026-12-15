@@ -698,7 +698,7 @@ export async function healLocalSourceProfileModuleFallback({ homePath, profile, 
   if (bootManifest.name !== '@deepseek-ai/dsh-app-boot' || bootManifest.version !== dshManifest.version
     || !inside(dirname(bootManifestPath), bootPath)) fail('pinned DSH boot module identity differs')
   const { loadProfileDirectory, healProfilesModuleFallback, createRuntimeResolution } = await import(pathToFileURL(bootPath).href)
-  const legacy02HostVersions = new Set(['0.2.0-rc.2', '0.2.1-rc.2', '0.2.2-rc.1', '0.2.2-rc.3'])
+  const legacy02HostVersions = new Set(['0.2.0-rc.2', '0.2.1-rc.2', '0.2.2-rc.1', '0.2.2-rc.3', '0.2.2-rc.5'])
   const is02HostVersion = version => {
     if (typeof version !== 'string') return false
     if (legacy02HostVersions.has(version)) return true
@@ -706,9 +706,17 @@ export async function healLocalSourceProfileModuleFallback({ homePath, profile, 
     if (match === null) return false
     const major = Number(match[1]), minor = Number(match[2]), patch = Number(match[3])
     const rc = match[4] === undefined ? undefined : Number(match[4])
-    if (major !== 0 || minor !== 2 || patch < 2) return false
-    if (patch === 2) return rc === undefined || rc >= 5
-    return true
+    if (major !== 0) return false
+    if (minor === 2) {
+      if (patch < 2) return false
+      if (patch === 2) return rc === undefined || rc >= 5
+      return true
+    }
+    if (minor === 3) {
+      if (patch === 0) return rc === undefined || rc >= 2
+      return true
+    }
+    return false
   }
   const is02Host = is02HostVersion(dshManifest.version)
   if (typeof loadProfileDirectory !== 'function') {

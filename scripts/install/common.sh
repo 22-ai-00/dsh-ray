@@ -3,11 +3,11 @@
 # Shared implementation for install-local.sh and install-npm.sh.
 # This file is sourced by the two public entrypoints; do not execute it directly.
 
-DSH_RAY_SOURCE_PINNED_HOST_VERSION='0.2.2-rc.5'
+DSH_RAY_SOURCE_PINNED_HOST_VERSION='0.3.0-rc.2'
 DSH_RAY_DEFAULT_DSH_VERSION='latest'
 DSH_RAY_DEFAULT_PNPM_VERSION='11.7.0'
 if [[ -z "${DSH_RAY_VERIFIED_HOST_RANGE:-}" ]]; then
-  DSH_RAY_VERIFIED_HOST_RANGE='>=0.2.2-rc.5 <0.3.0'
+  DSH_RAY_VERIFIED_HOST_RANGE='>=0.3.0-rc.2 <0.4.0'
 fi
 DSH_RAY_CORE_PLUGIN_SLUGS=(
   'personal-assistant'
@@ -2481,11 +2481,14 @@ dsh_ray_choose_onboarding_mode() {
 dsh_ray_is_02_host_version() {
   local version="${1:-}"
   case "$version" in
-    '0.2.0-rc.2'|'0.2.1-rc.2'|'0.2.2-rc.1'|'0.2.2-rc.3') return 0 ;;
+    '0.2.0-rc.2'|'0.2.1-rc.2'|'0.2.2-rc.1'|'0.2.2-rc.3'|'0.2.2-rc.5') return 0 ;;
   esac
   dsh_ray_is_host_version "$version" \
     && dsh_ray_is_supported_host_channel "$version" \
-    && dsh_ray_version_in_range "$version" '>=0.2.2-rc.5 <0.3.0'
+    && {
+      dsh_ray_version_in_range "$version" '>=0.2.2-rc.5 <0.3.0' \
+        || dsh_ray_version_in_range "$version" '>=0.3.0-rc.2 <0.4.0'
+    }
 }
 
 dsh_ray_verify_model_route() {
@@ -2562,12 +2565,25 @@ import { isDeepStrictEqual } from 'node:util'
 const [executable, directory] = process.argv.slice(2)
 const hostRequire = createRequire(await realpath(executable))
 const bootRequire = createRequire(hostRequire.resolve('@deepseek-ai/dsh-app-boot'))
-const { default: yaml } = await import(pathToFileURL(bootRequire.resolve('js-yaml')).href)
-class Expression { constructor(value) { this.value = value } }
-const schema = yaml.DEFAULT_SCHEMA.extend([new yaml.Type('tag:yaml.org,2002:js', {
-  kind: 'scalar', instanceOf: Expression, construct: value => new Expression(value), represent: value => value.value,
-})])
-const rows = yaml.load(await readFile(join(directory, 'composed.yml'), 'utf8'), { schema })
+let loadYaml
+let dumpYaml
+try {
+  const include = await import(pathToFileURL(bootRequire.resolve('@deepseek-ai/cordis-plugin-include')).href)
+  if (typeof include.parseEntryYaml === 'function' && typeof include.stringifyEntryYaml === 'function') {
+    loadYaml = text => include.parseEntryYaml(text)
+    dumpYaml = value => include.stringifyEntryYaml(value)
+  }
+} catch {}
+if (!loadYaml) {
+  const { default: yaml } = await import(pathToFileURL(bootRequire.resolve('js-yaml')).href)
+  class Expression { constructor(value) { this.value = value } }
+  const schema = yaml.DEFAULT_SCHEMA.extend([new yaml.Type('tag:yaml.org,2002:js', {
+    kind: 'scalar', instanceOf: Expression, construct: value => new Expression(value), represent: value => value.value,
+  })])
+  loadYaml = text => yaml.load(text, { schema })
+  dumpYaml = value => yaml.dump(value, { schema })
+}
+const rows = loadYaml(await readFile(join(directory, 'composed.yml'), 'utf8'))
 function selectEntries(rows) {
   if (!Array.isArray(rows)) throw new Error('invalid composed model configuration')
   const entries = new Map()
@@ -2583,10 +2599,10 @@ function selectEntries(rows) {
 }
 const entries = selectEntries(rows)
 const patch = join(directory, 'route.yml')
-await writeFile(patch, yaml.dump([...entries.values()], { schema }), { mode: 0o600, flag: 'wx' })
-const effective = selectEntries(yaml.load(execFileSync(await realpath(executable),
+await writeFile(patch, dumpYaml([...entries.values()]), { mode: 0o600, flag: 'wx' })
+const effective = selectEntries(loadYaml(execFileSync(await realpath(executable),
   ['--profile', 'headless', '--patch', patch, '--dump-config'],
-  { encoding: 'utf8', timeout: 30_000, maxBuffer: 2_097_152, stdio: ['ignore', 'pipe', 'pipe'] }), { schema }))
+  { encoding: 'utf8', timeout: 30_000, maxBuffer: 2_097_152, stdio: ['ignore', 'pipe', 'pipe'] })))
 for (const [id, entry] of entries) {
   const actual = effective.get(id)
   if (!actual || actual.name !== entry.name || !isDeepStrictEqual(actual.config, entry.config)) {
@@ -4144,7 +4160,7 @@ if (installAnchor === undefined) throw new Error('selected dsh executable has no
 installAnchor = await realpath(installAnchor)
 const hostManifest = JSON.parse(await readFile(installAnchor, 'utf8'))
 const hostRoot = dirname(installAnchor)
-const legacy02HostVersions = new Set(['0.2.0-rc.2', '0.2.1-rc.2', '0.2.2-rc.1', '0.2.2-rc.3'])
+const legacy02HostVersions = new Set(['0.2.0-rc.2', '0.2.1-rc.2', '0.2.2-rc.1', '0.2.2-rc.3', '0.2.2-rc.5'])
 const isSupported02HostVersion = version => {
   if (typeof version !== 'string') return false
   if (legacy02HostVersions.has(version)) return true
@@ -4152,9 +4168,17 @@ const isSupported02HostVersion = version => {
   if (match === null) return false
   const major = Number(match[1]), minor = Number(match[2]), patch = Number(match[3])
   const rc = match[4] === undefined ? undefined : Number(match[4])
-  if (major !== 0 || minor !== 2 || patch < 2) return false
-  if (patch === 2) return rc === undefined || rc >= 5
-  return true
+  if (major !== 0) return false
+  if (minor === 2) {
+    if (patch < 2) return false
+    if (patch === 2) return rc === undefined || rc >= 5
+    return true
+  }
+  if (minor === 3) {
+    if (patch === 0) return rc === undefined || rc >= 2
+    return true
+  }
+  return false
 }
 if (hostManifest.name !== '@deepseek-ai/dsh' || !isSupported02HostVersion(hostManifest.version)
   || typeof hostManifest.bin?.dsh !== 'string' || await realpath(join(hostRoot, hostManifest.bin.dsh)) !== executable
@@ -4281,7 +4305,7 @@ if (installAnchor === undefined) {
 }
 const hostRequire = createRequire(installAnchor)
 const appBoot = await import(pathToFileURL(hostRequire.resolve('@deepseek-ai/dsh-app-boot')).href)
-const legacy02HostVersions = new Set(['0.2.0-rc.2', '0.2.1-rc.2', '0.2.2-rc.1', '0.2.2-rc.3'])
+const legacy02HostVersions = new Set(['0.2.0-rc.2', '0.2.1-rc.2', '0.2.2-rc.1', '0.2.2-rc.3', '0.2.2-rc.5'])
 const isSupported02HostVersion = version => {
   if (typeof version !== 'string') return false
   if (legacy02HostVersions.has(version)) return true
@@ -4289,9 +4313,17 @@ const isSupported02HostVersion = version => {
   if (match === null) return false
   const major = Number(match[1]), minor = Number(match[2]), patch = Number(match[3])
   const rc = match[4] === undefined ? undefined : Number(match[4])
-  if (major !== 0 || minor !== 2 || patch < 2) return false
-  if (patch === 2) return rc === undefined || rc >= 5
-  return true
+  if (major !== 0) return false
+  if (minor === 2) {
+    if (patch < 2) return false
+    if (patch === 2) return rc === undefined || rc >= 5
+    return true
+  }
+  if (minor === 3) {
+    if (patch === 0) return rc === undefined || rc >= 2
+    return true
+  }
+  return false
 }
 if (isSupported02HostVersion(expectedVersion)) {
   if (typeof appBoot.loadProfileDirectory !== 'function' || typeof appBoot.createRuntimeResolution !== 'function'

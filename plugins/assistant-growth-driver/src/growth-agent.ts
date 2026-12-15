@@ -14,9 +14,8 @@ import type { Context } from '@deepseek-ai/cordis'
 import { installModelSelection, type Agent, type AgentHandle, type ModelSelection } from '@deepseek-ai/dsh-agent'
 import { createUserMessage, type GenerateOptions, type StreamChunk } from '@deepseek-ai/dsh-llm'
 import { SessionId } from '@deepseek-ai/dsh-session'
-import { defineTool, projectToolSchema, RUN_CODE_NAME, type ToolDefinition, type ToolExecution, type ToolRunContext } from '@deepseek-ai/dsh-tools'
-import { ToolExecutionPipeline, executeToolBatch } from '@deepseek-ai/dsh-tools/pipeline'
-import type { PtcExecutor as PtcExecutorInstance } from '@deepseek-ai/dsh-tool-executor-ptc'
+import { defineTool, projectToolSchema, RUN_CODE_NAME, type ToolDefinition, type ToolExecution, type ToolRegistry, type ToolRunContext } from '@deepseek-ai/dsh-tools'
+import type { PtcToolRegistry as PtcToolRegistryInstance } from '@deepseek-ai/dsh-tool-registry-ptc'
 import type { GoalRecord, VerifiedWorkflowSource } from '@dsh-ray/assistant-goals'
 import type { AssistantGoalsService } from '@dsh-ray/assistant-goals'
 import type { AssistantPolicyService } from '@dsh-ray/assistant-policy'
@@ -1236,8 +1235,8 @@ export async function runGrowthAgent(ctx: Context, input: GrowthAgentInput): Pro
         + '(e.g. @deepseek-ai/dsh-ptc-runtime-node); load a PTC runtime in this profile or set toolPresentation to "native"')
     }
   }
-  const PtcExecutor = presentation === 'ptc'
-    ? (await import('@deepseek-ai/dsh-tool-executor-ptc')).PtcExecutor
+  const PtcToolRegistry = presentation === 'ptc'
+    ? (await import('@deepseek-ai/dsh-tool-registry-ptc')).PtcToolRegistry
     : undefined
   const sourcePlane = config.pluginSourceProposals.enabled ? input.sourcePlane : undefined
   let creationNamespace: string | undefined
@@ -1391,10 +1390,6 @@ export async function runGrowthAgent(ctx: Context, input: GrowthAgentInput): Pro
   timer.unref?.()
   const combined = input.signal === undefined ? deadline.signal : AbortSignal.any([input.signal, deadline.signal])
 
-  // Globals are snapshotted per process; realm tools registered during setup do
-  // not appear here and therefore survive the global deny restriction.
-  const globalNames = tools.schemas().map(schema => schema.name)
-
   let handle: AgentHandle | undefined
   let modelCalls = 0
   let totalToolCalls = 0
@@ -1436,37 +1431,62 @@ export async function runGrowthAgent(ctx: Context, input: GrowthAgentInput): Pro
           sourceCounters, combined)
 
         // Deliberately NO preset mount: a preset would bring its own tool realm
-        // that restrict() cannot remove. Verify the complete frozen realm below.
-        const denied = globalNames.filter(name => !allowedTools.has(name))
-        if (denied.length > 0) agentCtx.tools.restrict({ deny: denied })
-        let ptcExecutor: PtcExecutorInstance | undefined
+        // that restrict() cannot remove. Restrict all inherited globals so only
+        // realm growth tools registered above remain visible.
+        agentCtx.tools.restrict({ allow: [] })
+        let ptcRegistry: PtcToolRegistryInstance | undefined
         if (presentation === 'ptc') {
-          if (agentCtx.tools.schemas(agent).some(schema => schema.name === RUN_CODE_NAME)) {
-            throw new Error('assistant-growth-driver: reserved run_code transport is already visible before PTC presentation')
-          }
-          ptcExecutor = new PtcExecutor!(agentCtx)
-          agentCtx.tools.setExecutor(ptcExecutor)
-          const described = ptcExecutor.describe(agentCtx.tools.definitions(agent)).schemas
+          ptcRegistry = new PtcToolRegistry!(agentCtx, { name: RUN_CODE_NAME })
+          ptcRegistry.mountRoot()
+          const described = ptcRegistry.getAll()
           if (described.length !== 1 || described[0]?.name !== RUN_CODE_NAME) {
             throw new Error('assistant-growth-driver: PTC growth Agent does not expose the Host reserved run_code transport')
           }
         } else {
-          // Ensure native presentation stays independent of any root executor.
-          const pipeline = new ToolExecutionPipeline(agentCtx)
-          agentCtx.tools.setExecutor({
-            describe: visible => ({
-              schemas: visible.filter(definition => allowedTools.has(definition.name)).map(definition => projectToolSchema(definition, false)),
-              knownNames: visible.map(definition => definition.name),
-            }),
-            execute: batch => executeToolBatch(batch, pipeline, () => 10),
+          // Ensure native presentation stays independent of any root registry.
+          const sources: Array<Pick<ToolRegistry, 'get' | 'getAll'>> = []
+          agentCtx.tools.setRoot({
+            register() { throw new Error('assistant-growth-driver: direct registration unsupported on growth native root') },
+            include(source) {
+              sources.push(source)
+              return () => {
+                const idx = sources.indexOf(source)
+                if (idx >= 0) sources.splice(idx, 1)
+              }
+            },
+            get(name, scope) {
+              if (!allowedTools.has(name)) return undefined
+              for (const source of sources) {
+                const def = source.get(name, scope)
+                if (def !== undefined) return def
+              }
+              return undefined
+            },
+            getAll(scope) {
+              const seen = new Map<string, ToolDefinition>()
+              for (const source of sources) {
+                for (const def of source.getAll(scope)) {
+                  if (allowedTools.has(def.name)) seen.set(def.name, def)
+                }
+              }
+              return [...seen.values()]
+            },
           })
         }
-        const finalSchemas = agentCtx.tools.schemas(agent)
+        const readAllowlistedDefinitions = (): readonly ToolDefinition[] =>
+          presentation === 'ptc' ? ptcRegistry!.bindings(agent) : agentCtx.tools.getAll(agent)
+        const readAllowlistedSchemas = () =>
+          readAllowlistedDefinitions().map(def => projectToolSchema(def, false))
+        const resolveAllowlistedDefinition = (name: string): ToolDefinition | undefined =>
+          presentation === 'ptc'
+            ? ptcRegistry!.bindings(agent).find(def => def.name === name)
+            : agentCtx.tools.get(name, agent)
+        const finalSchemas = readAllowlistedSchemas()
         const { surface: allowlistedSchemas, reserved: reservedSchemas } = splitGrowthToolSurface(finalSchemas)
         const outsideAllowlist = allowlistedSchemas.filter(schema => !allowedTools.has(schema.name)).map(schema => schema.name)
         const missing = [...allowedTools].filter(name => !allowlistedSchemas.some(schema => schema.name === name))
         // Exactly the frozen allowlist in ToolsService; the PTC transport is
-        // owned by PtcExecutor outside registered capabilities. Missing, extra,
+        // owned by PtcToolRegistry outside registered capabilities. Missing, extra,
         // duplicated or foreign entries all fail closed before any model request.
         if (outsideAllowlist.length > 0 || missing.length > 0 || reservedSchemas.length !== 0) {
           throw new Error(`assistant-growth-driver: growth Agent tool surface is not exactly the frozen allowlist: ${[...outsideAllowlist, ...missing].join(', ')}`)
@@ -1489,11 +1509,11 @@ export async function runGrowthAgent(ctx: Context, input: GrowthAgentInput): Pro
             || preauthorizationRemovers.length !== expectedWorkItemTools.length || anySourceGrowthRunDigest(binding) !== bindingDigest
             // Digest the allowlist surface only: the PTC presentation transport is
             // never part of the frozen tool contract.
-            || acceptanceDigest([...splitGrowthToolSurface(agentCtx.tools.schemas(agent)).surface].sort((a, b) => a.name.localeCompare(b.name))) !== pinnedDigest
-            || expectedWorkItemTools.some(name => agentCtx.tools.get(name, agent) !== definitions.get(name))) return false
+            || acceptanceDigest([...splitGrowthToolSurface(readAllowlistedSchemas()).surface].sort((a, b) => a.name.localeCompare(b.name))) !== pinnedDigest
+            || expectedWorkItemTools.some(name => resolveAllowlistedDefinition(name) !== definitions.get(name))) return false
           if (!execution) return true
           return execution.agent === agent && execution.agent.session === session && !execution.signal.aborted
-            && definitions.has(execution.name) && agentCtx.tools.get(execution.name, agent) === definitions.get(execution.name)
+            && definitions.has(execution.name) && resolveAllowlistedDefinition(execution.name) === definitions.get(execution.name)
             && (guardedExecutions.has(execution) ? totalToolCalls <= config.maxToolCalls : totalToolCalls < config.maxToolCalls)
         }
         const assertWorkItemBound = (execution?: ToolExecution): void => {
@@ -1507,7 +1527,7 @@ export async function runGrowthAgent(ctx: Context, input: GrowthAgentInput): Pro
         if (workItemSource) {
           assertWorkItemPolicy()
           for (const name of expectedWorkItemTools) {
-            const definition = agentCtx.tools.get(name, agent)
+            const definition = resolveAllowlistedDefinition(name)
             if (!definition || definition.name !== name) throw new Error('assistant-growth-driver: exact WorkItem realm definition missing')
             definitions.set(name, definition)
             preauthorizationRemovers.push(policy.registerPreauthorizedTool(ctx, definition, execution => {
@@ -1520,23 +1540,28 @@ export async function runGrowthAgent(ctx: Context, input: GrowthAgentInput): Pro
         agentCtx.on('system-prompt/assemble', async (_assembly, context, next) => {
           const assembly = await next()
           if (context.agent !== agent) return assembly
-          // 0.2.2: model-facing tool declarations are owned by the selected
-          // ToolExecutor. Pin the wire digest from the executor's projected view;
-          // this waterfall only rewrites prompt sections.
+          // 0.3.0: model-facing tool declarations are owned by the selected
+          // root ToolRegistry. Pin the wire digest from the step's declarations;
+          // this waterfall only observes/rewrites prompt sections.
           if (presentation === 'ptc') {
-            const reserved = ptcExecutor!.describe(agentCtx.tools.definitions(agent, context.toolSet)).schemas.map(({ name, description, parameters, deferLoading }) => ({
-              name,
-              description,
-              parameters: structuredClone(parameters),
-              ...(deferLoading === true ? { deferLoading } : {}),
-            }))
+            const reserved = (context.toolStep?.declarations ?? ptcRegistry!.getAll())
+              .map(def => projectToolSchema(def, false))
+              .map(({ name, description, parameters, deferLoading }) => ({
+                name,
+                description,
+                parameters: structuredClone(parameters),
+                ...(deferLoading === true ? { deferLoading } : {}),
+              }))
             if (reserved.length !== 1 || reserved[0]?.name !== RUN_CODE_NAME) {
               throw new Error('assistant-growth-driver: PTC growth Agent must present exactly the reserved run_code transport')
             }
             wireDigest = acceptanceDigest(reserved)
             return assembly
           }
-          const tools = agentCtx.tools.schemas(agent, context.toolSet).filter(tool => allowedTools.has(tool.name)).sort((a, b) => a.name.localeCompare(b.name))
+          const tools = (context.toolStep?.declarations ?? agentCtx.tools.getAll(agent))
+            .filter(tool => allowedTools.has(tool.name))
+            .map(def => projectToolSchema(def, false))
+            .sort((a, b) => a.name.localeCompare(b.name))
           wireDigest = acceptanceDigest(tools)
           return assembly
         })

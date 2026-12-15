@@ -1,7 +1,7 @@
 import { existsSync, mkdirSync, readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
-import { defineTool, type ResolvedToolSet, type ToolDefinition, type ToolExecution, type ToolRegistrationOptions } from '@deepseek-ai/dsh-tools'
+import { defineTool, type ToolDefinition, type ToolExecution } from '@deepseek-ai/dsh-tools'
 import {
   RESIDENT_RAY_TOOL_NAMES,
   RESIDENT_RAY_TOOL_NAME_SET,
@@ -48,15 +48,19 @@ export interface CapabilityCatalogServiceHost {
 }
 
 const CORDIS_ORIGINAL_SYM = Symbol.for('cordis.original')
+const CORDIS_ROOT_SYM = Symbol.for('cordis.root')
 
 interface WrappedToolsBinding {
   readonly rootTools: Record<string, unknown>
   readonly hadOwnRegister: boolean
-  readonly origRegister: ((definition: ToolDefinition, options?: ToolRegistrationOptions) => () => void)
-  readonly hadOwnResolve: boolean
-  readonly origResolve: ((context: CapabilityCatalogActivationContext) => Promise<ResolvedToolSet>)
-  readonly wrappedRegister: ((definition: ToolDefinition, options?: ToolRegistrationOptions) => () => void)
-  readonly wrappedResolve: ((context: CapabilityCatalogActivationContext) => Promise<ResolvedToolSet>)
+  readonly origRegister: ((definition: ToolDefinition) => () => void)
+  readonly hadOwnVisible: boolean
+  readonly origVisible: ((scope?: unknown) => Map<string, unknown>) | undefined
+  readonly hadOwnRegistered: boolean
+  readonly origRegistered: ((name: string, scope?: unknown) => ToolDefinition | undefined) | undefined
+  readonly wrappedRegister: ((definition: ToolDefinition) => () => void)
+  readonly wrappedVisible: ((scope?: unknown) => Map<string, unknown>) | undefined
+  readonly wrappedRegistered: ((name: string, scope?: unknown) => ToolDefinition | undefined) | undefined
   activeCatalog: CapabilityCatalogService | undefined
 }
 
@@ -140,6 +144,7 @@ export class CapabilityCatalogService implements CapabilityCatalogServicePort {
   private readonly entriesById = new Map<string, CapabilityCatalogEntry>()
   private readonly globalMcpEntryIds = new Set<string>()
   private readonly mcpServerInstructions = new Map<string, string>()
+  private readonly routeSupportCache = new Map<string, CapabilityCatalogRouteSupport>()
   private mcpResourceServersNote: string | undefined
   private readonly disposers: Array<() => void> = []
   private readonly agentActivations = new WeakMap<object, { epoch: number; names: Set<string> }>()
@@ -185,8 +190,54 @@ export class CapabilityCatalogService implements CapabilityCatalogServicePort {
       this.disposers.push(unsubVeto)
     }
 
+    this.installRouteCacheHooks()
     this.installPromptOffload()
     this.installTool()
+  }
+
+  private installRouteCacheHooks(): void {
+    const ctx = this.host.context as unknown as {
+      on?: (event: string, listener: (...args: unknown[]) => unknown) => (() => void) | undefined
+      get?: (name: string, required?: boolean) => unknown
+    }
+    if (typeof ctx.on !== 'function') return
+    try {
+      const unsubAgentCreated = ctx.on('agent/created', async (payload: unknown) => {
+        if (this.closed || !this.isEnabled()) return
+        const agent = (payload as { agent?: unknown } | undefined)?.agent
+        const selection = extractSelectionFromAgent(agent)
+        if (selection?.provider && selection?.model) {
+          await this.resolveRouteSupport(selection)
+        }
+      })
+      if (typeof unsubAgentCreated === 'function') this.disposers.push(unsubAgentCreated)
+    } catch { /* ignore stub contexts */ }
+    try {
+      const unsubSessionEvent = ctx.on('session/event', (_session: unknown, event: unknown) => {
+        if (this.closed || !this.isEnabled()) return
+        const ev = event as { type?: unknown; data?: { provider?: string; model?: string } } | undefined
+        if (ev?.type === 'model/selection' && ev.data?.provider && ev.data?.model) {
+          void this.resolveRouteSupport({ provider: ev.data.provider, model: ev.data.model })
+        }
+      })
+      if (typeof unsubSessionEvent === 'function') this.disposers.push(unsubSessionEvent)
+    } catch { /* ignore stub contexts */ }
+    try {
+      const unsubAdapters = ctx.on('llm/adapters-updated', () => {
+        this.routeSupportCache.clear()
+        if (this.closed || !this.isEnabled()) return
+        const agents = ctx.get?.('agents', false) as { list?: () => Iterable<unknown> } | undefined
+        if (typeof agents?.list === 'function') {
+          for (const agent of agents.list()) {
+            const selection = extractSelectionFromAgent(agent)
+            if (selection?.provider && selection?.model) {
+              void this.resolveRouteSupport(selection)
+            }
+          }
+        }
+      })
+      if (typeof unsubAdapters === 'function') this.disposers.push(unsubAdapters)
+    } catch { /* ignore stub contexts */ }
   }
 
   private statePath(): string {
@@ -407,8 +458,9 @@ export class CapabilityCatalogService implements CapabilityCatalogServicePort {
     try {
       const info = await llm.resolveModelInfo(provider, model, signal)
       const mode = info?.toolUpdate
+      const cacheKey = `${provider}\0${model}`
       if (mode === 'addition-only') {
-        return {
+        const supported: CapabilityCatalogRouteSupport = {
           configuredEnabled: true,
           catalogActiveForRoute: true,
           toolUpdate: 'addition-only',
@@ -416,9 +468,11 @@ export class CapabilityCatalogService implements CapabilityCatalogServicePort {
           model,
           reason: 'supported-addition-only',
         }
+        this.routeSupportCache.set(cacheKey, supported)
+        return supported
       }
       if (mode === 'in-history') {
-        return {
+        const supported: CapabilityCatalogRouteSupport = {
           configuredEnabled: true,
           catalogActiveForRoute: true,
           toolUpdate: 'in-history',
@@ -426,8 +480,10 @@ export class CapabilityCatalogService implements CapabilityCatalogServicePort {
           model,
           reason: 'supported-in-history',
         }
+        this.routeSupportCache.set(cacheKey, supported)
+        return supported
       }
-      return {
+      const unsupported: CapabilityCatalogRouteSupport = {
         configuredEnabled: true,
         catalogActiveForRoute: false,
         toolUpdate: undefined,
@@ -435,8 +491,10 @@ export class CapabilityCatalogService implements CapabilityCatalogServicePort {
         model,
         reason: 'unsupported-route-tool-update-undefined',
       }
+      this.routeSupportCache.set(cacheKey, unsupported)
+      return unsupported
     } catch {
-      return {
+      const unsupported: CapabilityCatalogRouteSupport = {
         configuredEnabled: true,
         catalogActiveForRoute: false,
         toolUpdate: undefined,
@@ -444,7 +502,36 @@ export class CapabilityCatalogService implements CapabilityCatalogServicePort {
         model,
         reason: 'unsupported-route-tool-update-undefined',
       }
+      return unsupported
     }
+  }
+
+  isToolVisibleSync(
+    activation: CapabilityCatalogActivationContext,
+    toolName: string,
+  ): boolean {
+    if (!this.isEnabled()) return true
+    if (RESIDENT_RAY_TOOL_NAME_SET.has(toolName) || WORKER_ONLY_RESIDENT_RAY_TOOL_NAMES.has(toolName)) {
+      return true
+    }
+    const agent = activation.agent
+    if (agent === undefined) return true
+    if (this.raySelf !== undefined && !this.raySelf.isRayOwnedSession(agent)) {
+      return true
+    }
+    const selection = activation.modelSelection ?? extractSelectionFromAgent(agent)
+    const provider = selection?.provider?.trim() || undefined
+    const model = selection?.model?.trim() || undefined
+    if (provider === undefined || model === undefined) return true
+    const cached = this.routeSupportCache.get(`${provider}\0${model}`)
+    if (cached === undefined) {
+      void this.resolveRouteSupport({ provider, model }, activation.signal)
+      return true
+    }
+    if (!cached.catalogActiveForRoute) {
+      return true
+    }
+    return this.isActivatedForAgent(agent, toolName)
   }
 
   async isToolVisible(
@@ -759,8 +846,8 @@ export class CapabilityCatalogService implements CapabilityCatalogServicePort {
         })
 
         const registered: Array<() => void> = []
-        const when = (activation: { agent?: unknown }) =>
-          this.isEnabled() && (this.raySelf === undefined || this.raySelf.isRayOwnedSession(activation.agent))
+        const isCatalogToolVisibleFor = (scope: unknown): boolean =>
+          this.isEnabled() && (scope === undefined || this.raySelf === undefined || this.raySelf.isRayOwnedSession(scope))
         const authorize = (exec: ToolExecution) =>
           this.raySelf === undefined || this.raySelf.isRayOwnedSession(exec.agent)
         const syncMount = () => {
@@ -776,7 +863,14 @@ export class CapabilityCatalogService implements CapabilityCatalogServicePort {
             return
           }
           if (registered.length > 0) return
-          registered.push(toolsCtx.tools.register(catalogTool, { when }))
+          if (typeof toolsCtx.tools.include === 'function') {
+            registered.push(toolsCtx.tools.include({
+              get: (name, scope) => (name === catalogTool.name && isCatalogToolVisibleFor(scope) ? catalogTool : undefined),
+              getAll: scope => (isCatalogToolVisibleFor(scope) ? [catalogTool] : []),
+            }))
+          } else {
+            registered.push(toolsCtx.tools.register(catalogTool))
+          }
           try {
             registered.push(this.host.registerPreauthorizedTool(
               this.host.context,
@@ -921,18 +1015,32 @@ export class CapabilityCatalogService implements CapabilityCatalogServicePort {
     }
   }
 
+  private readRegisteredTools(tools: unknown, scope?: unknown): readonly ToolDefinition[] | undefined {
+    const rootTools = resolveRootToolsTarget(tools)
+    const regs = (rootTools as { registrations?: { getAll?: (s?: unknown) => readonly ToolDefinition[] } } | undefined)?.registrations
+    if (typeof regs?.getAll === 'function') {
+      try {
+        return regs.getAll(scope)
+      } catch {
+        // Fall through to getAll().
+      }
+    }
+    const getAllFn = (tools as { getAll?: (s?: unknown) => readonly ToolDefinition[] })?.getAll
+    if (typeof getAllFn === 'function') {
+      try {
+        return getAllFn.call(tools, scope)
+      } catch {
+        return undefined
+      }
+    }
+    return undefined
+  }
+
   private removeMcpToolEntryIfAbsent(toolName: string, tools: unknown): void {
     const isResourceTool = isMcpResourceToolName(toolName)
     const entryId = isResourceTool ? `mcp-resource:${toolName}` : `mcp:${toolName}`
-    const defsFn = (tools as { definitions?: (scope?: unknown) => readonly ToolDefinition[] })?.definitions
-    if (typeof defsFn === 'function') {
-      try {
-        const globalDefs = defsFn.call(tools, undefined)
-        if (globalDefs.some(d => d.name === toolName)) return
-      } catch {
-        // Proceed with removal when registry cannot be queried.
-      }
-    }
+    const globalDefs = this.readRegisteredTools(tools, undefined)
+    if (globalDefs !== undefined && globalDefs.some(d => d.name === toolName)) return
     this.entriesById.delete(entryId)
     this.globalMcpEntryIds.delete(entryId)
     this.pruneMcpInstructions()
@@ -940,10 +1048,9 @@ export class CapabilityCatalogService implements CapabilityCatalogServicePort {
 
   private syncMcpToolsFromRegistry(tools: unknown, agentScope?: unknown): void {
     if (this.closed || tools === null || typeof tools !== 'object') return
-    const defsFn = (tools as { definitions?: (scope?: unknown) => readonly ToolDefinition[] }).definitions
-    if (typeof defsFn !== 'function') return
+    const globalDefs = this.readRegisteredTools(tools, undefined)
+    if (globalDefs === undefined) return
     try {
-      const globalDefs = defsFn.call(tools, undefined)
       const seenGlobalIds = new Set<string>()
       for (const def of globalDefs) {
         if (!isMcpToolName(def.name)) continue
@@ -959,7 +1066,7 @@ export class CapabilityCatalogService implements CapabilityCatalogServicePort {
         }
       }
       if (agentScope !== undefined) {
-        const scopedDefs = defsFn.call(tools, agentScope)
+        const scopedDefs = this.readRegisteredTools(tools, agentScope) ?? []
         for (const def of scopedDefs) {
           if (!isMcpToolName(def.name)) continue
           const entry = this.buildMcpCatalogEntry(def)
@@ -974,79 +1081,83 @@ export class CapabilityCatalogService implements CapabilityCatalogServicePort {
     }
   }
 
-  private async shouldFilterMcpToolsForStep(context: CapabilityCatalogActivationContext): Promise<boolean> {
+  private shouldFilterMcpToolsForAgentSync(agent: unknown): boolean {
     if (this.closed || !this.isEnabled()) return false
-    const agent = context.agent
     if (agent === undefined) return false
     if (this.raySelf !== undefined && !this.raySelf.isRayOwnedSession(agent)) return false
-    const selection = context.modelSelection ?? extractSelectionFromAgent(agent)
-    const route = await this.resolveRouteSupport(selection, context.signal)
-    return route.catalogActiveForRoute
+    const selection = extractSelectionFromAgent(agent)
+    const provider = selection?.provider?.trim() || undefined
+    const model = selection?.model?.trim() || undefined
+    if (provider === undefined || model === undefined) return false
+    const cached = this.routeSupportCache.get(`${provider}\0${model}`)
+    if (cached === undefined) {
+      void this.resolveRouteSupport({ provider, model })
+      return false
+    }
+    return cached.catalogActiveForRoute
   }
 
   private wrapToolsServiceInstance(toolsProxy: unknown): () => void {
     const rootTools = resolveRootToolsTarget(toolsProxy)
     if (rootTools === undefined) return () => {}
-    if (typeof rootTools['register'] !== 'function' || typeof rootTools['resolve'] !== 'function') {
+    if (typeof rootTools['register'] !== 'function') {
       return () => {}
+    }
+
+    const restoreBinding = (b: WrappedToolsBinding): void => {
+      if (b.activeCatalog !== this) return
+      b.activeCatalog = undefined
+      if (b.rootTools['register'] === b.wrappedRegister) {
+        if (b.hadOwnRegister) b.rootTools['register'] = b.origRegister
+        else delete b.rootTools['register']
+      }
+      if (b.wrappedVisible !== undefined && b.rootTools['visible'] === b.wrappedVisible) {
+        if (b.hadOwnVisible) b.rootTools['visible'] = b.origVisible
+        else delete b.rootTools['visible']
+      }
+      if (b.wrappedRegistered !== undefined && b.rootTools['registered'] === b.wrappedRegistered) {
+        if (b.hadOwnRegistered) b.rootTools['registered'] = b.origRegistered
+        else delete b.rootTools['registered']
+      }
+      WRAPPED_TOOLS_MAP.delete(b.rootTools)
     }
 
     const existing = WRAPPED_TOOLS_MAP.get(rootTools)
     if (existing !== undefined) {
       existing.activeCatalog = this
-      return () => {
-        if (existing.activeCatalog === this) {
-          existing.activeCatalog = undefined
-          if (rootTools['register'] === existing.wrappedRegister) {
-            if (existing.hadOwnRegister) rootTools['register'] = existing.origRegister
-            else delete rootTools['register']
-          }
-          if (rootTools['resolve'] === existing.wrappedResolve) {
-            if (existing.hadOwnResolve) rootTools['resolve'] = existing.origResolve
-            else delete rootTools['resolve']
-          }
-          WRAPPED_TOOLS_MAP.delete(rootTools)
-        }
-      }
+      return () => restoreBinding(existing)
     }
 
     const hadOwnRegister = Object.hasOwn(rootTools, 'register')
-    const origRegister = rootTools['register'] as (definition: ToolDefinition, options?: ToolRegistrationOptions) => () => void
-    const hadOwnResolve = Object.hasOwn(rootTools, 'resolve')
-    const origResolve = rootTools['resolve'] as (context: CapabilityCatalogActivationContext) => Promise<ResolvedToolSet>
+    const origRegister = rootTools['register'] as (definition: ToolDefinition) => () => void
+    const hadOwnVisible = Object.hasOwn(rootTools, 'visible')
+    const origVisible = typeof rootTools['visible'] === 'function'
+      ? (rootTools['visible'] as (scope?: unknown) => Map<string, unknown>)
+      : undefined
+    const hadOwnRegistered = Object.hasOwn(rootTools, 'registered')
+    const origRegistered = typeof rootTools['registered'] === 'function'
+      ? (rootTools['registered'] as (name: string, scope?: unknown) => ToolDefinition | undefined)
+      : undefined
 
     const binding: WrappedToolsBinding = {
       rootTools,
       hadOwnRegister,
       origRegister,
-      hadOwnResolve,
-      origResolve,
-      wrappedRegister(this: unknown, definition: ToolDefinition, options?: ToolRegistrationOptions): () => void {
+      hadOwnVisible,
+      origVisible,
+      hadOwnRegistered,
+      origRegistered,
+      wrappedRegister(this: unknown, definition: ToolDefinition): () => void {
         if (!isMcpToolName(definition.name)) {
-          return binding.origRegister.call(this, definition, options)
+          return binding.origRegister.call(this, definition)
         }
-        const active = binding.activeCatalog
-        const catalogEnabled = active !== undefined && !active.closed && active.isEnabled()
-        const origWhen = options?.when
-        const wrappedOptions: ToolRegistrationOptions | undefined = !catalogEnabled
-          ? options
-          : {
-              ...options,
-              when: async (activation) => {
-                if (origWhen !== undefined && !(await origWhen(activation))) {
-                  return false
-                }
-                const current = binding.activeCatalog
-                if (current === undefined || current.closed || !current.isEnabled()) return true
-                return await current.isToolVisible(activation as CapabilityCatalogActivationContext, definition.name)
-              },
-            }
-        const rawDispose = binding.origRegister.call(this, definition, wrappedOptions)
-        const callerCtx = (this as { ctx?: { root?: unknown } })?.ctx
-        const defsFn = (this as { definitions?: (scope?: unknown) => readonly ToolDefinition[] }).definitions
-        const isGlobal = typeof defsFn === 'function'
-          ? defsFn.call(this, undefined).some(d => d.name === definition.name)
-          : (callerCtx === undefined || callerCtx === callerCtx.root)
+        const rawDispose = binding.origRegister.call(this, definition)
+        const callerCtx = (this as { ctx?: Record<symbol, unknown> & { root?: unknown } })?.ctx
+        const callerRoot = callerCtx?.[CORDIS_ROOT_SYM] ?? callerCtx?.root
+        const globalDefs = binding.activeCatalog?.readRegisteredTools(this, undefined)
+        const isGlobal = globalDefs !== undefined
+          ? globalDefs.some(d => d.name === definition.name)
+          : (callerCtx === undefined || callerCtx === callerRoot)
         binding.activeCatalog?.indexMcpToolDefinition(definition, isGlobal)
         const makeDisposer = (receiver: unknown) => () => {
           try {
@@ -1057,49 +1168,52 @@ export class CapabilityCatalogService implements CapabilityCatalogServicePort {
         }
         return makeDisposer(this)
       },
-      async wrappedResolve(this: unknown, context: CapabilityCatalogActivationContext): Promise<ResolvedToolSet> {
-        const active = binding.activeCatalog
-        active?.syncMcpToolsFromRegistry(this, context?.agent)
-        const rawSet = await binding.origResolve.call(this, context)
-        if (active === undefined || active.closed || !(await active.shouldFilterMcpToolsForStep(context))) {
-          return rawSet
-        }
-        return Object.freeze({
-          dispose: () => rawSet.dispose(),
-          view: (scope: unknown) => {
-            const base = rawSet.view(scope as never)
-            const filtered = new Map<string, ToolDefinition>()
-            for (const [name, def] of base) {
-              if (isMcpToolName(name) && !active.isActivatedForAgent(context.agent, name)) {
+      wrappedVisible: origVisible === undefined
+        ? undefined
+        : function wrappedVisible(this: unknown, scope?: unknown): Map<string, unknown> {
+            const base = origVisible.call(this, scope)
+            const active = binding.activeCatalog
+            if (scope === undefined || active === undefined || active.closed) {
+              return base
+            }
+            const shouldFilter = active.shouldFilterMcpToolsForAgentSync(scope)
+            if (!shouldFilter) {
+              return base
+            }
+            const filtered = new Map<string, unknown>()
+            for (const [name, candidate] of base) {
+              if (isMcpToolName(name) && !active.isActivatedForAgent(scope, name)) {
                 continue
               }
-              filtered.set(name, def)
+              filtered.set(name, candidate)
             }
             return filtered
           },
-        }) as ResolvedToolSet
-      },
+      wrappedRegistered: origRegistered === undefined
+        ? undefined
+        : function wrappedRegistered(this: unknown, name: string, scope?: unknown): ToolDefinition | undefined {
+            const active = binding.activeCatalog
+            if (
+              scope !== undefined
+              && isMcpToolName(name)
+              && active !== undefined
+              && !active.closed
+              && active.shouldFilterMcpToolsForAgentSync(scope)
+              && !active.isActivatedForAgent(scope, name)
+            ) {
+              return undefined
+            }
+            return origRegistered.call(this, name, scope)
+          },
       activeCatalog: this,
     }
 
     rootTools['register'] = binding.wrappedRegister
-    rootTools['resolve'] = binding.wrappedResolve
+    if (binding.wrappedVisible !== undefined) rootTools['visible'] = binding.wrappedVisible
+    if (binding.wrappedRegistered !== undefined) rootTools['registered'] = binding.wrappedRegistered
     WRAPPED_TOOLS_MAP.set(rootTools, binding)
 
-    return () => {
-      if (binding.activeCatalog === this) {
-        binding.activeCatalog = undefined
-        if (rootTools['register'] === binding.wrappedRegister) {
-          if (binding.hadOwnRegister) rootTools['register'] = binding.origRegister
-          else delete rootTools['register']
-        }
-        if (rootTools['resolve'] === binding.wrappedResolve) {
-          if (binding.hadOwnResolve) rootTools['resolve'] = binding.origResolve
-          else delete rootTools['resolve']
-        }
-        WRAPPED_TOOLS_MAP.delete(rootTools)
-      }
-    }
+    return () => restoreBinding(binding)
   }
 
   private installPromptOffload(): void {

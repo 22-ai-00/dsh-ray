@@ -26,12 +26,15 @@ if (!mode) {
   const require = createRequire(cli)
   const { Context } = require('@deepseek-ai/cordis')
   const { default: Loader } = require('@deepseek-ai/cordis-plugin-loader')
-  const { SessionStore, SessionId, SESSION_FORMAT_VERSION } = require('@deepseek-ai/dsh-session')
+  const { buildSessionHeader, SessionId, SESSION_FORMAT_VERSION } = require('@deepseek-ai/dsh-session')
+  const { SessionStore } = require('@deepseek-ai/dsh-session-store')
+  const { PersistedSessionDataService } = require('@deepseek-ai/dsh-session-data-persisted')
   const { registerApprovalReviewerSessionEvent } = await import('../../plugins/assistant-policy/lib/session-event-registration.js')
   const { setApprovalReviewer, foldApprovalReviewer } = await import('../../plugins/assistant-policy/lib/approval-reviewer.js')
   const ctx = new Context()
   try {
     new SessionStore(ctx)
+    new PersistedSessionDataService(ctx)
     await ctx.plugin(Loader, { baseUrl: pathToFileURL(cli).href })
     const loader = ctx.loader
     await loader.create({ name: '@deepseek-ai/dsh-session-persistence-jsonl', config: {
@@ -47,15 +50,19 @@ if (!mode) {
       await registration.assertReady()
       assert.equal(registration.isReady(), true)
       if (mode === 'write') {
-        const session = ctx.sessions.create(id, { meta: { cwd: storageRoot, agentPreset: 'primary', delegationDepth: 0 } })
-        // Modern Agent admission acquires a write handle before publishing
-        // the Session. Reproduce that storage contract for this focused probe.
-        const writer = await ctx.sessionPersistence.create(session.header)
+        const data = await ctx.sessionData.create(buildSessionHeader(id, { cwd: storageRoot, agentPreset: 'primary', delegationDepth: 0 }))
+        let detach
         try {
-          await writer.append(session.snapshotEvents())
+          const session = ctx.sessions.prepare(data, { mode: 'create' })
+          await data.flush()
+          detach = ctx.sessions.enter(session)
+          ctx.sessions.announce(session)
           setApprovalReviewer(session, 'auto-review')
           assert.equal(await ctx.sessions.flush(session), true)
-        } finally { await writer.close() }
+        } finally {
+          await data.close()
+          detach?.()
+        }
       } else if (mode === 'read') {
         const handle = await ctx.sessionPersistence.open(id, 'read')
         try {

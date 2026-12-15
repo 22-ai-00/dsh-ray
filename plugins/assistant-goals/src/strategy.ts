@@ -9,7 +9,7 @@ import type { GoalBudgetRuntime } from './budget.js'
 import type { GoalFeedback } from './feedback.js'
 import type { GoalOutcomeView } from './outcome.js'
 import { STRATEGY_PROVIDER } from './strategy-identity.js'
-import { startStrategyOneShot } from './strategy-one-shot.js'
+import { startStrategyOneShot, visibleRegisteredToolNames } from './strategy-one-shot.js'
 import {
   extractRecentSessionToolOutcomes,
   filterPermittedStrategyTools,
@@ -504,7 +504,7 @@ export class GoalStrategyRuntime {
     const recentToolOutcomes = ctxData?.recentToolOutcomes
       ?? (parent === undefined ? undefined : extractRecentSessionToolOutcomes(parent.session.snapshotEvents(), { nativeGoalId: record.native.goalId }))
     const availableTools = ctxData?.availableTools
-      ?? (parent === undefined ? undefined : parent.ctx.get('tools')?.definitions(parent).map(item => item.name))
+      ?? (parent === undefined ? undefined : visibleRegisteredToolNames(parent))
 
     return recommendGoalStrategy({
       record,
@@ -626,7 +626,7 @@ export class GoalStrategyRuntime {
         if (input.tools !== undefined && configuredAllowed.length === 0) {
           throw new Error('assistant-goals: strategy input tools are not permitted by configuration')
         }
-        const parentVisible = parent.ctx.get('tools')?.definitions(parent).map(item => item.name)
+        const parentVisible = visibleRegisteredToolNames(parent)
         effectiveAllowedTools = filterPermittedStrategyTools(modeConfig, parentVisible, input.tools)
       }
     }

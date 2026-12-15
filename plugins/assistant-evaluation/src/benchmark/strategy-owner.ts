@@ -14,11 +14,12 @@ import AgentLoop from '@deepseek-ai/dsh-agent-loop'
 import { AgentRegistry } from '@deepseek-ai/dsh-agent'
 import { LlmAdapter, LlmRuntime } from '@deepseek-ai/dsh-llm'
 import Loader from '@deepseek-ai/cordis-plugin-loader'
-import { SessionStore } from '@deepseek-ai/dsh-session'
+import SessionStore from '@deepseek-ai/dsh-session-store'
+import PersistedSessionDataService from '@deepseek-ai/dsh-session-data-persisted'
 import { SessionProjectionRegistry } from '@deepseek-ai/dsh-session-projection'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import ToolRuntime from '@deepseek-ai/dsh-tools'
-import * as NativeToolExecutor from '@deepseek-ai/dsh-tool-executor-native'
+import * as NativeToolRegistry from '@deepseek-ai/dsh-tool-registry-native'
 import type { DeliveryAdapter, DeliveryOwnerLineage, InboundEnvelope, OutboundIntent, OwnerRouteValidationReceipt } from '@dsh-ray/assistant-delivery/types'
 import { AssistantPolicyService, type PolicyRule } from '@dsh-ray/assistant-policy'
 import { benchmarkSnapshot } from './schema.js'
@@ -177,11 +178,12 @@ export async function createBenchmarkStrategyOwnerRuntime(
   try {
     await ctx.plugin(LlmRuntime)
     await ctx.plugin(SessionStore)
-    new SessionProjectionRegistry(ctx)
+    await ctx.plugin(PersistedSessionDataService)
+    await ctx.plugin(SessionProjectionRegistry)
     await ctx.plugin(SystemPrompt, { includeHarnessIdentity: false, includeRuntimeContext: true, personaPrefix: '' })
     ctx.systemPrompt.section({ name: 'benchmark-strategy-persona', order: 0, text: persona, complete: true })
     await ctx.plugin(ToolRuntime)
-    await ctx.plugin(NativeToolExecutor)
+    await ctx.plugin(NativeToolRegistry)
     await ctx.plugin(AgentRegistry)
     await ctx.plugin(Loader, { baseUrl: import.meta.url }); await ctx.loader.create({ name: '@deepseek-ai/dsh-session-persistence-jsonl', config: { root: join(runtimeRoot, 'sessions'), compression: 'none' } }); await ctx.loader.await()
     await ctx.plugin(AssistantPolicyService, { databasePath: join(runtimeRoot, 'policy.sqlite'), rayHome: false, toolDefaultEffect: 'deny', rules: [

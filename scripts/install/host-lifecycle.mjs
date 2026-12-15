@@ -17,7 +17,7 @@ const earlierVersion = (left, right) => {
   }
   return false
 }
-const LEGACY_02_HOST_VERSIONS = new Set(['0.2.0-rc.2', '0.2.1-rc.2', '0.2.2-rc.1', '0.2.2-rc.3'])
+const LEGACY_02_HOST_VERSIONS = new Set(['0.2.0-rc.2', '0.2.1-rc.2', '0.2.2-rc.1', '0.2.2-rc.3', '0.2.2-rc.5'])
 const isSupported02HostVersion = value => {
   if (typeof value !== 'string') return false
   if (LEGACY_02_HOST_VERSIONS.has(value)) return true
@@ -25,9 +25,17 @@ const isSupported02HostVersion = value => {
   if (match === null) return false
   const major = Number(match[1]), minor = Number(match[2]), patch = Number(match[3])
   const rc = match[4] === undefined ? undefined : Number(match[4])
-  if (major !== 0 || minor !== 2 || patch < 2) return false
-  if (patch === 2) return rc === undefined || rc >= 5
-  return true
+  if (major !== 0) return false
+  if (minor === 2) {
+    if (patch < 2) return false
+    if (patch === 2) return rc === undefined || rc >= 5
+    return true
+  }
+  if (minor === 3) {
+    if (patch === 0) return rc === undefined || rc >= 2
+    return true
+  }
+  return false
 }
 const keys = (value, expected) => value !== null && typeof value === 'object' && !Array.isArray(value)
   && JSON.stringify(Object.keys(value).sort()) === JSON.stringify([...expected].sort())

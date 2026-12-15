@@ -1,5 +1,6 @@
 import { randomBytes } from 'node:crypto'
 import type { Context } from '@deepseek-ai/cordis'
+import { projectToolSchema } from '@deepseek-ai/dsh-tools'
 import { acceptanceCanonicalJson, acceptanceDigest } from '@dsh-ray/task-acceptance-contract'
 import type { HostAutomationExecutorInput, HostAutomationExecutorResult } from '@dsh-ray/assistant-automations'
 import { minDefinedExpiry, type NormalizedConfig } from './config.js'
@@ -64,7 +65,7 @@ export class WorkItemContinuation {
   private schemas():readonly {name:string}[] {
     const allowed=this.config.ownerContinuation?.allowedTools
     if(!allowed) continuationFail('configuration unavailable')
-    return continuationSchemas(this.context.tools.schemas().filter(schema=>allowed.includes(schema.name)),this.config)
+    return continuationSchemas(this.context.tools.getAll().map(def => projectToolSchema(def, false)).filter(schema => allowed.includes(schema.name)), this.config)
   }
   private owner():Readonly<PeerOwnerRouteReceipt> {
     const scope=this.config.scope,settings=this.config.ownerContinuation

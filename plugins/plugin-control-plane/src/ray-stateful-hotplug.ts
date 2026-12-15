@@ -535,6 +535,7 @@ const BLOCKED_SERVICE_MEMBER_NAMES = new Set<string>([
   'ctx', 'fiber', 'reflect', 'registry', 'events', 'root', 'runtime', 'caller', 'scope',
 ])
 const BLOCKED_CORDIS_SYMBOLS = new Set<symbol>([
+  symbols.root,
   symbols.shadow,
   symbols.caller,
   symbols.receiver,
@@ -546,10 +547,10 @@ const BLOCKED_CORDIS_SYMBOLS = new Set<symbol>([
   symbols.checkProto,
   symbols.filter,
   symbols.extend,
-  symbols.resolveConfig,
+  symbols.resolveIntercept,
+  symbols.mergeIntercept,
   symbols.init,
   symbols.check,
-  symbols.config,
   symbols.invoke,
   symbols.isolate,
   symbols.intercept,
@@ -589,6 +590,7 @@ function assertMutableTrackerAndShadow(
 
 const wrappedServiceProxies = new WeakMap<object, boolean>()
 const scopedContextProxies = new WeakSet<object>()
+const scopedContextRawMap = new WeakMap<object, Context>()
 const SAFE_BUILTIN_PROTOS = new Set<object>([
   Date.prototype,
   RegExp.prototype,
@@ -1278,6 +1280,36 @@ function wrapHotplugCatalogContext(
     ) {
       throw new Error(`RAY_HOTPLUG_DENIED: plugin ${meta.slug} cannot provide protected service ${String(name)}`)
     }
+    if (
+      value !== null
+      && typeof value === 'object'
+      && value instanceof Service
+      && Object.isExtensible(value)
+      && !Object.hasOwn(value, symbols.resolveIntercept)
+    ) {
+      const resolveRawCtx = (candidate: unknown): Context | undefined => {
+        if (candidate === null || candidate === undefined || typeof candidate !== 'object') return undefined
+        const mapped = scopedContextRawMap.get(candidate)
+        if (mapped !== undefined) return mapped
+        return Context.is(candidate) ? (candidate as Context) : undefined
+      }
+      Object.defineProperty(value, symbols.resolveIntercept, {
+        configurable: true,
+        enumerable: false,
+        writable: true,
+        value: function (this: Record<string | symbol, unknown>) {
+          const ownMerge = this[symbols.mergeIntercept]
+          const rawTarget = {
+            ctx: resolveRawCtx(this.ctx) ?? ctx,
+            name: typeof this.name === 'string' ? this.name : name,
+            [symbols.caller]: resolveRawCtx(this[symbols.caller]),
+            [symbols.mergeIntercept]: (...values: unknown[]) =>
+              (typeof ownMerge === 'function' ? ownMerge : Service.prototype[symbols.mergeIntercept]).apply(this, values),
+          }
+          return Service.prototype[symbols.resolveIntercept].call(rawTarget as never)
+        },
+      })
+    }
     const wrappedValue = wrapProvidedHotplugService(
       value,
       name,
@@ -1481,7 +1513,7 @@ function wrapHotplugCatalogContext(
             }
             for (const mapSource of [
               (ctx as unknown as Record<symbol, unknown>)[symbols.isolate],
-              (ctx.root as unknown as Record<symbol, unknown>)[symbols.isolate],
+              ((ctx as unknown as Record<symbol, Record<symbol, unknown> | undefined>)[symbols.root])?.[symbols.isolate],
             ]) {
               let cursor = mapSource as Record<string | symbol, unknown> | null | undefined
               while (cursor !== null && cursor !== undefined && typeof cursor === 'object') {
@@ -1653,6 +1685,7 @@ function wrapHotplugCatalogContext(
   }) as unknown as Context
 
   scopedContextProxies.add(scopedProxy as unknown as object)
+  scopedContextRawMap.set(scopedProxy as unknown as object, ctx)
   return scopedProxy
 }
 
@@ -2041,8 +2074,16 @@ export class RayStatefulHotplugRuntime {
   private snapshotVisibleToolNames(): Set<string> {
     try {
       const tools = this.hostCtx.get('tools' as never, false) as {
+        registrations?: { getAll?: (scope?: unknown) => readonly { name: string }[] }
+        getAll?: (scope?: unknown) => readonly { name: string }[]
         view?: (scope?: unknown) => { visible?: Map<string, unknown> }
       } | undefined
+      if (typeof tools?.registrations?.getAll === 'function') {
+        return new Set(tools.registrations.getAll(undefined).map(tool => tool.name))
+      }
+      if (typeof tools?.getAll === 'function') {
+        return new Set(tools.getAll(undefined).map(tool => tool.name))
+      }
       const visible = tools?.view?.(undefined)?.visible
       return visible instanceof Map ? new Set(visible.keys()) : new Set()
     } catch {
@@ -4068,7 +4109,8 @@ try {
 
   if (hasIpc) {
     const isolateSym = symbols?.isolate ?? Symbol.for('cordis.isolate')
-    const store = trialCtx.root?.[isolateSym] ?? {}
+    const rootSym = symbols?.root ?? Symbol.for('cordis.root')
+    const store = (trialCtx[rootSym] ?? trialCtx)?.[isolateSym] ?? {}
     const services = {}
     for (const svcName of Object.keys(store)) {
       if (svcName === 'tools' || svcName === 'rayPluginState' || svcName === 'subprocess' || svcName === 'shell') continue
@@ -4167,7 +4209,8 @@ try {
 
   const verifiedToolsSnapshot = [...registeredTrialTools]
   const isolateSymEnd = symbols?.isolate ?? Symbol.for('cordis.isolate')
-  const endStore = trialCtx.root?.[isolateSymEnd] ?? {}
+  const rootSymEnd = symbols?.root ?? Symbol.for('cordis.root')
+  const endStore = (trialCtx[rootSymEnd] ?? trialCtx)?.[isolateSymEnd] ?? {}
   const observedServicesSnapshot = Object.keys(endStore)
     .filter(s => !trialHostApiNames.has(s) && !(stubServices && Object.prototype.hasOwnProperty.call(stubServices, s)))
     .sort()

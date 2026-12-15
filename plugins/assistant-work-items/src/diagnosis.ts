@@ -1,5 +1,6 @@
 import { randomBytes } from 'node:crypto'
 import type { Context } from '@deepseek-ai/cordis'
+import { projectToolSchema } from '@deepseek-ai/dsh-tools'
 import { acceptanceCanonicalJson, acceptanceDigest } from '@dsh-ray/task-acceptance-contract'
 import type { HostAutomationExecutorInput, HostAutomationExecutorResult } from '@dsh-ray/assistant-automations'
 import { minDefinedExpiry, type NormalizedConfig } from './config.js'
@@ -92,7 +93,7 @@ export class WorkItemDiagnosis {
     return peer
   }
   private schemas(): readonly { name: string }[] {
-    const schemas = this.context.tools.schemas().filter(schema => DIAGNOSIS_TOOLS.includes(schema.name))
+    const schemas = this.context.tools.getAll().map(def => projectToolSchema(def, false)).filter(schema => DIAGNOSIS_TOOLS.includes(schema.name))
     diagnosisToolDigest(schemas)
     return JSON.parse(acceptanceCanonicalJson(schemas)) as readonly { name: string }[]
   }

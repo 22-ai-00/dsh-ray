@@ -43,13 +43,13 @@ const sourceOwnerNext = proof => proof?.protocol === OWNER_PROGRAM_PROTOCOL ? pr
 function hostOwnerProgramSelection(plan, services, profile) {
   parseHostUpdatePlan(plan, plan?.canonicalHome)
   if (!PROFILE_NAME.test(profile) || plan.schemaVersion !== 1
-    || !['0.2.0-rc.2', '0.2.1-rc.2', '0.2.2-rc.1', '0.2.2-rc.3', '0.2.2-rc.5'].includes(plan.originalRuntime.version)) {
-    fail('owner program update requires a bound supported 0.2 Host and a verified candidate')
+    || !['0.2.0-rc.2', '0.2.1-rc.2', '0.2.2-rc.1', '0.2.2-rc.3', '0.2.2-rc.5', '0.3.0-rc.2'].includes(plan.originalRuntime.version)) {
+    fail('owner program update requires a bound supported Host and a verified candidate')
   }
   // A same-Host (status current) plan legitimately keeps original and candidate
-  // identical; only an actual version update (status update) must target 0.2.2-rc.5.
-  if (plan.status === 'update' && plan.candidateRuntime.version !== '0.2.2-rc.5') {
-    fail('owner program update requires a verified 0.2.2-rc.5 candidate')
+  // identical; only an actual version update (status update) must target 0.3.0-rc.2.
+  if (plan.status === 'update' && plan.candidateRuntime.version !== '0.3.0-rc.2') {
+    fail('owner program update requires a verified 0.3.0-rc.2 candidate')
   }
   const coordinatorProfile = `rsi-${profile.slice(0, 43)}-${createHash('sha256').update(profile).digest('hex').slice(0, 12)}`
   if (!Array.isArray(services) || services.length !== 2
@@ -9906,7 +9906,9 @@ async function performHostUpdate({ homePath, physicalHomePath, transactionRoot, 
     transactionRoot, physicalTransactionRoot, serviceContext })
   if (previous !== undefined) return
   const plan = await readHostPlanFile(planPath, homePath)
-  if (plan.originalRuntime.version.startsWith('0.1.') && plan.candidateRuntime.version.startsWith('0.2.') && !localSourceInput) {
+  if (plan.originalRuntime.version.startsWith('0.1.')
+    && (plan.candidateRuntime.version.startsWith('0.2.') || plan.candidateRuntime.version.startsWith('0.3.'))
+    && !localSourceInput) {
     fail('cross-ABI Host migration requires a verified joint local source transaction')
   }
   if (plan.schemaVersion === 2 && !localSourceInput) fail('unbound Host migration requires a verified joint local source transaction')

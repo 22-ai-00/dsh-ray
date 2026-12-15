@@ -93,6 +93,10 @@ export interface CapabilityCatalogServicePort {
     activation: CapabilityCatalogActivationContext,
     toolName: string,
   ): boolean | Promise<boolean>
+  isToolVisibleSync?(
+    activation: CapabilityCatalogActivationContext,
+    toolName: string,
+  ): boolean
   resolveRouteSupport?(
     selection?: { readonly provider?: string; readonly model?: string },
     signal?: AbortSignal,
@@ -129,6 +133,10 @@ export interface CatalogToolRuntimeLike<TDef = CatalogToolDefinitionLike> {
     definition: TDef,
     options?: CatalogToolRegistrationOptionsLike,
   ): () => void
+  include?(registry: {
+    get(name: string, scope?: unknown): TDef | undefined
+    getAll(scope?: unknown): readonly TDef[]
+  }): () => void
 }
 
 export interface CatalogContextLike<TDef = CatalogToolDefinitionLike> {
@@ -136,6 +144,16 @@ export interface CatalogContextLike<TDef = CatalogToolDefinitionLike> {
   readonly tools: CatalogToolRuntimeLike<TDef>
   readonly effect?: (callback: () => () => void, label?: string) => () => void
   get?(name: string, required?: boolean): unknown
+}
+
+const CORDIS_ROOT_SYM = Symbol.for('cordis.root')
+
+function resolveRootKey(ctx: object): object {
+  const symRoot = (ctx as Record<symbol, unknown>)[CORDIS_ROOT_SYM]
+  if (symRoot !== null && typeof symRoot === 'object') return symRoot
+  const propRoot = (ctx as { readonly root?: unknown }).root
+  if (propRoot !== null && typeof propRoot === 'object') return propRoot
+  return ctx
 }
 
 interface RootCatalogState {
@@ -212,14 +230,14 @@ function resolveToolsFromContext<TDef>(value: unknown): CatalogToolRuntimeLike<T
   return undefined
 }
 
-export function getCapabilityCatalogEntriesForRoot(ctx: { readonly root?: object }): readonly CapabilityCatalogEntry[] {
-  const rootKey = ctx.root ?? ctx
+export function getCapabilityCatalogEntriesForRoot(ctx: object): readonly CapabilityCatalogEntry[] {
+  const rootKey = resolveRootKey(ctx)
   const state = sharedCatalogRoots().get(rootKey)
   return state === undefined ? [] : [...state.entries.values()]
 }
 
-export function resolveCapabilityCatalogPort(ctx: { readonly root?: object; get?: (name: string, required?: boolean) => unknown }): CapabilityCatalogServicePort | undefined {
-  const rootKey = ctx.root ?? ctx
+export function resolveCapabilityCatalogPort(ctx: object & { get?: (name: string, required?: boolean) => unknown }): CapabilityCatalogServicePort | undefined {
+  const rootKey = resolveRootKey(ctx)
   const fromState = sharedCatalogRoots().get(rootKey)?.port
   if (fromState !== undefined) return fromState
   if (typeof ctx.get === 'function') {
@@ -234,10 +252,10 @@ export function resolveCapabilityCatalogPort(ctx: { readonly root?: object; get?
 }
 
 export function attachCapabilityCatalogPort(
-  ctx: { readonly root?: object },
+  ctx: object,
   port: CapabilityCatalogServicePort,
 ): () => void {
-  const rootKey = ctx.root ?? ctx
+  const rootKey = resolveRootKey(ctx)
   const state = getOrCreateRootState(rootKey)
   state.port = port
   const entryDisposers: Array<() => void> = []
@@ -276,10 +294,10 @@ export function attachCapabilityCatalogPort(
 }
 
 export function notifyCapabilityCatalogEnabledChanged(
-  ctx: { readonly root?: object },
+  ctx: object,
   enabled: boolean,
 ): void {
-  const rootKey = ctx.root ?? ctx
+  const rootKey = resolveRootKey(ctx)
   const state = getOrCreateRootState(rootKey)
   if (state.active === enabled) return
   state.active = enabled
@@ -315,12 +333,23 @@ export function registerCatalogAwareTool<TDef extends CatalogToolDefinitionLike>
     if (typeof directTools?.register !== 'function') {
       throw new Error('registerCatalogAwareTool: expected a Cordis Context or ToolRuntime with register()')
     }
+    if (originalWhen !== undefined && typeof directTools.include === 'function') {
+      const visibleFor = (scope: unknown): boolean => {
+        if (scope === undefined) return true
+        const allowed = originalWhen({ agent: scope })
+        return allowed !== false
+      }
+      return directTools.include({
+        get: (name, scope) => (name === def.name && visibleFor(scope) ? def : undefined),
+        getAll: scope => (visibleFor(scope) ? [def] : []),
+      })
+    }
     return directTools.register(def, options)
   }
 
   const tools = ctxTools
   const catalogCtx = ctxOrTools as CatalogContextLike<TDef>
-  const rootKey = catalogCtx.root ?? catalogCtx
+  const rootKey = resolveRootKey(catalogCtx)
   const state = getOrCreateRootState(rootKey)
   const isResident = meta.resident === true
     || RESIDENT_RAY_TOOL_NAME_SET.has(def.name)
@@ -371,6 +400,32 @@ export function registerCatalogAwareTool<TDef extends CatalogToolDefinitionLike>
       currentToolDispose = undefined
     }
     currentUsesCatalogWhen = shouldUseCatalogWhen
+    if (!shouldUseCatalogWhen && originalWhen === undefined) {
+      currentToolDispose = tools.register(def)
+      return
+    }
+    if (typeof tools.include === 'function') {
+      const visibleFor = (scope: unknown): boolean => {
+        if (scope === undefined) return true
+        if (originalWhen !== undefined) {
+          const allowed = originalWhen({ agent: scope })
+          if (allowed === false) return false
+        }
+        if (!shouldUseCatalogWhen) return true
+        const port = state.port ?? resolveCapabilityCatalogPort(catalogCtx)
+        if (port === undefined) return true
+        if (typeof port.isToolVisibleSync === 'function') {
+          return port.isToolVisibleSync({ agent: scope }, def.name)
+        }
+        const syncResult = port.isToolVisible({ agent: scope }, def.name)
+        return syncResult !== false
+      }
+      currentToolDispose = tools.include({
+        get: (name, scope) => (name === def.name && visibleFor(scope) ? def : undefined),
+        getAll: scope => (visibleFor(scope) ? [def] : []),
+      })
+      return
+    }
     if (!shouldUseCatalogWhen) {
       currentToolDispose = tools.register(
         def,

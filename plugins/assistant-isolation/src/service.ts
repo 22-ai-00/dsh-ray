@@ -208,7 +208,7 @@ export class AssistantIsolationService extends Service {
       return { ...assembly,
         // Append a capability fact without replacing deployment persona or safety sections.
         sections: [...assembly.sections.filter(section => !section.name.startsWith('tools:') || isolatedPromptTools.has(section.name.slice('tools:'.length))),
-          { name: 'assistant-isolation:restricted-scope', text: restrictedScopeSection }],
+          { order: 10_000, name: 'assistant-isolation:restricted-scope', text: restrictedScopeSection }],
       }
     }))
     this.ctx.inject(['agents', 'assistantDelivery', 'assistantPolicy', 'tools'], runtime => {
@@ -220,14 +220,14 @@ export class AssistantIsolationService extends Service {
         restrictions.delete(agent)
         const header = agent.session.header
         if (!this.#config.grants.some(grant => grant.workspace === header.cwd && grant.agentPreset === header.agentPreset)) return
-        const candidates = runtime.tools.schemas(agent).map(schema => schema.name).filter(name => !isolatedPromptTools.has(name))
+        const candidates = runtime.tools.getAll(agent).map(def => def.name).filter(name => !isolatedPromptTools.has(name))
         if (candidates.length === 0) return
         try {
           restrictions.set(agent, agent.ctx.tools.restrict({ deny: candidates }))
         } catch {
           // If the agent owns a scope-local registration, restrict() refuses that
           // name; fall back to restricting all global non-isolated tools instead.
-          const globalDenied = runtime.tools.schemas().map(schema => schema.name).filter(name => !isolatedPromptTools.has(name))
+          const globalDenied = runtime.tools.getAll().map(def => def.name).filter(name => !isolatedPromptTools.has(name))
           if (globalDenied.length > 0) restrictions.set(agent, agent.ctx.tools.restrict({ deny: globalDenied }))
         }
       }

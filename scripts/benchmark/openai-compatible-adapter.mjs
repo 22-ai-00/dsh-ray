@@ -9,12 +9,21 @@
 // adapterDigest and tokenCounterDigest in the benchmark config are both the SHA-256 of this file.
 import { appendFileSync, closeSync, openSync, readFileSync } from 'node:fs'
 import { createHash } from 'node:crypto'
-import { LlmAdapter, LlmError, assertUsableApiKey, attributionHeaders, resolveRetryPolicy } from '@deepseek-ai/dsh-llm'
+import { LlmAdapter, LlmError, attributionHeaders, resolveRetryPolicy } from '@deepseek-ai/dsh-llm'
 
 export const BENCHMARK_PROVIDER = 'benchmark-gateway'
 export const BENCHMARK_MODEL = 'benchmark-model'
 const PACKAGE = 'gateway-openai-adapter'
 const TIMEOUT_MS = 110_000
+
+function assertUsableApiKey(raw, pkg, source) {
+  if (typeof raw !== 'string') throw new LlmError(`${pkg}: missing usable API key (${source})`, 'AUTH')
+  const trimmed = raw.trim()
+  if (trimmed === '' || trimmed.includes('\0') || trimmed.includes('\r') || trimmed.includes('\n')) {
+    throw new LlmError(`${pkg}: missing usable API key (${source})`, 'AUTH')
+  }
+  return trimmed
+}
 
 function endpoint(env) {
   const raw = env.DSH_BENCH_GATEWAY_BASE_URL

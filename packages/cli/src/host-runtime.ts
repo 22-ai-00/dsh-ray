@@ -67,16 +67,22 @@ export function isSupportedCandidateVersion(version: string): boolean {
   const minor = Number(match[2])
   const patch = Number(match[3])
   const rc = match[4] === undefined ? undefined : Number(match[4])
-  if (major !== 0 || minor !== 2) return false
-  if (patch < 2) return false
-  if (patch === 2) return rc === undefined || rc >= 5
+  if (major !== 0 || minor !== 3) return false
+  if (patch === 0) return rc === undefined || rc >= 2
   return true
 }
 export function isSupportedReceiptVersion(version: string): boolean {
   const match15 = /^0\.1\.5(?:-rc\.(0|[1-9][0-9]{0,5}))?$/u.exec(version)
   if (match15 !== null) return match15[1] === undefined || Number(match15[1]) >= 3
   if (/^0\.1\.(?:[6-9]|[1-9]\d{1,5})(?:-rc\.(?:0|[1-9][0-9]{0,5}))?$/u.test(version)) return true
-  if (version === '0.2.0-rc.2' || version === '0.2.1-rc.2' || version === '0.2.2-rc.1' || version === '0.2.2-rc.3') return true
+  if (version === '0.2.0-rc.2' || version === '0.2.1-rc.2' || version === '0.2.2-rc.1' || version === '0.2.2-rc.3' || version === '0.2.2-rc.5') return true
+  const match02 = /^0\.2\.(0|[1-9][0-9]{0,5})(?:-rc\.(0|[1-9][0-9]{0,5}))?$/u.exec(version)
+  if (match02 !== null) {
+    const patch = Number(match02[1])
+    const rc = match02[2] === undefined ? undefined : Number(match02[2])
+    if (patch > 2) return true
+    if (patch === 2) return rc === undefined || rc >= 5
+  }
   return isSupportedCandidateVersion(version)
 }
 function validReceiptVersion(version: string): string {
@@ -84,7 +90,7 @@ function validReceiptVersion(version: string): string {
   return version
 }
 function validCandidateVersion(version: string): string {
-  if (!isSupportedCandidateVersion(version)) fail(`unsupported DSH version ${JSON.stringify(version)}; supported range is >=0.2.2-rc.5 <0.3.0`)
+  if (!isSupportedCandidateVersion(version)) fail(`unsupported DSH version ${JSON.stringify(version)}; supported range is >=0.3.0-rc.2 <0.4.0`)
   return version
 }
 function validIntegrity(integrity: string): boolean {
@@ -178,7 +184,7 @@ async function npmCommand(args: readonly string[], cwd: string, signal: AbortSig
   return result
 }
 
-const VALIDATED_CANDIDATE = '0.2.2-rc.5'
+const VALIDATED_CANDIDATE = '0.3.0-rc.2'
 
 /** 仅比较 x.y.z 或 x.y.z-rc.N；无法解析时返回 undefined。 */
 function compareCandidate(left: string, right: string): number | undefined {

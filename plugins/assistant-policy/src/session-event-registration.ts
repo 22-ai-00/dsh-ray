@@ -290,10 +290,15 @@ function supportOracle(persistence: PersistenceService): EventSupportOracle {
   // Before 0.2.1 JSONL exported its service class as default. The 0.2.1
   // plugin exports apply/name while keeping that class private; its mounted
   // service still extends the exact persistence base resolved by this backend.
+  const JsonlBackend = backendModule?.JsonlSessionPersistence
   const oldBackend = typeof Backend === 'function' && persistence instanceof Backend
   const pluginBackend = backendModule?.name === 'session-persistence-jsonl'
     && typeof backendModule.apply === 'function' && typeof Base === 'function'
-    && persistence instanceof Base && (persistence as { name?: unknown }).name === 'session-persistence-jsonl'
+    && persistence instanceof Base
+    && (
+      (persistence as { name?: unknown }).name === 'session-persistence-jsonl'
+      || (typeof JsonlBackend === 'function' && persistence instanceof JsonlBackend)
+    )
   if (manifest?.name !== '@deepseek-ai/dsh-session-persistence-jsonl' || (!oldBackend && !pluginBackend)) {
     throw new Error('assistant-policy: live persistence backend has no supported reader oracle')
   }

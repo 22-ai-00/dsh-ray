@@ -252,7 +252,8 @@ export async function runInstall(options: RunInstallOptions): Promise<number> {
         process.stdout.write('现有 Home 未绑定私有 Host；保留当前 Host，仅升级插件集合。\n')
       } else {
         const plan = await executor.prepareHostUpdate({ dshHome: home, selector })
-        const isCrossAbi = plan.originalRuntime.version.startsWith('0.1.') && plan.candidateRuntime.version.startsWith('0.2.')
+        const isCrossAbi = plan.originalRuntime.version.startsWith('0.1.')
+          && (plan.candidateRuntime.version.startsWith('0.2.') || plan.candidateRuntime.version.startsWith('0.3.'))
         const isMacHostUpdate = process.platform === 'darwin' && plan.status === 'update'
         if (isCrossAbi || isMacHostUpdate) {
           const upgradeFn = executor.runTransactionalUpgrade ?? runUpgrade

@@ -173,7 +173,7 @@ export async function prepareUnboundHostUpdatePlan(input: {
   await assertUnbound()
   const { cacheRoot, version, dshPath } = input.unboundOriginal
   if (!isAbsolute(cacheRoot) || resolve(cacheRoot) !== cacheRoot || !isAbsolute(dshPath)
-    || resolve(dshPath) !== dshPath || !isSupportedReceiptVersion(version) || version.startsWith('0.2.')) {
+    || resolve(dshPath) !== dshPath || !isSupportedReceiptVersion(version) || version.startsWith('0.2.') || version.startsWith('0.3.')) {
     throw new PurgeError('原 Host 必须是显式指定的受支持旧版私有制品。')
   }
   const originalRuntime = await dependencies.read({ root: cacheRoot, version,

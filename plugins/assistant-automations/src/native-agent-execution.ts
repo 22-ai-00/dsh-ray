@@ -23,7 +23,9 @@ import {
 } from '@deepseek-ai/dsh-agent'
 import type { AgentPresetRegistry as AgentPresets } from '@deepseek-ai/dsh-agent-preset-registry'
 import { ReasoningEffortId, createUserMessage, type GenerateOptions, type LlmRuntime, type StreamChunk } from '@deepseek-ai/dsh-llm'
-import { appendPluginRecord, SessionId, type SessionEvent } from '@deepseek-ai/dsh-session'
+import { SessionId, type SessionEvent } from '@deepseek-ai/dsh-session'
+import { appendPluginRecord } from '@deepseek-ai/dsh-session-store'
+import { projectToolSchema } from '@deepseek-ai/dsh-tools'
 import type { AssistantDeliveryService } from '@dsh-ray/assistant-delivery'
 import type { AssistantPolicyService, PolicyBudgetConfig, PolicyDecision, PolicyRequest } from '@dsh-ray/assistant-policy'
 import { resolveLlmRouteCapability } from '@dsh-ray/llm-route-capabilities'
@@ -504,7 +506,7 @@ class NativeAgentExecution implements AutomationRunner {
       }
 
       phase = 'preflight'
-      const globalNames = tools.schemas().map(schema => schema.name)
+      const globalNames = tools.getAll().map(def => def.name)
       const execution = Object.freeze({
         mode: input.occurrence.dryRun ? 'preview' : 'production',
         automationId: input.automation.id,
@@ -563,7 +565,7 @@ class NativeAgentExecution implements AutomationRunner {
               if (_options.provider !== contract.provider || _options.model !== contract.model
                 || _options.reasoningEffort !== contract.reasoningEffort || _options.maxTokens !== contract.maxOutputTokens
                 || hostAgentToolSchemaDigest(_options.tools ?? []) !== contract.toolSchemaDigest
-                || hostAgentToolSchemaDigest(agentCtx.tools.schemas(agent)) !== contract.toolSchemaDigest) {
+                || hostAgentToolSchemaDigest(agentCtx.tools.getAll(agent).map(def => projectToolSchema(def, false))) !== contract.toolSchemaDigest) {
                 agent.cancel({ kind: 'hook', reason: 'host-agent-request-contract-drift' })
                 throw new Error('assistant-automations: actual Host request differs from frozen contract')
               }
@@ -612,7 +614,7 @@ class NativeAgentExecution implements AutomationRunner {
             ...(this.hostContract?.contract.reasoningEffort === undefined ? {} : { reasoningEffort: ReasoningEffortId(this.hostContract.contract.reasoningEffort) }),
           })
           if (!this.modelOnly) await agentPresets?.mount(agentCtx, presetId)
-          const mountedNames = agentCtx.tools.schemas(agent).map(schema => schema.name)
+          const mountedNames = agentCtx.tools.getAll(agent).map(def => def.name)
           for (const name of allowed) {
             if (!mountedNames.includes(name)) {
               throw new Error(`assistant-automations: unknown allowlist tool after preset mount: ${name}`)
@@ -623,7 +625,7 @@ class NativeAgentExecution implements AutomationRunner {
           // assertion fail closed for any scoped tool outside the contract.
           const denied = globalNames.filter(name => !allowed.has(name))
           if (denied.length > 0) agentCtx.tools.restrict({ deny: denied })
-          const finalSchemas = agentCtx.tools.schemas(agent)
+          const finalSchemas = agentCtx.tools.getAll(agent).map(def => projectToolSchema(def, false))
           const outsideAllowlist = finalSchemas.map(schema => schema.name).filter(name => !allowed.has(name))
           if (outsideAllowlist.length > 0) {
             throw new Error(
@@ -650,7 +652,7 @@ class NativeAgentExecution implements AutomationRunner {
               assertHostAcceptance()
               strict.deadline.authorize?.()
               strict.deadline.check()
-              if (hostAgentToolSchemaDigest(agentCtx.tools.schemas(agent)) !== strict.contract.toolSchemaDigest) return 'assistant-automations: Host tool schemas drifted'
+              if (hostAgentToolSchemaDigest(agentCtx.tools.getAll(agent).map(def => projectToolSchema(def, false))) !== strict.contract.toolSchemaDigest) return 'assistant-automations: Host tool schemas drifted'
             }
             if (!allowed.has(execution.name)) return 'assistant-automations: tool is outside the immutable allowlist'
             if (toolCalls >= definition.maxToolCalls) {

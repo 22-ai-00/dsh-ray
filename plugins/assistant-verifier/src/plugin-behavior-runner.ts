@@ -639,8 +639,8 @@ import { writeSync } from 'node:fs'
 import { pathToFileURL } from 'node:url'
 import { Context, Service } from '@deepseek-ai/cordis'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
-import ToolRuntime, { projectToolSchema } from '@deepseek-ai/dsh-tools'
-import { ToolExecutionPipeline, executeToolBatch } from '@deepseek-ai/dsh-tools/pipeline'
+import ToolRuntime from '@deepseek-ai/dsh-tools'
+import { NativeToolRegistry } from '@deepseek-ai/dsh-tools/pipeline'
 
 const safeTool = /^[a-z][a-z0-9_-]{0,95}$/
 const safeEnum = /^[A-Za-z0-9_.:-]{1,64}$/
@@ -694,6 +694,10 @@ class TypertSeam extends Service {
     }, 'typert.register()')
   }
 }
+class SessionProjectionsSeam extends Service {
+  constructor(c) { super(c, 'sessionProjections') }
+  register(def) { return Promise.resolve({ stateOf: () => def.init, dispose: () => {} }) }
+}
 try {
   const chunks = []
   let total = 0
@@ -711,13 +715,10 @@ try {
   const meta = request.meta ?? { pkg: {}, patch: { inject: [], config: {} } }
   const pkg = meta.pkg ?? {}, patch = meta.patch ?? { inject: [], config: {} }
   ctx = new Context()
+  new SessionProjectionsSeam(ctx)
   await ctx.plugin(SystemPrompt, { includeHarnessIdentity: false, includeRuntimeContext: false, personaPrefix: '' })
   await ctx.plugin(ToolRuntime)
-  const pipeline = new ToolExecutionPipeline(ctx)
-  ctx.tools.setExecutor({
-    describe: tools => ({ schemas: tools.map(definition => projectToolSchema(definition, false)) }),
-    execute: input => executeToolBatch(input, pipeline, () => 1),
-  })
+  ctx.tools.setRoot(new NativeToolRegistry())
   const mod = await import(pathToFileURL(request.entry).href)
   const target = mod.default ?? mod
   const declaredInject = [...new Set([

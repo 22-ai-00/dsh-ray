@@ -111,13 +111,15 @@ export async function runNativeMemoryReview(ctx: Context, input: {
         agentCtx.effect(() => installModelSelection(agentCtx), 'memory-review.model')
         agent.model.select(nativeModel)
         agentCtx.tools.restrict({ allow: [] })
-        if (typeof agentCtx.tools.setExecutor === 'function') {
-          agentCtx.tools.setExecutor({
-            describe: () => ({ schemas: [] }),
-            execute: async () => { throw new Error('tools forbidden in isolated review/extraction turn') },
+        if (typeof agentCtx.tools.setRoot === 'function') {
+          agentCtx.tools.setRoot({
+            register: () => { throw new Error('tools forbidden in isolated review/extraction turn') },
+            include: () => () => {},
+            get: () => undefined,
+            getAll: () => [],
           })
         }
-        if (agentCtx.tools.schemas(agent).length !== 0) throw new Error('memory review tools are not empty')
+        if (agentCtx.tools.getAll(agent).length !== 0) throw new Error('memory review tools are not empty')
         agentCtx.tools.guard(() => {
           violated = true; agent.cancel({ kind: 'hook', reason: 'memory-review-tool-rejected' })
           throw new Error('memory review tools forbidden')
@@ -125,16 +127,14 @@ export async function runNativeMemoryReview(ctx: Context, input: {
         agentCtx.on('system-prompt/assemble', async (_assembly, context, next) => {
           const assembly = await next()
           if (context.agent !== agent) return assembly
-          // 0.2.2: tool declarations are owned by the selected ToolExecutor; this scope
-          // already restricts the registry to an empty surface.
-          return { sections: [{ name: 'memory-review', text: prompt }], contexts: [], variables: {} }
+          return { sections: [{ order: 0, name: 'memory-review', text: prompt }], contexts: [], variables: {} }
         })
         agentCtx.on('llm/stream', async function* (options: GenerateOptions, next: () => AsyncIterable<StreamChunk>) {
           if (options.sessionId !== agent.session.id) { yield* next(); return }
           assertCurrent(); signal.throwIfAborted()
           if (calls !== 0 || options.provider !== model.provider || options.model !== model.model
             || options.reasoningEffort !== model.reasoningEffort || options.maxTokens !== config.maxOutputTokens
-            || (options.tools?.length ?? 0) !== 0 || agentCtx.tools.schemas(agent).length !== 0
+            || (options.tools?.length ?? 0) !== 0 || agentCtx.tools.getAll(agent).length !== 0
             || options.system !== undefined || !matchesIsolatedModelMessages(options.messages,
               { system: prompt, user: data, workspace: request.owner.workspace })
             || Buffer.byteLength(JSON.stringify(options.messages)) > config.maxInputBytes) {

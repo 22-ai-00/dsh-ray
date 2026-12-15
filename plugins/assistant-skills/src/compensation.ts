@@ -2,7 +2,7 @@ import { constants as fsConstants } from 'node:fs'
 import { lstat, mkdir, open, readFile, realpath, unlink } from 'node:fs/promises'
 import { dirname, isAbsolute, relative, resolve, sep } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
-import { ToolCallId } from '@deepseek-ai/dsh-llm/brand'
+import { ToolCallId } from '@deepseek-ai/dsh-llm'
 import type { ToolRunContext } from '@deepseek-ai/dsh-tools'
 import type { GoalScope } from '@dsh-ray/assistant-goals'
 import { acceptanceDigest } from '@dsh-ray/task-acceptance-contract'
@@ -595,8 +595,8 @@ export async function compensateFailedSkillRun(input: {
               const result = await runAsync(executeNestedTool(input.toolsCtx, {
                 callId: ToolCallId(`${input.exec.callId}:skill-comp:${step.id}${callSuffix}`),
                 rootCallId: input.exec.rootCallId,
-                parent: input.exec.token,
-                ...(input.exec.toolSet === undefined ? {} : { toolSet: input.exec.toolSet }),
+                parent: { token: input.exec.token, host: input.exec.host },
+                ...(input.exec.toolStep === undefined ? {} : { toolStep: input.exec.toolStep }),
                 agent: input.exec.agent,
                 name: 'write',
                 arguments: { file_path: entry.filePath, content: entry.content ?? '' },
@@ -771,8 +771,8 @@ export async function compensateFailedSkillRun(input: {
         const result = await runAsync(executeNestedTool(input.toolsCtx, {
           callId: ToolCallId(`${input.exec.callId}:skill-comp:${step.id}`),
           rootCallId: input.exec.rootCallId,
-          parent: input.exec.token,
-          ...(input.exec.toolSet === undefined ? {} : { toolSet: input.exec.toolSet }),
+          parent: { token: input.exec.token, host: input.exec.host },
+          ...(input.exec.toolStep === undefined ? {} : { toolStep: input.exec.toolStep }),
           agent: input.exec.agent,
           name: spec.toolName,
           arguments: spec.arguments,

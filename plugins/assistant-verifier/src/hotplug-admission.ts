@@ -639,7 +639,8 @@ try {
     throw new Error('Plugin ' + slug + '@' + version + ' failed independent verifier trial')
   }
   const isolateSym = symbols?.isolate ?? Symbol.for('cordis.isolate')
-  const store = trialCtx.root?.[isolateSym] ?? {}
+  const rootSym = symbols?.root ?? Symbol.for('cordis.root')
+  const store = (trialCtx[rootSym] ?? trialCtx)?.[isolateSym] ?? {}
   const observedServices = Object.keys(store)
     .filter(k => k !== 'tools' && k !== 'subprocess' && k !== 'shell' && k !== 'rayPluginState' && !Object.prototype.hasOwnProperty.call(stubServices ?? {}, k))
     .sort()

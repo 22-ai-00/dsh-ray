@@ -5,10 +5,54 @@ import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { SessionId, SessionLogOffset } from '@deepseek-ai/dsh-session'
 import { appendDelegatedPolicyOverrides, applyChildComposition, assertSubagentMaxDepth, captureDelegatedPolicyOverrides, childSessionMeta, finalAssistantOutput, resolveChildAgentOptions, resolveChildDepth } from '@deepseek-ai/dsh-subagent'
 import type { ResolvedSubagentStartRequest, SubagentRun, SubagentStopReason } from '@deepseek-ai/dsh-subagent'
-import { projectToolSchema } from '@deepseek-ai/dsh-tools'
-import { ToolExecutionPipeline, executeToolBatch } from '@deepseek-ai/dsh-tools/pipeline'
+import type { ToolDefinition, ToolRegistry } from '@deepseek-ai/dsh-tools'
 import { STRATEGY_PROVIDER } from './strategy-identity.js'
 import { isForbiddenStrategyTool } from './strategy-router.js'
+
+export function visibleRegisteredToolNames(agent: Agent): readonly string[] | undefined {
+  const tools = agent.ctx.get('tools')
+  if (tools === undefined) return undefined
+  const registrations = (tools as unknown as { readonly registrations?: Pick<ToolRegistry, 'getAll'> }).registrations
+  const definitions = typeof registrations?.getAll === 'function'
+    ? registrations.getAll(agent)
+    : tools.getAll(agent)
+  return definitions.map(item => item.name)
+}
+
+function createFilteredNativeRoot(
+  allowed: ReadonlySet<string>,
+  options?: { readonly allowLookupWhenEmpty?: boolean },
+): ToolRegistry {
+  const sources: Array<Pick<ToolRegistry, 'get' | 'getAll'>> = []
+  return {
+    register() { throw new Error('assistant-goals: direct registration unsupported on strategy root') },
+    include(source) {
+      sources.push(source)
+      return () => {
+        const index = sources.indexOf(source)
+        if (index >= 0) sources.splice(index, 1)
+      }
+    },
+    get(name, scope) {
+      if (allowed.size === 0 ? options?.allowLookupWhenEmpty !== true : !allowed.has(name)) return undefined
+      for (const source of sources) {
+        const definition = source.get(name, scope)
+        if (definition !== undefined) return definition
+      }
+      return undefined
+    },
+    getAll(scope) {
+      if (allowed.size === 0) return []
+      const seen = new Map<string, ToolDefinition>()
+      for (const source of sources) {
+        for (const definition of source.getAll(scope)) {
+          if (allowed.has(definition.name)) seen.set(definition.name, definition)
+        }
+      }
+      return [...seen.values()]
+    },
+  }
+}
 
 export interface StrategyOneShotToolPolicy {
   readonly allow: readonly string[]
@@ -41,7 +85,7 @@ export async function startStrategyOneShot(
     : (toolPolicy?.allow ?? [])
   const handle = await request.parent.ctx.agents.create({
     sessionId: id,
-    meta: childSessionMeta(request.parent, depth, false),
+    meta: childSessionMeta(request.parent, depth),
     agentOptions: resolveChildAgentOptions(request.parent, request.agentOptions, depth),
     signal: request.signal,
     setup(childCtx, child) {
@@ -50,31 +94,19 @@ export async function startStrategyOneShot(
       if (requestedAllow.length === 0) {
         applyChildComposition(childCtx, request.parent, { persona: `${STRATEGY_PROVIDER}:${request.label}`, toolFilter: { allow: [] } })
         if (childCtx.get('tools') !== undefined && toolsCtx !== undefined) {
-          // Keep zero model-visible schemas (including overriding parent PtcExecutor)
-          // while routing any rejected tool call through ToolExecutionPipeline so
-          // tools/pre-execute and tools/result still fire.
-          const pipeline = new ToolExecutionPipeline(toolsCtx)
-          childCtx.tools.setExecutor({
-            describe: () => ({ schemas: [] }),
-            execute: batch => executeToolBatch(batch, pipeline, () => 1),
-          })
+          // Keep zero model-visible schemas (including overriding parent PTC root)
+          // while letting ToolsService.execute route calls through tools/pre-execute & tools.guard.
+          childCtx.tools.setRoot(createFilteredNativeRoot(new Set(), { allowLookupWhenEmpty: true }))
         }
       } else {
         applyChildComposition(childCtx, request.parent, { persona: `${STRATEGY_PROVIDER}:${request.label}` })
         if (childCtx.get('tools') !== undefined) {
-          const parentVisible = new Set(request.parent.ctx.tools.definitions(request.parent).map(item => item.name))
-          const childVisible = new Set(childCtx.tools.definitions(child).map(item => item.name))
+          const parentVisible = new Set(visibleRegisteredToolNames(request.parent) ?? [])
+          const childVisible = new Set(visibleRegisteredToolNames(child) ?? [])
           const effectiveAllow = requestedAllow.filter(name => parentVisible.has(name) && childVisible.has(name) && !isForbiddenStrategyTool(name))
           childCtx.tools.restrict({ allow: effectiveAllow })
           if (toolsCtx !== undefined) {
-            const allowedSet = new Set(effectiveAllow)
-            const pipeline = new ToolExecutionPipeline(toolsCtx)
-            childCtx.tools.setExecutor({
-              describe: tools => allowedSet.size === 0
-                ? { schemas: [] }
-                : { schemas: tools.filter(definition => allowedSet.has(definition.name)).map(definition => projectToolSchema(definition, false)) },
-              execute: batch => executeToolBatch(batch, pipeline, () => 1),
-            })
+            childCtx.tools.setRoot(createFilteredNativeRoot(new Set(effectiveAllow)))
           }
         }
       }

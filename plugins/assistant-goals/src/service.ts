@@ -28,6 +28,7 @@ import type { DeliveryGoalWakeInput } from '@dsh-ray/assistant-delivery'
 import { GoalOutcomeRuntime, type GoalOutcomeView } from './outcome.js'
 import type { GoalOutcomeAssessment } from './outcome-store.js'
 import { GoalStrategyRuntime, validateGoalStrategyConfig, validateGoalStrategyInput, type GoalStrategyConfigInput } from './strategy.js'
+import { visibleRegisteredToolNames } from './strategy-one-shot.js'
 import { extractRecentSessionToolOutcomes, type StrategyRoutingDecision } from './strategy-router.js'
 import type { StrategyAdviceDefinitionSummary, StrategyOutcomeTelemetry } from './strategy-store.js'
 import { buildGoalStrategyHistory, type GoalStrategyHistory } from './strategy-feedback.js'
@@ -519,7 +520,7 @@ export class AssistantGoalsService extends Service {
                 ...(lastAchieved?.execution ? { sinceTime: lastAchieved.execution.completedAt } : {}),
                 ...(lastAchievedRun === undefined ? {} : { afterGoalRound: lastAchievedRun.intent.admission.round }),
               }),
-              availableTools: parent.ctx.get('tools')?.definitions(parent).map(item => item.name),
+              availableTools: visibleRegisteredToolNames(parent),
             }),
           }
         },

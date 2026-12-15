@@ -201,7 +201,7 @@ export interface UpgradeDeps {
 const DEFAULT_REGISTRY_URL = 'https://registry.npmjs.org'
 const REGISTRY_TIMEOUT_MS = 8_000
 const SEMVER_RE = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/u
-const FROZEN_DSH_SELECTOR = '0.2.2-rc.5'
+const FROZEN_DSH_SELECTOR = '0.3.0-rc.2'
 const PROFILE_BACKUP_FILES = [
   'cordis.patch.yml',
   'package.json',
@@ -2156,7 +2156,7 @@ export async function runUpgrade(
   if (options.dshVersion !== undefined && (!explicitDshVersion || !SEMVER_RE.test(explicitDshVersion))) {
     blockedReasons.push(`无效的 Host 目标版本号：${options.dshVersion}`)
   } else if (explicitDshVersion && !isSupportedCandidateVersion(explicitDshVersion) && !deps.upgradeHost) {
-    blockedReasons.push(`不支持的 Host 目标版本 ${explicitDshVersion}：当前仅支持 >=0.2.2-rc.5 <0.3.0（已验证基线 ${FROZEN_DSH_SELECTOR}）`)
+    blockedReasons.push(`不支持的 Host 目标版本 ${explicitDshVersion}：当前仅支持 >=0.3.0-rc.2 <0.4.0（已验证基线 ${FROZEN_DSH_SELECTOR}）`)
   }
   if (explicitDshVersion && boundHostStatus === 'missing' && !deps.upgradeHost) {
     blockedReasons.push('现有 Home 没有私有 Host 绑定；不能用 --dsh-version 修改全局 Host。')

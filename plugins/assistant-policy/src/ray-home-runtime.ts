@@ -2070,13 +2070,13 @@ export class RayHomeRuntime {
             event: 'system-prompt/assemble',
             listener: (
               assembly: {
-                sections: Array<{ name: string; text: string; interpolate?: boolean }>
+                sections: Array<{ name: string; order?: number; text: string; interpolate?: boolean }>
                 contexts: unknown[]
                 variables: Record<string, string | undefined>
               },
               context: { agent?: unknown; scope?: unknown },
               next: () => Promise<{
-                sections: Array<{ name: string; text: string; interpolate?: boolean }>
+                sections: Array<{ name: string; order?: number; text: string; interpolate?: boolean }>
                 contexts: unknown[]
                 variables: Record<string, string | undefined>
               }>,
@@ -2105,8 +2105,12 @@ export class RayHomeRuntime {
             const sections = nextAssembly.sections
               .map((section, idx) => (idx === prefixIdx ? { ...section, text: rewrittenPrefix } : section))
               .filter(section => section.name !== 'ray:model-identity-tail')
+            const maxOrder = sections.reduce((max, section) => (
+              typeof section.order === 'number' && Number.isFinite(section.order) ? Math.max(max, section.order) : max
+            ), 10_000)
             sections.push({
               name: 'ray:model-identity-tail',
+              order: maxOrder + 1,
               text: 'Current runtime model: {{model}}.',
             })
             return { ...nextAssembly, sections }

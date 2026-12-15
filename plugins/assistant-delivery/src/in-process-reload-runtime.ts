@@ -6,7 +6,7 @@ import {
 import { readFile } from 'node:fs/promises'
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
-import type { Context } from '@deepseek-ai/cordis'
+import { Context } from '@deepseek-ai/cordis'
 
 /**
  * Host-side adapter for the control plane's in-process reload protocol.
@@ -909,7 +909,7 @@ export function createInProcessReloadRuntime(ctx: Context, options: InProcessRel
     detach: () => void
   } {
     const errors: string[] = []
-    const rootLogger = (ctx.root as unknown as {
+    const rootLogger = (ctx[Context.root] as unknown as {
       logger?: { exporter?: (exporter: { levels: Record<string, number>; export: (msg: {
         type?: string
         level?: number

@@ -7,11 +7,13 @@ import { Context } from '@deepseek-ai/cordis'
 import AgentLoop from '@deepseek-ai/dsh-agent-loop'
 import { AgentRegistry } from '@deepseek-ai/dsh-agent'
 import { LlmAdapter, LlmRuntime, createUserMessage, isAgentLoopRequest, type GenerateOptions, type TokenUsage } from '@deepseek-ai/dsh-llm'
-import { SessionId, SessionStore } from '@deepseek-ai/dsh-session'
+import { SessionId } from '@deepseek-ai/dsh-session'
+import SessionStore from '@deepseek-ai/dsh-session-store'
+import PersistedSessionDataService from '@deepseek-ai/dsh-session-data-persisted'
 import { SessionProjectionRegistry } from '@deepseek-ai/dsh-session-projection'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import ToolRuntime from '@deepseek-ai/dsh-tools'
-import * as NativeToolExecutor from '@deepseek-ai/dsh-tool-executor-native'
+import * as NativeToolRegistry from '@deepseek-ai/dsh-tool-registry-native'
 import { acceptanceCanonicalJson, acceptanceDigest } from '@dsh-ray/task-acceptance-contract'
 import { developmentCases, developmentDataset, developmentPrompt, judgeDevelopmentResponse } from './corpus.js'
 import { familiesDevelopmentCases, familiesDevelopmentDataset, judgeFamiliesDevelopmentResponse } from './families-corpus.js'
@@ -390,10 +392,11 @@ export function createNativeBenchmarkExecutor(raw: NativeBenchmarkConfig, factor
 
       await ctx.plugin(LlmRuntime)
       await ctx.plugin(SessionStore)
-      new SessionProjectionRegistry(ctx)
+      await ctx.plugin(PersistedSessionDataService)
+      await ctx.plugin(SessionProjectionRegistry)
       await ctx.plugin(SystemPrompt, { includeHarnessIdentity: false, includeRuntimeContext: hasRuntimeContext, personaPrefix: '' })
       await ctx.plugin(ToolRuntime)
-      await ctx.plugin(NativeToolExecutor)
+      await ctx.plugin(NativeToolRegistry)
       await ctx.plugin(AgentRegistry)
       await ctx.plugin(AgentLoop, { agents: [] })
 

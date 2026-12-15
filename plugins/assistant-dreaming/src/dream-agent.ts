@@ -187,7 +187,7 @@ export async function runDreamAgent(input: DreamAgentInput): Promise<DreamAgentR
     Math.max(0, input.deadlineAt - Date.now()))
   timer.unref?.()
   const combined = AbortSignal.any([input.signal, deadline.signal])
-  const globalNames = tools.schemas().map(schema => schema.name)
+  const globalNames = tools.getAll().map(def => def.name)
   let handle: AgentHandle | undefined
   let modelCalls = 0
   let toolCalls = 0
@@ -294,7 +294,7 @@ export async function runDreamAgent(input: DreamAgentInput): Promise<DreamAgentR
         }
         const denied = globalNames.filter(name => !allowedTools.has(name))
         if (denied.length > 0) agentCtx.tools.restrict({ deny: denied })
-        const surface = agentCtx.tools.schemas(agent)
+        const surface = agentCtx.tools.getAll(agent)
         if (surface.length !== allowedTools.size || surface.some(item => !allowedTools.has(item.name))) {
           throw new Error('assistant-dreaming: dream Agent tool surface is not exactly the frozen allowlist')
         }

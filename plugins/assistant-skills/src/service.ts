@@ -1,6 +1,6 @@
 import { Context, Service } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import { ToolCallId } from '@deepseek-ai/dsh-llm/brand'
+import { ToolCallId } from '@deepseek-ai/dsh-llm'
 import type { ToolExecution, ToolRunContext } from '@deepseek-ai/dsh-tools'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { buildGitConfigNeutralizationArgs, buildSanitizedGitEnv, registerCatalogAwareTool } from '@dsh-ray/assistant-growth-contract'
@@ -2682,8 +2682,8 @@ export class AssistantSkillsService extends Service {
           const observed = await settle(executeNestedTool(this.#toolsCtx, {
             callId: ToolCallId(`${exec.callId}:skill-observation:${index + 1}`),
             rootCallId: exec.rootCallId,
-            parent: exec.token,
-            ...(exec.toolSet === undefined ? {} : { toolSet: exec.toolSet }),
+            parent: { token: exec.token, host: exec.host },
+            ...(exec.toolStep === undefined ? {} : { toolStep: exec.toolStep }),
             agent: exec.agent!,
             name: 'read',
             arguments: { file_path: observation.filePath, limit: 1 },
@@ -2735,8 +2735,8 @@ export class AssistantSkillsService extends Service {
         const result = await settle(executeNestedTool(this.#toolsCtx, {
           callId: ToolCallId(`${exec.callId}:skill:${index + 1}`),
           rootCallId: exec.rootCallId,
-          parent: exec.token,
-          ...(exec.toolSet === undefined ? {} : { toolSet: exec.toolSet }),
+          parent: { token: exec.token, host: exec.host },
+          ...(exec.toolStep === undefined ? {} : { toolStep: exec.toolStep }),
           agent: exec.agent!,
           name: step.toolName,
           arguments: step.arguments,

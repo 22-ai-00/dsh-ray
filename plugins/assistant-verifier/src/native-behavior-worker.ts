@@ -251,17 +251,18 @@ try {
       }, 'typert.register()')
     }
   }
+  class SessionProjectionsSeam extends Service {
+    constructor(c) { super(c, 'sessionProjections') }
+    register(def) { return Promise.resolve({ stateOf: () => def.init, dispose: () => {} }) }
+  }
   const { default: SystemPrompt } = await import(pathToFileURL(approved.get('@deepseek-ai/dsh-system-prompt')).href)
-  const { default: ToolRuntime, projectToolSchema } = await import(pathToFileURL(approved.get('@deepseek-ai/dsh-tools')).href)
-  const { ToolExecutionPipeline, executeToolBatch } = await import(pathToFileURL(resolver.resolve('@deepseek-ai/dsh-tools/pipeline')).href)
+  const { default: ToolRuntime } = await import(pathToFileURL(approved.get('@deepseek-ai/dsh-tools')).href)
+  const { NativeToolRegistry } = await import(pathToFileURL(resolver.resolve('@deepseek-ai/dsh-tools/pipeline')).href)
   ctx = new Context()
+  new SessionProjectionsSeam(ctx)
   await ctx.plugin(SystemPrompt, { includeHarnessIdentity: false, includeRuntimeContext: false, personaPrefix: '' })
   await ctx.plugin(ToolRuntime)
-  const pipeline = new ToolExecutionPipeline(ctx)
-  ctx.tools.setExecutor({
-    describe: tools => ({ schemas: tools.map(definition => projectToolSchema(definition, false)) }),
-    execute: input => executeToolBatch(input, pipeline, () => 1),
-  })
+  ctx.tools.setRoot(new NativeToolRegistry())
   const module = await import(pathToFileURL(join(process.cwd(), request.entry)).href)
   const target = module.default ?? module
   const declaredInject = [...new Set([

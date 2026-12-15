@@ -139,12 +139,17 @@ export async function revalidateFileEvidence(
     if (!regularFile(before) || exec.signal.aborted) return false
     if (policy.authorizeAgent(agent, 'read', { kind: 'filesystem', id: processPath }).effect !== 'allow') return false
 
-    const pipeline = new ToolExecutionPipeline(ctx)
+    const pipeline = new ToolExecutionPipeline(ctx, {
+      get: (name, scope, toolStep) => {
+        const def = tools.get(name, scope)
+        return def !== undefined && (toolStep?.declares(def) ?? true) ? def : undefined
+      },
+    })
     const prepared = await pipeline.prepare({
       callId: ToolCallId(`${exec.callId}:evidence-revalidate`),
       rootCallId: exec.rootCallId,
-      parent: exec.token,
-      ...(exec.toolSet === undefined ? {} : { toolSet: exec.toolSet }),
+      parent: { token: exec.token, host: exec.host },
+      ...(exec.toolStep === undefined ? {} : { toolStep: exec.toolStep }),
       name: toolName,
       arguments: { ...replayedArguments(args), file_path: processPath },
       agent,

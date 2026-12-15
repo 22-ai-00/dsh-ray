@@ -4,8 +4,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import { installModelSelection, type Agent, type AgentHandle } from '@deepseek-ai/dsh-agent'
 import { ReasoningEffortId, type GenerateOptions, type StreamChunk } from '@deepseek-ai/dsh-llm'
 import { SessionId } from '@deepseek-ai/dsh-session'
-import { projectToolSchema } from '@deepseek-ai/dsh-tools'
-import { ToolExecutionPipeline, executeToolBatch } from '@deepseek-ai/dsh-tools/pipeline'
+import { projectToolSchema, type ToolDefinition, type ToolRegistry } from '@deepseek-ai/dsh-tools'
 import type { GoalScope, HostFailureTriggerEvidence, OwnerAuthorizedRepairInput, OwnerAuthorizedRepairResumeInput } from '@dsh-ray/assistant-goals'
 import type { AssistantGoalsService } from '@dsh-ray/assistant-goals'
 import type { AssistantPolicyService } from '@dsh-ray/assistant-policy'
@@ -208,26 +207,57 @@ export class OwnerRepairAgentRuntime {
 
   #checkRepairTools(agentCtx: Agent['ctx'], agent: Agent, input: OwnerRepairAgentInput): void {
     const allowed = new Set(input.allowedTools)
-    const globalNames = agentCtx.tools.schemas().map(schema => schema.name)
-    const mountedNames = agentCtx.tools.schemas(agent).map(schema => schema.name)
+    const globalNames = agentCtx.tools.getAll().map(def => def.name)
+    const mountedNames = agentCtx.tools.getAll(agent).map(def => def.name)
     for (const name of allowed) {
       if (!mountedNames.includes(name)) throw new Error(`assistant-skills: unknown repair allowlist tool: ${name}`)
     }
     const denied = globalNames.filter(name => !allowed.has(name))
     if (denied.length > 0) agentCtx.tools.restrict({ deny: denied })
-    if (typeof agentCtx.tools.setExecutor === 'function') {
-      const pipeline = new ToolExecutionPipeline(agentCtx)
-      agentCtx.tools.setExecutor({
-        describe: definitions => ({
-          schemas: definitions.filter(definition => allowed.has(definition.name)).map(definition => projectToolSchema(definition, false)),
-        }),
-        execute: batch => executeToolBatch(batch, pipeline, () => 10),
+    if (typeof agentCtx.tools.setRoot === 'function') {
+      const sources: Array<Pick<ToolRegistry, 'get' | 'getAll'>> = []
+      agentCtx.tools.setRoot({
+        register() { throw new Error('assistant-skills: direct registration unsupported on repair root') },
+        include(source) {
+          sources.push(source)
+          return () => {
+            const idx = sources.indexOf(source)
+            if (idx >= 0) sources.splice(idx, 1)
+          }
+        },
+        get(name, scope) {
+          // Keep get() resolving from sources while getAll() exposes only `allowed`
+          // so model steps never declare non-allowlisted tools (body cannot execute)
+          // and ToolsService.execute still routes calls through our monotonic guard.
+          for (const source of sources) {
+            const def = source.get(name, scope)
+            if (def !== undefined) return def
+          }
+          return undefined
+        },
+        getAll(scope) {
+          const seen = new Map<string, ToolDefinition>()
+          for (const source of sources) {
+            for (const def of source.getAll(scope)) {
+              if (allowed.has(def.name)) seen.set(def.name, def)
+            }
+          }
+          return [...seen.values()]
+        },
       })
     }
-    this.#toolSchemaDigests.set(String(agent.session.id), acceptanceDigest(agentCtx.tools.schemas(agent).filter(tool => allowed.has(tool.name)).sort((a, b) => a.name.localeCompare(b.name))))
-    // Pinned DSH restrict() masks globals only; mounting a scoped executor on
-    // agentCtx additionally filters preset/own tool schemas in describe(), and
-    // the monotonic guard below enforces the frozen allowlist at execution.
+    this.#toolSchemaDigests.set(
+      String(agent.session.id),
+      acceptanceDigest(
+        agentCtx.tools.getAll(agent)
+          .filter(tool => allowed.has(tool.name))
+          .map(def => projectToolSchema(def, false))
+          .sort((a, b) => a.name.localeCompare(b.name)),
+      ),
+    )
+    // Pinned DSH restrict() masks globals only; mounting a scoped root registry on
+    // agentCtx additionally filters preset/own tool entries, and the monotonic
+    // guard below enforces the frozen allowlist at execution.
   }
 
   #setupRepairAgent(agentCtx: Agent['ctx'], agent: Agent, input: OwnerRepairAgentInput, combined: AbortSignal, timer: ReturnType<typeof setTimeout>): void {
