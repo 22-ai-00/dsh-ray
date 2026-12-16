@@ -356,7 +356,7 @@ export function registerMemoryTools(ctx: Context, service: PersonalMemoryService
       authorize: (exec: Parameters<PersonalMemoryService['hasCurrentOwnerToolProof']>[0]) => boolean,
       options?: { denialReason?: string },
     ) => void
-    markCallTaint?: (sessionId: string, callId: string, source: 'recalled-episode') => void
+    markCallTaint?: (sessionId: string, callId: string, source: 'recalled-episode' | 'untrusted-tool') => void
   } | undefined
   try { policy?.registerPreauthorizedTool?.(ctx, manage, exec => service.hasCurrentOwnerToolProof(exec)) }
   catch (error) {
@@ -451,12 +451,15 @@ export function registerMemoryTools(ctx: Context, service: PersonalMemoryService
   if (service.episodicRuntime() !== undefined) {
     const episodeRecall = defineTool({
       name: 'episode_recall',
-      description: 'Search and retrieve exact verbatim historical turns and cross-channel episodes from Ray life-stream archive when earlier conversation turns were pruned from the active surface.',
+      description: 'Search and retrieve exact verbatim historical turns and cross-channel episodes from Ray life-stream archive, or read bounded slices of trimmed tool output from the current session via event_seq.',
       parameters: {
         query: { type: 'string' },
         episode_id: { type: 'string' },
         channel: { type: 'string' },
         limit: { type: 'integer' },
+        event_seq: { type: 'integer' },
+        offset: { type: 'integer' },
+        max_chars: { type: 'integer' },
       },
       output: {
         schema: {
@@ -498,11 +501,56 @@ export function registerMemoryTools(ctx: Context, service: PersonalMemoryService
                 },
               },
             },
+            toolOutput: {
+              type: 'object',
+              additionalProperties: false,
+              properties: {
+                status: { type: 'string', required: true, enum: ['available', 'unavailable'] },
+                eventSeq: { type: 'integer', required: true },
+                toolName: { type: 'string' },
+                callId: { type: 'string' },
+                text: { type: 'string' },
+                offset: { type: 'integer' },
+                nextOffset: { type: 'integer' },
+                totalChars: { type: 'integer' },
+                tainted: { type: 'boolean' },
+                matchFound: { type: 'boolean' },
+              },
+            },
           },
         },
         render: (_args, value) => [{ type: 'text', text: renderUntrustedJson('episode_recall_results', value) }],
       },
       async execute(args, exec) {
+        if (args.event_seq !== undefined) {
+          const toolResult = service.episodicRecallToolOutput(exec.agent, {
+            eventSeq: args.event_seq,
+            ...(args.offset === undefined ? {} : { offset: args.offset }),
+            ...(args.max_chars === undefined ? {} : { maxChars: args.max_chars }),
+            ...(args.query === undefined ? {} : { query: args.query }),
+          })
+          if (toolResult.status === 'available' && toolResult.tainted && exec.agent?.session) {
+            policy?.markCallTaint?.(String(exec.agent.session.id), String(exec.callId), 'untrusted-tool')
+          }
+          return {
+            episodes: [],
+            turns: [],
+            toolOutput: toolResult.status === 'unavailable'
+              ? { status: 'unavailable' as const, eventSeq: toolResult.eventSeq }
+              : {
+                  status: 'available' as const,
+                  eventSeq: toolResult.eventSeq,
+                  toolName: toolResult.toolName,
+                  callId: toolResult.callId,
+                  text: toolResult.text,
+                  offset: toolResult.offset,
+                  ...(toolResult.nextOffset === null ? {} : { nextOffset: toolResult.nextOffset }),
+                  totalChars: toolResult.totalChars,
+                  tainted: toolResult.tainted,
+                  ...(toolResult.matchFound === undefined ? {} : { matchFound: toolResult.matchFound }),
+                },
+          }
+        }
         const result = service.episodicRecall(exec.agent, {
           ...(args.query === undefined ? {} : { query: args.query }),
           ...(args.episode_id === undefined ? {} : { episodeId: args.episode_id }),

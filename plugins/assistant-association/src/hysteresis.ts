@@ -393,10 +393,15 @@ export function applyHysteresisAndFormat(input: {
   )
   if (
     !hadInvalidation
-    && input.sameTurnUnchangedCue === true
     && state.retainedBlock !== ''
     && selected.length === state.retainedItems.size
-    && selected.every((entry) => state.retainedItems.has(entry.item.id))
+    && (
+      (input.sameTurnUnchangedCue === true && selected.every((entry) => state.retainedItems.has(entry.item.id)))
+      || selected.every((entry) => {
+        const retained = state.retainedItems.get(entry.item.id)
+        return retained !== undefined && retained.line === entry.line
+      })
+    )
   ) {
     state.retainedDirty = false
     return {

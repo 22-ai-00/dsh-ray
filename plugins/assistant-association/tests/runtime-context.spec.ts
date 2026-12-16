@@ -674,4 +674,159 @@ describe('assistant-association runtime-context integration (ReactLoopAgent)', (
     expect(stepNum).toBe(5)
     expect(runtimeMessages).toHaveLength(1)
   })
+
+  test('applyHysteresisAndFormat holds retainedBlock verbatim when re-scoring produces identical items in swapped order', async () => {
+    const { applyHysteresisAndFormat } = await import('../src/hysteresis.js')
+    const { createAgentAssocState } = await import('../src/cues.js')
+    const { buildMemoryIndex } = await import('../src/index-memory.js')
+
+    const ownerScope = {
+      mode: 'delivery' as const,
+      ownerScopeKey: 'delivery:test-digest-hyst',
+      principalId: 'owner-1',
+      principalDigest: 'test-digest-hyst',
+      principalRecordId: null,
+      principalVersion: null,
+      workspace: '/tmp/ws',
+      agentPreset: 'primary',
+    }
+    const index = buildMemoryIndex({
+      nodes: [
+        {
+          id: 'a:m-tie-a',
+          kind: 'memory',
+          sourcePlugin: 'personal-memory',
+          sourceRef: 'm-tie-a',
+          ownerScopeKey: ownerScope.ownerScopeKey,
+          ownerMode: ownerScope.mode,
+          scopeMode: 'user-global',
+          workspace: ownerScope.workspace,
+          agentPreset: ownerScope.agentPreset,
+          title: 'Alpha orca guide for channel pairing',
+          trust: 'trusted',
+          sensitivity: 'private',
+          entities: ['orca'],
+          tokens: ['orca', 'alpha'],
+          expiresAt: null,
+          updatedAt: 1_700_000_001_000,
+        },
+        {
+          id: 'a:m-tie-b',
+          kind: 'memory',
+          sourcePlugin: 'personal-memory',
+          sourceRef: 'm-tie-b',
+          ownerScopeKey: ownerScope.ownerScopeKey,
+          ownerMode: ownerScope.mode,
+          scopeMode: 'user-global',
+          workspace: ownerScope.workspace,
+          agentPreset: ownerScope.agentPreset,
+          title: 'Beta orca guide for channel pairing',
+          trust: 'trusted',
+          sensitivity: 'private',
+          entities: ['orca'],
+          tokens: ['orca', 'beta'],
+          expiresAt: null,
+          updatedAt: 1_700_000_002_000,
+        },
+        {
+          id: 'a:m-tie-c',
+          kind: 'memory',
+          sourcePlugin: 'personal-memory',
+          sourceRef: 'm-tie-c',
+          ownerScopeKey: ownerScope.ownerScopeKey,
+          ownerMode: ownerScope.mode,
+          scopeMode: 'user-global',
+          workspace: ownerScope.workspace,
+          agentPreset: ownerScope.agentPreset,
+          title: 'Gamma orca challenger below top-2 after re-score',
+          trust: 'trusted',
+          sensitivity: 'private',
+          entities: ['orca'],
+          tokens: ['orca', 'gamma'],
+          expiresAt: null,
+          updatedAt: 1_700_000_003_000,
+        },
+      ],
+      edges: [],
+    })
+
+    const state = createAgentAssocState()
+    const itemA = {
+      slot: 0,
+      id: 'a:m-tie-a',
+      kind: 'memory' as const,
+      title: 'Alpha orca guide for channel pairing',
+      reason: 'topic overlap',
+      trust: 'trusted' as const,
+      sensitivity: 'private' as const,
+      score: 0.80,
+      hop: 0,
+      sourcePlugin: 'personal-memory',
+      updatedAt: 1_700_000_001_000,
+    }
+    const itemB = {
+      slot: 1,
+      id: 'a:m-tie-b',
+      kind: 'memory' as const,
+      title: 'Beta orca guide for channel pairing',
+      reason: 'topic overlap',
+      trust: 'trusted' as const,
+      sensitivity: 'private' as const,
+      score: 0.50,
+      hop: 0,
+      sourcePlugin: 'personal-memory',
+      updatedAt: 1_700_000_002_000,
+    }
+    const itemC = {
+      slot: 2,
+      id: 'a:m-tie-c',
+      kind: 'memory' as const,
+      title: 'Gamma orca challenger below top-2 after re-score',
+      reason: 'entity match',
+      trust: 'trusted' as const,
+      sensitivity: 'private' as const,
+      score: 0.60,
+      hop: 0,
+      sourcePlugin: 'personal-memory',
+      updatedAt: 1_700_000_003_000,
+    }
+
+    const first = applyHysteresisAndFormat({
+      state,
+      index,
+      ownerScope,
+      candidates: [itemA, itemB],
+      maxItems: 2,
+      minItems: 2,
+      maxContextTokens: 400,
+      hysteresisDelta: 0.15,
+      allowLowTrust: false,
+      allowSensitive: false,
+      nowMs: 1_700_000_010_000,
+    })
+    expect(first.triggeredRefresh).toBe(true)
+
+    // Step 2: itemC (0.60 > minInjectedScore 0.50 * 1.15 = 0.575) triggers re-scoring,
+    // while itemB rises to 0.85 above itemA (0.72 after decay) so [itemB, itemA] beat itemC
+    // in swapped order with identical rendered lines -> must hold retainedBlock verbatim.
+    const second = applyHysteresisAndFormat({
+      state,
+      index,
+      ownerScope,
+      candidates: [
+        { ...itemB, score: 0.85 },
+        { ...itemA, score: 0.70 },
+        itemC,
+      ],
+      maxItems: 2,
+      minItems: 2,
+      maxContextTokens: 400,
+      hysteresisDelta: 0.15,
+      allowLowTrust: false,
+      allowSensitive: false,
+      nowMs: 1_700_000_012_000,
+    })
+    expect(second.triggeredRefresh).toBe(false)
+    expect(second.block).toBe(first.block)
+  })
 })

@@ -81,8 +81,10 @@ describe('mid-turn error classification and non-replay notices', () => {
       error: new Error('prompt-limit: payload exceeded 184320 bytes'),
     })
     expect(promptLimit).toEqual({ code: 'agent-turn-prompt-limit', matchedSpecific: true })
-    expect(interruptedTurnNoticeForFailureCode(promptLimit.code)).toContain('/compact')
+    expect(interruptedTurnNoticeForFailureCode(promptLimit.code)).toContain('无需手动管理上下文')
+    expect(interruptedTurnNoticeForFailureCode(promptLimit.code)).toContain('自动上下文裁剪')
     expect(interruptedTurnNoticeForFailureCode(promptLimit.code)).toContain('缩小单次读取的文件范围')
+    expect(interruptedTurnNoticeForFailureCode(promptLimit.code)).not.toContain('/compact')
 
     const rate = classifyMidTurnFailure({
       error: Object.assign(new Error('rate limit exceeded 429'), { status: 429 }),

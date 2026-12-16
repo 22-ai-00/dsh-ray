@@ -13742,8 +13742,8 @@ test.each([
     name: 'prompt byte limit mid-turn error',
     streamError: new Error('prompt-limit: prompt exceeds 184320 bytes'),
     expectedCode: 'agent-turn-prompt-limit',
-    expectedSnippet: '/compact',
-    forbiddenSnippet: '184320 bytes',
+    expectedSnippet: '无需手动管理上下文',
+    forbiddenSnippet: '/compact',
   },
 ] as const)('notifies owner cleanly without replay on non-timeout dispatched $name', async ({
   streamError,

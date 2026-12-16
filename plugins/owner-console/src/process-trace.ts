@@ -393,6 +393,10 @@ export function extractToolTargetHint(toolName: string, rawArgs: string | undefi
     || cleanName === 'search_web'
     || cleanName === 'work_item_recall') {
     const query = typeof args.query === 'string' ? sanitizeInline(args.query) : ''
+    if (cleanName === 'episode_recall' && typeof args.event_seq === 'number' && Number.isSafeInteger(args.event_seq)) {
+      const seqLabel = `#${args.event_seq}`
+      return query === '' ? seqLabel : clipChars(`${seqLabel} ${query}`, MAX_HINT_CHARS)
+    }
     return query === '' ? undefined : clipChars(query, MAX_HINT_CHARS)
   }
   if (cleanName === 'read'

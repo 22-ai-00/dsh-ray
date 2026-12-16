@@ -229,7 +229,7 @@ function buildClassifiedAgentTurnNotice(
     case 'agent-turn-provider-aborted':
       return `这次执行在外部运行器 / ACP 或模型流中途被中止，当前已停止等待，不会自动重跑；${clause}。请发送 /status 检查会话状态，使用 /model 切换模型，或核对后重新发起任务。`
     case 'agent-turn-prompt-limit':
-      return `这次执行因上下文或单次提示词体积超出模型上限而中断，不会自动重跑；${clause}。请缩小单次读取的文件范围或拆分任务，使用 /compact 压缩上下文，也可用 /model 切换到更大上下文模型。`
+      return `这次执行因单次请求体积在自动上下文裁剪后仍超出当前模型上限而中断，不会自动重跑；${clause}。你无需手动管理上下文，请缩小单次读取的文件范围或拆分大命令/大输入，也可用 /model 切换到更大上限模型。`
     case 'agent-turn-rate-limited':
       return `这次执行因上游模型接口触发频率（TPM/RPM）或供应商额度限制而中断（非助手自身限额），不会自动重跑；${clause}。请稍后重试，或使用 /model 切换到其他可用模型；发送 /status 可查看当前会话状态与消耗统计。`
     case 'agent-turn-runtime-failed':

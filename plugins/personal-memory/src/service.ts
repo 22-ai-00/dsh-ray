@@ -29,6 +29,7 @@ import {
   type RayContinuityHandoff,
   type RayContinuityHandoffInput,
   type RayEpisodeRecallResult,
+  type RaySessionToolOutputRecallResult,
   type RaySurfacePruneResult,
 } from './ray-episodic-runtime.js'
 import type { Session, SessionEvent, SessionSeq } from '@deepseek-ai/dsh-session'
@@ -1555,6 +1556,17 @@ export class PersonalMemoryService extends Service implements MemoryConsolidatio
       throw new PersonalMemoryError('missing-identity', 'episode_recall requires an eligible non-subagent Ray session')
     }
     return this.episodic.recall(args)
+  }
+
+  episodicRecallToolOutput(
+    agent: Agent | undefined,
+    args: { eventSeq: number; offset?: number; maxChars?: number; query?: string },
+  ): RaySessionToolOutputRecallResult {
+    this.assertActive()
+    if (this.episodic === undefined || !this.isRayEpisodicAuthorized(agent)) {
+      throw new PersonalMemoryError('missing-identity', 'episode_recall requires an eligible non-subagent Ray session')
+    }
+    return this.episodic.recallSessionToolOutput(agent, args)
   }
 
   pruneEpisodicSession(

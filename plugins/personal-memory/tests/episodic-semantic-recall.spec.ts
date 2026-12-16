@@ -795,4 +795,86 @@ describe('RayEpisodicRuntime Feature 18 semantic auto-recall & taught artifact s
     expect(osRes.turns.length).toBeGreaterThan(0)
     expect(osRes.turns[0]!.text).toBe('操作系统一致性校验通过')
   })
+
+  test('filters legacy synthetic <system-reminder> skill-catalog user rows out of auto-recall and prompt context', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'pm-f18-legacy-synthetic-'))
+    roots.push(root)
+    const rayHome = join(root, 'ray-home')
+    const workspace = join(root, 'ws')
+    const ctx = new Context()
+    contexts.push(ctx)
+
+    await ctx.plugin(MemorySessionDataService)
+    await ctx.plugin(SessionProjectionRegistry)
+    await ctx.plugin(SystemPrompt)
+    await ctx.plugin(Tools)
+    await ctx.plugin(NativeToolRegistry)
+    await ctx.plugin(AssistantPolicyService, {
+      databasePath: join(root, 'policy.sqlite'),
+      rayHome,
+      proposalMaintenanceIntervalMs: 0,
+    })
+    await ctx.assistantPolicy.raySelf!.whenReady()
+    await ctx.plugin(PersonalMemoryService, {
+      databasePath: join(root, 'memory.sqlite'),
+      approvalMode: 'delivery-or-headless',
+      episodicIdleSplitMs: 100,
+    })
+
+    const agentWrap = makeAgent('owner-legacy-synthetic', workspace)
+    appendTurn(agentWrap.session, 1, '本机 orca 升级到最新版并配置飞书配对', '已确认 orca 当前版本并开始检查升级路径', 1_700_006_001_000)
+    const epRt = ctx.personalMemory.episodicRuntime()!
+    epRt.captureSessionTurns(agentWrap.session)
+
+    // Inject 15 legacy synthetic <system-reminder> skill-catalog rows stored as role='user' directly
+    // in episodes.sqlite (exceeding recall limit=12 so FTS/LIKE would be starved if not filtered in SQL).
+    const { DatabaseSync } = await import('node:sqlite')
+    const db = new DatabaseSync(join(rayHome, 'episodes', 'episodes.sqlite'))
+    try {
+      const existingEp = db.prepare('SELECT episode_id FROM ray_episodes LIMIT 1').get() as { episode_id: string }
+      for (let i = 0; i < 15; i += 1) {
+        const legacyText = `<system-reminder>\nA skill is a reusable set of task-specific instructions.\n<available_skills>\n- \`orca-feishu-pairing-${i}\`: legacy polluted skill catalog mentioning orca 升级 飞书配对\n</available_skills>\n</system-reminder>`
+        db.prepare(`
+          INSERT INTO ray_episode_turns (
+            turn_id, episode_id, session_id, channel, turn_number, seq_start, seq_end, role, text, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `).run(
+          `legacy-synthetic-turn-${i}`,
+          existingEp.episode_id,
+          String(agentWrap.session.id),
+          'lark',
+          99 + i,
+          100 + i,
+          100 + i,
+          'user',
+          legacyText,
+          1_700_006_002_000 + i,
+        )
+        db.prepare(`
+          INSERT INTO ray_episode_turns_fts (turn_id, episode_id, text)
+          VALUES (?, ?, ?)
+        `).run(`legacy-synthetic-turn-${i}`, existingEp.episode_id, legacyText)
+      }
+    } finally {
+      db.close()
+    }
+
+    const directRecall = epRt.recall({ query: 'orca 升级 飞书配对', limit: 8 })
+    expect(directRecall.turns.some(t => t.text.includes('本机 orca 升级到最新版并配置飞书配对'))).toBe(true)
+    expect(directRecall.turns.some(t => t.text.includes('<available_skills>'))).toBe(false)
+
+    const handoff = epRt.buildContinuityHandoff({ sessionId: String(agentWrap.session.id), maxTurns: 10 })
+    expect(handoff?.text).toContain('本机 orca 升级到最新版并配置飞书配对')
+    expect(handoff?.text).not.toContain('<available_skills>')
+
+    const topicRecall = epRt.renderTopicRecallPrompt({ query: 'orca 升级 飞书配对' })?.text ?? ''
+    expect(topicRecall).toContain('本机 orca 升级到最新版并配置飞书配对')
+    expect(topicRecall).not.toContain('<available_skills>')
+    expect(topicRecall).not.toContain('legacy polluted skill catalog')
+
+    const promptCtx = epRt.renderPromptContext({ query: 'orca 升级 飞书配对' })
+    expect(promptCtx).toContain('本机 orca 升级到最新版并配置飞书配对')
+    expect(promptCtx).not.toContain('<available_skills>')
+    expect(promptCtx).not.toContain('legacy polluted skill catalog')
+  })
 })

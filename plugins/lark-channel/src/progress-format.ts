@@ -552,6 +552,10 @@ function buildDirectTitleHint(cleanToolName: string, parsedArgs: Record<string, 
     || cleanToolName === 'web_search'
     || cleanToolName === 'search_web') {
     const query = typeof parsedArgs.query === 'string' ? sanitizeInline(parsedArgs.query) : ''
+    if (cleanToolName === 'episode_recall' && typeof parsedArgs.event_seq === 'number' && Number.isSafeInteger(parsedArgs.event_seq)) {
+      const seqLabel = `#${parsedArgs.event_seq}`
+      return query === '' ? `：${seqLabel}` : `：${seqLabel} ${boundedText(query, MAX_HINT_CHARS)}`
+    }
     return query === '' ? '' : `：${boundedText(query, MAX_HINT_CHARS)}`
   }
   if (cleanToolName === 'read'
@@ -673,6 +677,24 @@ function formatDeliveryStatusResult(record: Record<string, unknown>, truncated: 
 }
 
 function formatMemorySearchResult(record: Record<string, unknown>, truncated: boolean): string {
+  if (isPlainObject(record.toolOutput)) {
+    const out = record.toolOutput
+    const seq = typeof out.eventSeq === 'number' && Number.isSafeInteger(out.eventSeq) ? `#${out.eventSeq}` : ''
+    if (out.status !== 'available') {
+      return seq === '' ? '未找到对应会话工具输出' : `未找到对应会话工具输出（${seq}）`
+    }
+    const toolName = typeof out.toolName === 'string' && out.toolName.trim() !== '' ? sanitizeInline(out.toolName) : '工具'
+    const offset = typeof out.offset === 'number' && Number.isSafeInteger(out.offset) ? out.offset : 0
+    const text = typeof out.text === 'string' ? out.text : ''
+    const totalChars = typeof out.totalChars === 'number' && Number.isSafeInteger(out.totalChars) ? out.totalChars : text.length
+    const end = Math.min(totalChars, offset + text.length)
+    const header = `已回查工具输出（${toolName}${seq === '' ? '' : ` ${seq}`}，${offset}–${end}/${totalChars} 字符）`
+    const preview = sanitizeInline(text)
+    const lines = [header]
+    if (preview !== '') lines.push(`• ${boundedText(preview, 120)}`)
+    if (truncated) lines.push('（结果较长，仅展示部分摘要）')
+    return finalizeRedacted(lines.join('\n'))
+  }
   if (Array.isArray(record.episodes) || Array.isArray(record.turns)) {
     const episodes = Array.isArray(record.episodes) ? record.episodes : []
     const turns = Array.isArray(record.turns) ? record.turns : []

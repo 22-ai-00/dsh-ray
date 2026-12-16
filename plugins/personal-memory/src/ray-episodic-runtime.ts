@@ -6,6 +6,7 @@ declare module '@deepseek-ai/dsh-llm' {
       episodeIds: readonly string[]
       prunedSteps?: number
       prunedToolCalls?: number
+      prunedToolSeqs?: readonly string[]
       fromSessionId?: string
       generation?: number
       tainted?: boolean
@@ -31,12 +32,13 @@ import { dirname, join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import { CONTEXT_WINDOW_EXCEEDED_CODE, createUserMessage, type UserMessage } from '@deepseek-ai/dsh-llm'
+import { CONTEXT_WINDOW_EXCEEDED_CODE, createUserMessage, freezeMessage, type UserMessage } from '@deepseek-ai/dsh-llm'
 import { SessionSeq, type Session, type SessionEvent } from '@deepseek-ai/dsh-session'
 import {
   extractPlainTextFromContent,
   isHumanUserMessage,
   isHumanUserSessionEvent,
+  isSyntheticPromptText,
   wrapQuarantinedData,
   type TrustTier,
 } from '@dsh-ray/assistant-growth-contract'
@@ -88,6 +90,24 @@ export interface RaySurfacePruneResult {
   readonly episodeIds: readonly string[]
   readonly pointerSeq?: SessionSeq
 }
+
+export type RaySessionToolOutputRecallResult =
+  | {
+    readonly status: 'available'
+    readonly eventSeq: number
+    readonly toolName: string
+    readonly callId: string
+    readonly text: string
+    readonly offset: number
+    readonly nextOffset: number | null
+    readonly totalChars: number
+    readonly tainted: boolean
+    readonly matchFound?: boolean
+  }
+  | {
+    readonly status: 'unavailable'
+    readonly eventSeq: number
+  }
 
 export interface RayContinuityHandoffInput {
   readonly sessionId: string
@@ -158,6 +178,41 @@ const MAX_TOPIC_RECALL_CHARS = 3_200
 const COMPACTION_DEFAULT_THRESHOLD_RATIO = 0.8
 const COMPACTION_DEFAULT_HEADROOM_TOKENS = 65_536
 const CORDIS_ORIGINAL_SYMBOL = Symbol.for('cordis.original')
+const DEFAULT_TOOL_PRUNE_THRESHOLD_CHARS = 8_192
+const DEFAULT_TOOL_PRUNE_HEAD_CHARS = 4_096
+const DEFAULT_TOOL_PRUNE_TAIL_CHARS = 1_024
+const DEFAULT_TOOL_PRUNE_THRESHOLD_BYTES = 12_288
+const DEFAULT_TOOL_PRUNE_HEAD_BYTES = 6_144
+const DEFAULT_TOOL_PRUNE_TAIL_BYTES = 2_048
+const AGY_DEFAULT_MAX_PROMPT_BYTES = 180 * 1024
+const AGY_FALLBACK_TOOLS_OVERHEAD_BYTES = 42_000
+const TRAEX_PROACTIVE_SURFACE_BYTES = 3_200_000
+const MIN_PROGRESSIVE_OVERFLOW_RETRIES = 3
+const TRUSTED_INTERNAL_RECALL_TOOL_NAMES = new Set([
+  'ray_read_self',
+  'ray_energy_status',
+  'ticket_list',
+  'ticket_status',
+  'assistant_health',
+  'delivery_status',
+])
+
+interface ToolResultPruneTier {
+  readonly thresholdChars: number
+  readonly headChars: number
+  readonly tailChars: number
+  readonly thresholdBytes?: number
+  readonly headBytes?: number
+  readonly tailBytes?: number
+}
+
+const PROGRESSIVE_TOOL_RESULT_PRUNE_TIERS: readonly ToolResultPruneTier[] = [
+  { thresholdChars: 4_096, headChars: 2_048, tailChars: 512, thresholdBytes: 6_144, headBytes: 3_072, tailBytes: 1_024 },
+  { thresholdChars: 2_048, headChars: 1_024, tailChars: 256, thresholdBytes: 3_072, headBytes: 1_536, tailBytes: 512 },
+  { thresholdChars: 1_024, headChars: 384, tailChars: 128, thresholdBytes: 1_536, headBytes: 640, tailBytes: 256 },
+  { thresholdChars: 512, headChars: 160, tailChars: 64, thresholdBytes: 768, headBytes: 256, tailBytes: 128 },
+  { thresholdChars: 256, headChars: 64, tailChars: 32, thresholdBytes: 384, headBytes: 128, tailBytes: 64 },
+]
 
 const STOPWORDS = new Set([
   'the', 'and', 'for', 'that', 'with', 'this', 'from', 'have', 'what', 'when', 'where', 'will',
@@ -253,6 +308,127 @@ function unwrapCordisService<T>(svc: T): T {
   if (svc === null || typeof svc !== 'object') return svc
   const orig = (svc as Record<PropertyKey, unknown>)[CORDIS_ORIGINAL_SYMBOL]
   return (orig ?? svc) as T
+}
+
+function resolveOriginalSurfaceSeq(session: Session, seq: SessionSeq | number): number {
+  let cur = Number(seq)
+  const visited = new Set<number>()
+  while (!visited.has(cur)) {
+    visited.add(cur)
+    const ev = session.eventAt(cur as SessionSeq)
+    const op = (ev as { surfaceOp?: unknown } | undefined)?.surfaceOp
+    if (op !== null && typeof op === 'object' && (op as { op?: unknown }).op === 'replace') {
+      const startSeq = Number((op as { startSeq?: unknown }).startSeq)
+      if (Number.isFinite(startSeq) && startSeq < cur) {
+        cur = startSeq
+        continue
+      }
+    }
+    break
+  }
+  return cur
+}
+
+function parsePromptByteLimitFailure(
+  message: string | undefined,
+): { readonly actualBytes: number; readonly limitBytes: number } | undefined {
+  if (typeof message !== 'string' || message.trim() === '') return undefined
+  const direct = /serialized\s+DSH\s+request\s+is\s+(\d+)\s+bytes;\s*configured\s+limit\s+is\s+(\d+)/iu.exec(message)
+  const match = direct ?? /(\d+)\s+bytes[^.\n]{0,80}(?:limit|max(?:imum)?|cap)[^.\n]{0,40}(\d+)/iu.exec(message)
+  if (match === null) return undefined
+  const actualBytes = Number.parseInt(match[1] ?? '', 10)
+  const limitBytes = Number.parseInt(match[2] ?? '', 10)
+  if (
+    !Number.isSafeInteger(actualBytes)
+    || !Number.isSafeInteger(limitBytes)
+    || limitBytes < 1_024
+    || actualBytes <= limitBytes
+  ) {
+    return undefined
+  }
+  return { actualBytes, limitBytes }
+}
+
+function codePointLength(text: string): number {
+  return Array.from(text).length
+}
+
+function extractSpillPathHint(text: string): string | undefined {
+  const pattern = /(?:full\s+output(?:\s+(?:saved|written)\s+to)?(?:\s*:\s*|\s+)|Full\s+formatted\s+result\s+stored\s+at(?:\s*:\s*|\s+)|spill\s+file(?:\s*:\s*|\s+))([^\s\])>,;'"]+)/giu
+  let match: RegExpExecArray | null
+  while ((match = pattern.exec(text)) !== null) {
+    const candidate = match[1]?.replace(/\.+$/u, '').trim()
+    if (
+      candidate !== undefined
+      && candidate.length > 0
+      && candidate.length <= 512
+      && /^(?:\/|~\/|\.\.?\/|[a-zA-Z]:[\\/])/u.test(candidate)
+    ) {
+      return candidate
+    }
+  }
+  return undefined
+}
+
+function buildToolPruneMarker(
+  origSeq: number,
+  omittedChars: number,
+  spillPath: string | undefined,
+  maxMarkerChars: number,
+  maxMarkerBytes: number = Number.POSITIVE_INFINITY,
+): string {
+  const fits = (candidate: string): boolean =>
+    codePointLength(candidate) <= maxMarkerChars && Buffer.byteLength(candidate, 'utf8') <= maxMarkerBytes
+  const spillClause = spillPath === undefined ? '' : `; spill file: ${spillPath}`
+  const full = `\n\n[... tool output trimmed (${omittedChars} chars omitted; full original preserved at session seq=${origSeq}; call episode_recall({ event_seq: ${origSeq}, query | offset }) if exact details are needed${spillClause}) ...]\n\n`
+  if (fits(full)) return full
+  const compact = `\n[... trimmed ${omittedChars} chars; episode_recall({ event_seq: ${origSeq} }) ...]\n`
+  if (fits(compact)) return compact
+  const short = `\n[... trimmed; episode_recall({ event_seq: ${origSeq} }) ...]\n`
+  if (fits(short)) return short
+  const minimal = `\n[... trimmed; seq=${origSeq} ...]\n`
+  if (fits(minimal)) return minimal
+  return `[seq=${origSeq}]`
+}
+
+function jsonStringWireBytes(text: string): number {
+  return Buffer.byteLength(JSON.stringify(text), 'utf8')
+}
+
+function measureContentBlocksWireBytes(content: unknown): number {
+  if (!Array.isArray(content)) return 0
+  let total = 0
+  for (const rawBlock of content) {
+    if (rawBlock === null || typeof rawBlock !== 'object') continue
+    const block = rawBlock as { type?: unknown; text?: unknown; name?: unknown; arguments?: unknown }
+    if (block.type === 'text' && typeof block.text === 'string') {
+      total += jsonStringWireBytes(block.text) + 24
+    } else if (block.type === 'tool-call') {
+      if (typeof block.name === 'string') total += jsonStringWireBytes(block.name)
+      if (typeof block.arguments === 'string') total += jsonStringWireBytes(block.arguments)
+      total += 56
+    } else if (block.type === 'image') {
+      total += 128
+    }
+    // Reasoning blocks are omitted on stateless ACP wire serialization and do not reliably
+    // represent freed prompt capacity during overflow recovery.
+  }
+  return total
+}
+
+function countContentImages(content: unknown): number {
+  if (!Array.isArray(content)) return 0
+  let count = 0
+  for (const rawBlock of content) {
+    if (rawBlock !== null && typeof rawBlock === 'object' && (rawBlock as { type?: unknown }).type === 'image') {
+      count += 1
+    }
+  }
+  return count
+}
+
+function isLegacySyntheticTurnRow(row: { readonly role: string; readonly text: string }): boolean {
+  return row.role === 'user' && isSyntheticPromptText(row.text)
 }
 
 function extractHumanMessageText(msg: { role?: unknown; source?: { kind?: unknown; form?: unknown }; content?: unknown } | undefined): string {
@@ -704,6 +880,15 @@ export class RayEpisodicRuntime {
       this.ensureAgentCompactionCoordinated(agent)
     }))
 
+    this.disposers.push(ctx.on('agent-preset/selected' as never, (sessionId: unknown) => {
+      if (this.closed || typeof sessionId !== 'string') return
+      try {
+        const agents = this.ctx.get('agents' as never, false) as { get?: (id: string) => Agent | undefined } | undefined
+        const target = agents?.get?.(sessionId)
+        if (target !== undefined) this.ensureAgentCompactionCoordinated(target)
+      } catch { /* ignore optional agents lookup */ }
+    }))
+
     this.disposers.push(ctx.on('agent/disposed', ({ agent }) => {
       const sid = String(agent.session.id)
       this.activeTurnQueries.delete(sid)
@@ -744,6 +929,11 @@ export class RayEpisodicRuntime {
           // prior-turn tails. Token-pressure pruning below still runs on every step.
           const isTurnStart = payload.step === undefined || payload.step === 1
           const incomingCount = claimedMsgs.length > 0 ? claimedMsgs.length : 1
+          if (isTurnStart) {
+            try {
+              this.collapseSurfaceRecallMessages(agent.session, { keepLatest: true })
+            } catch { /* best-effort superseded recall hygiene */ }
+          }
           if (isTurnStart && agent.session.surface.nodes.length + incomingCount + 2 > this.maxSurfaceNodes) {
             try {
               this.pruneSessionSurface(agent.session)
@@ -766,6 +956,18 @@ export class RayEpisodicRuntime {
             }
           } catch (error) {
             this.options.warn?.(`personal-memory: automatic token-pressure prune skipped: ${String(error)}`)
+          }
+          try {
+            const activeProvider = this.resolveActiveProvider(agent, payload.modelSelection?.provider)
+            const proactiveBudget = this.resolveProactiveByteBudget(agent, activeProvider)
+            if (
+              proactiveBudget !== undefined
+              && this.measureEffectiveSurfaceBytes(agent.session) > proactiveBudget
+            ) {
+              this.pruneForByteBudget(agent, proactiveBudget, { preferKeepTrailingToolBatch: true })
+            }
+          } catch (error) {
+            this.options.warn?.(`personal-memory: automatic byte-budget prune skipped: ${String(error)}`)
           }
         }
       }
@@ -813,23 +1015,47 @@ export class RayEpisodicRuntime {
       return decision
     }, { prepend: true }))
 
-    this.disposers.push(ctx.on('agent/request-error', async ({ agent, failure, signal }, next) => {
+    this.disposers.push(ctx.on('agent/request-error', async ({ agent, provider, failure, signal }, next) => {
       if (this.closed || failure.code !== CONTEXT_WINDOW_EXCEEDED_CODE || signal.aborted) {
         return next()
       }
       if (!this.isSessionOrAgentEligible(agent, agent.session)) {
         return next()
       }
+      this.ensureAgentCompactionCoordinated(agent)
       this.overflowAgents.set(agent.session, agent)
-      const maxOverflowRetries = this.resolveMaxOverflowRetries(agent)
+      const activeProvider = this.resolveActiveProvider(agent, provider)
+      const isStatelessAcpProvider = activeProvider === 'agy-agent' || activeProvider === 'traex-agent'
+      const configuredMaxRetries = this.resolveMaxOverflowRetries(agent, activeProvider)
+      const maxOverflowRetries = configuredMaxRetries === 0
+        ? 0
+        : Math.max(configuredMaxRetries, MIN_PROGRESSIVE_OVERFLOW_RETRIES)
       const retries = this.overflowRetries.get(agent) ?? 0
       if (retries >= maxOverflowRetries) {
         // Suppress BasicCompactionEngine lossy summarization even when overflow retries are exhausted.
         return undefined
       }
       const generation = agent.session.surface.replaceGeneration
-      await this.pruneForContextOverflow(agent, signal, 'agent/request-error')
-      if (!signal.aborted && agent.session.surface.replaceGeneration > generation) {
+      const bytesBefore = this.measureEffectiveSurfaceBytes(agent.session)
+      const imagesBefore = this.countSurfaceImages(agent.session)
+      const tokensBefore = this.measureSessionTokens(agent.session)
+      const byteLimitHint = parsePromptByteLimitFailure(failure.message)
+      await this.pruneForContextOverflow(agent, signal, 'agent/request-error', failure.message, activeProvider)
+      const bytesAfter = this.measureEffectiveSurfaceBytes(agent.session)
+      const imagesAfter = this.countSurfaceImages(agent.session)
+      const tokensAfter = this.measureSessionTokens(agent.session)
+      const madeRealProgress = byteLimitHint !== undefined
+        ? bytesAfter < bytesBefore
+        : (
+            bytesAfter < bytesBefore
+            || imagesAfter < imagesBefore
+            || (!isStatelessAcpProvider && tokensBefore !== undefined && tokensAfter !== undefined && tokensAfter < tokensBefore)
+          )
+      if (
+        !signal.aborted
+        && agent.session.surface.replaceGeneration > generation
+        && madeRealProgress
+      ) {
         this.overflowRetries.set(agent, retries + 1)
         return { kind: 'retry' }
       }
@@ -1307,13 +1533,16 @@ export class RayEpisodicRuntime {
     const queryTurnsForSessions = (sessionIds: readonly string[], limit: number): TurnQueryRow[] => {
       if (sessionIds.length === 0 || limit <= 0) return []
       const placeholders = sessionIds.map(() => '?').join(',')
-      return db.prepare(`
+      const fetchLimit = Math.min(256, Math.max(limit * 3, limit + 16))
+      const rows = db.prepare(`
         SELECT turn_id, episode_id, session_id, channel, role, text, trust_tier, tainted, created_at
         FROM ray_episode_turns
         WHERE session_id IN (${placeholders})
+          AND NOT (role = 'user' AND text LIKE '<system-reminder>%')
         ORDER BY created_at DESC, seq_start DESC, rowid DESC
         LIMIT ?
-      `).all(...sessionIds, limit) as unknown as TurnQueryRow[]
+      `).all(...sessionIds, fetchLimit) as unknown as TurnQueryRow[]
+      return rows.filter(row => !isLegacySyntheticTurnRow(row)).slice(0, limit)
     }
 
     const recentRows = queryTurnsForSessions([cleanSid], maxTurns)
@@ -1573,19 +1802,46 @@ export class RayEpisodicRuntime {
     return episodeId
   }
 
-  private getCompactionService(agent?: Agent): CompactionServiceLike | undefined {
-    const agentCtx = (agent as { ctx?: { get?: (key: never) => unknown } } | undefined)?.ctx
-    const scoped = agentCtx?.get?.('compaction' as never) as CompactionServiceLike | undefined
-    return unwrapCordisService(scoped ?? (this.ctx.get('compaction' as never) as CompactionServiceLike | undefined))
+  private resolvePresetService<T>(agent: Agent | undefined, name: string): T | undefined {
+    const agentCtx = (agent as { ctx?: { get?: (key: never, required?: boolean) => unknown } } | undefined)?.ctx
+    const scoped = agentCtx?.get?.(name as never, false) as T | undefined
+    if (scoped !== undefined) return scoped
+    if (agent !== undefined) {
+      try {
+        const presets = this.ctx.get('agentPresets' as never, false) as {
+          serviceFor?: (target: Agent, serviceName: string) => unknown
+        } | undefined
+        const fromPreset = presets?.serviceFor?.(agent, name) as T | undefined
+        if (fromPreset !== undefined) return fromPreset
+      } catch {
+        // Ignore optional preset lookup errors in stub/mock contexts.
+      }
+    }
+    return this.ctx.get(name as never, false) as T | undefined
   }
 
-  private getToolResultPruner(agent?: Agent): { pruneSession?: (s: Session) => unknown } | undefined {
-    const agentCtx = (agent as { ctx?: { get?: (key: never) => unknown } } | undefined)?.ctx
-    const scoped = agentCtx?.get?.('toolResultPruner' as never) as { pruneSession?: (s: Session) => unknown } | undefined
-    return scoped ?? (this.ctx.get('toolResultPruner' as never) as { pruneSession?: (s: Session) => unknown } | undefined)
+  private getCompactionService(agent?: Agent): CompactionServiceLike | undefined {
+    return unwrapCordisService(this.resolvePresetService<CompactionServiceLike>(agent, 'compaction'))
+  }
+
+  private getToolResultPruner(agent?: Agent): {
+    readonly config?: { readonly thresholdChars?: number; readonly headChars?: number; readonly tailChars?: number }
+    pruneSession?: (s: Session) => unknown
+  } | undefined {
+    return unwrapCordisService(this.resolvePresetService<{
+      readonly config?: { readonly thresholdChars?: number; readonly headChars?: number; readonly tailChars?: number }
+      pruneSession?: (s: Session) => unknown
+    }>(agent, 'toolResultPruner'))
   }
 
   private ensureAgentCompactionCoordinated(agent: Agent): void {
+    const isolatedCompaction = this.getCompactionService(agent)
+    if (isolatedCompaction !== undefined) {
+      const restore = this.coordinateCompactionInstance(isolatedCompaction)
+      if (restore !== undefined) {
+        this.disposers.push(restore)
+      }
+    }
     const agentCtx = (agent as { ctx?: Context } | undefined)?.ctx
     if (agentCtx === undefined || agentCtx === this.ctx || typeof agentCtx.inject !== 'function') return
     if (this.agentCompactionDisposers.has(agent)) return
@@ -1620,6 +1876,253 @@ export class RayEpisodicRuntime {
     }
   }
 
+  private coordinateCompactionInstance(raw: CompactionServiceLike | undefined): (() => void) | undefined {
+    const unwrapped = unwrapCordisService(raw)
+    if (unwrapped === undefined || typeof unwrapped !== 'object') return undefined
+    const rawObj = unwrapped as unknown as Record<string, unknown>
+    if (this.coordinatedCompactions.has(rawObj)) return undefined
+    this.coordinatedCompactions.add(rawObj)
+    const saved = new Map<string, { desc: PropertyDescriptor | undefined; wrapper: unknown }>()
+
+    const install = (key: string, makeWrapper: (orig: ((...args: unknown[]) => unknown) | undefined) => unknown): void => {
+      const desc = Object.getOwnPropertyDescriptor(rawObj, key)
+      const origFn = typeof rawObj[key] === 'function' ? (rawObj[key] as (...args: unknown[]) => unknown) : undefined
+      const wrapper = makeWrapper(origFn)
+      saved.set(key, { desc, wrapper })
+      Object.defineProperty(rawObj, key, {
+        value: wrapper,
+        writable: true,
+        configurable: true,
+        enumerable: desc?.enumerable ?? false,
+      })
+    }
+
+    install('compactIfNeeded', orig => async (
+      agent: Agent,
+      trigger: 'pressure' | 'context-overflow',
+      signal: AbortSignal,
+    ): Promise<unknown> => {
+      if (!this.closed && this.isSessionOrAgentEligible(agent, agent?.session)) {
+        if (signal?.aborted) return null
+        if (trigger === 'context-overflow') {
+          await this.pruneForContextOverflow(agent, signal, 'compactIfNeeded')
+          return null
+        }
+        const pressure = await this.resolveCompactionThresholdAndPressure(agent, undefined, undefined, signal)
+        if (pressure !== undefined && pressure.totalTokens >= pressure.thresholdTokens) {
+          this.pruneForTokenPressure(agent, pressure.thresholdTokens, pressure.candidateHeader)
+        }
+        return null
+      }
+      if (orig === undefined) return null
+      return orig.call(rawObj, agent, trigger, signal)
+    })
+
+    install('compactPressure', orig => async (
+      agent: Agent,
+      header: unknown,
+      signal: AbortSignal,
+      requireBelowThreshold: boolean,
+    ): Promise<unknown> => {
+      if (!this.closed && this.isSessionOrAgentEligible(agent, agent?.session)) {
+        if (signal?.aborted) return null
+        const pressure = await this.resolveCompactionThresholdAndPressure(
+          agent,
+          undefined,
+          header as { config?: { provider?: string; model?: string; maxTokens?: number } } | undefined,
+          signal,
+        )
+        if (pressure !== undefined && pressure.totalTokens >= pressure.thresholdTokens) {
+          this.pruneForTokenPressure(agent, pressure.thresholdTokens, pressure.candidateHeader)
+        }
+        return null
+      }
+      if (orig === undefined) return null
+      return orig.call(rawObj, agent, header, signal, requireBelowThreshold)
+    })
+
+    install('compactNow', orig => async (
+      agent: Agent,
+      signal: AbortSignal,
+      sourceCommandId?: unknown,
+    ): Promise<unknown> => {
+      if (!this.closed && this.isSessionOrAgentEligible(agent, agent?.session)) {
+        signal?.throwIfAborted?.()
+        const makeManualErr = async (
+          code: ManualCompactionErrorCode,
+          message: string,
+          options?: ErrorOptions,
+        ): Promise<Error> => {
+          const Ctor = await loadManualCompactionErrorCtor()
+          return new Ctor(code, message, options)
+        }
+        const assertSessionIdleForCompaction = async (): Promise<void> => {
+          if (typeof agent.session?.snapshotEvents !== 'function') return
+          const events = agent.session.snapshotEvents()
+          let openTurn: number | null = null
+          let openTurnKnown = false
+          let unmatchedCompactionStart = false
+          let compactionKnown = false
+          let latestEndSeedSeq: number | undefined
+          let unmatchedSeq: number | undefined
+          for (let i = events.length - 1; i >= 0; i -= 1) {
+            const ev = events[i]!
+            const evType = ev.type as string
+            const seqNum = Number(ev.seq)
+            if (latestEndSeedSeq === undefined && evType === 'session/end-seed') {
+              latestEndSeedSeq = seqNum
+            }
+            if (!compactionKnown) {
+              if (evType === 'compaction/start') {
+                unmatchedCompactionStart = true
+                unmatchedSeq = seqNum
+                compactionKnown = true
+              } else if (evType === 'compaction/end') {
+                compactionKnown = true
+              }
+            }
+            if (!openTurnKnown) {
+              if (evType === 'turn/start') {
+                openTurn = (ev.data as { turn: number }).turn
+                openTurnKnown = true
+              } else if (evType === 'turn/end') {
+                openTurnKnown = true
+              }
+            }
+            if (openTurnKnown && compactionKnown && latestEndSeedSeq !== undefined) break
+          }
+          if (
+            unmatchedCompactionStart
+            && (latestEndSeedSeq === undefined || (unmatchedSeq !== undefined && latestEndSeedSeq <= unmatchedSeq))
+          ) {
+            throw await makeManualErr(
+              'busy',
+              'compaction: compaction already in progress; the session compaction lock is already active',
+            )
+          }
+          if (openTurn !== null) {
+            throw await makeManualErr(
+              'busy',
+              'manual compaction: the session already has an open turn',
+            )
+          }
+        }
+        const runOp = async (agentSignal?: AbortSignal): Promise<null> => {
+          const opSignal = agentSignal instanceof AbortSignal && signal instanceof AbortSignal
+            ? AbortSignal.any([agentSignal, signal])
+            : (signal ?? agentSignal)
+          try {
+            opSignal?.throwIfAborted?.()
+            await assertSessionIdleForCompaction()
+            this.runToolResultPrunerOrFallback(agent)
+            this.collapseSurfaceRecallMessages(agent.session, { keepLatest: true })
+            this.pruneSessionSurface(agent.session, {
+              retainRecentNodes: Math.min(this.retainRecentNodes, 4),
+              minPruneNodes: 1,
+            })
+            const sessionsSvc = this.ctx.get('sessions' as never) as { flush?: (s: Session) => Promise<void> } | undefined
+            if (typeof sessionsSvc?.flush === 'function') {
+              try {
+                await sessionsSvc.flush(agent.session)
+              } catch (flushError: unknown) {
+                if (agentSignal?.aborted && opSignal?.reason === agentSignal.reason) {
+                  throw await makeManualErr('cancelled', 'manual compaction was cancelled', { cause: flushError })
+                }
+                opSignal?.throwIfAborted?.()
+                throw await makeManualErr('persistence', 'manual compaction durability checkpoint failed', { cause: flushError })
+              }
+            }
+            return null
+          } catch (error: unknown) {
+            if (agentSignal?.aborted && opSignal?.reason === agentSignal.reason) {
+              if (
+                error instanceof Error
+                && error.name === 'ManualCompactionError'
+                && (error as { code?: unknown }).code === 'cancelled'
+              ) {
+                throw error
+              }
+              throw await makeManualErr('cancelled', 'manual compaction was cancelled', { cause: error })
+            }
+            opSignal?.throwIfAborted?.()
+            throw error
+          }
+        }
+        const runMaintenance = (agent as { runMaintenance?: (fn: (s: AbortSignal) => Promise<null>) => Promise<null> })?.runMaintenance
+        if (typeof runMaintenance === 'function') {
+          let enteredMaintenance = false
+          try {
+            return await runMaintenance.call(agent, agentSignal => {
+              enteredMaintenance = true
+              return runOp(agentSignal)
+            })
+          } catch (error: unknown) {
+            if (!enteredMaintenance) {
+              throw await makeManualErr(
+                'busy',
+                'manual compaction requires an idle agent with no waking queued work',
+                { cause: error },
+              )
+            }
+            throw error
+          }
+        }
+        if ((agent as { status?: unknown })?.status === 'running') {
+          throw await makeManualErr(
+            'busy',
+            'manual compaction requires an idle agent with no waking queued work',
+          )
+        }
+        return await runOp()
+      }
+      if (orig === undefined) return null
+      return orig.call(rawObj, agent, signal, sourceCommandId)
+    })
+
+    install('compactRegion', orig => async (
+      start: SessionSeq,
+      end: SessionSeq,
+      agent: Agent,
+      signal?: AbortSignal,
+    ): Promise<unknown> => {
+      if (!this.closed && this.isSessionOrAgentEligible(agent, agent?.session)) {
+        throw new Error('personal-memory: compactRegion is suppressed for active Ray episodic sessions; use zero-LLM pruneEpisodicSession instead')
+      }
+      if (orig === undefined) {
+        throw new Error('personal-memory: compaction.compactRegion unavailable')
+      }
+      return orig.call(rawObj, start, end, agent, signal)
+    })
+
+    install('summarize', orig => async (
+      input: unknown,
+      agent: Agent,
+      signal?: AbortSignal,
+    ): Promise<unknown> => {
+      if (!this.closed && this.isSessionOrAgentEligible(agent, agent?.session)) {
+        throw new Error('personal-memory: lossy LLM compaction summarization is suppressed for active Ray episodic sessions')
+      }
+      if (orig === undefined) {
+        throw new Error('personal-memory: compaction.summarize unavailable')
+      }
+      return orig.call(rawObj, input, agent, signal)
+    })
+
+    return () => {
+      this.coordinatedCompactions.delete(rawObj)
+      for (const [key, entry] of saved.entries()) {
+        const currentDesc = Object.getOwnPropertyDescriptor(rawObj, key)
+        if (currentDesc?.value !== entry.wrapper) continue
+        if (entry.desc !== undefined) {
+          Object.defineProperty(rawObj, key, entry.desc)
+        } else {
+          delete rawObj[key]
+        }
+      }
+      saved.clear()
+    }
+  }
+
   private coordinateCompactionContext(targetCtx: Context): (() => void) | undefined {
     try {
       const inject = targetCtx.inject as unknown as (
@@ -1627,252 +2130,8 @@ export class RayEpisodicRuntime {
         cb: (compCtx: Context) => unknown,
       ) => { dispose(): void | Promise<void> }
       const handle = inject(['compaction'], compCtx => {
-        const raw = unwrapCordisService(compCtx.get('compaction' as never) as CompactionServiceLike | undefined)
-        if (raw === undefined || typeof raw !== 'object') return
-        const rawObj = raw as unknown as Record<string, unknown>
-        if (this.coordinatedCompactions.has(rawObj)) return
-        this.coordinatedCompactions.add(rawObj)
-        const saved = new Map<string, { desc: PropertyDescriptor | undefined; wrapper: unknown }>()
-
-        const install = (key: string, makeWrapper: (orig: ((...args: unknown[]) => unknown) | undefined) => unknown): void => {
-          const desc = Object.getOwnPropertyDescriptor(rawObj, key)
-          const origFn = typeof rawObj[key] === 'function' ? (rawObj[key] as (...args: unknown[]) => unknown) : undefined
-          const wrapper = makeWrapper(origFn)
-          saved.set(key, { desc, wrapper })
-          Object.defineProperty(rawObj, key, {
-            value: wrapper,
-            writable: true,
-            configurable: true,
-            enumerable: desc?.enumerable ?? false,
-          })
-        }
-
-        install('compactIfNeeded', orig => async (
-          agent: Agent,
-          trigger: 'pressure' | 'context-overflow',
-          signal: AbortSignal,
-        ): Promise<unknown> => {
-          if (!this.closed && this.isSessionOrAgentEligible(agent, agent?.session)) {
-            if (signal?.aborted) return null
-            if (trigger === 'context-overflow') {
-              await this.pruneForContextOverflow(agent, signal, 'compactIfNeeded')
-              return null
-            }
-            const pressure = await this.resolveCompactionThresholdAndPressure(agent, undefined, undefined, signal)
-            if (pressure !== undefined && pressure.totalTokens >= pressure.thresholdTokens) {
-              this.pruneForTokenPressure(agent, pressure.thresholdTokens, pressure.candidateHeader)
-            }
-            return null
-          }
-          if (orig === undefined) return null
-          return orig.call(rawObj, agent, trigger, signal)
-        })
-
-        install('compactPressure', orig => async (
-          agent: Agent,
-          header: unknown,
-          signal: AbortSignal,
-          requireBelowThreshold: boolean,
-        ): Promise<unknown> => {
-          if (!this.closed && this.isSessionOrAgentEligible(agent, agent?.session)) {
-            if (signal?.aborted) return null
-            const pressure = await this.resolveCompactionThresholdAndPressure(
-              agent,
-              undefined,
-              header as { config?: { provider?: string; model?: string; maxTokens?: number } } | undefined,
-              signal,
-            )
-            if (pressure !== undefined && pressure.totalTokens >= pressure.thresholdTokens) {
-              this.pruneForTokenPressure(agent, pressure.thresholdTokens, pressure.candidateHeader)
-            }
-            return null
-          }
-          if (orig === undefined) return null
-          return orig.call(rawObj, agent, header, signal, requireBelowThreshold)
-        })
-
-        install('compactNow', orig => async (
-          agent: Agent,
-          signal: AbortSignal,
-          sourceCommandId?: unknown,
-        ): Promise<unknown> => {
-          if (!this.closed && this.isSessionOrAgentEligible(agent, agent?.session)) {
-            signal?.throwIfAborted?.()
-            const makeManualErr = async (
-              code: ManualCompactionErrorCode,
-              message: string,
-              options?: ErrorOptions,
-            ): Promise<Error> => {
-              const Ctor = await loadManualCompactionErrorCtor()
-              return new Ctor(code, message, options)
-            }
-            const assertSessionIdleForCompaction = async (): Promise<void> => {
-              if (typeof agent.session?.snapshotEvents !== 'function') return
-              const events = agent.session.snapshotEvents()
-              let openTurn: number | null = null
-              let openTurnKnown = false
-              let unmatchedCompactionStart = false
-              let compactionKnown = false
-              let latestEndSeedSeq: number | undefined
-              let unmatchedSeq: number | undefined
-              for (let i = events.length - 1; i >= 0; i -= 1) {
-                const ev = events[i]!
-                const evType = ev.type as string
-                const seqNum = Number(ev.seq)
-                if (latestEndSeedSeq === undefined && evType === 'session/end-seed') {
-                  latestEndSeedSeq = seqNum
-                }
-                if (!compactionKnown) {
-                  if (evType === 'compaction/start') {
-                    unmatchedCompactionStart = true
-                    unmatchedSeq = seqNum
-                    compactionKnown = true
-                  } else if (evType === 'compaction/end') {
-                    compactionKnown = true
-                  }
-                }
-                if (!openTurnKnown) {
-                  if (evType === 'turn/start') {
-                    openTurn = (ev.data as { turn: number }).turn
-                    openTurnKnown = true
-                  } else if (evType === 'turn/end') {
-                    openTurnKnown = true
-                  }
-                }
-                if (openTurnKnown && compactionKnown && latestEndSeedSeq !== undefined) break
-              }
-              if (
-                unmatchedCompactionStart
-                && (latestEndSeedSeq === undefined || (unmatchedSeq !== undefined && latestEndSeedSeq <= unmatchedSeq))
-              ) {
-                throw await makeManualErr(
-                  'busy',
-                  'compaction: compaction already in progress; the session compaction lock is already active',
-                )
-              }
-              if (openTurn !== null) {
-                throw await makeManualErr(
-                  'busy',
-                  'manual compaction: the session already has an open turn',
-                )
-              }
-            }
-            const runOp = async (agentSignal?: AbortSignal): Promise<null> => {
-              const opSignal = agentSignal instanceof AbortSignal && signal instanceof AbortSignal
-                ? AbortSignal.any([agentSignal, signal])
-                : (signal ?? agentSignal)
-              try {
-                opSignal?.throwIfAborted?.()
-                await assertSessionIdleForCompaction()
-                try {
-                  const pruner = this.getToolResultPruner(agent)
-                  pruner?.pruneSession?.(agent.session)
-                } catch { /* ignore */ }
-                this.pruneSessionSurface(agent.session, {
-                  retainRecentNodes: Math.min(this.retainRecentNodes, 4),
-                  minPruneNodes: 1,
-                })
-                const sessionsSvc = this.ctx.get('sessions' as never) as { flush?: (s: Session) => Promise<void> } | undefined
-                if (typeof sessionsSvc?.flush === 'function') {
-                  try {
-                    await sessionsSvc.flush(agent.session)
-                  } catch (flushError: unknown) {
-                    if (agentSignal?.aborted && opSignal?.reason === agentSignal.reason) {
-                      throw await makeManualErr('cancelled', 'manual compaction was cancelled', { cause: flushError })
-                    }
-                    opSignal?.throwIfAborted?.()
-                    throw await makeManualErr('persistence', 'manual compaction durability checkpoint failed', { cause: flushError })
-                  }
-                }
-                return null
-              } catch (error: unknown) {
-                if (agentSignal?.aborted && opSignal?.reason === agentSignal.reason) {
-                  if (
-                    error instanceof Error
-                    && error.name === 'ManualCompactionError'
-                    && (error as { code?: unknown }).code === 'cancelled'
-                  ) {
-                    throw error
-                  }
-                  throw await makeManualErr('cancelled', 'manual compaction was cancelled', { cause: error })
-                }
-                opSignal?.throwIfAborted?.()
-                throw error
-              }
-            }
-            const runMaintenance = (agent as { runMaintenance?: (fn: (s: AbortSignal) => Promise<null>) => Promise<null> })?.runMaintenance
-            if (typeof runMaintenance === 'function') {
-              let enteredMaintenance = false
-              try {
-                return await runMaintenance.call(agent, agentSignal => {
-                  enteredMaintenance = true
-                  return runOp(agentSignal)
-                })
-              } catch (error: unknown) {
-                if (!enteredMaintenance) {
-                  throw await makeManualErr(
-                    'busy',
-                    'manual compaction requires an idle agent with no waking queued work',
-                    { cause: error },
-                  )
-                }
-                throw error
-              }
-            }
-            if ((agent as { status?: unknown })?.status === 'running') {
-              throw await makeManualErr(
-                'busy',
-                'manual compaction requires an idle agent with no waking queued work',
-              )
-            }
-            return await runOp()
-          }
-          if (orig === undefined) return null
-          return orig.call(rawObj, agent, signal, sourceCommandId)
-        })
-
-        install('compactRegion', orig => async (
-          start: SessionSeq,
-          end: SessionSeq,
-          agent: Agent,
-          signal?: AbortSignal,
-        ): Promise<unknown> => {
-          if (!this.closed && this.isSessionOrAgentEligible(agent, agent?.session)) {
-            throw new Error('personal-memory: compactRegion is suppressed for active Ray episodic sessions; use zero-LLM pruneEpisodicSession instead')
-          }
-          if (orig === undefined) {
-            throw new Error('personal-memory: compaction.compactRegion unavailable')
-          }
-          return orig.call(rawObj, start, end, agent, signal)
-        })
-
-        install('summarize', orig => async (
-          input: unknown,
-          agent: Agent,
-          signal?: AbortSignal,
-        ): Promise<unknown> => {
-          if (!this.closed && this.isSessionOrAgentEligible(agent, agent?.session)) {
-            throw new Error('personal-memory: lossy LLM compaction summarization is suppressed for active Ray episodic sessions')
-          }
-          if (orig === undefined) {
-            throw new Error('personal-memory: compaction.summarize unavailable')
-          }
-          return orig.call(rawObj, input, agent, signal)
-        })
-
-        return () => {
-          this.coordinatedCompactions.delete(rawObj)
-          for (const [key, entry] of saved.entries()) {
-            const currentDesc = Object.getOwnPropertyDescriptor(rawObj, key)
-            if (currentDesc?.value !== entry.wrapper) continue
-            if (entry.desc !== undefined) {
-              Object.defineProperty(rawObj, key, entry.desc)
-            } else {
-              delete rawObj[key]
-            }
-          }
-          saved.clear()
-        }
+        const raw = compCtx.get('compaction' as never) as CompactionServiceLike | undefined
+        return this.coordinateCompactionInstance(raw)
       })
       return () => {
         try {
@@ -1885,13 +2144,40 @@ export class RayEpisodicRuntime {
     }
   }
 
-  private resolveMaxOverflowRetries(agent: Agent): number {
+  private resolveActiveProvider(agent: Agent, explicitProvider?: string): string | undefined {
+    if (typeof explicitProvider === 'string' && explicitProvider.trim() !== '') {
+      return explicitProvider.trim()
+    }
+    const modelCurrent = (agent as { model?: { current?: () => { provider?: string } | undefined } })
+      .model?.current?.()?.provider
+    const cleanModelCurrent = typeof modelCurrent === 'string' && modelCurrent.trim() !== ''
+      ? modelCurrent.trim()
+      : undefined
+    const optProvider = typeof agent.options?.provider === 'string' && agent.options.provider.trim() !== ''
+      ? agent.options.provider.trim()
+      : undefined
+    if (cleanModelCurrent !== undefined && cleanModelCurrent !== optProvider) {
+      return cleanModelCurrent
+    }
+    const headerProvider = agent.session.requestHeader()?.config?.provider
+    if (typeof headerProvider === 'string' && headerProvider.trim() !== '') {
+      return headerProvider.trim()
+    }
+    return cleanModelCurrent ?? optProvider
+  }
+
+  private resolveMaxOverflowRetries(agent: Agent, explicitProvider?: string): number {
     const comp = this.getCompactionService(agent)
     const cfg = comp?.config
     if (cfg === undefined) return 1
     const header = agent.session.requestHeader()?.config
-    const provider = header?.provider ?? agent.options?.provider
-    const model = header?.model ?? agent.options?.model
+    const provider = this.resolveActiveProvider(agent, explicitProvider)
+    const currentModel = (agent as { model?: { current?: () => { provider?: string; model?: string } | undefined } })
+      .model?.current?.()
+    const model = (currentModel !== undefined && currentModel.provider === provider ? currentModel.model : undefined)
+      ?? (header?.provider === provider ? header?.model : undefined)
+      ?? header?.model
+      ?? agent.options?.model
     const override = provider && model
       ? cfg.modelPolicies?.find(p => p.provider === provider && p.model === model)
       : undefined
@@ -2003,6 +2289,609 @@ export class RayEpisodicRuntime {
     return { thresholdTokens, totalTokens, candidateHeader }
   }
 
+  private measureSessionTokens(session: Session): number | undefined {
+    const tokenMeter = this.ctx.get('tokenMeter' as never, false) as {
+      measure?: (session: Session, header?: unknown) => { totalTokens: number }
+    } | undefined
+    if (typeof tokenMeter?.measure !== 'function') return undefined
+    try {
+      return tokenMeter.measure(session).totalTokens
+    } catch {
+      return undefined
+    }
+  }
+
+  private countSurfaceImages(session: Session): number {
+    let count = 0
+    for (const seq of session.surface.nodes) {
+      const ev = session.eventAt(seq)
+      if (ev === undefined) continue
+      if (ev.type === 'user/message') {
+        count += countContentImages((ev.data as { content?: unknown }).content)
+      } else if (ev.type === 'tool/result') {
+        count += countContentImages(ev.data.message.content)
+      }
+    }
+    return count
+  }
+
+  private resolveProactiveByteBudget(agent: Agent, activeProvider: string | undefined): number | undefined {
+    if (activeProvider === 'traex-agent') {
+      return TRAEX_PROACTIVE_SURFACE_BYTES
+    }
+    if (activeProvider !== 'agy-agent') {
+      return undefined
+    }
+    const headerTools = (agent.session.requestHeader() as { tools?: readonly unknown[] } | undefined)?.tools
+    let estimatedToolsBytes = AGY_FALLBACK_TOOLS_OVERHEAD_BYTES
+    if (Array.isArray(headerTools)) {
+      if (headerTools.length === 0) {
+        estimatedToolsBytes = 1_024
+      } else {
+        // Approximate TIGHT_TOOL_SCHEMA_COMPACTION output (~360 B per tool + protocol wrapper),
+        // bounded by actual raw serialized JSON size when tools are compact.
+        const rawToolsBytes = Buffer.byteLength(JSON.stringify(headerTools), 'utf8')
+        estimatedToolsBytes = Math.min(rawToolsBytes + 1_024, headerTools.length * 360 + 2_048)
+      }
+    }
+    // Skill catalogs on the surface compact heavily inside traex-acp-provider under byte pressure
+    // (dropping descriptions down to skill names). Credit a conservative fraction of that cushion
+    // only when a structured skill-catalog with entries is actually on the surface.
+    let compactableSkillCatalogBytes = 0
+    const surfaceNodes = agent.session.surface.nodes
+    for (let i = surfaceNodes.length - 1; i >= 0; i -= 1) {
+      const ev = agent.session.eventAt(surfaceNodes[i]!)
+      if (ev?.type !== 'user/message') continue
+      const data = ev.data as {
+        source?: { kind?: unknown; form?: unknown; entries?: readonly unknown[] }
+        content?: unknown
+      }
+      if (data?.source?.kind === 'skill-catalog' && data.source.form === 'catalog') {
+        if (Array.isArray(data.source.entries) && data.source.entries.length > 0) {
+          const catalogWireBytes = measureContentBlocksWireBytes(data.content)
+          const compactedFloor = data.source.entries.length * 28 + 512
+          compactableSkillCatalogBytes = Math.max(0, Math.floor((catalogWireBytes - compactedFloor) * 0.65))
+        }
+        break
+      }
+    }
+    const safeWireCap = Math.floor(AGY_DEFAULT_MAX_PROMPT_BYTES * 0.88)
+    const protocolEnvelopeBytes = 4_096
+    return Math.max(32_000, safeWireCap - estimatedToolsBytes - protocolEnvelopeBytes + compactableSkillCatalogBytes)
+  }
+
+  private runToolResultPrunerOrFallback(
+    agent: Agent,
+    options?: { readonly skipTrailingToolBatch?: boolean },
+  ): boolean {
+    const prevGen = agent.session.surface.replaceGeneration
+    const pruner = this.getToolResultPruner(agent)
+    const prunerCfg = pruner?.config
+    const cfgThreshold = typeof prunerCfg?.thresholdChars === 'number' && Number.isSafeInteger(prunerCfg.thresholdChars) && prunerCfg.thresholdChars > 0
+      ? Math.min(DEFAULT_TOOL_PRUNE_THRESHOLD_CHARS, prunerCfg.thresholdChars)
+      : DEFAULT_TOOL_PRUNE_THRESHOLD_CHARS
+    const cfgHead = typeof prunerCfg?.headChars === 'number' && Number.isSafeInteger(prunerCfg.headChars) && prunerCfg.headChars >= 0
+      ? Math.min(DEFAULT_TOOL_PRUNE_HEAD_CHARS, prunerCfg.headChars, Math.max(0, cfgThreshold - 128))
+      : Math.min(DEFAULT_TOOL_PRUNE_HEAD_CHARS, Math.max(0, cfgThreshold - 128))
+    const cfgTail = typeof prunerCfg?.tailChars === 'number' && Number.isSafeInteger(prunerCfg.tailChars) && prunerCfg.tailChars >= 0
+      ? Math.min(DEFAULT_TOOL_PRUNE_TAIL_CHARS, prunerCfg.tailChars, Math.max(0, cfgThreshold - cfgHead - 64))
+      : Math.min(DEFAULT_TOOL_PRUNE_TAIL_CHARS, Math.max(0, cfgThreshold - cfgHead - 64))
+    const scale = cfgThreshold / DEFAULT_TOOL_PRUNE_THRESHOLD_CHARS
+    const thresholdBytes = Math.max(512, Math.floor(DEFAULT_TOOL_PRUNE_THRESHOLD_BYTES * scale))
+    const headBytes = Math.max(128, Math.floor(DEFAULT_TOOL_PRUNE_HEAD_BYTES * scale))
+    const tailBytes = Math.max(64, Math.floor(DEFAULT_TOOL_PRUNE_TAIL_BYTES * scale))
+
+    // Run Ray's episode_recall-annotated pruner FIRST so every trimmed tool output embeds
+    // `episode_recall({ event_seq })` and preserves spill-file paths while honoring any tighter
+    // ToolResultPruner config. Afterwards delegate to an attached pruner (if not skipping trailing)
+    // as a compatibility pass: real DSH ToolResultPruner is a 0-mutation no-op on already-trimmed
+    // nodes, while custom/mock pruners still run cleanly.
+    const res = this.pruneOversizedToolResults(agent.session, {
+      thresholdChars: cfgThreshold,
+      headChars: cfgHead,
+      tailChars: cfgTail,
+      thresholdBytes,
+      headBytes,
+      tailBytes,
+      ...(options?.skipTrailingToolBatch === true ? { skipTrailingToolBatch: true } : {}),
+    })
+    if (options?.skipTrailingToolBatch !== true && typeof pruner?.pruneSession === 'function') {
+      try {
+        pruner.pruneSession(agent.session)
+      } catch { /* ignore downstream pruner failures after Ray pruner already ran */ }
+    }
+    return res.prunedCount > 0 || agent.session.surface.replaceGeneration > prevGen
+  }
+
+  measureEffectiveSurfaceBytes(session: Session): number {
+    const surfaceNodes = [...session.surface.nodes]
+    let newestRuntimeContext = -1
+    let newestSkillCatalog = -1
+    let newestTimeContext = -1
+    let newestStatusMeter = -1
+    let newestEpisodicRecall = -1
+    let dropOlderCatalogs = false
+
+    for (let i = surfaceNodes.length - 1; i >= 0; i -= 1) {
+      const ev = session.eventAt(surfaceNodes[i]!)
+      if (ev?.type !== 'user/message') continue
+      const data = ev.data as { source?: { kind?: unknown; form?: unknown; update?: unknown }; content?: unknown }
+      const src = data?.source
+      if (newestRuntimeContext < 0 && src?.kind === 'runtime-context' && src.form === 'snapshot') {
+        newestRuntimeContext = i
+      } else if (newestSkillCatalog < 0 && src?.kind === 'skill-catalog' && src.form === 'catalog') {
+        newestSkillCatalog = i
+        dropOlderCatalogs = src.update === true
+      } else if (newestTimeContext < 0 && src?.kind === 'time-context' && src.form === 'snapshot') {
+        newestTimeContext = i
+      } else if (newestEpisodicRecall < 0 && src?.kind === 'ray-episodic' && src.form === 'recall') {
+        newestEpisodicRecall = i
+      } else if (
+        newestStatusMeter < 0
+        && src?.kind === 'ray-status-meter'
+        && Array.isArray(data.content)
+        && data.content.length > 0
+      ) {
+        newestStatusMeter = i
+      }
+    }
+
+    let totalBytes = 0
+    for (let i = 0; i < surfaceNodes.length; i += 1) {
+      const ev = session.eventAt(surfaceNodes[i]!)
+      if (ev === undefined) continue
+      if (ev.type === 'user/message') {
+        const data = ev.data as { source?: { kind?: unknown; form?: unknown }; content?: unknown }
+        const src = data?.source
+        if (newestRuntimeContext >= 0 && i < newestRuntimeContext && src?.kind === 'runtime-context' && src.form === 'snapshot') {
+          continue
+        }
+        if (dropOlderCatalogs && i !== newestSkillCatalog && src?.kind === 'skill-catalog' && src.form === 'catalog') {
+          continue
+        }
+        if (newestTimeContext >= 0 && i < newestTimeContext && src?.kind === 'time-context' && src.form === 'snapshot') {
+          continue
+        }
+        if (newestEpisodicRecall >= 0 && i < newestEpisodicRecall && src?.kind === 'ray-episodic' && src.form === 'recall') {
+          continue
+        }
+        if (src?.kind === 'ray-status-meter' && i !== newestStatusMeter) {
+          continue
+        }
+        totalBytes += measureContentBlocksWireBytes(data.content) + 48
+      } else if (ev.type === 'assistant/message') {
+        totalBytes += measureContentBlocksWireBytes(ev.data.message.content) + 48
+      } else if (ev.type === 'tool/result') {
+        totalBytes += measureContentBlocksWireBytes(ev.data.message.content) + 96
+      } else if (ev.type === 'system/message') {
+        const msg = (ev.data as { message?: { content?: unknown }; content?: unknown })
+        totalBytes += measureContentBlocksWireBytes(msg.message?.content ?? msg.content) + 48
+      }
+    }
+    return totalBytes
+  }
+
+  pruneOversizedToolResults(
+    session: Session,
+    options: Readonly<{
+      thresholdChars: number
+      headChars: number
+      tailChars: number
+      thresholdBytes?: number
+      headBytes?: number
+      tailBytes?: number
+      skipTrailingToolBatch?: boolean
+    }>,
+  ): { readonly prunedCount: number; readonly charsRemoved: number } {
+    const surfaceNodes = [...session.surface.nodes]
+    if (surfaceNodes.length === 0) return { prunedCount: 0, charsRemoved: 0 }
+
+    let eligibleEnd = surfaceNodes.length
+    if (options.skipTrailingToolBatch === true) {
+      let cursor = surfaceNodes.length - 1
+      while (cursor >= 0 && session.eventAt(surfaceNodes[cursor]!)?.type === 'tool/result') {
+        cursor -= 1
+      }
+      if (cursor < surfaceNodes.length - 1) {
+        eligibleEnd = cursor + 1
+      }
+    }
+
+    const meter = this.ctx.get('tokenMeter' as never, false) as {
+      estimateMessage?: (msg: unknown) => number
+    } | undefined
+
+    const thresholdBytes = options.thresholdBytes ?? Number.POSITIVE_INFINITY
+    const headByteCap = options.headBytes ?? Number.POSITIVE_INFINITY
+    const tailByteCap = options.tailBytes ?? Number.POSITIVE_INFINITY
+
+    let prunedCount = 0
+    let charsRemoved = 0
+    for (let i = 0; i < eligibleEnd; i += 1) {
+      const seq = surfaceNodes[i]!
+      const event = session.eventAt(seq)
+      if (event?.type !== 'tool/result') continue
+      const original = session.deriveEventMessage(event)
+      if (original === null || original === undefined || original.role !== 'tool' || !Array.isArray(original.content)) continue
+
+      let totalChars = 0
+      let totalBytes = 0
+      const textParts: string[] = []
+      const blockPoints: Array<readonly string[] | undefined> = []
+      for (const block of original.content) {
+        if (block.type === 'text' && typeof block.text === 'string') {
+          const blockText: string = block.text
+          const pts = Array.from(blockText)
+          blockPoints.push(pts)
+          totalChars += pts.length
+          totalBytes += Buffer.byteLength(blockText, 'utf8')
+          textParts.push(blockText)
+        } else {
+          blockPoints.push(undefined)
+        }
+      }
+      if (totalChars <= options.thresholdChars && totalBytes <= thresholdBytes) continue
+
+      const origSeq = resolveOriginalSurfaceSeq(session, seq)
+      const joinedText = textParts.join('\n')
+      let spillPath = extractSpillPathHint(joinedText)
+      if (spillPath === undefined && origSeq !== Number(seq)) {
+        const origEv = session.eventAt(origSeq as SessionSeq)
+        if (origEv !== undefined) {
+          spillPath = extractSpillPathHint(extractToolResultText(origEv))
+        }
+      }
+      const headBudget = Math.max(0, options.headChars)
+      const tailBudget = Math.max(0, options.tailChars)
+      const approxOmitted = Math.max(1, totalChars - Math.min(totalChars, headBudget + tailBudget))
+      const maxMarkerChars = Math.max(24, options.thresholdChars - Math.min(headBudget, options.thresholdChars) - Math.min(tailBudget, options.thresholdChars))
+      const maxMarkerBytes = Number.isFinite(thresholdBytes)
+        ? Math.max(28, thresholdBytes - Math.min(headByteCap, thresholdBytes) - Math.min(tailByteCap, thresholdBytes))
+        : Number.POSITIVE_INFINITY
+      const marker = buildToolPruneMarker(origSeq, approxOmitted, spillPath, maxMarkerChars, maxMarkerBytes)
+      const markerChars = codePointLength(marker)
+      const markerBytes = Buffer.byteLength(marker, 'utf8')
+      const availableChars = Math.max(0, options.thresholdChars - markerChars)
+      const effHeadChars = Math.min(headBudget, availableChars)
+      const effTailChars = Math.min(tailBudget, Math.max(0, availableChars - effHeadChars))
+      const availableBytes = Number.isFinite(thresholdBytes)
+        ? Math.max(0, thresholdBytes - markerBytes)
+        : Number.POSITIVE_INFINITY
+      const effHeadBytes = Math.min(headByteCap, availableBytes)
+      const effTailBytes = Math.min(tailByteCap, Math.max(0, availableBytes - effHeadBytes))
+
+      let keptHeadPoints = 0
+      let usedHeadBytes = 0
+      outerHead: for (const pts of blockPoints) {
+        if (pts === undefined) continue
+        for (const ch of pts) {
+          if (keptHeadPoints >= effHeadChars) break outerHead
+          const chBytes = Buffer.byteLength(ch, 'utf8')
+          if (usedHeadBytes + chBytes > effHeadBytes) break outerHead
+          usedHeadBytes += chBytes
+          keptHeadPoints += 1
+        }
+      }
+
+      let keptTailPoints = 0
+      let usedTailBytes = 0
+      const maxTailPoints = Math.max(0, totalChars - keptHeadPoints)
+      outerTail: for (let bIdx = blockPoints.length - 1; bIdx >= 0; bIdx -= 1) {
+        const pts = blockPoints[bIdx]
+        if (pts === undefined) continue
+        for (let pIdx = pts.length - 1; pIdx >= 0; pIdx -= 1) {
+          if (keptTailPoints >= effTailChars || keptTailPoints >= maxTailPoints) break outerTail
+          const ch = pts[pIdx]!
+          const chBytes = Buffer.byteLength(ch, 'utf8')
+          if (usedTailBytes + chBytes > effTailBytes) break outerTail
+          usedTailBytes += chBytes
+          keptTailPoints += 1
+        }
+      }
+
+      const removedStart = keptHeadPoints
+      const removedEnd = totalChars - keptTailPoints
+      if (removedStart >= removedEnd) continue
+
+      const prunedContent: typeof original.content = []
+      let consumed = 0
+      let markerInserted = false
+      for (let bIdx = 0; bIdx < original.content.length; bIdx += 1) {
+        const block = original.content[bIdx]!
+        const points = blockPoints[bIdx]
+        if (points === undefined || block.type !== 'text' || typeof block.text !== 'string') {
+          prunedContent.push(block)
+          continue
+        }
+        const blockStart = consumed
+        const blockEnd = blockStart + points.length
+        const headEnd = Math.min(points.length, Math.max(0, removedStart - blockStart))
+        const tailStart = Math.min(points.length, Math.max(0, removedEnd - blockStart))
+        const segMarker = blockStart < removedEnd && blockEnd > removedStart && !markerInserted ? marker : ''
+        if (segMarker.length > 0) markerInserted = true
+        const nextText = points.slice(0, headEnd).join('') + segMarker + points.slice(tailStart).join('')
+        if (nextText.length > 0) {
+          prunedContent.push({ ...block, text: nextText })
+        }
+        consumed = blockEnd
+      }
+      if (!markerInserted) continue
+      let charsAfter = 0
+      let bytesAfter = 0
+      for (const block of prunedContent) {
+        if (block.type === 'text' && typeof block.text === 'string') {
+          charsAfter += codePointLength(block.text)
+          bytesAfter += Buffer.byteLength(block.text, 'utf8')
+        }
+      }
+      if (bytesAfter >= totalBytes && charsAfter >= totalChars) continue
+      if (totalBytes > thresholdBytes && bytesAfter >= totalBytes) continue
+
+      const shadowedTokens = typeof meter?.estimateMessage === 'function'
+        ? meter.estimateMessage(original)
+        : estimateFallbackTokens(joinedText)
+      const replacementMessage = freezeMessage({
+        ...original,
+        content: prunedContent,
+      })
+      session.append('compaction/prune', {
+        shadowedRange: { start: seq, end: seq },
+        shadowedSeqs: [seq],
+        shadowedTokenCount: shadowedTokens,
+      })
+      session.append('tool/result', {
+        ...event.data,
+        message: replacementMessage,
+      }, {
+        surfaceOp: { op: 'replace', startSeq: seq, endSeq: seq },
+        sourceEventSeqs: [seq],
+      })
+      prunedCount += 1
+      charsRemoved += Math.max(0, totalChars - charsAfter)
+    }
+    return { prunedCount, charsRemoved }
+  }
+
+  private collapseSurfaceRecallMessages(
+    session: Session,
+    options: Readonly<{ keepLatest?: boolean }> = {},
+  ): number {
+    const surfaceNodes = [...session.surface.nodes]
+    const recallSeqs: Array<{ readonly seq: SessionSeq; readonly episodeIds: readonly string[]; readonly text: string }> = []
+    for (const seq of surfaceNodes) {
+      const ev = session.eventAt(seq)
+      if (ev?.type !== 'user/message') continue
+      const data = ev.data as {
+        source?: { kind?: unknown; form?: unknown; episodeIds?: readonly string[] }
+        content?: unknown
+      }
+      if (data?.source?.kind === 'ray-episodic' && data.source.form === 'recall') {
+        const text = extractPlainTextFromContent(data.content)
+        recallSeqs.push({
+          seq,
+          episodeIds: Array.isArray(data.source.episodeIds) ? data.source.episodeIds : [],
+          text,
+        })
+      }
+    }
+    const targetCount = options.keepLatest === true ? Math.max(0, recallSeqs.length - 1) : recallSeqs.length
+    if (targetCount === 0) return 0
+
+    const meter = this.ctx.get('tokenMeter' as never, false) as {
+      estimateMessage?: (msg: unknown) => number
+    } | undefined
+    let collapsed = 0
+    for (let i = 0; i < targetCount; i += 1) {
+      const target = recallSeqs[i]!
+      const ev = session.eventAt(target.seq)
+      if (ev === undefined) continue
+      const derived = session.deriveEventMessage(ev)
+      const pointerText = '[Ray 情景记忆召回已折叠，如需历史原话请调用 episode_recall({ query })]'
+      if (Buffer.byteLength(target.text, 'utf8') <= Buffer.byteLength(pointerText, 'utf8')) continue
+      const shadowedTokens = derived !== null && typeof meter?.estimateMessage === 'function'
+        ? meter.estimateMessage(derived)
+        : estimateFallbackTokens(target.text)
+      const replacement = createUserMessage({
+        content: [{ type: 'text', text: pointerText }],
+        source: {
+          kind: 'ray-episodic',
+          form: 'recall',
+          episodeIds: target.episodeIds,
+        },
+      })
+      const pruneEvent = session.append('compaction/prune', {
+        shadowedRange: { start: target.seq, end: target.seq },
+        shadowedSeqs: [target.seq],
+        shadowedTokenCount: shadowedTokens,
+      })
+      session.append('user/message', replacement, {
+        surfaceOp: { op: 'replace', startSeq: target.seq, endSeq: target.seq },
+        sourceEventSeqs: [pruneEvent.seq, target.seq],
+      })
+      collapsed += 1
+    }
+    return collapsed
+  }
+
+  private pruneForByteBudget(
+    agent: Agent,
+    targetEffectiveBytes: number,
+    options: Readonly<{ preferKeepTrailingToolBatch?: boolean }> = {},
+  ): boolean {
+    if (this.measureEffectiveSurfaceBytes(agent.session) <= targetEffectiveBytes) return false
+    const startGen = agent.session.surface.replaceGeneration
+
+    if (options.preferKeepTrailingToolBatch === true) {
+      this.runToolResultPrunerOrFallback(agent, { skipTrailingToolBatch: true })
+    } else {
+      this.runToolResultPrunerOrFallback(agent)
+    }
+    this.collapseSurfaceRecallMessages(agent.session, { keepLatest: true })
+    if (this.measureEffectiveSurfaceBytes(agent.session) <= targetEffectiveBytes) {
+      return agent.session.surface.replaceGeneration > startGen
+    }
+
+    this.pruneSessionSurface(agent.session, { retainRecentNodes: 0, minPruneNodes: 1 })
+    if (this.measureEffectiveSurfaceBytes(agent.session) <= targetEffectiveBytes) {
+      return agent.session.surface.replaceGeneration > startGen
+    }
+
+    // If the current open turn alone still exceeds the tight byte budget, trim oversized
+    // trailing tool outputs (preserving generous head+tail and original seq for episode_recall)
+    // BEFORE folding earlier open-turn reasoning/steps into a checkpoint.
+    if (options.preferKeepTrailingToolBatch === true) {
+      this.runToolResultPrunerOrFallback(agent)
+      if (this.measureEffectiveSurfaceBytes(agent.session) <= targetEffectiveBytes) {
+        return agent.session.surface.replaceGeneration > startGen
+      }
+    }
+
+    for (const retain of [4, 2]) {
+      for (let pass = 0; pass < 4; pass += 1) {
+        const res = this.pruneSessionSurface(agent.session, {
+          retainRecentNodes: retain,
+          minPruneNodes: 1,
+          allowOpenTurnStepPrune: true,
+        })
+        if (!res.pruned) break
+        if (this.measureEffectiveSurfaceBytes(agent.session) <= targetEffectiveBytes) {
+          return true
+        }
+      }
+    }
+
+    for (const tier of PROGRESSIVE_TOOL_RESULT_PRUNE_TIERS) {
+      const res = this.pruneOversizedToolResults(agent.session, tier)
+      if (res.prunedCount > 0 && this.measureEffectiveSurfaceBytes(agent.session) <= targetEffectiveBytes) {
+        return true
+      }
+    }
+
+    if (this.measureEffectiveSurfaceBytes(agent.session) > targetEffectiveBytes) {
+      this.collapseSurfaceRecallMessages(agent.session, { keepLatest: false })
+    }
+
+    return agent.session.surface.replaceGeneration > startGen
+  }
+
+  recallSessionToolOutput(
+    agent: Agent | undefined,
+    args: Readonly<{
+      eventSeq: number
+      offset?: number
+      maxChars?: number
+      query?: string
+    }>,
+  ): RaySessionToolOutputRecallResult {
+    this.assertOpen()
+    if (agent === undefined || !this.isSessionOrAgentEligible(agent, agent.session)) {
+      throw new Error('personal-memory: tool output recall requires an eligible Ray session')
+    }
+    if (!Number.isSafeInteger(args.eventSeq) || args.eventSeq < 0) {
+      throw new Error('personal-memory: event_seq must be a non-negative integer')
+    }
+    const session = agent.session
+    const origSeq = resolveOriginalSurfaceSeq(session, args.eventSeq)
+    const event = session.eventAt(origSeq as SessionSeq)
+    if (event?.type !== 'tool/result') {
+      return { status: 'unavailable', eventSeq: origSeq }
+    }
+    const op = (event as { surfaceOp?: unknown }).surfaceOp
+    if (op !== undefined && op !== 'append') {
+      return { status: 'unavailable', eventSeq: origSeq }
+    }
+
+    const msg = event.data.message as {
+      toolCallId?: unknown
+      isError?: unknown
+      source?: { callId?: unknown }
+      content?: unknown
+    }
+    const callId = String(msg.toolCallId ?? msg.source?.callId ?? '')
+    let toolName = 'tool'
+    if (callId !== '') {
+      const events = session.snapshotEvents()
+      for (let i = events.length - 1; i >= 0; i -= 1) {
+        const candidate = events[i]!
+        if (Number(candidate.seq) >= origSeq) continue
+        if (candidate.type === 'tool/call' && String(candidate.data.callId) === callId) {
+          if (typeof candidate.data.name === 'string' && candidate.data.name.trim() !== '') {
+            toolName = candidate.data.name.trim()
+          }
+          break
+        }
+        if (candidate.type === 'assistant/message') {
+          for (const block of candidate.data.message.content) {
+            if (block.type === 'tool-call' && String(block.id) === callId && typeof block.name === 'string' && block.name.trim() !== '') {
+              toolName = block.name.trim()
+              break
+            }
+          }
+          if (toolName !== 'tool') break
+        }
+      }
+    }
+
+    const fullText = extractPlainTextFromContent(msg.content)
+    const totalChars = fullText.length
+    const rawMaxChars = typeof args.maxChars === 'number' && Number.isFinite(args.maxChars) ? args.maxChars : 4_096
+    const rawOffset = typeof args.offset === 'number' && Number.isFinite(args.offset) ? args.offset : 0
+    const maxChars = Math.max(1, Math.min(4_096, Math.trunc(rawMaxChars)))
+    let offset = Math.max(0, Math.trunc(rawOffset))
+    let matchFound: boolean | undefined
+    if (args.query !== undefined) {
+      const q = args.query
+      if (typeof q !== 'string' || q.trim() === '' || q.length > 256 || args.offset !== undefined) {
+        throw new Error('personal-memory: tool output query must be bounded (1..256 chars) and cannot be combined with offset')
+      }
+      let match = fullText.indexOf(q)
+      if (match < 0) {
+        match = fullText.toLowerCase().indexOf(q.toLowerCase())
+      }
+      matchFound = match >= 0
+      const contextChars = Math.min(512, Math.floor(maxChars / 4))
+      offset = match >= 0 ? Math.max(0, match - contextChars) : 0
+    }
+    if (offset > totalChars) offset = totalChars
+    if (
+      offset > 0
+      && offset < totalChars
+      && fullText.charCodeAt(offset) >= 0xdc00
+      && fullText.charCodeAt(offset) <= 0xdfff
+      && fullText.charCodeAt(offset - 1) >= 0xd800
+      && fullText.charCodeAt(offset - 1) <= 0xdbff
+    ) {
+      offset -= 1
+    }
+    let end = Math.min(totalChars, offset + maxChars)
+    if (
+      end > offset
+      && end < totalChars
+      && fullText.charCodeAt(end - 1) >= 0xd800
+      && fullText.charCodeAt(end - 1) <= 0xdbff
+      && fullText.charCodeAt(end) >= 0xdc00
+      && fullText.charCodeAt(end) <= 0xdfff
+    ) {
+      end = Math.min(totalChars, end + 1)
+    }
+    const text = fullText.slice(offset, end)
+    const nextOffset = end < totalChars ? end : null
+    const tainted = msg.isError === true || !TRUSTED_INTERNAL_RECALL_TOOL_NAMES.has(toolName.toLowerCase())
+
+    return {
+      status: 'available',
+      eventSeq: origSeq,
+      toolName,
+      callId,
+      text,
+      offset,
+      nextOffset,
+      totalChars,
+      tainted,
+      ...(matchFound === undefined ? {} : { matchFound }),
+    }
+  }
+
   private pruneForTokenPressure(
     agent: Agent,
     thresholdTokens: number,
@@ -2026,16 +2915,13 @@ export class RayEpisodicRuntime {
     if (measureTotal() < thresholdTokens) return false
 
     let changed = false
-    const pruner = this.getToolResultPruner(agent)
-    if (typeof pruner?.pruneSession === 'function') {
-      const prevGen = agent.session.surface.replaceGeneration
-      try {
-        pruner.pruneSession(agent.session)
-      } catch { /* ignore */ }
-      if (agent.session.surface.replaceGeneration > prevGen) {
-        changed = true
-        if (measureTotal() < thresholdTokens) return true
-      }
+    if (this.runToolResultPrunerOrFallback(agent)) {
+      changed = true
+      if (measureTotal() < thresholdTokens) return true
+    }
+    if (this.collapseSurfaceRecallMessages(agent.session, { keepLatest: true }) > 0) {
+      changed = true
+      if (measureTotal() < thresholdTokens) return true
     }
 
     const retainSteps = [
@@ -2078,6 +2964,15 @@ export class RayEpisodicRuntime {
         }
       }
     }
+    if (measureTotal() >= thresholdTokens) {
+      for (const tier of PROGRESSIVE_TOOL_RESULT_PRUNE_TIERS) {
+        const res = this.pruneOversizedToolResults(agent.session, tier)
+        if (res.prunedCount > 0) {
+          changed = true
+          if (measureTotal() < thresholdTokens) return true
+        }
+      }
+    }
     return changed
   }
 
@@ -2085,23 +2980,37 @@ export class RayEpisodicRuntime {
     agent: Agent,
     signal: AbortSignal | undefined,
     caller: 'agent/request-error' | 'compactIfNeeded',
+    failureMessage?: string,
+    providerOverride?: string,
   ): Promise<void> {
-    const tokenMeter = this.ctx.get('tokenMeter' as never) as {
-      measure?: (session: Session, header?: unknown) => { totalTokens: number }
-    } | undefined
-    const measureCurrent = (): number | undefined => {
-      if (typeof tokenMeter?.measure !== 'function') return undefined
-      try {
-        return tokenMeter.measure(agent.session).totalTokens
-      } catch {
-        return undefined
-      }
-    }
+    const measureCurrent = (): number | undefined => this.measureSessionTokens(agent.session)
     const generation = agent.session.surface.replaceGeneration
     const tokensBefore = measureCurrent()
+    const effectiveBytesBefore = this.measureEffectiveSurfaceBytes(agent.session)
+    const imagesBefore = this.countSurfaceImages(agent.session)
+    const activeProvider = this.resolveActiveProvider(agent, providerOverride)
+    const isStatelessAcpProvider = activeProvider === 'agy-agent' || activeProvider === 'traex-agent'
+    const byteLimitHint = parsePromptByteLimitFailure(failureMessage)
+    const requiredByteCut = byteLimitHint === undefined
+      ? undefined
+      : Math.max(2_048, byteLimitHint.actualBytes - byteLimitHint.limitBytes + 2_048)
+    const desiredByteCut = byteLimitHint === undefined || requiredByteCut === undefined
+      ? undefined
+      : Math.max(requiredByteCut, byteLimitHint.actualBytes - Math.floor(byteLimitHint.limitBytes * 0.88))
+    const hardByteTarget = requiredByteCut === undefined
+      ? undefined
+      : Math.max(0, effectiveBytesBefore - requiredByteCut)
+    const comfortByteTarget = desiredByteCut === undefined || hardByteTarget === undefined
+      ? undefined
+      : Math.min(hardByteTarget, Math.max(4_096, effectiveBytesBefore - desiredByteCut))
+
+    // Stage 1: trim oversized tool results (with episode_recall pointers),
+    // collapse superseded auto-recalls, and archive prior closed turns.
     try {
-      const pruner = this.getToolResultPruner(agent)
-      pruner?.pruneSession?.(agent.session)
+      this.runToolResultPrunerOrFallback(agent)
+    } catch { /* ignore */ }
+    try {
+      this.collapseSurfaceRecallMessages(agent.session, { keepLatest: true })
     } catch { /* ignore */ }
     try {
       this.pruneSessionSurface(agent.session, { retainRecentNodes: 0, minPruneNodes: 1 })
@@ -2114,34 +3023,81 @@ export class RayEpisodicRuntime {
     }
     if (signal?.aborted) return
 
-    const tokensAfterPrior = measureCurrent()
     let thresholdTokens: number | undefined
     try {
-      const pressure = await this.resolveCompactionThresholdAndPressure(agent, undefined, undefined, signal)
+      const headerProvider = agent.session.requestHeader()?.config?.provider
+      const currentSelection = (agent as { model?: { current?: () => { provider?: string; model?: string; reasoningEffort?: unknown } | undefined } })
+        .model?.current?.()
+      const overflowModelSelection = activeProvider !== undefined
+        && activeProvider !== headerProvider
+        && currentSelection !== undefined
+        && currentSelection.provider === activeProvider
+        && typeof currentSelection.model === 'string'
+        && currentSelection.model.trim() !== ''
+        ? currentSelection
+        : undefined
+      const pressure = await this.resolveCompactionThresholdAndPressure(agent, overflowModelSelection, undefined, signal)
       thresholdTokens = pressure?.thresholdTokens
     } catch { /* ignore */ }
     if (signal?.aborted) return
 
-    const minMeaningfulSavings = tokensBefore !== undefined && tokensBefore > 0
-      ? Math.max(512, Math.floor(tokensBefore * 0.15))
+    const minMeaningfulTokenSavings = tokensBefore !== undefined && tokensBefore > 0
+      ? Math.max(1, Math.min(Math.floor(tokensBefore * 0.5), 512), Math.floor(tokensBefore * 0.15))
       : undefined
-    const hasMeaningfulSavings = (after: number | undefined): boolean => {
-      if (tokensBefore === undefined || after === undefined || minMeaningfulSavings === undefined) return false
-      return (tokensBefore - after) >= minMeaningfulSavings
+    const minMeaningfulByteSavings = effectiveBytesBefore >= 4_096
+      ? Math.max(2_048, Math.floor(effectiveBytesBefore * 0.15))
+      : (effectiveBytesBefore > 0 ? Math.max(1, Math.floor(effectiveBytesBefore * 0.15)) : 0)
+
+    const hasMeaningfulSavings = (afterTokens: number | undefined, afterBytes: number, afterImages: number): boolean => {
+      const bytesDropped = effectiveBytesBefore - afterBytes
+      if (byteLimitHint !== undefined) {
+        return (effectiveBytesBefore > 0 && bytesDropped >= minMeaningfulByteSavings)
+          || (hardByteTarget !== undefined && afterBytes <= hardByteTarget && bytesDropped > 0)
+      }
+      if (effectiveBytesBefore > 0 && bytesDropped >= minMeaningfulByteSavings) {
+        return true
+      }
+      if (tokensBefore !== undefined && afterTokens !== undefined && minMeaningfulTokenSavings !== undefined) {
+        const tokenDrop = tokensBefore - afterTokens
+        // Accept real token savings from pruned images or non-ACP providers (where reasoning/images
+        // genuinely count against context), while still blocking phantom ACP reasoning-only drops.
+        if (
+          tokenDrop >= minMeaningfulTokenSavings
+          && (afterImages < imagesBefore || !isStatelessAcpProvider)
+        ) {
+          return true
+        }
+      } else if (tokensBefore === undefined && afterImages < imagesBefore) {
+        return true
+      }
+      return false
     }
-    const stillOverThreshold = (after: number | undefined): boolean =>
-      after !== undefined && thresholdTokens !== undefined && after >= thresholdTokens
+    const stillOverThreshold = (afterTokens: number | undefined): boolean =>
+      afterTokens !== undefined && thresholdTokens !== undefined && afterTokens >= thresholdTokens
+    const isComfortSatisfied = (): boolean => {
+      if (agent.session.surface.replaceGeneration === generation) return false
+      const tokensNow = measureCurrent()
+      const bytesNow = this.measureEffectiveSurfaceBytes(agent.session)
+      const imagesNow = this.countSurfaceImages(agent.session)
+      return !stillOverThreshold(tokensNow)
+        && (comfortByteTarget === undefined || bytesNow <= comfortByteTarget)
+        && hasMeaningfulSavings(tokensNow, bytesNow, imagesNow)
+    }
+    const isHardLimitSatisfied = (): boolean => {
+      if (agent.session.surface.replaceGeneration === generation) return false
+      const tokensNow = measureCurrent()
+      const bytesNow = this.measureEffectiveSurfaceBytes(agent.session)
+      const imagesNow = this.countSurfaceImages(agent.session)
+      return !stillOverThreshold(tokensNow)
+        && (hardByteTarget === undefined || bytesNow <= hardByteTarget)
+        && hasMeaningfulSavings(tokensNow, bytesNow, imagesNow)
+    }
 
-    // On a real provider context-overflow, do not spend our single overflow retry on a tiny
-    // prior-turn or tool-result delta (e.g. freeing 300 tokens out of 150K when pressure
-    // persists or heuristic tokenMeter underestimates the prompt).
-    const needOpenTurnPrune = agent.session.surface.replaceGeneration === generation
-      || stillOverThreshold(tokensAfterPrior)
-      || (tokensBefore !== undefined && tokensAfterPrior !== undefined && !hasMeaningfulSavings(tokensAfterPrior))
+    if (isComfortSatisfied()) return
 
-    if (!needOpenTurnPrune) return
-
-    for (const retain of [4, 2, 0]) {
+    // Stage 2: fold EARLIER completed balanced tool-step pairs inside the open turn while
+    // strictly preserving the opening owner prompt, mid-turn steers, and the trailing step.
+    for (const retain of [4, 2]) {
       if (signal?.aborted) return
       let satisfied = false
       for (let pass = 0; pass < 4; pass += 1) {
@@ -2152,8 +3108,7 @@ export class RayEpisodicRuntime {
             allowOpenTurnStepPrune: true,
           })
           if (!openRes.pruned) break
-          const tokensNow = measureCurrent()
-          if (tokensNow === undefined || (!stillOverThreshold(tokensNow) && hasMeaningfulSavings(tokensNow))) {
+          if (isComfortSatisfied()) {
             satisfied = true
             break
           }
@@ -2166,7 +3121,57 @@ export class RayEpisodicRuntime {
           throw error
         }
       }
-      if (satisfied) break
+      if (satisfied) return
+    }
+
+    if (signal?.aborted || isComfortSatisfied()) return
+
+    // Stage 3: progressively tighten remaining oversized tool results (including trailing batch
+    // and multi-byte CJK / large-batch outputs) BEFORE ever folding the trailing step, keeping
+    // full originals in the session log for on-demand episode_recall({ event_seq }).
+    for (const tier of PROGRESSIVE_TOOL_RESULT_PRUNE_TIERS) {
+      if (signal?.aborted) return
+      try {
+        const res = this.pruneOversizedToolResults(agent.session, tier)
+        if (res.prunedCount > 0 && isComfortSatisfied()) return
+      } catch (error) {
+        if (caller === 'agent/request-error') {
+          this.options.warn?.(`personal-memory: overflow progressive tool prune skipped: ${String(error)}`)
+          break
+        }
+        throw error
+      }
+    }
+
+    if (signal?.aborted || isHardLimitSatisfied()) return
+
+    // Stage 4: collapse even the current turn's unsolicited auto-recall block if the prompt is
+    // still over the hard limit (the model can still call episode_recall on demand).
+    try {
+      this.collapseSurfaceRecallMessages(agent.session, { keepLatest: false })
+    } catch { /* ignore */ }
+
+    if (signal?.aborted || isHardLimitSatisfied()) return
+
+    // Stage 5 (last resort): only if the prompt STILL cannot fit under the hard limit even after
+    // progressive tool-result tightening and recall collapse, fold the trailing open-turn step
+    // into an open-turn checkpoint carrying recallable tool event_seq pointers.
+    for (let pass = 0; pass < 4; pass += 1) {
+      if (signal?.aborted) return
+      try {
+        const openRes = this.pruneSessionSurface(agent.session, {
+          retainRecentNodes: 0,
+          minPruneNodes: 1,
+          allowOpenTurnStepPrune: true,
+        })
+        if (!openRes.pruned || isHardLimitSatisfied()) break
+      } catch (error) {
+        if (caller === 'agent/request-error') {
+          this.options.warn?.(`personal-memory: overflow emergency open-turn prune skipped: ${String(error)}`)
+          break
+        }
+        throw error
+      }
     }
   }
 
@@ -2419,8 +3424,15 @@ export class RayEpisodicRuntime {
     if (args.episodeId !== undefined && args.episodeId.trim() !== '') {
       const epId = args.episodeId.trim()
       const epRow = db.prepare('SELECT * FROM ray_episodes WHERE episode_id = ?').get(epId) as unknown as RayEpisodeRow | undefined
-      const turns = db.prepare('SELECT * FROM ray_episode_turns WHERE episode_id = ? ORDER BY created_at ASC, seq_start ASC LIMIT ?')
-        .all(epId, limit) as unknown as RayEpisodeTurnRow[]
+      const fetchLimit = Math.min(256, Math.max(limit * 3, limit + 16))
+      const turns = (db.prepare(`
+        SELECT * FROM ray_episode_turns
+        WHERE episode_id = ? AND NOT (role = 'user' AND text LIKE '<system-reminder>%')
+        ORDER BY created_at ASC, seq_start ASC
+        LIMIT ?
+      `).all(epId, fetchLimit) as unknown as RayEpisodeTurnRow[])
+        .filter(row => !isLegacySyntheticTurnRow(row))
+        .slice(0, limit)
       return {
         episodes: epRow === undefined ? [] : [episodeRowToSummary(epRow)],
         turns: turns.map(turnRowToRecord),
@@ -2432,15 +3444,27 @@ export class RayEpisodicRuntime {
     let turnRows: RayEpisodeTurnRow[] = []
 
     if (query === '') {
-      turnRows = channel
-        ? db.prepare('SELECT * FROM ray_episode_turns WHERE channel = ? ORDER BY created_at DESC, seq_start DESC LIMIT ?')
-            .all(channel, limit) as unknown as RayEpisodeTurnRow[]
-        : db.prepare('SELECT * FROM ray_episode_turns ORDER BY created_at DESC, seq_start DESC LIMIT ?')
-            .all(limit) as unknown as RayEpisodeTurnRow[]
+      const fetchLimit = Math.min(256, Math.max(limit * 3, limit + 16))
+      turnRows = ((channel
+        ? db.prepare(`
+            SELECT * FROM ray_episode_turns
+            WHERE channel = ? AND NOT (role = 'user' AND text LIKE '<system-reminder>%')
+            ORDER BY created_at DESC, seq_start DESC
+            LIMIT ?
+          `).all(channel, fetchLimit)
+        : db.prepare(`
+            SELECT * FROM ray_episode_turns
+            WHERE NOT (role = 'user' AND text LIKE '<system-reminder>%')
+            ORDER BY created_at DESC, seq_start DESC
+            LIMIT ?
+          `).all(fetchLimit)) as unknown as RayEpisodeTurnRow[])
+        .filter(row => !isLegacySyntheticTurnRow(row))
+        .slice(0, limit)
     } else {
       const terms = buildSearchTerms(query)
       const candidates = new Map<string, { row: RayEpisodeTurnRow; bm25Score?: number; episodeBoost: number }>()
       const addCandidate = (row: RayEpisodeTurnRow, bm25Score?: number, episodeBoost = 0): void => {
+        if (isLegacySyntheticTurnRow(row)) return
         const existing = candidates.get(row.turn_id)
         if (existing === undefined) {
           candidates.set(row.turn_id, {
@@ -2468,6 +3492,7 @@ export class RayEpisodicRuntime {
                 FROM ray_episode_turns_fts f
                 JOIN ray_episode_turns t ON t.turn_id = f.turn_id
                 WHERE ray_episode_turns_fts MATCH ? AND t.channel = ?
+                  AND NOT (t.role = 'user' AND t.text LIKE '<system-reminder>%')
                 ORDER BY rank_score ASC
                 LIMIT ?
               `).all(ftsExpr, channel, ftsLimit) as unknown as Array<RayEpisodeTurnRow & { rank_score: number }>
@@ -2476,6 +3501,7 @@ export class RayEpisodicRuntime {
                 FROM ray_episode_turns_fts f
                 JOIN ray_episode_turns t ON t.turn_id = f.turn_id
                 WHERE ray_episode_turns_fts MATCH ?
+                  AND NOT (t.role = 'user' AND t.text LIKE '<system-reminder>%')
                 ORDER BY rank_score ASC
                 LIMIT ?
               `).all(ftsExpr, ftsLimit) as unknown as Array<RayEpisodeTurnRow & { rank_score: number }>
@@ -2490,8 +3516,8 @@ export class RayEpisodicRuntime {
       const likeLimit = Math.max(24, limit * 4)
       const likeStmt = db.prepare(
         channel
-          ? "SELECT * FROM ray_episode_turns WHERE channel = ? AND text LIKE ? ESCAPE '\\' ORDER BY created_at DESC LIMIT ?"
-          : "SELECT * FROM ray_episode_turns WHERE text LIKE ? ESCAPE '\\' ORDER BY created_at DESC LIMIT ?",
+          ? "SELECT * FROM ray_episode_turns WHERE channel = ? AND NOT (role = 'user' AND text LIKE '<system-reminder>%') AND text LIKE ? ESCAPE '\\' ORDER BY created_at DESC LIMIT ?"
+          : "SELECT * FROM ray_episode_turns WHERE NOT (role = 'user' AND text LIKE '<system-reminder>%') AND text LIKE ? ESCAPE '\\' ORDER BY created_at DESC LIMIT ?",
       )
       for (const pat of terms.likeTerms) {
         const escaped = `%${escapeLikePattern(pat)}%`
@@ -2514,8 +3540,8 @@ export class RayEpisodicRuntime {
           const epPlaceholders = epMatches.map(() => '?').join(',')
           const epTurnRows = db.prepare(
             channel
-              ? `SELECT * FROM ray_episode_turns WHERE episode_id IN (${epPlaceholders}) AND channel = ? ORDER BY created_at DESC LIMIT ?`
-              : `SELECT * FROM ray_episode_turns WHERE episode_id IN (${epPlaceholders}) ORDER BY created_at DESC LIMIT ?`,
+              ? `SELECT * FROM ray_episode_turns WHERE episode_id IN (${epPlaceholders}) AND channel = ? AND NOT (role = 'user' AND text LIKE '<system-reminder>%') ORDER BY created_at DESC LIMIT ?`
+              : `SELECT * FROM ray_episode_turns WHERE episode_id IN (${epPlaceholders}) AND NOT (role = 'user' AND text LIKE '<system-reminder>%') ORDER BY created_at DESC LIMIT ?`,
           ).all(...epMatches.map(e => e.episode_id), ...(channel ? [channel, likeLimit] : [likeLimit])) as unknown as RayEpisodeTurnRow[]
           for (const r of epTurnRows) {
             addCandidate(r, undefined, 0.5)
@@ -2718,9 +3744,10 @@ export class RayEpisodicRuntime {
 
     const recalled = this.recall({ query, limit: 12 })
     const selfTurnId = this.resolveCurrentSelfTurnId(query, options.agent, options.session)
-    const nonSelfTurns = selfTurnId === undefined
-      ? recalled.turns
-      : recalled.turns.filter(t => t.turnId !== selfTurnId)
+    const nonSelfTurns = recalled.turns.filter(t =>
+      (selfTurnId === undefined || t.turnId !== selfTurnId)
+      && !(t.role === 'user' && isSyntheticPromptText(t.text)),
+    )
     const selectedTurns = nonSelfTurns.slice(0, 8)
     if (selectedTurns.length === 0) {
       setRecallTaint(false)
@@ -2818,9 +3845,10 @@ export class RayEpisodicRuntime {
 
     const recalled = this.recall({ query, limit: 12 })
     const selfTurnId = this.resolveCurrentSelfTurnId(query, options.agent, options.session)
-    const nonSelfTurns = selfTurnId === undefined
-      ? recalled.turns
-      : recalled.turns.filter(t => t.turnId !== selfTurnId)
+    const nonSelfTurns = recalled.turns.filter(t =>
+      (selfTurnId === undefined || t.turnId !== selfTurnId)
+      && !(t.role === 'user' && isSyntheticPromptText(t.text)),
+    )
     const selectedTurns = nonSelfTurns.slice(0, 8)
     if (selectedTurns.length === 0 && recentEpisodes.length === 0) {
       setRecallTaint(false)
@@ -2930,24 +3958,7 @@ export class RayEpisodicRuntime {
     // Resolve the original surface-slot seq through any in-place `replace` chain
     // (e.g. ToolResultPruner, SessionEvidenceBridge, or earlier ray-episodic pointers
     // appended mid-turn with a newer seq than `openTurnStartSeq`).
-    const originalNodeSeq = (seq: SessionSeq): number => {
-      let cur = Number(seq)
-      const visited = new Set<number>()
-      while (!visited.has(cur)) {
-        visited.add(cur)
-        const ev = session.eventAt(cur as SessionSeq)
-        const op = (ev as { surfaceOp?: unknown } | undefined)?.surfaceOp
-        if (op !== null && typeof op === 'object' && (op as { op?: unknown }).op === 'replace') {
-          const startSeq = Number((op as { startSeq?: unknown }).startSeq)
-          if (Number.isFinite(startSeq) && startSeq < cur) {
-            cur = startSeq
-            continue
-          }
-        }
-        break
-      }
-      return cur
-    }
+    const originalNodeSeq = (seq: SessionSeq): number => resolveOriginalSurfaceSeq(session, seq)
 
     // Track tool-call pairing across surface order so we never split call/result pairs.
     const pendingCalls = new Set<string>()
@@ -3133,6 +4144,8 @@ export class RayEpisodicRuntime {
     let prunedStepCount = 0
     let prunedToolCallCount = 0
     const prunedToolNames = new Set<string>()
+    const prunedToolSeqEntries: string[] = []
+    const callNameById = new Map<string, string>()
 
     const meter = this.ctx.get('tokenMeter' as never) as {
       estimateMessage?: (msg: unknown) => number
@@ -3187,6 +4200,7 @@ export class RayEpisodicRuntime {
             episodeIds?: readonly string[]
             prunedSteps?: unknown
             prunedToolCalls?: unknown
+            prunedToolSeqs?: readonly string[]
           }
         }).source
         if (src?.kind === 'ray-episodic') {
@@ -3202,6 +4216,13 @@ export class RayEpisodicRuntime {
             if (typeof src.prunedToolCalls === 'number' && Number.isSafeInteger(src.prunedToolCalls) && src.prunedToolCalls > 0) {
               prunedToolCallCount += src.prunedToolCalls
             }
+            if (Array.isArray(src.prunedToolSeqs)) {
+              for (const entry of src.prunedToolSeqs) {
+                if (typeof entry === 'string' && entry.length > 0 && !prunedToolSeqEntries.includes(entry)) {
+                  prunedToolSeqEntries.push(entry)
+                }
+              }
+            }
           }
         } else if (extractMessageText(ev) !== '') {
           archivedTurnsCount += 1
@@ -3215,11 +4236,22 @@ export class RayEpisodicRuntime {
           for (const block of ev.data.message.content) {
             if (block.type === 'tool-call') {
               prunedToolCallCount += 1
-              if (prunedToolNames.size < 8 && /^[a-zA-Z0-9_.:-]{1,64}$/u.test(block.name)) {
-                prunedToolNames.add(block.name)
+              if (/^[a-zA-Z0-9_.:-]{1,64}$/u.test(block.name)) {
+                callNameById.set(String(block.id), block.name)
+                if (prunedToolNames.size < 8) {
+                  prunedToolNames.add(block.name)
+                }
               }
             }
           }
+        }
+      } else if (isOpenTurnStepPrune && ev.type === 'tool/result') {
+        const origToolSeq = resolveOriginalSurfaceSeq(session, seq)
+        const cid = String(ev.data.message.toolCallId ?? ev.data.message.source?.callId ?? '')
+        const tName = callNameById.get(cid)
+        const label = tName === undefined ? `seq=${origToolSeq}` : `seq=${origToolSeq}(${tName})`
+        if (!prunedToolSeqEntries.includes(label)) {
+          prunedToolSeqEntries.push(label)
         }
       }
     }
@@ -3254,9 +4286,14 @@ export class RayEpisodicRuntime {
     })()
 
     const toolSummary = prunedToolNames.size > 0 ? `（工具：${[...prunedToolNames].join(', ')}）` : ''
+    const retainedToolSeqs = prunedToolSeqEntries.slice(-8)
+    const toolSeqLine = retainedToolSeqs.length > 0
+      ? `可按需回查工具输出：${retainedToolSeqs.join('、')}（调用 episode_recall({ event_seq, query | offset })）。`
+      : ''
     const pointerText = isOpenTurnStepPrune
       ? [
           `[Ray 无LLM单轮步骤裁剪检查点｜已折叠本轮早期 ${prunedStepCount} 个已完成步骤、${prunedToolCallCount} 次工具调用${toolSummary}，原话归档 ${archivedTurnsCount} 条，累计会话原话 ${totalSessionTurns} 条]`,
+          ...(toolSeqLine === '' ? [] : [toolSeqLine]),
           '本轮原始提问与最近步骤仍完整保留在当前上下文中；被折叠的历史工具结果与原话可通过 memory_read_evidence / episode_recall 精确回查，请勿重复已完成探索，直接推进并尽快收敛答复。',
         ].join('\n')
       : [
@@ -3274,6 +4311,7 @@ export class RayEpisodicRuntime {
               form: 'open-turn-checkpoint' as const,
               prunedSteps: prunedStepCount,
               prunedToolCalls: prunedToolCallCount,
+              ...(retainedToolSeqs.length > 0 ? { prunedToolSeqs: retainedToolSeqs } : {}),
             }
           : {}),
         episodeIds: episodeList,

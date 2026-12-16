@@ -49,7 +49,10 @@ export const SYNTHETIC_PROMPT_PREFIX_PATTERNS: readonly RegExp[] = [
   /^Latest status of action cards from user actions\b/u,
   /^\{"kind":"answer_to_pending_question","tool":"/u,
   /^\[Ray 无LLM表面裁剪索引｜/u,
+  /^\[Ray 无LLM单轮步骤裁剪检查点｜/u,
+  /^\[Ray 情景记忆召回已折叠/u,
   /^\[Ray 连续生命流上下文衔接｜/u,
+  /^## 情景记忆与生活流（Verbatim Episodic Recall）/u,
   /^\[DSH automatic answer completion notice\]/u,
 ]
 

@@ -242,7 +242,7 @@ function updateEvents(
     || update.code === 'ACP_OUTPUT_LIMIT'
     || update.code === 'CONTEXT_WINDOW_EXCEEDED'
   ) return [
-    ...textEvents(`failed-${sequence}-${step}`, '任务未完成：上下文或提示词体积超出上限，不会自动重跑。可使用 /compact 整理上下文或用 /model 切换更大上下文模型后重试。'),
+    ...textEvents(`failed-${sequence}-${step}`, '任务未完成：上下文或提示词体积超出上限（自动上下文裁剪后仍超出当前模型限制），不会自动重跑。无需手动管理上下文，可缩小单次读取/命令范围或用 /model 切换更大上限模型后重试。'),
     progressEvent('RUN_ERROR', { message: '上下文或提示词体积超出上限。', code: 'PROMPT_LIMIT' }),
   ]
   if (update.code === 'agent-turn-rate-limited') return [

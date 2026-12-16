@@ -10,6 +10,7 @@ export type {
   RayEpisodeSummary,
   RayEpisodeTurnRecord,
   RayEpisodeRecallResult,
+  RaySessionToolOutputRecallResult,
   RaySurfacePruneResult,
 } from './ray-episodic-runtime.js'
 export * from './types.js'

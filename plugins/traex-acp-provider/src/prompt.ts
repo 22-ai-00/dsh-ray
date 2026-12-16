@@ -225,6 +225,12 @@ const TIGHT_TOOL_SCHEMA_COMPACTION: ToolSchemaCompactionPolicy = {
   stripParamDescriptionsFromDepth: 1,
 }
 
+const ULTRA_TIGHT_TOOL_SCHEMA_COMPACTION: ToolSchemaCompactionPolicy = {
+  toolDescriptionMaxChars: 0,
+  paramDescriptionMaxChars: 0,
+  stripParamDescriptionsFromDepth: 1,
+}
+
 function compactDescription(value: unknown, maxChars: number): string {
   if (typeof value !== 'string' || maxChars <= 0) return ''
   const normalized = value.replace(/\s+/gu, ' ').trim()
@@ -484,15 +490,30 @@ function isStatusMeterMessage(message: RequestMessage): boolean {
   return message.role === 'user' && (message.source as { kind?: unknown } | undefined)?.kind === 'ray-status-meter'
 }
 
+function isTimeContextSnapshot(message: RequestMessage): boolean {
+  if (message.role !== 'user' || !isRecord(message.source)) return false
+  const source = message.source as { kind?: unknown; form?: unknown }
+  return source.kind === 'time-context' && source.form === 'snapshot'
+}
+
+function isEpisodicRecallMessage(message: RequestMessage): boolean {
+  if (message.role !== 'user' || !isRecord(message.source)) return false
+  const source = message.source as { kind?: unknown; form?: unknown }
+  return source.kind === 'ray-episodic' && source.form === 'recall'
+}
+
 /**
  * Each ACP invocation runs in a fresh stateless process without cross-step KV cache, so drop
- * superseded `runtime-context` snapshots, replaced `skill-catalog` messages, and empty/superseded
- * `ray-status-meter` tombstones before serializing.
+ * superseded `runtime-context` snapshots, `time-context` snapshots, `ray-episodic` auto-recall
+ * snapshots, replaced `skill-catalog` messages, and empty/superseded `ray-status-meter` tombstones
+ * before serializing.
  */
 function effectiveMessages(messages: readonly RequestMessage[]): readonly RequestMessage[] {
   let newestRuntimeContext = -1
   let newestCatalog = -1
   let newestStatusMeter = -1
+  let newestTimeContext = -1
+  let newestEpisodicRecall = -1
   let hasStatusMeter = false
   for (let index = messages.length - 1; index >= 0; index -= 1) {
     const message = messages[index]!
@@ -502,21 +523,40 @@ function effectiveMessages(messages: readonly RequestMessage[]): readonly Reques
     if (newestCatalog < 0 && skillCatalogSource(message) !== undefined) {
       newestCatalog = index
     }
+    if (newestTimeContext < 0 && isTimeContextSnapshot(message)) {
+      newestTimeContext = index
+    }
+    if (newestEpisodicRecall < 0 && isEpisodicRecallMessage(message)) {
+      newestEpisodicRecall = index
+    }
     if (isStatusMeterMessage(message)) {
       hasStatusMeter = true
       if (newestStatusMeter < 0 && message.content.length > 0) {
         newestStatusMeter = index
       }
     }
-    if (newestRuntimeContext >= 0 && newestCatalog >= 0 && newestStatusMeter >= 0) break
   }
   const dropOlderCatalogs = newestCatalog >= 0 && skillCatalogSource(messages[newestCatalog]!)?.update === true
-  if (newestRuntimeContext < 0 && !dropOlderCatalogs && !hasStatusMeter) return messages
+  if (
+    newestRuntimeContext < 0
+    && !dropOlderCatalogs
+    && !hasStatusMeter
+    && newestTimeContext < 0
+    && newestEpisodicRecall < 0
+  ) {
+    return messages
+  }
   return messages.filter((message, index) => {
     if (newestRuntimeContext >= 0 && index < newestRuntimeContext && isRuntimeContextSnapshot(message)) {
       return false
     }
     if (dropOlderCatalogs && index !== newestCatalog && skillCatalogSource(message) !== undefined) {
+      return false
+    }
+    if (newestTimeContext >= 0 && index < newestTimeContext && isTimeContextSnapshot(message)) {
+      return false
+    }
+    if (newestEpisodicRecall >= 0 && index < newestEpisodicRecall && isEpisodicRecallMessage(message)) {
       return false
     }
     if (isStatusMeterMessage(message)) {
@@ -784,6 +824,21 @@ export function buildPromptPayload(
   } else {
     const bounded = boundEarlierToolResults(request, maxPromptBytes)
     if (bounded !== undefined) return { prompt: bounded, imageRefs }
+    if (tools.length > 0) {
+      // Last structural pass before failing closed: strip tool prose descriptions while
+      // preserving every tool name and structural JSON Schema parameter constraint.
+      if (applyRequest({
+        ...request,
+        constraints: {
+          ...request.constraints,
+          tools: buildToolConstraints(tools, options.purpose, ULTRA_TIGHT_TOOL_SCHEMA_COMPACTION),
+        },
+      })) {
+        return { prompt, imageRefs }
+      }
+      const boundedUltraTight = boundEarlierToolResults(request, maxPromptBytes)
+      if (boundedUltraTight !== undefined) return { prompt: boundedUltraTight, imageRefs }
+    }
   }
 
   throw new Error(

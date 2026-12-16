@@ -311,14 +311,27 @@ export class SessionEvidenceBridge {
       const scope = this.options.scope(agent, 'snapshot')
       if (agent === undefined) return ''
       const surface = new Set<number>(agent.session.surface.nodes)
+      let onSurfaceToolResults = 0
+      for (const seq of surface) {
+        if (agent.session.eventAt(seq as never)?.type === 'tool/result') {
+          onSurfaceToolResults += 1
+        }
+      }
+      const ledgerMaxRows = typeof this.ledger.maxRows === 'number' && Number.isSafeInteger(this.ledger.maxRows) && this.ledger.maxRows > 0
+        ? this.ledger.maxRows
+        : this.options.manifestLimit
+      const queryLimit = Math.min(ledgerMaxRows, Math.max(this.options.manifestLimit, this.options.manifestLimit + onSurfaceToolResults))
       const rows: unknown[] = []
-      // The ledger query itself is bounded; it never scans the entire Session log.
-      for (const anchor of this.ledger.list(scope, this.options.manifestLimit)) {
+      // The ledger query itself is bounded; it never scans the entire Session log, and
+      // over-fetches by on-surface tool-result count so fresh reads do not displace older
+      // off-surface anchors and churn runtime-context mid-turn.
+      for (const anchor of this.ledger.list(scope, queryLimit)) {
         if (surface.has(anchor.eventSeq) || !this.options.allowTool(agent, anchor.toolName)) continue
         const meta = this.sourceMeta(agent, anchor)
         const row = formatEvidenceRow(anchor, meta)
         if (Buffer.byteLength(render([...rows, row]), 'utf8') > this.options.manifestMaxBytes) break
         rows.push(row)
+        if (rows.length >= this.options.manifestLimit) break
       }
       return rows.length === 0 ? '' : render(rows)
     } catch { return '' }

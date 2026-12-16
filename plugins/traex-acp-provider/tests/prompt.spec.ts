@@ -1297,6 +1297,122 @@ describe('DSH request serialization', () => {
     expect(payload.conversation.some(m => m.content.length === 0)).toBe(false)
   })
 
+  it('deduplicates superseded time-context snapshots and ray-episodic auto-recall messages while keeping the newest of each', () => {
+    const options = request()
+    options.messages = [
+      createMessage({
+        role: 'system',
+        source: { kind: 'system-prompt' } as never,
+        content: [{ type: 'text', text: 'System base prompt' }],
+      }),
+      createMessage({
+        role: 'user',
+        source: { kind: 'time-context', form: 'snapshot' } as never,
+        content: [{ type: 'text', text: '<system-reminder>Time: 10:00</system-reminder>' }],
+      }),
+      createMessage({
+        role: 'user',
+        source: { kind: 'ray-episodic', form: 'recall', episodeIds: ['ep-1'] } as never,
+        content: [{ type: 'text', text: 'OLD_EPISODIC_RECALL_BLOCK' }],
+      }),
+      createMessage({
+        role: 'user',
+        source: { kind: 'user' },
+        content: [{ type: 'text', text: 'Turn 1' }],
+      }),
+      createMessage({
+        role: 'assistant',
+        source: { kind: 'model', provider: 'agy-agent', model: 'default' },
+        content: [{ type: 'text', text: 'Reply 1' }],
+      }),
+      createMessage({
+        role: 'user',
+        source: { kind: 'time-context', form: 'snapshot' } as never,
+        content: [{ type: 'text', text: '<system-reminder>Time: 10:25</system-reminder>' }],
+      }),
+      createMessage({
+        role: 'user',
+        source: { kind: 'ray-episodic', form: 'recall', episodeIds: ['ep-2'] } as never,
+        content: [{ type: 'text', text: 'NEW_EPISODIC_RECALL_BLOCK' }],
+      }),
+      createMessage({
+        role: 'user',
+        source: { kind: 'ray-episodic', form: 'open-turn-checkpoint', episodeIds: ['ep-2'] } as never,
+        content: [{ type: 'text', text: 'OPEN_TURN_CHECKPOINT_MUST_STAY' }],
+      }),
+      createMessage({
+        role: 'user',
+        source: { kind: 'user' },
+        content: [{ type: 'text', text: 'Turn 2' }],
+      }),
+    ]
+    const prompt = buildPrompt(options, 184_320, 'Antigravity')
+    expect(prompt).not.toContain('Time: 10:00')
+    expect(prompt).toContain('Time: 10:25')
+    expect(prompt).not.toContain('OLD_EPISODIC_RECALL_BLOCK')
+    expect(prompt).toContain('NEW_EPISODIC_RECALL_BLOCK')
+    expect(prompt).toContain('OPEN_TURN_CHECKPOINT_MUST_STAY')
+  })
+
+  it('strips tool prose descriptions via ULTRA_TIGHT compaction as a late fallback when 120 tools + fresh trailing batch barely exceed cap', () => {
+    const tools = Array.from({ length: 120 }, (_, i) => ({
+      name: `workspace_tool_${String(i).padStart(3, '0')}`,
+      description: `Detailed operational prose explaining workspace tool ${i} with full examples and guidance for autonomous usage.`,
+      parameters: {
+        type: 'object',
+        required: ['target'],
+        properties: {
+          target: { type: 'string', description: `Target resource path for tool ${i}` },
+          mode: { type: 'string', enum: ['read', 'check'] },
+        },
+      },
+    }))
+    const latestCall = 'call-ultra-tight-latest' as never
+    // Build a prompt where TIGHT_TOOL_SCHEMA_COMPACTION (~39 KB tools) + trailing tool result (~145 KB)
+    // exceeds 184,320 by ~5 KB, so stripping ~10 KB of tool descriptions via ULTRA_TIGHT lets it fit!
+    const options: GenerateOptions = {
+      provider: 'agy-agent',
+      model: 'gemini-pro-orchestrator-neon',
+      system: 'Base system instructions.',
+      tools,
+      messages: [
+        createMessage({ role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'Run check' }] }),
+        createMessage({
+          role: 'assistant',
+          source: { kind: 'model', provider: 'agy-agent', model: 'gemini-pro-orchestrator-neon' },
+          content: [{ type: 'tool-call', id: latestCall, name: 'workspace_tool_000', arguments: '{"target":"a"}' }],
+        }),
+        createMessage({
+          role: 'tool',
+          source: { kind: 'tool', callId: latestCall },
+          toolCallId: latestCall,
+          content: [{ type: 'text', text: `FRESH_LATEST_${'D'.repeat(155_000)}_END` }],
+        }),
+      ],
+    }
+
+    const prompt = buildPrompt(options, 184_320, 'Antigravity')
+    expect(Buffer.byteLength(prompt, 'utf8')).toBeLessThanOrEqual(184_320)
+    const payload = JSON.parse(prompt.slice(prompt.indexOf('{'))) as {
+      constraints: { tools: { available: Array<{ name: string; description?: string; parameters?: Record<string, unknown> }> } }
+    }
+    expect(payload.constraints.tools.available).toHaveLength(120)
+    expect(payload.constraints.tools.available[0]!.name).toBe('workspace_tool_000')
+    expect(payload.constraints.tools.available[119]!.name).toBe('workspace_tool_119')
+    // Prose descriptions stripped under ultra-tight fallback, while structural JSON Schema constraints survive!
+    expect(payload.constraints.tools.available[0]!.description).toBeUndefined()
+    expect(payload.constraints.tools.available[0]!.parameters).toMatchObject({
+      type: 'object',
+      required: ['target'],
+      properties: {
+        target: { type: 'string' },
+        mode: { type: 'string', enum: ['read', 'check'] },
+      },
+    })
+    expect(prompt).toContain('FRESH_LATEST_')
+    expect(prompt).toContain('_END')
+  })
+
   it('recovers a dsh-tool-calls/v1 envelope with invalid JSON backslash escapes inside regex/shell arguments', () => {
     const tools = [
       { name: 'read', description: 'Read a file.', parameters: { type: 'object' } },

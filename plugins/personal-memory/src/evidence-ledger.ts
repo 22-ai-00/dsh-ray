@@ -183,6 +183,10 @@ export class MemoryEvidenceLedger {
     this.#database = database
   }
 
+  get maxRows(): number {
+    return this.#maxRows
+  }
+
   record(scope: EvidenceScope, input: Omit<EvidenceAnchor, 'reference'>): EvidenceAnchor {
     const normalizedScope = normalizeScope(scope)
     const anchor = normalizeAnchor(input)
