@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto'
 import { constants, existsSync } from 'node:fs'
 import { chmod, cp, lstat, mkdir, open, readdir, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
-import { delimiter, isAbsolute, join, resolve, sep } from 'node:path'
+import { delimiter, dirname, isAbsolute, join, resolve, sep } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { isMap, isScalar, isSeq, parseDocument } from 'yaml'
 import { collectLiveDoctorReport, type LiveDoctorReport } from './doctor-live.ts'
@@ -10,7 +10,14 @@ import { withDshHomeLifecycleLock } from './home-lifecycle-lock.ts'
 import { isSupportedCandidateVersion } from './host-runtime.ts'
 import { inspectBoundHostRuntime, prepareHostUpdatePlan, type BoundHostInspection, type InstallHostPorts } from './install-host.ts'
 import { inspectLaunchdDefinition, inspectLoadedLaunchd } from './launchd-service.ts'
-import { listProfilePlugins, listProfiles, profilesDirectory } from './paths.ts'
+import {
+  launchAgentTargets,
+  listProfilePlugins,
+  listProfiles,
+  profilesDirectory,
+  systemdUnitName,
+  systemdUserDirectory,
+} from './paths.ts'
 import { buildPackageManagerEnv, checkRegularFileAccess, resolveFallbackBinary, resolveNodeRuntime } from './pm-env.ts'
 import { scanRunningProfiles } from './process-guard.ts'
 import { detectFrozenOwner, runFrozenOwnerUpdate, type FrozenOwner, type ProgramUpdatePorts } from './program-update.ts'
@@ -201,6 +208,7 @@ export interface UpgradeDeps {
 const DEFAULT_REGISTRY_URL = 'https://registry.npmjs.org'
 const REGISTRY_TIMEOUT_MS = 8_000
 const SEMVER_RE = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/u
+const FIRST_PARTY_PACKAGE_RE = /^@(?:deepseek-ai|dsh-ray)\/[a-z0-9][a-z0-9._-]*(?:\/[a-z0-9][a-z0-9._-]*)*$/u
 const FROZEN_DSH_SELECTOR = '0.3.0-rc.2'
 const PROFILE_BACKUP_FILES = [
   'cordis.patch.yml',
@@ -1353,6 +1361,21 @@ interface SupervisorBackupRecord {
   readonly hasService: boolean
 }
 
+interface ResidentServiceTarget {
+  readonly profile: string
+  readonly platform: 'linux' | 'darwin'
+  readonly servicePath: string
+  readonly nodePath: string
+  readonly dshPath: string
+}
+
+interface ResidentServiceBackupRecord {
+  readonly profile: string
+  readonly platform: 'linux' | 'darwin'
+  readonly src: string
+  readonly dst: string
+}
+
 interface LedgerBackupRecord {
   readonly src: string
   readonly dst: string
@@ -1662,11 +1685,514 @@ async function restoreRegularFileFromBackup(src: string, dst: string): Promise<v
   }
 }
 
+function isUnderRoot(targetPath: string, rootPath: string): boolean {
+  const normalizedRoot = resolve(rootPath)
+  const normalizedTarget = resolve(targetPath)
+  const prefix = normalizedRoot.endsWith(sep) ? normalizedRoot : `${normalizedRoot}${sep}`
+  return normalizedTarget.startsWith(prefix)
+}
+
+function unquoteSystemdValue(raw: string): string {
+  const trimmed = raw.trim()
+  if (trimmed.length >= 2 && trimmed.startsWith('"') && trimmed.endsWith('"')) {
+    return trimmed
+      .slice(1, -1)
+      .replace(/\\(["\\])/gu, '$1')
+      .replaceAll('%%', '%')
+  }
+  return trimmed.replaceAll('%%', '%')
+}
+
+function quoteSystemdValue(value: string): string {
+  if (value.includes('\0') || /[\r\n]/u.test(value)) {
+    throw new Error('invalid systemd value')
+  }
+  return `"${value.replaceAll('%', '%%').replaceAll('\\', '\\\\').replaceAll('"', '\\"')}"`
+}
+
+function tokenizeSystemdExecLine(rawValue: string): string[] | undefined {
+  const tokens: string[] = []
+  let current = ''
+  let inQuotes = false
+  let inToken = false
+  for (let i = 0; i < rawValue.length; i++) {
+    const ch = rawValue[i]!
+    if (inQuotes) {
+      if (ch === '\\' && i + 1 < rawValue.length) {
+        const next = rawValue[++i]!
+        current += next
+        continue
+      }
+      if (ch === '"') {
+        inQuotes = false
+        continue
+      }
+      current += ch
+      continue
+    }
+    if (ch === '"') {
+      inQuotes = true
+      inToken = true
+      continue
+    }
+    if (/\s/u.test(ch)) {
+      if (inToken) {
+        tokens.push(current.replaceAll('%%', '%'))
+        current = ''
+        inToken = false
+      }
+      continue
+    }
+    current += ch
+    inToken = true
+  }
+  if (inQuotes) return undefined
+  if (inToken) tokens.push(current.replaceAll('%%', '%'))
+  return tokens
+}
+
+function unescapeXml(value: string): string {
+  return value
+    .replaceAll('&apos;', "'")
+    .replaceAll('&quot;', '"')
+    .replaceAll('&gt;', '>')
+    .replaceAll('&lt;', '<')
+    .replaceAll('&amp;', '&')
+}
+
+function escapeXml(value: string): string {
+  return value
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;')
+    .replaceAll("'", '&apos;')
+}
+
+function replaceHostBinInPath(pathValue: string, nodePath: string, newBinDir: string, cacheRoot: string): string {
+  const entries = pathValue.split(':')
+  const replaced: string[] = []
+  let inserted = false
+  for (const entry of entries) {
+    if (!entry) continue
+    if (entry === cacheRoot || isUnderRoot(entry, cacheRoot)) {
+      if (!inserted) {
+        replaced.push(newBinDir)
+        inserted = true
+      }
+      continue
+    }
+    replaced.push(entry)
+  }
+  if (!inserted) {
+    const nodeDir = dirname(nodePath)
+    const nodeIdx = replaced.indexOf(nodeDir)
+    if (nodeIdx >= 0) {
+      replaced.splice(nodeIdx + 1, 0, newBinDir)
+    } else {
+      replaced.unshift(newBinDir)
+    }
+  }
+  const deduped: string[] = []
+  for (const entry of replaced) {
+    if (entry && !deduped.includes(entry)) deduped.push(entry)
+  }
+  return deduped.join(':')
+}
+
+interface ParsedSystemdResidentUnit {
+  readonly nodePath: string
+  readonly hasDisableWarning: boolean
+  readonly dshPath: string
+  readonly execLine: string
+  readonly pathLine?: string
+  readonly pathValue?: string
+}
+
+async function pathsResolveSame(candidate: string, expected: string): Promise<boolean> {
+  const resolvedCandidate = resolve(candidate)
+  const resolvedExpected = resolve(expected)
+  if (resolvedCandidate === resolvedExpected) return true
+  const [realCandidate, realExpected] = await Promise.all([
+    realpath(resolvedCandidate).catch(() => resolvedCandidate),
+    realpath(resolvedExpected).catch(() => resolvedExpected),
+  ])
+  return realCandidate === realExpected
+}
+
+async function parseManagedSystemdResidentUnit(
+  source: string,
+  canonicalHome: string,
+  profile: string,
+): Promise<ParsedSystemdResidentUnit | undefined> {
+  if (!source.includes('DeepSeek Harness profile') || !source.includes('--no-open')) return undefined
+  const lines = source.split(/\r?\n/u)
+  const expectedWorkingDir = join(profilesDirectory(canonicalHome), profile)
+  const workingDirLines = lines.filter(line => line.startsWith('WorkingDirectory='))
+  if (workingDirLines.length !== 1) return undefined
+  const workingDir = unquoteSystemdValue(workingDirLines[0]!.slice('WorkingDirectory='.length))
+  if (!(await pathsResolveSame(workingDir, expectedWorkingDir))) return undefined
+
+  let dshHomeValue: string | undefined
+  let pathLine: string | undefined
+  let pathValue: string | undefined
+  let pathMatches = 0
+  for (const line of lines) {
+    if (!line.startsWith('Environment=')) continue
+    const envVal = unquoteSystemdValue(line.slice('Environment='.length))
+    if (envVal.startsWith('DSH_HOME=')) {
+      dshHomeValue = envVal.slice('DSH_HOME='.length)
+    } else if (envVal.startsWith('PATH=')) {
+      pathMatches++
+      pathLine = line
+      pathValue = envVal.slice('PATH='.length)
+    }
+  }
+  if (dshHomeValue !== undefined && !(await pathsResolveSame(dshHomeValue, canonicalHome))) return undefined
+  if (pathMatches > 1) return undefined
+
+  const execLines = lines.filter(line => line.startsWith('ExecStart='))
+  if (execLines.length !== 1) return undefined
+  const execLine = execLines[0]!
+  const tokens = tokenizeSystemdExecLine(execLine.slice('ExecStart='.length))
+  if (!tokens) return undefined
+
+  let nodePath: string
+  let hasDisableWarning = false
+  let dshPath: string
+  if (
+    tokens.length === 6
+    && tokens[1] === '--disable-warning=ExperimentalWarning'
+    && tokens[3] === '--profile'
+    && tokens[4] === profile
+    && tokens[5] === '--no-open'
+  ) {
+    nodePath = tokens[0]!
+    hasDisableWarning = true
+    dshPath = tokens[2]!
+  } else if (
+    tokens.length === 5
+    && tokens[2] === '--profile'
+    && tokens[3] === profile
+    && tokens[4] === '--no-open'
+  ) {
+    nodePath = tokens[0]!
+    dshPath = tokens[1]!
+  } else {
+    return undefined
+  }
+  if (!isAbsolute(nodePath) || !isAbsolute(dshPath)) return undefined
+  return {
+    nodePath,
+    hasDisableWarning,
+    dshPath,
+    execLine,
+    ...(pathLine !== undefined && pathValue !== undefined ? { pathLine, pathValue } : {}),
+  }
+}
+
+function rewriteManagedSystemdUnitHost(
+  source: string,
+  parsed: ParsedSystemdResidentUnit,
+  profile: string,
+  newDshPath: string,
+  newBinDir: string,
+  cacheRoot: string,
+): string | undefined {
+  if (parsed.dshPath === newDshPath || !isUnderRoot(parsed.dshPath, cacheRoot)) return undefined
+  if (source.split(parsed.execLine).length !== 2) return undefined
+  const nextExec = parsed.hasDisableWarning
+    ? `ExecStart=${quoteSystemdValue(parsed.nodePath)} --disable-warning=ExperimentalWarning ${quoteSystemdValue(newDshPath)} --profile ${profile} --no-open`
+    : `ExecStart=${quoteSystemdValue(parsed.nodePath)} ${quoteSystemdValue(newDshPath)} --profile ${profile} --no-open`
+  let updated = source.replace(parsed.execLine, nextExec)
+  if (parsed.pathLine !== undefined && parsed.pathValue !== undefined) {
+    if (updated.split(parsed.pathLine).length !== 2) return undefined
+    const nextPath = replaceHostBinInPath(parsed.pathValue, parsed.nodePath, newBinDir, cacheRoot)
+    const nextPathLine = `Environment=${quoteSystemdValue(`PATH=${nextPath}`)}`
+    updated = updated.replace(parsed.pathLine, nextPathLine)
+  }
+  return updated
+}
+
+interface ParsedLaunchdResidentPlist {
+  readonly nodePath: string
+  readonly dshPath: string
+  readonly pathValue?: string
+}
+
+async function parseManagedLaunchdResidentPlist(
+  source: string,
+  canonicalHome: string,
+  profile: string,
+): Promise<ParsedLaunchdResidentPlist | undefined> {
+  const expectedLabel = `ai.deepseek.dsh.profile.${profile}`
+  const labelMatch = /<key>Label<\/key>\s*<string>([^<]*)<\/string>/u.exec(source)
+  if (!labelMatch || unescapeXml(labelMatch[1]!) !== expectedLabel) return undefined
+
+  const workDirMatch = /<key>WorkingDirectory<\/key>\s*<string>([^<]*)<\/string>/u.exec(source)
+  if (!workDirMatch) return undefined
+  const expectedWorkingDir = join(profilesDirectory(canonicalHome), profile)
+  if (!(await pathsResolveSame(unescapeXml(workDirMatch[1]!), expectedWorkingDir))) return undefined
+
+  const envBlockMatch = /<key>EnvironmentVariables<\/key>\s*<dict>([\s\S]*?)<\/dict>/u.exec(source)
+  if (!envBlockMatch) return undefined
+  const envBlock = envBlockMatch[1]!
+  const dshHomeMatch = /<key>DSH_HOME<\/key>\s*<string>([^<]*)<\/string>/u.exec(envBlock)
+  if (!dshHomeMatch || !(await pathsResolveSame(unescapeXml(dshHomeMatch[1]!), canonicalHome))) return undefined
+  const pathMatch = /<key>PATH<\/key>\s*<string>([^<]*)<\/string>/u.exec(envBlock)
+  const pathValue = pathMatch ? unescapeXml(pathMatch[1]!) : undefined
+
+  const argsBlockMatch = /<key>ProgramArguments<\/key>\s*<array>([\s\S]*?)<\/array>/u.exec(source)
+  if (!argsBlockMatch) return undefined
+  const tokens: string[] = []
+  for (const m of argsBlockMatch[1]!.matchAll(/<string>([^<]*)<\/string>/gu)) {
+    tokens.push(unescapeXml(m[1]!))
+  }
+  let nodePath: string
+  let dshPath: string
+  if (
+    tokens.length === 6
+    && tokens[1] === '--disable-warning=ExperimentalWarning'
+    && tokens[3] === '--profile'
+    && tokens[4] === profile
+    && tokens[5] === '--no-open'
+  ) {
+    nodePath = tokens[0]!
+    dshPath = tokens[2]!
+  } else if (
+    tokens.length === 5
+    && tokens[2] === '--profile'
+    && tokens[3] === profile
+    && tokens[4] === '--no-open'
+  ) {
+    nodePath = tokens[0]!
+    dshPath = tokens[1]!
+  } else {
+    return undefined
+  }
+  if (!isAbsolute(nodePath) || !isAbsolute(dshPath)) return undefined
+  return {
+    nodePath,
+    dshPath,
+    ...(pathValue !== undefined ? { pathValue } : {}),
+  }
+}
+
+function rewriteManagedLaunchdPlistHost(
+  source: string,
+  parsed: ParsedLaunchdResidentPlist,
+  newDshPath: string,
+  newBinDir: string,
+  cacheRoot: string,
+): string | undefined {
+  if (parsed.dshPath === newDshPath || !isUnderRoot(parsed.dshPath, cacheRoot)) return undefined
+  const oldDshXml = `<string>${escapeXml(parsed.dshPath)}</string>`
+  const newDshXml = `<string>${escapeXml(newDshPath)}</string>`
+  let replacedArg = false
+  let updated = source.replace(
+    /(<key>ProgramArguments<\/key>\s*<array>)([\s\S]*?)(<\/array>)/u,
+    (full, prefix: string, body: string, suffix: string) => {
+      if (body.split(oldDshXml).length !== 2) return full
+      replacedArg = true
+      return `${prefix}${body.replace(oldDshXml, newDshXml)}${suffix}`
+    },
+  )
+  if (!replacedArg) return undefined
+
+  if (parsed.pathValue !== undefined) {
+    const nextPath = replaceHostBinInPath(parsed.pathValue, parsed.nodePath, newBinDir, cacheRoot)
+    const nextPathXml = `<string>${escapeXml(nextPath)}</string>`
+    let replacedPath = false
+    updated = updated.replace(
+      /(<key>EnvironmentVariables<\/key>\s*<dict>)([\s\S]*?)(<\/dict>)/u,
+      (full, prefix: string, body: string, suffix: string) => {
+        const pathRe = /(<key>PATH<\/key>\s*)<string>[^<]*<\/string>/u
+        if (!pathRe.test(body)) return full
+        replacedPath = true
+        return `${prefix}${body.replace(pathRe, `$1${nextPathXml}`)}${suffix}`
+      },
+    )
+    if (!replacedPath) return undefined
+  }
+  return updated
+}
+
+async function resolveResidentServiceTarget(
+  platform: NodeJS.Platform,
+  osHome: string,
+  profile: string,
+  canonicalHome: string,
+): Promise<ResidentServiceTarget | undefined> {
+  if (platform !== 'linux' && platform !== 'darwin') return undefined
+  const servicePath = platform === 'linux'
+    ? join(systemdUserDirectory(osHome), systemdUnitName(profile))
+    : launchAgentTargets(osHome, profile).plistPath
+  const meta = await lstat(servicePath).catch(() => undefined)
+  if (!meta || !meta.isFile() || meta.isSymbolicLink()) return undefined
+  let source: string
+  try {
+    source = await readFile(servicePath, 'utf8')
+  } catch {
+    return undefined
+  }
+  if (platform === 'linux') {
+    const parsed = await parseManagedSystemdResidentUnit(source, canonicalHome, profile)
+    if (!parsed) return undefined
+    return {
+      profile,
+      platform: 'linux',
+      servicePath,
+      nodePath: parsed.nodePath,
+      dshPath: parsed.dshPath,
+    }
+  }
+  const parsed = await parseManagedLaunchdResidentPlist(source, canonicalHome, profile)
+  if (!parsed) return undefined
+  return {
+    profile,
+    platform: 'darwin',
+    servicePath,
+    nodePath: parsed.nodePath,
+    dshPath: parsed.dshPath,
+  }
+}
+
+async function refreshResidentServiceHostPath(input: {
+  target: ResidentServiceTarget
+  canonicalHome: string
+  newDshPath: string
+  newBinDir: string
+  cacheRoot: string
+}): Promise<{ updated: boolean }> {
+  const { target, canonicalHome, newDshPath, newBinDir, cacheRoot } = input
+  const meta = await lstat(target.servicePath).catch(() => undefined)
+  if (!meta || !meta.isFile() || meta.isSymbolicLink()) return { updated: false }
+  const mode = meta.mode & 0o777
+  const source = await readFile(target.servicePath, 'utf8')
+  let nextSource: string | undefined
+  if (target.platform === 'linux') {
+    const parsed = await parseManagedSystemdResidentUnit(source, canonicalHome, target.profile)
+    if (!parsed) return { updated: false }
+    nextSource = rewriteManagedSystemdUnitHost(source, parsed, target.profile, newDshPath, newBinDir, cacheRoot)
+  } else {
+    const parsed = await parseManagedLaunchdResidentPlist(source, canonicalHome, target.profile)
+    if (!parsed) return { updated: false }
+    nextSource = rewriteManagedLaunchdPlistHost(source, parsed, newDshPath, newBinDir, cacheRoot)
+  }
+  if (nextSource === undefined || nextSource === source) return { updated: false }
+  await writeTextAtomically(target.servicePath, nextSource, mode || 0o600)
+  return { updated: true }
+}
+
+async function readBoundHostCacheRootFromFile(dshHome: string): Promise<string | undefined> {
+  const bindingPath = join(dshHome, '.dsh-ray-host.json')
+  try {
+    const meta = await lstat(bindingPath)
+    if (!meta.isFile() || meta.isSymbolicLink()) return undefined
+    const parsed = asObject(JSON.parse(await readFile(bindingPath, 'utf8')))
+    if (parsed && typeof parsed.cacheRoot === 'string' && isAbsolute(parsed.cacheRoot)) {
+      return parsed.cacheRoot
+    }
+  } catch {
+    // Ignore missing or unreadable binding file.
+  }
+  return undefined
+}
+
+/**
+ * Detect whether any target profile under `dshHome` declares or enables non-first-party
+ * bundles/dependencies (i.e. packages outside `@deepseek-ai/*` and `@dsh-ray/*`, such as
+ * Owner-installed workspace bundles or self-evolved custom plugins).
+ *
+ * `install-npm.sh` enforces a closed-world first-party-only invariant in `lifecycle-config.mjs`,
+ * so `dsh-ray update --all` routes Homes containing non-first-party profile artifacts to
+ * `executeTransactionalUpgrade` (`runUpgrade`) instead.
+ */
+export async function hasNonFirstPartyProfileArtifacts(dshHome: string, profile?: string): Promise<boolean> {
+  if (!isAbsolute(dshHome)) return false
+  const homeMeta = await lstat(dshHome).catch(() => undefined)
+  if (!homeMeta || !homeMeta.isDirectory() || homeMeta.isSymbolicLink()) return false
+
+  let targetProfiles: string[]
+  if (profile !== undefined) {
+    const profMeta = await lstat(join(profilesDirectory(dshHome), profile)).catch(() => undefined)
+    if (!profMeta || !profMeta.isDirectory() || profMeta.isSymbolicLink()) return false
+    targetProfiles = [profile]
+  } else {
+    targetProfiles = await listProfiles(dshHome).catch(() => [])
+  }
+
+  for (const prof of targetProfiles) {
+    const profileDir = join(profilesDirectory(dshHome), prof)
+    const pkgPath = join(profileDir, 'package.json')
+    const pkgMeta = await lstat(pkgPath).catch(() => undefined)
+    if (pkgMeta && pkgMeta.isFile() && !pkgMeta.isSymbolicLink()) {
+      try {
+        const parsed = asObject(JSON.parse(await readFile(pkgPath, 'utf8')))
+        if (parsed) {
+          for (const field of ['dependencies', 'optionalDependencies'] as const) {
+            const depsObj = asObject(parsed[field])
+            if (!depsObj) continue
+            for (const depName of Object.keys(depsObj)) {
+              if (!FIRST_PARTY_PACKAGE_RE.test(depName)) return true
+            }
+          }
+          const dshObj = asObject(parsed.dsh)
+          const profileObj = asObject(dshObj?.profile)
+          if (Array.isArray(profileObj?.bundles)) {
+            for (const entry of profileObj.bundles) {
+              if (typeof entry === 'string' && entry.trim().length > 0 && !FIRST_PARTY_PACKAGE_RE.test(entry.trim())) {
+                return true
+              }
+            }
+          }
+        }
+      } catch {
+        // Malformed manifest is left for normal doctor/lifecycle validation.
+      }
+    }
+
+    const patchPath = join(profileDir, 'cordis.patch.yml')
+    const patchMeta = await lstat(patchPath).catch(() => undefined)
+    if (patchMeta && patchMeta.isFile() && !patchMeta.isSymbolicLink()) {
+      try {
+        const raw = await readFile(patchPath, 'utf8')
+        const doc = parseDocument(raw, {
+          customTags: [{ tag: 'tag:yaml.org,2002:js', resolve: (value: unknown) => value }],
+        })
+        const sequences: unknown[] = []
+        if (isSeq(doc.contents)) {
+          sequences.push(...doc.contents.items)
+        } else if (isMap(doc.contents)) {
+          const pluginsNode = doc.get('plugins', true)
+          if (isSeq(pluginsNode)) sequences.push(...pluginsNode.items)
+        }
+        for (const item of sequences) {
+          if (!isMap(item)) continue
+          const disabled = item.get('disabled')
+          if (disabled === true) continue
+          const name = item.get('name')
+          if (typeof name === 'string' && name.trim().length > 0 && !FIRST_PARTY_PACKAGE_RE.test(name.trim())) {
+            return true
+          }
+        }
+      } catch {
+        // Malformed YAML is left for normal doctor/lifecycle validation.
+      }
+    }
+  }
+  return false
+}
+
 async function createUpgradeBackup(
   dshHome: string,
   profiles: readonly string[],
   supervisorTargets: readonly RestartSupervisorTarget[] = [],
-  options: { coordinatorMarkerPath?: string; removeCohortNames?: readonly string[] } = {},
+  options: {
+    coordinatorMarkerPath?: string
+    removeCohortNames?: readonly string[]
+    residentServiceTargets?: readonly ResidentServiceTarget[]
+  } = {},
 ): Promise<{
   backupDir: string
   hadHostBinding: boolean
@@ -1677,6 +2203,7 @@ async function createUpgradeBackup(
   profileBackups: ProfileBackupRecord[]
   ledgerBackups: LedgerBackupRecord[]
   supervisorBackups: SupervisorBackupRecord[]
+  residentServiceBackups: ResidentServiceBackupRecord[]
   backupFiles: string[]
 }> {
   const stamp = `${new Date().toISOString().replace(/[:.]/gu, '-')}-${process.pid}`
@@ -1858,6 +2385,23 @@ async function createUpgradeBackup(
     }
   }
 
+  const residentServiceBackups: ResidentServiceBackupRecord[] = []
+  for (const target of options.residentServiceTargets ?? []) {
+    const resBackupDir = join(backupDir, 'resident-services', target.profile)
+    await mkdir(resBackupDir, { recursive: true, mode: 0o700 })
+    const fileName = target.platform === 'linux' ? systemdUnitName(target.profile) : `ai.deepseek.dsh.profile.${target.profile}.plist`
+    const dst = join(resBackupDir, fileName)
+    if (await copyIfRegularFile(target.servicePath, dst)) {
+      backupFiles.push(target.servicePath)
+      residentServiceBackups.push({
+        profile: target.profile,
+        platform: target.platform,
+        src: target.servicePath,
+        dst,
+      })
+    }
+  }
+
   return {
     backupDir,
     hadHostBinding,
@@ -1868,6 +2412,7 @@ async function createUpgradeBackup(
     profileBackups,
     ledgerBackups,
     supervisorBackups,
+    residentServiceBackups,
     backupFiles,
   }
 }
@@ -1975,6 +2520,10 @@ async function restoreUpgradeBackup(
       if (sup.hasService) {
         await restoreRegularFileFromBackup(sup.serviceDst, sup.serviceSrc)
       }
+    }
+
+    for (const res of backup.residentServiceBackups) {
+      await restoreRegularFileFromBackup(res.dst, res.src)
     }
     return true
   } catch {
@@ -2094,6 +2643,7 @@ export async function runUpgrade(
   let boundHostStatus: BoundHostStatus = fileIntegrity.status
   let boundHostVersion: string | undefined
   let boundHostPath: string | undefined
+  let boundHostCacheRoot: string | undefined
   let boundHostError: string | undefined = fileIntegrity.error
 
   if (homeUsable && fileIntegrity.status === 'ready') {
@@ -2103,6 +2653,7 @@ export async function runUpgrade(
         boundHostStatus = 'ready'
         boundHostVersion = inspected.version
         boundHostPath = inspected.dshPath
+        boundHostCacheRoot = inspected.cacheRoot ?? await readBoundHostCacheRootFromFile(canonicalHome)
       } else if (inspected.status === 'missing') {
         boundHostStatus = 'missing'
       } else {
@@ -2239,6 +2790,23 @@ export async function runUpgrade(
     }
   }
 
+  const residentServiceTargets: ResidentServiceTarget[] = []
+  if ((platform === 'linux' || platform === 'darwin') && homeUsable && mode !== 'frozen-linux-systemd') {
+    for (const profile of targetProfiles) {
+      const target = await resolveResidentServiceTarget(platform, osHome, profile, canonicalHome)
+      if (target) residentServiceTargets.push(target)
+    }
+  }
+
+  const residentServicesNeedHostSync = Boolean(
+    boundHostStatus === 'ready'
+    && boundHostCacheRoot
+    && boundHostPath
+    && residentServiceTargets.some(target =>
+      isUnderRoot(target.dshPath, boundHostCacheRoot!) && target.dshPath !== boundHostPath,
+    ),
+  )
+
   const backupFiles: string[] = []
   if (boundHostStatus === 'ready') backupFiles.push(join(canonicalHome, '.dsh-ray-host.json'))
   if (coordinatorPair && (coordinatorNeedsSync || cohortsToClean.length > 0)) {
@@ -2258,6 +2826,11 @@ export async function runUpgrade(
     backupFiles.push(sup.configPath)
     if (sup.hasService) backupFiles.push(sup.servicePath)
   }
+  if (hostUpgradeAvailable || residentServicesNeedHostSync || Boolean(options.dshVersion)) {
+    for (const res of residentServiceTargets) {
+      backupFiles.push(res.servicePath)
+    }
+  }
 
   const steps: string[] = []
   if (mode === 'frozen-linux-systemd') {
@@ -2266,6 +2839,9 @@ export async function runUpgrade(
     if (backupFiles.length > 0) steps.push(`备份 ${backupFiles.length} 个配置与锁定文件`)
     if (hostUpgradeAvailable && targetDshVersion) {
       steps.push(`升级私有 Host（@deepseek-ai/dsh: ${boundHostVersion ?? '未绑定'} -> ${targetDshVersion}）`)
+    }
+    if ((hostUpgradeAvailable || residentServicesNeedHostSync) && residentServiceTargets.length > 0) {
+      steps.push(`同步刷新常驻服务 Host 路径（${residentServiceTargets.map(item => item.profile).join(', ')}）`)
     }
     for (const prof of profileSummaries) {
       const npmCount = Object.keys(prof.installedVersions).length
@@ -2459,7 +3035,13 @@ export async function runUpgrade(
       || (options.targetVersion !== undefined && targetEnhancedVersion !== summary.minVersion)
   })
 
-  if (!hostNeedsWork && profilesNeedingWork.length === 0 && !coordinatorNeedsSync && cohortsToClean.length === 0) {
+  if (
+    !hostNeedsWork
+    && !residentServicesNeedHostSync
+    && profilesNeedingWork.length === 0
+    && !coordinatorNeedsSync
+    && cohortsToClean.length === 0
+  ) {
     const health = await verifyHealthFn({
       dshHome: canonicalHome,
       ...(options.profile ? { profile: options.profile } : {}),
@@ -2581,17 +3163,46 @@ export async function runUpgrade(
     }
 
     // 2. Create transactional backup before any mutation.
+    const residentServicesToSync = (hostNeedsWork || residentServicesNeedHostSync)
+      ? residentServiceTargets
+      : []
     const backup = await createUpgradeBackup(canonicalHome, targetProfiles, supervisorTargets, {
       ...(coordinatorPair && (coordinatorNeedsSync || cohortsToClean.length > 0 || profilesNeedingWork.some(p => p.profile === coordinatorPair.targetProfile || p.profile === coordinatorPair.coordinatorProfile))
         ? { coordinatorMarkerPath: coordinatorPair.markerPath }
         : {}),
       ...(cohortsToClean.length > 0 ? { removeCohortNames: cohortsToClean } : {}),
+      ...(residentServicesToSync.length > 0 ? { residentServiceTargets: residentServicesToSync } : {}),
     })
     let servicesRestarted = false
 
     try {
+      let needDaemonReload = false
       if (hostNeedsWork && targetDshVersion) {
         await upgradeHostFn({ dshHome: canonicalHome, targetVersion: targetDshVersion })
+      }
+      if (residentServicesToSync.length > 0) {
+        const refreshedHost = await inspectHost(canonicalHome, deps.installHostPorts).catch(() => undefined)
+        const nextDshPath = refreshedHost?.status === 'ready' ? refreshedHost.dshPath : undefined
+        const nextCacheRoot = refreshedHost?.status === 'ready'
+          ? (refreshedHost.cacheRoot ?? await readBoundHostCacheRootFromFile(canonicalHome))
+          : undefined
+        const nextBinDir = refreshedHost?.status === 'ready'
+          ? (refreshedHost.binDirectory ?? (nextDshPath ? dirname(nextDshPath) : undefined))
+          : undefined
+        if (nextDshPath && nextCacheRoot && nextBinDir) {
+          for (const target of residentServicesToSync) {
+            const refreshed = await refreshResidentServiceHostPath({
+              target,
+              canonicalHome,
+              newDshPath: nextDshPath,
+              newBinDir: nextBinDir,
+              cacheRoot: nextCacheRoot,
+            })
+            if (refreshed.updated && target.platform === 'linux') {
+              needDaemonReload = true
+            }
+          }
+        }
       }
       for (const prof of profilesNeedingWork) {
         const plugins = await listProfilePlugins(canonicalHome, prof.profile)
@@ -2650,10 +3261,9 @@ export async function runUpgrade(
       }
 
       // 2b. Refresh matching Linux restart-supervisor configs & systemd service ExecStart paths.
-      let needDaemonReload = false
       const profilesSet = new Set(profilesNeedingWork.map(p => p.profile))
       for (const sup of supervisorTargets) {
-        if (!hostNeedsWork && !profilesSet.has(sup.profile)) continue
+        if (!hostNeedsWork && !residentServicesNeedHostSync && !profilesSet.has(sup.profile)) continue
         const refreshed = await refreshRestartSupervisorForProfile({
           target: sup,
           canonicalHome,
@@ -2666,7 +3276,7 @@ export async function runUpgrade(
         const reloadRes = runner('systemctl', ['--user', 'daemon-reload'])
         if (reloadRes.status !== 0) {
           const detail = reloadRes.stderr.trim() || reloadRes.stdout.trim() || `exit ${reloadRes.status}`
-          throw new Error(`刷新 restart-supervisor 后 systemctl --user daemon-reload 失败：${detail}`)
+          throw new Error(`刷新受管服务单元后 systemctl --user daemon-reload 失败：${detail}`)
         }
       }
 
@@ -2730,7 +3340,10 @@ export async function runUpgrade(
       }
       const rollbackSucceeded = await restoreUpgradeBackup(canonicalHome, backup)
       if (rollbackSucceeded) {
-        if (backup.supervisorBackups.some(b => b.hasService)) {
+        if (
+          backup.supervisorBackups.some(b => b.hasService)
+          || backup.residentServiceBackups.some(b => b.platform === 'linux')
+        ) {
           try { runner('systemctl', ['--user', 'daemon-reload']) } catch { /* ignore */ }
         }
         for (const profile of previouslyRunning) {

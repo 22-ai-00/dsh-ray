@@ -18,6 +18,7 @@ import { openWebProfile } from './open.ts'
 import {
   defaultVerifyHealth,
   formatUpgradeReport,
+  hasNonFirstPartyProfileArtifacts,
   runUpgrade,
   validateRegistryUrl,
   type UpgradeAction,
@@ -113,6 +114,7 @@ export { extractWebUrlFromText, formatWebUrlResult, resolveManagedWebUrl, waitFo
 export {
   runUpgrade,
   formatUpgradeReport,
+  hasNonFirstPartyProfileArtifacts,
   validateRegistryUrl,
   compareSemver,
   type UpgradeAction,
@@ -1598,6 +1600,7 @@ type ExtendedMainDeps = MainDeps & {
   macHostProcessesStopped?: typeof assertMacHostProcessesStopped
   detectFrozenOwner?: typeof detectFrozenOwner
   frozenUpdate?: typeof runFrozenOwnerUpdate
+  hasNonFirstPartyProfileArtifacts?: typeof hasNonFirstPartyProfileArtifacts
   upgrade?: typeof runUpgrade
   upgradeDeps?: UpgradeDeps
   freshExec?: (bin: string, argv: readonly string[], env: NodeJS.ProcessEnv) => number
@@ -2068,12 +2071,17 @@ export async function main(
         const releaseVersion = report.installedVersion
           ?? report.resolvedVersion
           ?? (/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/u.test(report.selector) ? report.selector : undefined)
+        const hasCustomProfileArtifacts = args.all && args.local === undefined && !args.toNpm
+          ? await (deps.hasNonFirstPartyProfileArtifacts ?? hasNonFirstPartyProfileArtifacts)(args.dshHome, args.profile)
+          : false
         const shouldRouteTransactional = args.all && args.local === undefined && (
-          args.toNpm || (platform === 'linux' && await hasMigratedFrozenResidue(args.dshHome))
+          args.toNpm
+          || hasCustomProfileArtifacts
+          || (platform === 'linux' && await hasMigratedFrozenResidue(args.dshHome))
         )
         if (shouldRouteTransactional) {
           const extraPassthrough: string[] = []
-          let allowNonEmptyHistoryMigration = args.allowNonEmptyHistoryMigration
+          let allowNonEmptyHistoryMigration = args.allowNonEmptyHistoryMigration || hasCustomProfileArtifacts
           let confirmDshHomeStopped = args.confirmDshHomeStopped
           for (let i = 0; i < args.passthrough.length; i++) {
             const token = args.passthrough[i]!
@@ -2084,7 +2092,12 @@ export async function main(
             extraPassthrough.push(token)
           }
           if (extraPassthrough.length > 0) {
-            throw new PurgeError(`${args.toNpm ? '--to-npm ' : '已迁移 npm RSI Home '}update --all 不支持附加安装器参数：${extraPassthrough.join(' ')}`)
+            const modeLabel = args.toNpm
+              ? '--to-npm '
+              : hasCustomProfileArtifacts
+                ? '含自定义/第三方插件的 profile '
+                : '已迁移 npm RSI Home '
+            throw new PurgeError(`${modeLabel}update --all 不支持附加安装器参数：${extraPassthrough.join(' ')}`)
           }
           if (!args.dryRun && await hasPendingHostRecovery(args.dshHome)) {
             const baseRecoveryInstallOptions = buildInstallOptions(args)

@@ -1003,6 +1003,100 @@ describe('F21 enable / disable / upgradeAssistantAndRecover', () => {
       rmSync(root, { recursive: true, force: true })
     }
   })
+
+  test('update --all --yes 在含自定义/第三方插件（如 ray-browser-vault）的标准 npm Home 上走事务升级而非 install-npm.sh，并允许非空历史账本', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'dsh-ray-update-custom-bundle-'))
+    const dshHome = join(root, '.dsh')
+    const profileDir = join(dshHome, 'profiles', 'web')
+    let installCalled = false
+    const upgradeCalls: Array<{
+      action: string
+      targetVersion?: string
+      allowNonEmptyHistoryMigration?: boolean
+      toNpm?: boolean
+    }> = []
+    const outSpy = vi.spyOn(process.stdout, 'write').mockImplementation(() => true)
+    try {
+      mkdirSync(profileDir, { recursive: true })
+      writeFileSync(join(profileDir, 'package.json'), JSON.stringify({
+        name: 'dsh-profile-web',
+        private: true,
+        dependencies: {
+          '@dsh-ray/personal-assistant': '0.3.15',
+          'ray-browser-vault': 'file:/home/owner/.dsh/.local-packs/ray-browser-vault-0.1.0.tgz',
+        },
+        dsh: {
+          profile: {
+            bundles: ['@deepseek-ai/dsh-base', '@dsh-ray/personal-assistant', 'ray-browser-vault'],
+          },
+        },
+      }, null, 2), 'utf8')
+      const code = await main(
+        ['update', '--all', '--yes', '--dsh-home', dshHome],
+        { HOME: root, DSH_HOME: dshHome },
+        {
+          platform: 'linux',
+          osHome: root,
+          detectFrozenOwner: async () => undefined,
+          selfUpdate: async () => ({
+            fromVersion: '0.3.15',
+            selector: 'latest',
+            resolvedVersion: '0.3.18',
+            installedVersion: '0.3.18',
+            alreadyCurrent: true,
+            actions: [],
+          }),
+          install: async () => {
+            installCalled = true
+            return 1
+          },
+          upgrade: async (opts) => {
+            upgradeCalls.push({
+              action: opts.action,
+              ...(opts.targetVersion !== undefined ? { targetVersion: opts.targetVersion } : {}),
+              ...(opts.allowNonEmptyHistoryMigration !== undefined ? { allowNonEmptyHistoryMigration: opts.allowNonEmptyHistoryMigration } : {}),
+              ...(opts.toNpm !== undefined ? { toNpm: opts.toNpm } : {}),
+            })
+            return {
+              exitCode: 0,
+              report: {
+                schemaVersion: 1,
+                command: 'upgrade',
+                action: opts.action,
+                ok: true,
+                ready: true,
+                dshHome,
+                mode: 'standard-local',
+                frozenSystemd: { detected: false, profiles: [] },
+                packages: {
+                  cliPackageVersion: version,
+                  installedEnhancedVersion: '0.3.15',
+                  targetEnhancedVersion: '0.3.18',
+                  upgradeAvailable: true,
+                  boundHost: { status: 'ready', installedVersion: '0.2.2-rc.5', targetVersion: '0.3.0-rc.2', upgradeAvailable: true },
+                  profiles: [],
+                },
+                registry: { url: 'https://registry.npmjs.org', checked: true, status: 'ok', latestEnhancedVersion: '0.3.18', latestDshHostVersion: '0.3.0-rc.2' },
+                readiness: { ok: true, bindingOk: true, ledgersOk: true, profiles: [], blockedReasons: [] },
+                plan: { canExecute: true, steps: [], rollbackSupported: true, backupFiles: [] },
+                execution: { executed: true, dryRun: false, healthCheckPassed: true, rolledBack: false },
+              },
+            }
+          },
+        },
+      )
+      expect(code).toBe(0)
+      expect(installCalled).toBe(false)
+      expect(upgradeCalls).toEqual([{
+        action: 'apply',
+        targetVersion: '0.3.18',
+        allowNonEmptyHistoryMigration: true,
+      }])
+    } finally {
+      outSpy.mockRestore()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
 })
 
 describe('F27: subprocess stderr cleanliness and non-SQLite warning preservation', () => {

@@ -968,4 +968,57 @@ describe('packages/cli auto-update shared runtime', () => {
     expect(raced?.status).toBe('succeeded')
     expect(raced?.message).toBe('✅ 自动升级完成：当前版本 v0.3.5，服务已恢复运行。')
   })
+
+  test('runAutoUpdateWorker passes --allow-non-empty-history-migration when custom non-first-party bundles are present', async () => {
+    const { dshHome, osHome, binDir } = makeHome('web')
+    const fakeDshRay = join(binDir, 'dsh-ray')
+    writeFileSync(fakeDshRay, '#!/bin/sh\nexit 0\n', { mode: 0o755 })
+    writeFileSync(join(dshHome, 'profiles', 'web', 'package.json'), JSON.stringify({
+      name: 'dsh-profile-web',
+      private: true,
+      dependencies: {
+        '@dsh-ray/personal-assistant': '0.3.15',
+        'ray-browser-vault': 'file:/home/owner/.dsh/.local-packs/ray-browser-vault-0.1.0.tgz',
+      },
+      dsh: {
+        profile: {
+          bundles: ['@deepseek-ai/dsh-base', '@dsh-ray/personal-assistant', 'ray-browser-vault'],
+        },
+      },
+    }, null, 2), { mode: 0o600 })
+
+    const recordedUpdateArgs: string[][] = []
+    const code = await runAutoUpdateWorker({
+      dshHome,
+      runId: 'auto-update-custom-bundle-1',
+      profile: 'web',
+      targetVersion: '0.3.18',
+      delayMs: 0,
+      platform: 'linux',
+      osHome,
+      env: { HOME: osHome, PATH: binDir },
+    }, {
+      sleep: async () => {},
+      detailedRunner: (cmd, args) => {
+        if (cmd === fakeDshRay && args[0] === '--version') {
+          return { status: 0, stdout: '0.3.18\n', stderr: '' }
+        }
+        if (cmd === fakeDshRay && args[0] === 'update') {
+          recordedUpdateArgs.push([...args])
+          return { status: 0, stdout: 'ok\n', stderr: '' }
+        }
+        if (cmd === fakeDshRay && args[0] === 'doctor') {
+          return { status: 0, stdout: JSON.stringify({ ok: true, checks: [] }), stderr: '' }
+        }
+        return { status: 0, stdout: '', stderr: '' }
+      },
+      inspectService: async () => ({ managed: false, definitionPath: '/tmp/none.service', foreign: false }),
+      resolveTargets: async () => ['web'],
+    })
+
+    expect(code).toBe(0)
+    expect(recordedUpdateArgs).toHaveLength(1)
+    expect(recordedUpdateArgs[0]).toContain('--allow-non-empty-history-migration')
+    expect(recordedUpdateArgs[0]).not.toContain('--to-npm')
+  })
 })

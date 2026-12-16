@@ -8,7 +8,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { afterEach, describe, expect, test, vi } from 'vitest'
 import { parseDocument } from 'yaml'
 import { formatUpgradeReport, main, parseArgs, runUpgrade, validateRegistryUrl, type UpgradeDeps } from '../src/index.ts'
-import { defaultUpgradeProfilePackages, defaultVerifyHealth, KNOWN_ENHANCED_PACKAGES } from '../src/upgrade.ts'
+import { defaultUpgradeProfilePackages, defaultVerifyHealth, hasNonFirstPartyProfileArtifacts, KNOWN_ENHANCED_PACKAGES } from '../src/upgrade.ts'
 
 const roots: string[] = []
 afterEach(async () => {
@@ -2319,5 +2319,344 @@ minimumReleaseAgeExclude:
     const fileStat = await stat(targetFile)
     expect(dirStat.mode & 0o022).toBe(0)
     expect(fileStat.mode & 0o022).toBe(0)
+  })
+
+  test('hasNonFirstPartyProfileArtifacts distinguishes first-party profiles from custom/third-party bundles and enabled patch rows', async () => {
+    const f = await createHomeFixture({ profile: 'web', enhancedVersion: '0.3.15', hostVersion: '0.2.2-rc.5' })
+
+    // Pure first-party package.json + override row without `name` + disabled third-party row => false
+    await writeFile(join(f.profileDir, 'package.json'), JSON.stringify({
+      name: 'dsh-profile-web',
+      private: true,
+      dependencies: {
+        '@dsh-ray/personal-assistant': '0.3.15',
+        '@dsh-ray/lark-channel': '0.3.15',
+      },
+      dsh: {
+        profile: {
+          bundles: ['@deepseek-ai/dsh-base', '@dsh-ray/personal-assistant', '@dsh-ray/lark-channel'],
+        },
+      },
+    }, null, 2), { mode: 0o600 })
+    await writeFile(join(f.profileDir, 'cordis.patch.yml'), [
+      'plugins:',
+      '  - id: agent-default-model',
+      '    config:',
+      '      provider: traex-agent',
+      '  - id: disabled-third-party',
+      '    name: ray-browser-vault',
+      '    disabled: true',
+    ].join('\n') + '\n', { mode: 0o600 })
+    expect(await hasNonFirstPartyProfileArtifacts(f.dshHome)).toBe(false)
+    expect(await hasNonFirstPartyProfileArtifacts(f.dshHome, 'web')).toBe(false)
+
+    // Enabled non-first-party row in cordis.patch.yml => true
+    await writeFile(join(f.profileDir, 'cordis.patch.yml'), [
+      'plugins:',
+      '  - id: ray-browser-vault',
+      '    name: ray-browser-vault',
+    ].join('\n') + '\n', { mode: 0o600 })
+    expect(await hasNonFirstPartyProfileArtifacts(f.dshHome)).toBe(true)
+
+    // Restore pure patch, add custom bundle in package.json dependencies & bundles => true
+    await writeFile(join(f.profileDir, 'cordis.patch.yml'), 'plugins: []\n', { mode: 0o600 })
+    await writeFile(join(f.profileDir, 'package.json'), JSON.stringify({
+      name: 'dsh-profile-web',
+      private: true,
+      dependencies: {
+        '@dsh-ray/personal-assistant': '0.3.15',
+        'ray-browser-vault': 'file:/home/owner/.dsh/.local-packs/ray-browser-vault-0.1.0.tgz',
+      },
+      dsh: {
+        profile: {
+          bundles: ['@deepseek-ai/dsh-base', '@dsh-ray/personal-assistant', 'ray-browser-vault'],
+        },
+      },
+    }, null, 2), { mode: 0o600 })
+    expect(await hasNonFirstPartyProfileArtifacts(f.dshHome)).toBe(true)
+    expect(await hasNonFirstPartyProfileArtifacts(f.dshHome, 'web')).toBe(true)
+    expect(await hasNonFirstPartyProfileArtifacts(f.dshHome, 'nonexistent')).toBe(false)
+  })
+
+  test('syncs Linux systemd profile unit ExecStart/PATH on Host upgrade (0.2.2-rc.5 -> 0.3.0-rc.2), updates supervisor expectedUnitDigest, preserves custom bundles, and rolls back cleanly on failure', async () => {
+    const f = await createHomeFixture({ profile: 'web', enhancedVersion: '0.3.15', hostVersion: '0.2.2-rc.5' })
+    const cacheRoot = join(f.root, 'host-cache')
+    const oldBinDir = join(cacheRoot, '0.2.2-rc.5', 'node_modules', '.bin')
+    const newBinDir = join(cacheRoot, '0.3.0-rc.2', 'node_modules', '.bin')
+    const oldDshPath = join(oldBinDir, 'dsh')
+    const newDshPath = join(newBinDir, 'dsh')
+    const nodePath = '/home/owner/.local/bin/node'
+
+    await mkdir(join(cacheRoot, '0.2.2-rc.5'), { recursive: true, mode: 0o700 })
+    await mkdir(join(cacheRoot, '0.3.0-rc.2'), { recursive: true, mode: 0o700 })
+    await writeFile(join(cacheRoot, '0.2.2-rc.5', 'receipt.json'), '{"version":"0.2.2-rc.5"}\n', { mode: 0o600 })
+    await writeFile(join(cacheRoot, '0.3.0-rc.2', 'receipt.json'), '{"version":"0.3.0-rc.2"}\n', { mode: 0o600 })
+
+    // Seed custom bundle ray-browser-vault alongside @dsh-ray/assistant-web-owner
+    const customSpec = 'file:/home/owner/.dsh/.local-packs/ray-browser-vault-0.1.0.tgz'
+    await writeFile(join(f.profileDir, 'package.json'), JSON.stringify({
+      name: 'dsh-profile-web',
+      private: true,
+      dependencies: {
+        '@dsh-ray/assistant-web-owner': '0.3.15',
+        'ray-browser-vault': customSpec,
+      },
+      dsh: {
+        profile: {
+          bundles: ['@deepseek-ai/dsh-base', '@dsh-ray/assistant-web-owner', 'ray-browser-vault'],
+        },
+      },
+    }, null, 2) + '\n', { mode: 0o600 })
+    await writeFile(join(f.profileDir, 'pnpm-workspace.yaml'), 'packages:\n  - .\nnodeLinker: hoisted\n', { mode: 0o600 })
+
+    // Seed managed Linux systemd unit pointing at 0.2.2-rc.5
+    const systemdDir = join(f.osHome, '.config', 'systemd', 'user')
+    await mkdir(systemdDir, { recursive: true, mode: 0o700 })
+    const unitPath = join(systemdDir, 'dsh-profile-web.service')
+    const originalUnit = [
+      '[Unit]',
+      'Description=DeepSeek Harness profile web',
+      'After=network-online.target',
+      'StartLimitIntervalSec=600',
+      'StartLimitBurst=3',
+      '',
+      '[Service]',
+      'Type=simple',
+      `WorkingDirectory=${f.profileDir}`,
+      `Environment="DSH_HOME=${f.dshHome}"`,
+      `Environment="PATH=/home/owner/.local/bin:${oldBinDir}:/usr/bin:/bin"`,
+      `ExecStart="${nodePath}" --disable-warning=ExperimentalWarning "${oldDshPath}" --profile web --no-open`,
+      'Restart=always',
+      '',
+      '[Install]',
+      'WantedBy=default.target',
+      '',
+    ].join('\n')
+    await writeFile(unitPath, originalUnit, { mode: 0o600 })
+
+    // Also seed restart-supervisor config + trusted package files so we verify expectedUnitDigest syncs to updated unit!
+    const deliveryPkgDir = join(f.profileDir, 'node_modules', '@dsh-ray', 'assistant-delivery')
+    const policyPkgDir = join(f.profileDir, 'node_modules', '@dsh-ray', 'assistant-policy')
+    for (const [dir, name] of [
+      [deliveryPkgDir, '@dsh-ray/assistant-delivery'],
+      [policyPkgDir, '@dsh-ray/assistant-policy'],
+    ] as const) {
+      await mkdir(join(dir, 'lib'), { recursive: true, mode: 0o700 })
+      await writeFile(join(dir, 'package.json'), JSON.stringify({ name, version: '0.3.15' }), { mode: 0o600 })
+      await writeFile(join(dir, 'lib', 'index.js'), 'export {}\n', { mode: 0o600 })
+    }
+    await mkdir(join(deliveryPkgDir, 'bin'), { recursive: true, mode: 0o700 })
+    await writeFile(join(deliveryPkgDir, 'bin', 'dsh-restart-supervisor.js'), '#!/usr/bin/env node\n', { mode: 0o700 })
+    await writeFile(join(policyPkgDir, 'lib', 'evaluator.js'), 'export const evaluate = () => true\n', { mode: 0o600 })
+
+    const supStateDir = join(f.osHome, '.local', 'state', 'dsh-ray', 'restart-supervisor', 'web')
+    await mkdir(supStateDir, { recursive: true, mode: 0o700 })
+    const supConfigPath = join(supStateDir, 'config.json')
+    await writeFile(supConfigPath, JSON.stringify({
+      schemaVersion: 1,
+      dshHome: f.dshHome,
+      profile: 'web',
+      unit: 'dsh-profile-web.service',
+      expectedUnitDigest: createHash('sha256').update(originalUnit).digest('hex'),
+    }, null, 2) + '\n', { mode: 0o600 })
+
+    let currentHostVersion = '0.2.2-rc.5'
+    const systemctlEvents: string[] = []
+    const serviceActions: string[] = []
+
+    const makeDeps = (healthOk: boolean): UpgradeDeps => ({
+      fetch: makeRegistryFetch('0.3.18', '0.3.0-rc.2'),
+      detectFrozenOwner: async () => undefined,
+      inspectBoundHost: async () => ({
+        status: 'ready',
+        bindingPath: f.hostPath,
+        version: currentHostVersion,
+        cacheRoot,
+        dshPath: join(cacheRoot, currentHostVersion, 'node_modules', '.bin', 'dsh'),
+        binDirectory: join(cacheRoot, currentHostVersion, 'node_modules', '.bin'),
+        issues: [],
+      }),
+      upgradeHost: async ({ targetVersion }) => {
+        currentHostVersion = targetVersion
+        await writeFile(f.hostPath, JSON.stringify({
+          schemaVersion: 1,
+          cacheRoot,
+          version: targetVersion,
+          receiptDigest: 'b'.repeat(64),
+        }, null, 2) + '\n', { mode: 0o600 })
+      },
+      upgradeProfilePackages: async ({ dshHome: home, profile, targetVersion }) => {
+        const pDir = join(home, 'profiles', profile)
+        const manifest = JSON.parse(await readFile(join(pDir, 'package.json'), 'utf8')) as {
+          dependencies: Record<string, string>
+          dsh: { profile: { bundles: string[] } }
+        }
+        manifest.dependencies['@dsh-ray/assistant-web-owner'] = targetVersion
+        await writeFile(join(pDir, 'package.json'), JSON.stringify(manifest, null, 2) + '\n', { mode: 0o600 })
+        await writeFile(join(f.enhancedDir, 'package.json'), JSON.stringify({
+          name: '@dsh-ray/assistant-web-owner',
+          version: targetVersion,
+        }, null, 2), { mode: 0o600 })
+      },
+      inspectService: async () => ({ managed: true, definitionPath: unitPath, foreign: false }),
+      isServiceRunning: async () => true,
+      controlService: async (_plat, _home, profile, action) => {
+        serviceActions.push(`${action}:${profile}`)
+        return { profile, actions: [action], messages: [], errors: [] }
+      },
+      scanProcesses: async () => ({ processes: [] }),
+      runner: (cmd, args) => {
+        if (cmd === 'systemctl') {
+          systemctlEvents.push(args.join(' '))
+          if (args.includes('is-active')) return { status: 3, stdout: 'inactive\n', stderr: '' }
+        }
+        return { status: 0, stdout: '', stderr: '' }
+      },
+      verifyHealth: async () => healthOk ? { ok: true } : { ok: false, error: 'post-upgrade doctor failed' },
+    })
+
+    // 1. Failure during verifyHealth rolls back dsh-profile-web.service byte-for-byte & runs daemon-reload before restart.
+    const failed = await runUpgrade(
+      {
+        dshHome: f.dshHome,
+        action: 'apply',
+        platform: 'linux',
+        osHome: f.osHome,
+      },
+      makeDeps(false),
+    )
+    expect(failed.exitCode).toBe(1)
+    expect(failed.report.execution?.error).toContain('post-upgrade doctor failed')
+    expect(failed.report.execution?.rolledBack).toBe(true)
+    expect(failed.report.execution?.rollbackSucceeded).toBe(true)
+    expect(await readFile(unitPath, 'utf8')).toBe(originalUnit)
+    expect(systemctlEvents.filter(e => e === '--user daemon-reload').length).toBeGreaterThanOrEqual(2)
+    expect(serviceActions).toEqual(['stop:web', 'start:web'])
+
+    // 2. Successful upgrade updates ExecStart & PATH to 0.3.0-rc.2, syncs supervisor expectedUnitDigest, and keeps ray-browser-vault.
+    currentHostVersion = '0.2.2-rc.5'
+    systemctlEvents.length = 0
+    serviceActions.length = 0
+    const succeeded = await runUpgrade(
+      {
+        dshHome: f.dshHome,
+        action: 'apply',
+        platform: 'linux',
+        osHome: f.osHome,
+      },
+      makeDeps(true),
+    )
+    expect(succeeded.exitCode, succeeded.report.execution?.error).toBe(0)
+    expect(succeeded.report.ok).toBe(true)
+
+    const updatedUnit = await readFile(unitPath, 'utf8')
+    expect(updatedUnit).toContain(`ExecStart="${nodePath}" --disable-warning=ExperimentalWarning "${newDshPath}" --profile web --no-open`)
+    expect(updatedUnit).toContain(`Environment="PATH=/home/owner/.local/bin:${newBinDir}:/usr/bin:/bin"`)
+    expect(updatedUnit).not.toContain('0.2.2-rc.5')
+    expect(systemctlEvents).toContain('--user daemon-reload')
+    expect(serviceActions).toEqual(['stop:web', 'start:web'])
+
+    const updatedSup = JSON.parse(await readFile(supConfigPath, 'utf8')) as { expectedUnitDigest?: string }
+    expect(updatedSup.expectedUnitDigest).toBe(createHash('sha256').update(updatedUnit).digest('hex'))
+
+    const updatedPkg = JSON.parse(await readFile(join(f.profileDir, 'package.json'), 'utf8')) as {
+      dependencies: Record<string, string>
+      dsh: { profile: { bundles: string[] } }
+    }
+    expect(updatedPkg.dependencies['@dsh-ray/assistant-web-owner']).toBe('0.3.18')
+    expect(updatedPkg.dependencies['ray-browser-vault']).toBe(customSpec)
+    expect(updatedPkg.dsh.profile.bundles).toContain('ray-browser-vault')
+  })
+
+  test('syncs macOS LaunchAgent plist ProgramArguments and PATH on Host upgrade (0.2.2-rc.5 -> 0.3.0-rc.2) and rolls back on failure', async () => {
+    const f = await createHomeFixture({ profile: 'web', enhancedVersion: '0.3.15', hostVersion: '0.2.2-rc.5' })
+    const cacheRoot = join(f.root, 'host-cache')
+    const oldBinDir = join(cacheRoot, '0.2.2-rc.5', 'node_modules', '.bin')
+    const newBinDir = join(cacheRoot, '0.3.0-rc.2', 'node_modules', '.bin')
+    const oldDshPath = join(oldBinDir, 'dsh')
+    const newDshPath = join(newBinDir, 'dsh')
+
+    const launchAgentsDir = join(f.osHome, 'Library', 'LaunchAgents')
+    await mkdir(launchAgentsDir, { recursive: true, mode: 0o700 })
+    const plistPath = join(launchAgentsDir, 'ai.deepseek.dsh.profile.web.plist')
+    const originalPlist = [
+      '<?xml version="1.0" encoding="UTF-8"?>',
+      '<plist version="1.0">',
+      '<dict>',
+      '  <key>Label</key>',
+      '  <string>ai.deepseek.dsh.profile.web</string>',
+      '  <key>ProgramArguments</key>',
+      '  <array>',
+      '    <string>/usr/local/bin/node</string>',
+      '    <string>--disable-warning=ExperimentalWarning</string>',
+      `    <string>${oldDshPath}</string>`,
+      '    <string>--profile</string>',
+      '    <string>web</string>',
+      '    <string>--no-open</string>',
+      '  </array>',
+      '  <key>EnvironmentVariables</key>',
+      '  <dict>',
+      '    <key>DSH_HOME</key>',
+      `      <string>${f.dshHome}</string>`,
+      '    <key>PATH</key>',
+      `      <string>${oldBinDir}:/usr/local/bin:/usr/bin:/bin</string>`,
+      '  </dict>',
+      '  <key>WorkingDirectory</key>',
+      `  <string>${f.profileDir}</string>`,
+      '</dict>',
+      '</plist>',
+      '',
+    ].join('\n')
+    await writeFile(plistPath, originalPlist, { mode: 0o600 })
+
+    let currentHostVersion = '0.2.2-rc.5'
+    const makeDeps = (healthOk: boolean): UpgradeDeps => ({
+      fetch: makeRegistryFetch('0.3.18', '0.3.0-rc.2'),
+      inspectBoundHost: async () => ({
+        status: 'ready',
+        bindingPath: f.hostPath,
+        version: currentHostVersion,
+        cacheRoot,
+        dshPath: join(cacheRoot, currentHostVersion, 'node_modules', '.bin', 'dsh'),
+        binDirectory: join(cacheRoot, currentHostVersion, 'node_modules', '.bin'),
+        issues: [],
+      }),
+      upgradeHost: async ({ targetVersion }) => {
+        currentHostVersion = targetVersion
+        await writeFile(f.hostPath, JSON.stringify({
+          schemaVersion: 1,
+          cacheRoot,
+          version: targetVersion,
+          receiptDigest: 'c'.repeat(64),
+        }, null, 2) + '\n', { mode: 0o600 })
+      },
+      upgradeProfilePackages: async () => {},
+      inspectService: async () => ({ managed: true, definitionPath: plistPath, foreign: false }),
+      isServiceRunning: async () => true,
+      controlService: async (_plat, _home, profile, action) => ({ profile, actions: [action], messages: [], errors: [] }),
+      scanProcesses: async () => ({ processes: [] }),
+      runner: () => ({ status: 0, stdout: '', stderr: '' }),
+      verifyHealth: async () => healthOk ? { ok: true } : { ok: false, error: 'darwin verify failed' },
+    })
+
+    const failed = await runUpgrade(
+      { dshHome: f.dshHome, action: 'apply', platform: 'darwin', osHome: f.osHome },
+      makeDeps(false),
+    )
+    expect(failed.exitCode).toBe(1)
+    expect(failed.report.execution?.error).toContain('darwin verify failed')
+    expect(failed.report.execution?.rolledBack).toBe(true)
+    expect(await readFile(plistPath, 'utf8')).toBe(originalPlist)
+
+    currentHostVersion = '0.2.2-rc.5'
+    const succeeded = await runUpgrade(
+      { dshHome: f.dshHome, action: 'apply', platform: 'darwin', osHome: f.osHome },
+      makeDeps(true),
+    )
+    expect(succeeded.exitCode, succeeded.report.execution?.error).toBe(0)
+    const updatedPlist = await readFile(plistPath, 'utf8')
+    expect(updatedPlist).toContain(`<string>${newDshPath}</string>`)
+    expect(updatedPlist).toContain(`<string>${newBinDir}:/usr/local/bin:/usr/bin:/bin</string>`)
+    expect(updatedPlist).not.toContain('0.2.2-rc.5')
   })
 })

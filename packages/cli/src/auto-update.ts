@@ -28,7 +28,7 @@ import {
   resolveTargetProfiles,
 } from './services.ts'
 import { RSI_CLI_PACKAGE } from './update.ts'
-import { compareSemver, runUpgrade, type UpgradeReport } from './upgrade.ts'
+import { compareSemver, hasNonFirstPartyProfileArtifacts, runUpgrade, type UpgradeReport } from './upgrade.ts'
 import { version as CLI_VERSION } from './version.ts'
 
 export const AUTO_UPDATE_DIR_NAME = '.dsh-ray'
@@ -1205,7 +1205,9 @@ export async function runAutoUpdateWorker(
       return [fallback]
     })()
 
+    const hasCustomProfileArtifacts = await hasNonFirstPartyProfileArtifacts(canonicalHome, options.profile).catch(() => false)
     const shouldPassHistoryMigrationFlag = effectiveToNpm
+      || hasCustomProfileArtifacts
       || sourceState.coordinatorMarkers.length > 0
       || sourceState.hasCohortDir
     const updateArgs = [
