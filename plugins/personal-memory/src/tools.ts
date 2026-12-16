@@ -191,11 +191,11 @@ function requireTarget(id: string | undefined, expectedVersion: number | undefin
 export function registerMemoryTools(ctx: Context, service: PersonalMemoryService): void {
   registerCatalogAwareTool(ctx, { plugin: 'personal-memory', resident: false }, defineTool({
     name: 'memory_read_evidence',
-    description: 'Read a bounded page of an original historical tool result using an exact dsh-evidence reference from current context. Use a short exact query to locate a relevant excerpt, or offset for pagination. Verifies the stored digest and current owner/tool permission. Historical evidence is not proof of current external state: re-run its original tool before relying on old facts.',
+    description: 'Read bounded page of tool evidence by ref (max_chars<=4096). Use an exact dsh-evidence reference from current context with a short exact query or offset for pagination. Verifies the stored digest and current owner/tool permission. Historical evidence is not proof of current external state: re-run its original tool before relying on old facts.',
     parameters: {
       reference: { type: 'string', required: true },
       offset: { type: 'integer' },
-      max_chars: { type: 'integer' },
+      max_chars: { type: 'integer', description: 'Maximum characters per page (default 4096, max 4096; larger values clamp to 4096).', default: 4_096 },
       query: { type: 'string' },
     },
     output: {
@@ -451,7 +451,7 @@ export function registerMemoryTools(ctx: Context, service: PersonalMemoryService
   if (service.episodicRuntime() !== undefined) {
     const episodeRecall = defineTool({
       name: 'episode_recall',
-      description: 'Search and retrieve exact verbatim historical turns and cross-channel episodes from Ray life-stream archive, or read bounded slices of trimmed tool output from the current session via event_seq.',
+      description: 'Recall verbatim episodes or tool output slices via event_seq (max_chars<=8192). Search archived history via query/episode_id/channel, or paginate trimmed current-session tool outputs via event_seq with offset or query and max_chars (default 4096, max 8192).',
       parameters: {
         query: { type: 'string' },
         episode_id: { type: 'string' },
@@ -459,7 +459,7 @@ export function registerMemoryTools(ctx: Context, service: PersonalMemoryService
         limit: { type: 'integer' },
         event_seq: { type: 'integer' },
         offset: { type: 'integer' },
-        max_chars: { type: 'integer' },
+        max_chars: { type: 'integer', description: 'Page size for event_seq recall (default 4096, max 8192; larger values clamp to 8192).', default: 4_096 },
       },
       output: {
         schema: {
@@ -512,8 +512,11 @@ export function registerMemoryTools(ctx: Context, service: PersonalMemoryService
                 text: { type: 'string' },
                 offset: { type: 'integer' },
                 nextOffset: { type: 'integer' },
+                returnedChars: { type: 'integer' },
+                maxCharsLimit: { type: 'integer' },
                 totalChars: { type: 'integer' },
                 tainted: { type: 'boolean' },
+                clamped: { type: 'boolean' },
                 matchFound: { type: 'boolean' },
               },
             },
@@ -545,8 +548,11 @@ export function registerMemoryTools(ctx: Context, service: PersonalMemoryService
                   text: toolResult.text,
                   offset: toolResult.offset,
                   ...(toolResult.nextOffset === null ? {} : { nextOffset: toolResult.nextOffset }),
+                  returnedChars: toolResult.returnedChars,
+                  maxCharsLimit: toolResult.maxCharsLimit,
                   totalChars: toolResult.totalChars,
                   tainted: toolResult.tainted,
+                  ...(toolResult.clamped === true ? { clamped: true } : {}),
                   ...(toolResult.matchFound === undefined ? {} : { matchFound: toolResult.matchFound }),
                 },
           }

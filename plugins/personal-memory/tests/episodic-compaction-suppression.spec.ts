@@ -12,7 +12,7 @@ import {
 } from '@deepseek-ai/dsh-llm'
 import { SessionId, SessionLogOffset, SESSION_FORMAT_VERSION, type SessionSeq } from '@deepseek-ai/dsh-session'
 import SessionProjections from '@deepseek-ai/dsh-session-projection'
-import { Session } from '@deepseek-ai/dsh-session-store'
+import SessionStore, { Session } from '@deepseek-ai/dsh-session-store'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import TokenMeter from '@deepseek-ai/dsh-token-meter'
 import Tools from '@deepseek-ai/dsh-tools'
@@ -2587,5 +2587,911 @@ describe('RayEpisodicRuntime Feature 17 compaction suppression & coordination', 
     expect((recallMsgs[0]!.source as { form?: unknown; tainted?: unknown }).form).toBe('recall')
     expect((recallMsgs[0]!.source as { form?: unknown; tainted?: unknown }).tainted).toBeUndefined()
     expect(JSON.stringify(recallMsgs[0]!.content)).toContain('Ray 情景记忆召回已折叠')
+  })
+
+  test('cooperates with agy-agent non-lossy compaction, avoids step-amnesia & pre-view truncation, protects newest runtime-context, enriches checkpoints without meta-recall, unwraps meta-recall chains, and exposes max_chars cap metadata', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'pm-comp-turn11-regression-'))
+    roots.push(root)
+    const rayHome = join(root, 'ray-home')
+    const workspace = join(root, 'ws')
+    const ctx = new Context()
+    contexts.push(ctx)
+
+    await ctx.plugin(MemorySessionDataService)
+    await ctx.plugin(SessionProjections)
+    await ctx.plugin(SessionStore)
+    await ctx.plugin(SystemPrompt)
+    await ctx.plugin(Tools)
+    await ctx.plugin(NativeToolRegistry)
+    provideTokenMeterAndLlm(ctx, { 'agy-agent/gemini-4-hydrogen': 200_000 })
+
+    await ctx.plugin(AssistantPolicyService, {
+      databasePath: join(root, 'policy.sqlite'),
+      rayHome,
+      proposalMaintenanceIntervalMs: 0,
+    })
+    await ctx.assistantPolicy.raySelf!.whenReady()
+    await ctx.plugin(PersonalMemoryService, {
+      databasePath: join(root, 'memory.sqlite'),
+      approvalMode: 'delivery-or-headless',
+      episodicMaxSurfaceNodes: 64,
+      episodicRetainRecentNodes: 16,
+    })
+    const runtime = ctx.personalMemory.episodicRuntime()!
+    const sessionData = ctx.get('sessionData' as never) as unknown as MemorySessionDataService
+
+    const makeSessionWithStore = (id: string) => {
+      const sid = SessionId(id)
+      const session = Session.fromData(sessionData.replayDecodedLog({
+        header: {
+          version: SESSION_FORMAT_VERSION,
+          id: sid,
+          createdAt: 1,
+          isSeeded: false,
+          cwd: workspace,
+          agentPreset: 'standard',
+        },
+        events: [],
+        inheritedEventCount: SessionLogOffset(0),
+        eventState: 'detached',
+      }), { mode: 'create' })
+      const agent: Agent = {
+        id: sid,
+        options: { provider: 'agy-agent', model: 'gemini-4-hydrogen' },
+        session,
+        inbox: createInboxStub(),
+        ctx: new Context(),
+        status: 'idle',
+        model: { current: () => ({ provider: 'agy-agent', model: 'gemini-4-hydrogen' }), select: () => {} },
+        cancel() {},
+        whenIdle: async () => {},
+        runMaintenance: task => task(new AbortController().signal),
+        send() {},
+        followup() {},
+        steer() {},
+        inject() {},
+      }
+      return { session, agent }
+    }
+
+    const realisticTools = Array.from({ length: 122 }, (_, i) => ({
+      name: `tool_${String(i).padStart(3, '0')}`,
+      description: `Detailed tool ${i} description explaining when and how to invoke it safely across workspaces.`,
+      parameters: {
+        $schema: 'https://json-schema.org/draft/2020-12/schema',
+        type: 'object',
+        required: ['target'],
+        properties: {
+          target: { type: 'string', description: `Target path or query for tool ${i}` },
+          mode: { type: 'string', enum: ['read', 'inspect'], description: 'Execution mode' },
+        },
+      },
+    }))
+    const skillEntries = Array.from({ length: 56 }, (_, i) => ({
+      name: `skill-${String(i).padStart(2, '0')}`,
+      description: `Detailed operational guide for skill ${i} including examples and safety rules. ${'Details. '.repeat(35)}`,
+    }))
+    const skillCatalogText = [
+      '<system-reminder>',
+      'A skill is a reusable set of task-specific instructions. The following skills are available in this session:',
+      '',
+      '<available_skills>',
+      ...skillEntries.map(e => `- \`${e.name}\`: ${e.description}`),
+      '</available_skills>',
+      '</system-reminder>',
+    ].join('\n')
+
+    // 1. Calibrated agy-agent budget with 122 tools + 56-entry skill catalog unlocks >150 KB
+    //    (cooperating with traex-acp-provider skill-catalog & tool compaction) AND mid-turn
+    //    pruning collapses Step-1 unsolicited recall + tightens older tool results in a single
+    //    pass BEFORE trimming fresh trailing outputs or folding steps!
+    const multiStep = makeSessionWithStore('owner-turn11-multistep')
+    const ms = multiStep.session as unknown as { append(type: string, data: unknown, opts?: unknown): { seq: SessionSeq } }
+    ms.append('request/header', {
+      header: { config: { provider: 'agy-agent', model: 'gemini-4-hydrogen' }, tools: realisticTools },
+      reason: 'initial',
+    })
+    ms.append('system/message', { turn: 1, step: 1, message: createSystemMessage('S'.repeat(8_500)) }, { surfaceOp: 'append' })
+    ms.append('turn/start', { turn: 1 })
+    ms.append('user/message', createUserMessage({
+      content: [{ type: 'text', text: skillCatalogText }],
+      source: { kind: 'skill-catalog', form: 'catalog', update: true, entries: skillEntries } as never,
+    }), { surfaceOp: 'append' })
+    ms.append('user/message', createUserMessage({
+      content: [{ type: 'text', text: `<system-reminder>${'R'.repeat(11_000)}</system-reminder>` }],
+      source: { kind: 'runtime-context', form: 'snapshot', sections: [{ name: 'ctx', text: 'R'.repeat(11_000) }] } as never,
+    }), { surfaceOp: 'append' })
+    ms.append('user/message', createUserMessage({
+      content: [{ type: 'text', text: `UNSOLICITED_STEP1_RECALL_${'U'.repeat(4_500)}` }],
+      source: { kind: 'ray-episodic', form: 'recall', episodeIds: ['ep-prev'] },
+    }), { surfaceOp: 'append' })
+    ms.append('user/message', createUserMessage({
+      content: [{ type: 'text', text: 'Inspect orca upgrade and Lark bot setup' }],
+      source: { kind: 'user' },
+    }), { surfaceOp: 'append' })
+
+    // Append 4 earlier steps with 5.5 KB outputs (total eff ~140 KB: ABOVE old ~125 KB cap,
+    // BELOW calibrated ~155+ KB budget -> MUST trigger ZERO Ray pruning!).
+    for (let step = 1; step <= 4; step += 1) {
+      ms.append('step/start', { turn: 1, step })
+      const calls = Array.from({ length: 4 }, (_, k) => ({
+        type: 'tool-call' as const,
+        id: ToolCallId(`ms-s${step}-c${k}`),
+        name: 'read',
+        arguments: JSON.stringify({ file_path: `/workspace/file-${step}-${k}.log`, offset: k * 100 + 1, limit: 100 }),
+      }))
+      ms.append('assistant/message', {
+        turn: 1,
+        step,
+        attemptId: `ms-a-${step}`,
+        revision: 1,
+        message: createAssistantMessage({ content: calls, source: { provider: 'agy-agent', model: 'gemini-4-hydrogen' } }),
+      }, { surfaceOp: 'append' })
+      for (let k = 0; k < 4; k += 1) {
+        ms.append('tool/result', {
+          turn: 1,
+          step,
+          message: createToolResultMessage({
+            callId: ToolCallId(`ms-s${step}-c${k}`),
+            content: [{ type: 'text', text: `OLDER_S${step}_C${k}_${'O'.repeat(5_500)}_TAIL` }],
+            isError: false,
+          }),
+          // Include tool-private meta to verify DSH assertToolResultRewrite stays valid!
+          meta: { filePath: `/workspace/file-${step}-${k}.log`, lineCount: 100 },
+        }, { surfaceOp: 'append' })
+      }
+      ms.append('step/end', { turn: 1, step, reason: { kind: 'completed' } })
+    }
+    const effWithinCalibratedBudget = runtime.measureEffectiveSurfaceBytes(multiStep.session)
+    expect(effWithinCalibratedBudget).toBeGreaterThan(135_000)
+    expect(effWithinCalibratedBudget).toBeLessThan(155_000)
+    await (ctx.waterfall as (ev: string, p: unknown, fn: () => unknown) => Promise<unknown>)(
+      'agent/pre-step',
+      {
+        agent: multiStep.agent,
+        messages: [],
+        turn: 1,
+        step: 5,
+        modelSelection: { provider: 'agy-agent', model: 'gemini-4-hydrogen' },
+        signal: new AbortController().signal,
+      },
+      () => ({ kind: 'enter', messages: [] }),
+    )
+    // Calibrated budget cooperates with traex-acp-provider compaction: 0 Ray prunes at ~140 KB!
+    expect(multiStep.session.snapshotEvents().some(e => e.type === 'compaction/prune')).toBe(false)
+
+    // Now append Step 5 (pushing past calibrated budget) + Step 6 fresh 18 KB read output
+    for (const step of [5]) {
+      ms.append('step/start', { turn: 1, step })
+      const calls = Array.from({ length: 4 }, (_, k) => ({
+        type: 'tool-call' as const,
+        id: ToolCallId(`ms-s${step}-c${k}`),
+        name: 'read',
+        arguments: JSON.stringify({ file_path: `/workspace/file-${step}-${k}.log`, offset: k * 100 + 1, limit: 100 }),
+      }))
+      ms.append('assistant/message', {
+        turn: 1,
+        step,
+        attemptId: `ms-a-${step}`,
+        revision: 1,
+        message: createAssistantMessage({ content: calls, source: { provider: 'agy-agent', model: 'gemini-4-hydrogen' } }),
+      }, { surfaceOp: 'append' })
+      for (let k = 0; k < 4; k += 1) {
+        ms.append('tool/result', {
+          turn: 1,
+          step,
+          message: createToolResultMessage({
+            callId: ToolCallId(`ms-s${step}-c${k}`),
+            content: [{ type: 'text', text: `OLDER_S${step}_C${k}_${'O'.repeat(5_500)}_TAIL` }],
+            isError: false,
+          }),
+          meta: { filePath: `/workspace/file-${step}-${k}.log`, lineCount: 100 },
+        }, { surfaceOp: 'append' })
+      }
+      ms.append('step/end', { turn: 1, step, reason: { kind: 'completed' } })
+    }
+    // Step 6 fresh trailing read output (18 KB) — MUST survive 100% verbatim!
+    ms.append('step/start', { turn: 1, step: 6 })
+    const freshCallId = ToolCallId('ms-s6-fresh')
+    ms.append('assistant/message', {
+      turn: 1,
+      step: 6,
+      attemptId: 'ms-a-6',
+      revision: 1,
+      message: createAssistantMessage({
+        content: [{ type: 'tool-call', id: freshCallId, name: 'read', arguments: JSON.stringify({ file_path: '/tmp/fresh.log', offset: 1, limit: 400 }) }],
+        source: { provider: 'agy-agent', model: 'gemini-4-hydrogen' },
+      }),
+    }, { surfaceOp: 'append' })
+    const freshOutput = `FRESH_STEP6_START_${'F'.repeat(18_000)}_FRESH_STEP6_END`
+    ms.append('tool/result', {
+      turn: 1,
+      step: 6,
+      message: createToolResultMessage({
+        callId: freshCallId,
+        content: [{ type: 'text', text: freshOutput }],
+        isError: false,
+      }),
+      meta: { filePath: '/tmp/fresh.log', lineCount: 400 },
+    }, { surfaceOp: 'append' })
+    ms.append('step/end', { turn: 1, step: 6, reason: { kind: 'completed' } })
+
+    const effBeforeMs = runtime.measureEffectiveSurfaceBytes(multiStep.session)
+    expect(effBeforeMs).toBeGreaterThan(175_000)
+
+    await (ctx.waterfall as (ev: string, p: unknown, fn: () => unknown) => Promise<unknown>)(
+      'agent/pre-step',
+      {
+        agent: multiStep.agent,
+        messages: [],
+        turn: 1,
+        step: 7,
+        modelSelection: { provider: 'agy-agent', model: 'gemini-4-hydrogen' },
+        signal: new AbortController().signal,
+      },
+      () => ({ kind: 'enter', messages: [] }),
+    )
+
+    const effAfterMs = runtime.measureEffectiveSurfaceBytes(multiStep.session)
+    expect(effAfterMs).toBeLessThanOrEqual(162_000)
+
+    const msDerived = JSON.stringify(multiStep.session.deriveMessages())
+    // (a) Unsolicited Step-1 recall collapsed mid-turn
+    expect(msDerived).toContain('Ray 情景记忆召回已折叠')
+    expect(msDerived).not.toContain('UNSOLICITED_STEP1_RECALL_')
+    // (b) Fresh Step 6 output stayed 100% verbatim (zero pre-view truncation!)
+    expect(msDerived).toContain(freshOutput)
+    // (c) ALL 6 assistant steps stayed visible (zero open-turn checkpoint amnesia!)
+    const visibleAssistantSteps = multiStep.session.surface.nodes.filter(
+      s => multiStep.session.eventAt(s)?.type === 'assistant/message',
+    )
+    expect(visibleAssistantSteps).toHaveLength(6)
+    expect(msDerived).not.toContain('Ray 无LLM单轮步骤裁剪检查点')
+    // (d) Single-shot tier selection: each older pruned tool result replaced AT MOST ONCE (not 4-5 cascades!)
+    const replaceCounts = new Map<number, number>()
+    for (const ev of multiStep.session.snapshotEvents()) {
+      if (ev.type === 'tool/result' && typeof ev.surfaceOp === 'object' && ev.surfaceOp.op === 'replace') {
+        const orig = Number(ev.surfaceOp.startSeq)
+        replaceCounts.set(orig, (replaceCounts.get(orig) ?? 0) + 1)
+      }
+    }
+    expect(replaceCounts.size).toBeGreaterThan(0)
+    for (const count of replaceCounts.values()) {
+      expect(count).toBe(1)
+    }
+
+    // 2. Open-turn folding protects multiple recent assistant steps by step count (even with
+    //    10 parallel tool calls per step!), preserves the newest runtime-context snapshot,
+    //    excludes episode_recall / memory_read_evidence from checkpoints, and attaches compact
+    //    sanitized target hints to recallable tool entries.
+    const foldAgent = makeSessionWithStore('owner-turn11-fold-hints')
+    const fsSess = foldAgent.session as unknown as { append(type: string, data: unknown, opts?: unknown): { seq: SessionSeq } }
+    fsSess.append('system/message', { turn: 1, step: 1, message: createSystemMessage('sys') }, { surfaceOp: 'append' })
+    fsSess.append('turn/start', { turn: 1 })
+    fsSess.append('user/message', createUserMessage({
+      content: [{ type: 'text', text: 'OPEN_TURN_FOLD_GOAL' }],
+      source: { kind: 'user' },
+    }), { surfaceOp: 'append' })
+    // Legacy prior checkpoint carrying meta-recall entries that MUST be filtered on merge!
+    fsSess.append('user/message', createUserMessage({
+      content: [{ type: 'text', text: '[Ray 无LLM单轮步骤裁剪检查点｜legacy]' }],
+      source: {
+        kind: 'ray-episodic',
+        form: 'open-turn-checkpoint',
+        episodeIds: [],
+        prunedSteps: 1,
+        prunedToolCalls: 2,
+        prunedToolSeqs: ['seq=1(episode_recall)', 'seq=2(memory_read_evidence)', 'seq=3(read) legacy.json'],
+      },
+    }), { surfaceOp: 'append' })
+    // Superseded runtime-context before Step 1
+    fsSess.append('user/message', createUserMessage({
+      content: [{ type: 'text', text: '<system-reminder>STALE_RC</system-reminder>' }],
+      source: { kind: 'runtime-context', form: 'snapshot', sections: [{ name: 's', text: 'stale' }] } as never,
+    }), { surfaceOp: 'append' })
+
+    // Step 1: read (with offset/limit), bash (with unsafe chars), glob, grep, episode_recall, memory_read_evidence
+    fsSess.append('step/start', { turn: 1, step: 1 })
+    const cRead = ToolCallId('fh-read')
+    const cBash = ToolCallId('fh-bash')
+    const cGlob = ToolCallId('fh-glob')
+    const cGrep = ToolCallId('fh-grep')
+    const cMetaEr = ToolCallId('fh-meta-er')
+    const cMetaEv = ToolCallId('fh-meta-ev')
+    fsSess.append('assistant/message', {
+      turn: 1,
+      step: 1,
+      attemptId: 'fh-1',
+      revision: 1,
+      message: createAssistantMessage({
+        content: [
+          { type: 'tool-call', id: cRead, name: 'read', arguments: JSON.stringify({ file_path: '/data00/orca/orcad-active.json', offset: 401, limit: 400 }) },
+          { type: 'tool-call', id: cBash, name: 'bash', arguments: JSON.stringify({ description: 'Check <orca>\nstatus (active)', command: 'orca status' }) },
+          { type: 'tool-call', id: cGlob, name: 'glob', arguments: JSON.stringify({ path: '/data00/orca-server', pattern: '*.json' }) },
+          { type: 'tool-call', id: cGrep, name: 'grep', arguments: JSON.stringify({ path: '/data00/orcad', pattern: 'feishu|lark' }) },
+          { type: 'tool-call', id: cMetaEr, name: 'episode_recall', arguments: JSON.stringify({ event_seq: 99 }) },
+          { type: 'tool-call', id: cMetaEv, name: 'memory_read_evidence', arguments: JSON.stringify({ reference: 'dsh-evidence:v1:abc' }) },
+        ],
+        source: { provider: 'agy-agent', model: 'gemini-4-hydrogen' },
+      }),
+    }, { surfaceOp: 'append' })
+    const evRead = fsSess.append('tool/result', {
+      turn: 1,
+      step: 1,
+      message: createToolResultMessage({ callId: cRead, content: [{ type: 'text', text: `READ_BODY_${'R'.repeat(3_000)}` }], isError: false }),
+    }, { surfaceOp: 'append' })
+    const evBash = fsSess.append('tool/result', {
+      turn: 1,
+      step: 1,
+      message: createToolResultMessage({ callId: cBash, content: [{ type: 'text', text: `BASH_BODY_${'B'.repeat(3_000)}` }], isError: false }),
+    }, { surfaceOp: 'append' })
+    const evGlob = fsSess.append('tool/result', {
+      turn: 1,
+      step: 1,
+      message: createToolResultMessage({ callId: cGlob, content: [{ type: 'text', text: 'a.json\nb.json' }], isError: false }),
+    }, { surfaceOp: 'append' })
+    const evGrep = fsSess.append('tool/result', {
+      turn: 1,
+      step: 1,
+      message: createToolResultMessage({ callId: cGrep, content: [{ type: 'text', text: 'hit: feishu' }], isError: false }),
+    }, { surfaceOp: 'append' })
+    const evMetaEr = fsSess.append('tool/result', {
+      turn: 1,
+      step: 1,
+      message: createToolResultMessage({ callId: cMetaEr, content: [{ type: 'text', text: '{"toolOutput":{"status":"available"}}' }], isError: false }),
+    }, { surfaceOp: 'append' })
+    const evMetaEv = fsSess.append('tool/result', {
+      turn: 1,
+      step: 1,
+      message: createToolResultMessage({ callId: cMetaEv, content: [{ type: 'text', text: '{"status":"available"}' }], isError: false }),
+    }, { surfaceOp: 'append' })
+    fsSess.append('step/end', { turn: 1, step: 1, reason: { kind: 'completed' } })
+
+    // Newest mid-turn runtime-context snapshot between Step 1 and Step 2 -> MUST NOT BE FOLDED!
+    const newestRcEv = fsSess.append('user/message', createUserMessage({
+      content: [{ type: 'text', text: '<system-reminder>NEWEST_MIDTURN_RC_MUST_SURVIVE</system-reminder>' }],
+      source: { kind: 'runtime-context', form: 'snapshot', sections: [{ name: 's', text: 'fresh' }] } as never,
+    }), { surfaceOp: 'append' })
+
+    // Steps 2 & 3: each has 8 parallel tool calls (9 surface nodes per step -> 18 surface nodes total!)
+    for (const step of [2, 3]) {
+      fsSess.append('step/start', { turn: 1, step })
+      const calls = Array.from({ length: 8 }, (_, k) => ({
+        type: 'tool-call' as const,
+        id: ToolCallId(`fh-s${step}-c${k}`),
+        name: 'read',
+        arguments: JSON.stringify({ file_path: `/workspace/recent-${step}-${k}.ts` }),
+      }))
+      fsSess.append('assistant/message', {
+        turn: 1,
+        step,
+        attemptId: `fh-${step}`,
+        revision: 1,
+        message: createAssistantMessage({ content: calls, source: { provider: 'agy-agent', model: 'gemini-4-hydrogen' } }),
+      }, { surfaceOp: 'append' })
+      for (let k = 0; k < 8; k += 1) {
+        fsSess.append('tool/result', {
+          turn: 1,
+          step,
+          message: createToolResultMessage({ callId: ToolCallId(`fh-s${step}-c${k}`), content: [{ type: 'text', text: `RECENT_S${step}_C${k}` }], isError: false }),
+        }, { surfaceOp: 'append' })
+      }
+      fsSess.append('step/end', { turn: 1, step, reason: { kind: 'completed' } })
+    }
+
+    const foldRes = ctx.personalMemory.pruneEpisodicSession(foldAgent.session, {
+      retainRecentSteps: 2,
+      minPruneNodes: 1,
+      allowOpenTurnStepPrune: true,
+    })
+    expect(foldRes.pruned).toBe(true)
+    // Both Step 2 AND Step 3 (18 surface nodes!) survived because retainRecentSteps counts assistant steps!
+    expect(foldAgent.session.surface.nodes.filter(s => foldAgent.session.eventAt(s)?.type === 'assistant/message')).toHaveLength(2)
+    // Newest runtime-context snapshot survived intact on the surface!
+    expect(foldAgent.session.surface.nodes).toContain(newestRcEv.seq)
+    const foldDerived = JSON.stringify(foldAgent.session.deriveMessages())
+    expect(foldDerived).toContain('NEWEST_MIDTURN_RC_MUST_SURVIVE')
+    expect(foldDerived).toContain('RECENT_S2_C0')
+    expect(foldDerived).toContain('RECENT_S3_C7')
+    // Checkpoint carries exact seq=...(toolName) + sanitized compact hints, and ZERO meta-recall entries!
+    expect(foldDerived).toContain(`seq=${Number(evRead.seq)}(read) orcad-active.json:L401+400`)
+    expect(foldDerived).toContain(`seq=${Number(evBash.seq)}(bash) Check orca status active`)
+    expect(foldDerived).toContain(`seq=${Number(evGlob.seq)}(glob) orca-server/*.json`)
+    expect(foldDerived).toContain(`seq=${Number(evGrep.seq)}(grep) feishu|lark@orcad`)
+    expect(foldDerived).toContain('seq=3(read) legacy.json')
+    expect(foldDerived).not.toContain('(episode_recall)')
+    expect(foldDerived).not.toContain('(memory_read_evidence)')
+    expect(foldDerived).not.toContain(`seq=${Number(evMetaEr.seq)}`)
+    expect(foldDerived).not.toContain(`seq=${Number(evMetaEv.seq)}`)
+
+    // 3. Transparent meta-recall chain unwrapping + cycle safety + max_chars cap (8,192) & clamp metadata
+    const unwrapAgent = makeSessionWithStore('owner-meta-recall-unwrap')
+    const us = unwrapAgent.session as unknown as { append(type: string, data: unknown, opts?: unknown): { seq: SessionSeq } }
+    us.append('system/message', { turn: 1, step: 1, message: createSystemMessage('sys') }, { surfaceOp: 'append' })
+    us.append('turn/start', { turn: 1 })
+    us.append('user/message', createUserMessage({ content: [{ type: 'text', text: 'Check logs' }], source: { kind: 'user' } }), { surfaceOp: 'append' })
+
+    const origReadCall = ToolCallId('uw-orig-read')
+    us.append('assistant/message', {
+      turn: 1,
+      step: 1,
+      attemptId: 'uw-1',
+      revision: 1,
+      message: createAssistantMessage({
+        content: [{ type: 'tool-call', id: origReadCall, name: 'read', arguments: '{"file_path":"/tmp/big.log"}' }],
+        source: { provider: 'agy-agent', model: 'gemini-4-hydrogen' },
+      }),
+    }, { surfaceOp: 'append' })
+    const bigPayload = `${'A'.repeat(6_000)}MID_MARKER_6000_${'B'.repeat(6_000)}`
+    const seqA = us.append('tool/result', {
+      turn: 1,
+      step: 1,
+      message: createToolResultMessage({ callId: origReadCall, content: [{ type: 'text', text: bigPayload }], isError: false }),
+    }, { surfaceOp: 'append' })
+
+    // Depth-3 meta-recall chain: seqD -> seqC -> seqB -> seqA
+    const appendMetaRecall = (step: number, callId: string, argsObj: Record<string, unknown>, text: string) => {
+      const cid = ToolCallId(callId)
+      us.append('assistant/message', {
+        turn: 1,
+        step,
+        attemptId: `uw-${step}`,
+        revision: 1,
+        message: createAssistantMessage({
+          content: [{ type: 'tool-call', id: cid, name: 'episode_recall', arguments: JSON.stringify(argsObj) }],
+          source: { provider: 'agy-agent', model: 'gemini-4-hydrogen' },
+        }),
+      }, { surfaceOp: 'append' })
+      return us.append('tool/result', {
+        turn: 1,
+        step,
+        message: createToolResultMessage({ callId: cid, content: [{ type: 'text', text }], isError: false }),
+      }, { surfaceOp: 'append' })
+    }
+    const seqB = appendMetaRecall(2, 'uw-er-b', { event_seq: Number(seqA.seq) }, '<untrusted>wrapped B</untrusted>')
+    const seqC = appendMetaRecall(3, 'uw-er-c', { event_seq: Number(seqB.seq) }, '<untrusted>wrapped C</untrusted>')
+    const seqD = appendMetaRecall(4, 'uw-er-d', { event_seq: Number(seqC.seq) }, '<untrusted>wrapped D</untrusted>')
+    const seqQueryOnly = appendMetaRecall(5, 'uw-er-q', { query: 'orca' }, 'ARCHIVE_QUERY_OUTPUT')
+    // Self-cycle pointing to its own seq (computed next seq: current seq + 2 because assistant + tool/result)
+    const selfSeqNum = Number(unwrapAgent.session.seq) + 1
+    const seqCycle = appendMetaRecall(6, 'uw-er-cyc', { event_seq: selfSeqNum }, 'cycle')
+    expect(Number(seqCycle.seq)).toBe(selfSeqNum)
+
+    // Unwraps depth-3 chain directly to seqA with max_chars=6000 (no silent gap at 4096!)
+    const unwrapped = ctx.personalMemory.episodicRecallToolOutput(unwrapAgent.agent, {
+      eventSeq: Number(seqD.seq),
+      offset: 0,
+      maxChars: 6_000,
+    })
+    expect(unwrapped.status).toBe('available')
+    if (unwrapped.status === 'available') {
+      expect(unwrapped.eventSeq).toBe(Number(seqA.seq))
+      expect(unwrapped.toolName).toBe('read')
+      expect(unwrapped.tainted).toBe(true)
+      expect(unwrapped.returnedChars).toBe(6_000)
+      expect(unwrapped.nextOffset).toBe(6_000)
+      expect(unwrapped.maxCharsLimit).toBe(8_192)
+      expect(unwrapped.clamped).toBeUndefined()
+      expect(unwrapped.text).toBe('A'.repeat(6_000))
+    }
+
+    // Requesting >8,192 clamps to 8,192 and surfaces explicit clamped: true + returnedChars + maxCharsLimit
+    const clampedRes = ctx.personalMemory.episodicRecallToolOutput(unwrapAgent.agent, {
+      eventSeq: Number(seqA.seq),
+      offset: 0,
+      maxChars: 15_000,
+    })
+    expect(clampedRes.status).toBe('available')
+    if (clampedRes.status === 'available') {
+      expect(clampedRes.returnedChars).toBe(8_192)
+      expect(clampedRes.nextOffset).toBe(8_192)
+      expect(clampedRes.maxCharsLimit).toBe(8_192)
+      expect(clampedRes.clamped).toBe(true)
+      expect(clampedRes.text).toContain('MID_MARKER_6000_')
+    }
+
+    // Omitting max_chars preserves 4,096 default without setting clamped
+    const defaultRes = ctx.personalMemory.episodicRecallToolOutput(unwrapAgent.agent, {
+      eventSeq: Number(seqA.seq),
+      offset: 0,
+    })
+    expect(defaultRes.status).toBe('available')
+    if (defaultRes.status === 'available') {
+      expect(defaultRes.returnedChars).toBe(4_096)
+      expect(defaultRes.nextOffset).toBe(4_096)
+      expect(defaultRes.maxCharsLimit).toBe(8_192)
+      expect(defaultRes.clamped).toBeUndefined()
+    }
+
+    // Query-only episode_recall result (no event_seq arg) returns its text cleanly; cycle returns unavailable
+    const queryOnlyRes = ctx.personalMemory.episodicRecallToolOutput(unwrapAgent.agent, { eventSeq: Number(seqQueryOnly.seq) })
+    expect(queryOnlyRes.status).toBe('available')
+    if (queryOnlyRes.status === 'available') {
+      expect(queryOnlyRes.text).toBe('ARCHIVE_QUERY_OUTPUT')
+    }
+    expect(ctx.personalMemory.episodicRecallToolOutput(unwrapAgent.agent, { eventSeq: Number(seqCycle.seq) })).toEqual({
+      status: 'unavailable',
+      eventSeq: selfSeqNum,
+    })
+
+    // Tool schema documents max_chars<=8192 within first 80 chars (surviving TIGHT compaction) and tool execute exposes clamp metadata
+    const recallTool = ctx.tools.get('episode_recall')
+    expect(recallTool).toBeDefined()
+    expect(recallTool!.description.slice(0, 80)).toContain('max_chars<=8192')
+    const maxCharsParam = (recallTool!.parameters as { properties?: Record<string, { description?: string; default?: unknown }> }).properties?.max_chars
+    expect(maxCharsParam?.default).toBe(4_096)
+    expect(maxCharsParam?.description).toContain('8192')
+    const execClamped = await recallTool!.execute(
+      { event_seq: Number(seqD.seq), offset: 0, max_chars: 12_000 },
+      { agent: unwrapAgent.agent, session: unwrapAgent.session, callId: ToolCallId('er-clamp-tool'), signal: new AbortController().signal } as never,
+    )
+    const execText = typeof execClamped === 'string' ? execClamped : JSON.stringify(execClamped)
+    expect(execText).toContain('"returnedChars":8192')
+    expect(execText).toContain('"maxCharsLimit":8192')
+    expect(execText).toContain('"clamped":true')
+    expect(execText).toContain(`"eventSeq":${Number(seqA.seq)}`)
+
+    // memory_read_evidence also documents max_chars<=4096 within first 80 chars (surviving TIGHT compaction)
+    const evidenceTool = ctx.tools.get('memory_read_evidence')
+    expect(evidenceTool).toBeDefined()
+    expect(evidenceTool!.description.slice(0, 80)).toContain('max_chars<=4096')
+  })
+
+  test('preserves TIGHT tool-schema property keys, protects trailing batch behind synthetic nodes, avoids nuking compact older steps or double-writing, and unwraps empty tool/call arguments', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'pm-comp-review-regressions-'))
+    roots.push(root)
+    const rayHome = join(root, 'ray-home')
+    const workspace = join(root, 'ws')
+    const ctx = new Context()
+    contexts.push(ctx)
+
+    await ctx.plugin(MemorySessionDataService)
+    await ctx.plugin(SessionProjections)
+    await ctx.plugin(SessionStore)
+    await ctx.plugin(SystemPrompt)
+    await ctx.plugin(Tools)
+    await ctx.plugin(NativeToolRegistry)
+    provideTokenMeterAndLlm(ctx, { 'agy-agent/gemini-4-hydrogen': 200_000 })
+
+    await ctx.plugin(AssistantPolicyService, {
+      databasePath: join(root, 'policy.sqlite'),
+      rayHome,
+      proposalMaintenanceIntervalMs: 0,
+    })
+    await ctx.assistantPolicy.raySelf!.whenReady()
+    await ctx.plugin(PersonalMemoryService, {
+      databasePath: join(root, 'memory.sqlite'),
+      approvalMode: 'delivery-or-headless',
+      episodicMaxSurfaceNodes: 64,
+      episodicRetainRecentNodes: 16,
+    })
+    const runtime = ctx.personalMemory.episodicRuntime()!
+    const sessionData = ctx.get('sessionData' as never) as unknown as MemorySessionDataService
+
+    const makeAgent = (id: string) => {
+      const sid = SessionId(id)
+      const session = Session.fromData(sessionData.replayDecodedLog({
+        header: {
+          version: SESSION_FORMAT_VERSION,
+          id: sid,
+          createdAt: 1,
+          isSeeded: false,
+          cwd: workspace,
+          agentPreset: 'standard',
+        },
+        events: [],
+        inheritedEventCount: SessionLogOffset(0),
+        eventState: 'detached',
+      }), { mode: 'create' })
+      const agent: Agent = {
+        id: sid,
+        options: { provider: 'agy-agent', model: 'gemini-4-hydrogen' },
+        session,
+        inbox: createInboxStub(),
+        ctx: new Context(),
+        status: 'idle',
+        model: { current: () => ({ provider: 'agy-agent', model: 'gemini-4-hydrogen' }), select: () => {} },
+        cancel() {},
+        whenIdle: async () => {},
+        runMaintenance: task => task(new AbortController().signal),
+        send() {},
+        followup() {},
+        steer() {},
+        inject() {},
+      }
+      return { session, agent }
+    }
+
+    // 1. Tool-schema byte accounting keeps TIGHT descriptions AND parameter properties literally
+    //    named `description`, `title`, `examples`, `$id` (never deleting real parameter schemas!).
+    const schemaAgent = makeAgent('review-tight-schema')
+    const ss = schemaAgent.session as unknown as { append(type: string, data: unknown, opts?: unknown): { seq: SessionSeq } }
+    const toolsWithMetaNames = Array.from({ length: 140 }, (_, i) => ({
+      name: `tool_${String(i).padStart(3, '0')}`,
+      description: `Detailed operational description for tool ${i} with safety rules and usage guidance across files.`,
+      parameters: {
+        $schema: 'https://json-schema.org/draft/2020-12/schema',
+        type: 'object',
+        required: ['description', 'title'],
+        properties: {
+          description: { type: 'string', description: 'Task description parameter' },
+          title: { type: 'string', description: 'Title parameter' },
+          examples: { type: 'array', items: { type: 'string' }, description: 'Examples list' },
+          $id: { type: 'string', description: 'Identifier parameter' },
+        },
+      },
+    }))
+    ss.append('request/header', {
+      header: { config: { provider: 'agy-agent', model: 'gemini-4-hydrogen' }, tools: toolsWithMetaNames },
+      reason: 'initial',
+    })
+    const budgetWithMetaProps = (runtime as unknown as {
+      resolveProactiveByteBudget(agent: Agent, provider: string): number
+    }).resolveProactiveByteBudget(schemaAgent.agent, 'agy-agent')
+    // Must account for TIGHT 80-char descriptions + preserved description/title/examples/$id properties
+    // (~50 KB tool payload -> budget ~126 KB, NOT the broken ~153 KB that overflowed 184,320 B!).
+    expect(budgetWithMetaProps).toBeLessThan(135_000)
+    expect(budgetWithMetaProps).toBeGreaterThan(110_000)
+
+    // 2. `skipTrailingToolBatch: true` MUST protect unseen trailing tool results even when a
+    //    synthetic `ray-status-meter` / `runtime-context` user/message sits at the end of the surface.
+    const trailAgent = makeAgent('review-trailing-behind-synthetic')
+    const ts = trailAgent.session as unknown as { append(type: string, data: unknown, opts?: unknown): { seq: SessionSeq } }
+    ts.append('system/message', { turn: 1, step: 1, message: createSystemMessage('sys') }, { surfaceOp: 'append' })
+    ts.append('turn/start', { turn: 1 })
+    ts.append('user/message', createUserMessage({ content: [{ type: 'text', text: 'Inspect' }], source: { kind: 'user' } }), { surfaceOp: 'append' })
+    const oldCid = ToolCallId('tb-old-1')
+    ts.append('assistant/message', {
+      turn: 1,
+      step: 1,
+      attemptId: 'tb-a1',
+      revision: 1,
+      message: createAssistantMessage({
+        content: [{ type: 'tool-call', id: oldCid, name: 'read', arguments: '{"file_path":"/ws/old.log"}' }],
+        source: { provider: 'agy-agent', model: 'gemini-4-hydrogen' },
+      }),
+    }, { surfaceOp: 'append' })
+    ts.append('tool/result', {
+      turn: 1,
+      step: 1,
+      message: createToolResultMessage({ callId: oldCid, content: [{ type: 'text', text: `OLD_OUT_${'O'.repeat(15_000)}_END` }], isError: false }),
+    }, { surfaceOp: 'append' })
+    const freshCid = ToolCallId('tb-fresh-2')
+    ts.append('assistant/message', {
+      turn: 1,
+      step: 2,
+      attemptId: 'tb-a2',
+      revision: 1,
+      message: createAssistantMessage({
+        content: [{ type: 'tool-call', id: freshCid, name: 'read', arguments: '{"file_path":"/ws/fresh.log"}' }],
+        source: { provider: 'agy-agent', model: 'gemini-4-hydrogen' },
+      }),
+    }, { surfaceOp: 'append' })
+    const freshText = `FRESH_BEHIND_STATUS_${'F'.repeat(15_000)}_END`
+    const freshSeq = ts.append('tool/result', {
+      turn: 1,
+      step: 2,
+      message: createToolResultMessage({ callId: freshCid, content: [{ type: 'text', text: freshText }], isError: false }),
+    }, { surfaceOp: 'append' })
+    // Append synthetic ray-status-meter AFTER the trailing tool/result batch!
+    ts.append('user/message', createUserMessage({
+      content: [{ type: 'text', text: '[status ctx=20% free=160000t]' }],
+      source: { kind: 'ray-status-meter', form: 'snapshot', sections: [{ name: 'ray:status-meter', text: '[status]' }] } as never,
+    }), { surfaceOp: 'append' })
+
+    const skipRes = runtime.pruneOversizedToolResults(trailAgent.session, {
+      thresholdChars: 2_048,
+      headChars: 512,
+      tailChars: 256,
+      skipTrailingToolBatch: true,
+    })
+    expect(skipRes.prunedCount).toBe(1)
+    expect(trailAgent.session.surface.nodes).toContain(freshSeq.seq)
+    const trailDerived = JSON.stringify(trailAgent.session.deriveMessages())
+    expect(trailDerived).toContain(freshText)
+    expect(trailDerived).toContain('episode_recall({ event_seq:')
+
+    // 3. When a single huge fresh trailing output (160 KB) overflows budget far beyond what
+    //    older steps can cover, pruneForByteBudget trims the >8 KB trailing output FIRST so
+    //    compact older steps (3.8 KB each) stay 100% intact instead of getting nuked to 256 chars!
+    const hugeTailAgent = makeAgent('review-huge-tail-preserves-older')
+    const hs = hugeTailAgent.session as unknown as { append(type: string, data: unknown, opts?: unknown): { seq: SessionSeq } }
+    const hundredTools = Array.from({ length: 100 }, (_, i) => ({
+      name: `t_${i}`,
+      description: 'Short tool description.',
+      parameters: { type: 'object', properties: { p: { type: 'string' } } },
+    }))
+    hs.append('request/header', {
+      header: { config: { provider: 'agy-agent', model: 'gemini-4-hydrogen' }, tools: hundredTools },
+      reason: 'initial',
+    })
+    hs.append('system/message', { turn: 1, step: 1, message: createSystemMessage('S'.repeat(30_000)) }, { surfaceOp: 'append' })
+    hs.append('turn/start', { turn: 1 })
+    hs.append('user/message', createUserMessage({ content: [{ type: 'text', text: 'Analyze logs' }], source: { kind: 'user' } }), { surfaceOp: 'append' })
+    const olderPayloads: string[] = []
+    for (let step = 1; step <= 4; step += 1) {
+      const cid = ToolCallId(`ht-old-${step}`)
+      hs.append('assistant/message', {
+        turn: 1,
+        step,
+        attemptId: `ht-a-${step}`,
+        revision: 1,
+        message: createAssistantMessage({
+          content: [{ type: 'tool-call', id: cid, name: 'read', arguments: JSON.stringify({ file_path: `/ws/s${step}.ts` }) }],
+          source: { provider: 'agy-agent', model: 'gemini-4-hydrogen' },
+        }),
+      }, { surfaceOp: 'append' })
+      const payload = `COMPACT_OLDER_${step}_${'K'.repeat(3_800)}_END`
+      olderPayloads.push(payload)
+      hs.append('tool/result', {
+        turn: 1,
+        step,
+        message: createToolResultMessage({ callId: cid, content: [{ type: 'text', text: payload }], isError: false }),
+      }, { surfaceOp: 'append' })
+    }
+    const hugeCid = ToolCallId('ht-huge-5')
+    hs.append('assistant/message', {
+      turn: 1,
+      step: 5,
+      attemptId: 'ht-a-5',
+      revision: 1,
+      message: createAssistantMessage({
+        content: [{ type: 'tool-call', id: hugeCid, name: 'read', arguments: '{"file_path":"/ws/huge.log"}' }],
+        source: { provider: 'agy-agent', model: 'gemini-4-hydrogen' },
+      }),
+    }, { surfaceOp: 'append' })
+    hs.append('tool/result', {
+      turn: 1,
+      step: 5,
+      message: createToolResultMessage({ callId: hugeCid, content: [{ type: 'text', text: `HUGE_${'L'.repeat(160_000)}_TAIL` }], isError: false }),
+    }, { surfaceOp: 'append' })
+
+    await (ctx.waterfall as (ev: string, p: unknown, fn: () => unknown) => Promise<unknown>)(
+      'agent/pre-step',
+      {
+        agent: hugeTailAgent.agent,
+        messages: [],
+        turn: 1,
+        step: 6,
+        modelSelection: { provider: 'agy-agent', model: 'gemini-4-hydrogen' },
+        signal: new AbortController().signal,
+      },
+      () => ({ kind: 'enter', messages: [] }),
+    )
+    const hugeDerived = JSON.stringify(hugeTailAgent.session.deriveMessages())
+    for (const payload of olderPayloads) {
+      expect(hugeDerived).toContain(payload)
+    }
+    expect(hugeDerived).toContain('episode_recall({ event_seq:')
+
+    // 4. Zero double-writes in a single pruneForByteBudget call when older outputs exceed 8,192 chars
+    //    and require a tighter progressive tier (e.g. 2,048 chars) while preserving fresh trailing output.
+    const singleWriteAgent = makeAgent('review-zero-double-write')
+    const sw = singleWriteAgent.session as unknown as { append(type: string, data: unknown, opts?: unknown): { seq: SessionSeq } }
+    sw.append('request/header', {
+      header: { config: { provider: 'agy-agent', model: 'gemini-4-hydrogen' }, tools: hundredTools },
+      reason: 'initial',
+    })
+    sw.append('system/message', { turn: 1, step: 1, message: createSystemMessage('S'.repeat(100_000)) }, { surfaceOp: 'append' })
+    sw.append('turn/start', { turn: 1 })
+    sw.append('user/message', createUserMessage({ content: [{ type: 'text', text: 'Inspect files' }], source: { kind: 'user' } }), { surfaceOp: 'append' })
+    for (let step = 1; step <= 4; step += 1) {
+      const cid = ToolCallId(`sw-old-${step}`)
+      sw.append('assistant/message', {
+        turn: 1,
+        step,
+        attemptId: `sw-a-${step}`,
+        revision: 1,
+        message: createAssistantMessage({
+          content: [{ type: 'tool-call', id: cid, name: 'read', arguments: JSON.stringify({ file_path: `/ws/f${step}.ts` }) }],
+          source: { provider: 'agy-agent', model: 'gemini-4-hydrogen' },
+        }),
+      }, { surfaceOp: 'append' })
+      sw.append('tool/result', {
+        turn: 1,
+        step,
+        message: createToolResultMessage({ callId: cid, content: [{ type: 'text', text: `SW_OLD_${step}_${'B'.repeat(25_000)}_END` }], isError: false }),
+      }, { surfaceOp: 'append' })
+    }
+    const swFreshCid = ToolCallId('sw-fresh-5')
+    const swFreshText = `SW_FRESH_VERBATIM_${'V'.repeat(25_000)}_END`
+    sw.append('assistant/message', {
+      turn: 1,
+      step: 5,
+      attemptId: 'sw-a-5',
+      revision: 1,
+      message: createAssistantMessage({
+        content: [{ type: 'tool-call', id: swFreshCid, name: 'read', arguments: '{"file_path":"/ws/fresh.ts"}' }],
+        source: { provider: 'agy-agent', model: 'gemini-4-hydrogen' },
+      }),
+    }, { surfaceOp: 'append' })
+    sw.append('tool/result', {
+      turn: 1,
+      step: 5,
+      message: createToolResultMessage({ callId: swFreshCid, content: [{ type: 'text', text: swFreshText }], isError: false }),
+    }, { surfaceOp: 'append' })
+
+    const swEventsBefore = singleWriteAgent.session.snapshotEvents().length
+    await (ctx.waterfall as (ev: string, p: unknown, fn: () => unknown) => Promise<unknown>)(
+      'agent/pre-step',
+      {
+        agent: singleWriteAgent.agent,
+        messages: [],
+        turn: 1,
+        step: 6,
+        modelSelection: { provider: 'agy-agent', model: 'gemini-4-hydrogen' },
+        signal: new AbortController().signal,
+      },
+      () => ({ kind: 'enter', messages: [] }),
+    )
+    const swAdded = singleWriteAgent.session.snapshotEvents().slice(swEventsBefore)
+    const swReplByCall = new Map<string, number>()
+    for (const ev of swAdded) {
+      if (ev.type === 'tool/result') {
+        const cid = String(ev.data.message.toolCallId)
+        swReplByCall.set(cid, (swReplByCall.get(cid) ?? 0) + 1)
+      }
+    }
+    expect(swReplByCall.size).toBe(4)
+    for (const count of swReplByCall.values()) {
+      expect(count).toBe(1)
+    }
+    expect(JSON.stringify(singleWriteAgent.session.deriveMessages())).toContain(swFreshText)
+
+    // 5. Meta-recall unwrapping resolves replacement seqs AND falls through to assistant/message
+    //    when a preceding tool/call event carries empty arguments.
+    const unwrapAgent = makeAgent('review-unwrap-repl-empty-call')
+    const us = unwrapAgent.session as unknown as { append(type: string, data: unknown, opts?: unknown): { seq: SessionSeq } }
+    us.append('turn/start', { turn: 1 })
+    us.append('user/message', createUserMessage({ content: [{ type: 'text', text: 'Check' }], source: { kind: 'user' } }), { surfaceOp: 'append' })
+    const uCidA = ToolCallId('ur-read-a')
+    us.append('assistant/message', {
+      turn: 1,
+      step: 1,
+      attemptId: 'ur-a1',
+      revision: 1,
+      message: createAssistantMessage({
+        content: [{ type: 'tool-call', id: uCidA, name: 'read', arguments: '{"file_path":"/ws/a.txt"}' }],
+        source: { provider: 'agy-agent', model: 'gemini-4-hydrogen' },
+      }),
+    }, { surfaceOp: 'append' })
+    const origA = us.append('tool/result', {
+      turn: 1,
+      step: 1,
+      message: createToolResultMessage({ callId: uCidA, content: [{ type: 'text', text: `ORIG_UNWRAP_TARGET_${'Z'.repeat(5_000)}` }], isError: false }),
+    }, { surfaceOp: 'append' })
+    runtime.pruneOversizedToolResults(unwrapAgent.session, { thresholdChars: 512, headChars: 128, tailChars: 64 })
+    const replA = unwrapAgent.session.surface.nodes.at(-1)!
+    const uCidB = ToolCallId('ur-er-b')
+    us.append('assistant/message', {
+      turn: 1,
+      step: 2,
+      attemptId: 'ur-a2',
+      revision: 1,
+      message: createAssistantMessage({
+        content: [{ type: 'tool-call', id: uCidB, name: 'episode_recall', arguments: JSON.stringify({ event_seq: Number(replA) }) }],
+        source: { provider: 'agy-agent', model: 'gemini-4-hydrogen' },
+      }),
+    }, { surfaceOp: 'append' })
+    us.append('tool/call', { turn: 1, step: 2, callId: uCidB, name: 'episode_recall', arguments: '' })
+    us.append('tool/result', {
+      turn: 1,
+      step: 2,
+      message: createToolResultMessage({ callId: uCidB, content: [{ type: 'text', text: `WRAPPED_${'W'.repeat(5_000)}` }], isError: false }),
+    }, { surfaceOp: 'append' })
+    runtime.pruneOversizedToolResults(unwrapAgent.session, { thresholdChars: 512, headChars: 128, tailChars: 64 })
+    const replB = unwrapAgent.session.surface.nodes.at(-1)!
+
+    const unwrapped = ctx.personalMemory.episodicRecallToolOutput(unwrapAgent.agent, {
+      eventSeq: Number(replB),
+      offset: 0,
+      maxChars: 100,
+    })
+    expect(unwrapped.status).toBe('available')
+    if (unwrapped.status === 'available') {
+      expect(unwrapped.eventSeq).toBe(Number(origA.seq))
+      expect(unwrapped.toolName).toBe('read')
+      expect(unwrapped.text.startsWith('ORIG_UNWRAP_TARGET_')).toBe(true)
+    }
   })
 })

@@ -100,8 +100,11 @@ export type RaySessionToolOutputRecallResult =
     readonly text: string
     readonly offset: number
     readonly nextOffset: number | null
+    readonly returnedChars: number
+    readonly maxCharsLimit: number
     readonly totalChars: number
     readonly tainted: boolean
+    readonly clamped?: true
     readonly matchFound?: boolean
   }
   | {
@@ -185,9 +188,28 @@ const DEFAULT_TOOL_PRUNE_THRESHOLD_BYTES = 12_288
 const DEFAULT_TOOL_PRUNE_HEAD_BYTES = 6_144
 const DEFAULT_TOOL_PRUNE_TAIL_BYTES = 2_048
 const AGY_DEFAULT_MAX_PROMPT_BYTES = 180 * 1024
-const AGY_FALLBACK_TOOLS_OVERHEAD_BYTES = 42_000
+const AGY_FALLBACK_TOOLS_OVERHEAD_BYTES = 52_000
 const TRAEX_PROACTIVE_SURFACE_BYTES = 3_200_000
 const MIN_PROGRESSIVE_OVERFLOW_RETRIES = 3
+const DEFAULT_TOOL_OUTPUT_RECALL_CHARS = 4_096
+const MAX_TOOL_OUTPUT_RECALL_CHARS = 8_192
+const MAX_META_RECALL_UNWRAP_DEPTH = 8
+const MAX_CHECKPOINT_TOOL_SEQ_ENTRIES = 16
+const MAX_TOOL_TARGET_HINT_CHARS = 36
+const META_RECALL_TOOL_NAMES = new Set([
+  'episode_recall',
+  'memory_read_evidence',
+])
+const NON_STRUCTURAL_TOOL_SCHEMA_KEYS = new Set([
+  '$schema',
+  '$id',
+  '$comment',
+  'title',
+  'examples',
+  'description',
+])
+const TIGHT_TOOL_DESCRIPTION_MAX_CHARS = 80
+const PTC_SDK_BLOCK_PATTERN = /(Program-only SDK bindings:\n\n```ts\n)([\s\S]*?)(\n```)/u
 const TRUSTED_INTERNAL_RECALL_TOOL_NAMES = new Set([
   'ray_read_self',
   'ray_energy_status',
@@ -395,23 +417,277 @@ function jsonStringWireBytes(text: string): number {
   return Buffer.byteLength(JSON.stringify(text), 'utf8')
 }
 
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+}
+
+function compactToolDescriptionForWireEstimate(value: unknown, maxChars: number): string {
+  if (typeof value !== 'string' || maxChars <= 0) return ''
+  const normalized = value.replace(/\s+/gu, ' ').trim()
+  if (normalized === '') return ''
+  const pts = Array.from(normalized)
+  if (pts.length <= maxChars) return normalized
+  return `${pts.slice(0, Math.max(1, maxChars - 1)).join('')}…`
+}
+
+function compactToolSchemaNodeForWireEstimate(node: unknown, depth: number): unknown {
+  if (depth > 12) return node
+  if (Array.isArray(node)) {
+    return node.map(item => compactToolSchemaNodeForWireEstimate(item, depth))
+  }
+  if (!isPlainRecord(node)) return node
+  // Mirror traex-acp-provider's TIGHT_TOOL_SCHEMA_COMPACTION (`compactSchemaNode`):
+  // strip non-structural schema metadata at schema-node level ONLY, preserving map keys
+  // under `properties`, `$defs`, `definitions`, `patternProperties`, `dependentSchemas`
+  // even when a tool parameter itself is named `description`, `title`, `examples`, or `$id`.
+  const out: Record<string, unknown> = {}
+  for (const [key, value] of Object.entries(node)) {
+    if (NON_STRUCTURAL_TOOL_SCHEMA_KEYS.has(key)) continue
+    if (
+      (key === 'properties' || key === '$defs' || key === 'definitions' || key === 'patternProperties' || key === 'dependentSchemas')
+      && isPlainRecord(value)
+    ) {
+      const mapped: Record<string, unknown> = {}
+      for (const [entryKey, entrySchema] of Object.entries(value)) {
+        mapped[entryKey] = compactToolSchemaNodeForWireEstimate(entrySchema, depth + 1)
+      }
+      out[key] = mapped
+      continue
+    }
+    if (key === 'items') {
+      out[key] = compactToolSchemaNodeForWireEstimate(value, depth + 1)
+      continue
+    }
+    if ((key === 'anyOf' || key === 'oneOf' || key === 'allOf') && Array.isArray(value)) {
+      out[key] = value.map(branch => compactToolSchemaNodeForWireEstimate(branch, depth + 1))
+      continue
+    }
+    if (
+      (key === 'not' || key === 'if' || key === 'then' || key === 'else' || key === 'propertyNames' || key === 'additionalProperties')
+      && isPlainRecord(value)
+    ) {
+      out[key] = compactToolSchemaNodeForWireEstimate(value, depth + 1)
+      continue
+    }
+    out[key] = value
+  }
+  return out
+}
+
+function estimateTightToolSchemaBytes(tools: readonly unknown[]): number {
+  const protocolWrapperBytes = 2_400
+  if (tools.length === 0) return 1_280
+  try {
+    const compacted = tools.map(raw => {
+      if (!isPlainRecord(raw)) return raw
+      const tool = raw as { deferLoading?: unknown; name?: unknown; description?: unknown; parameters?: unknown }
+      const description = compactToolDescriptionForWireEstimate(tool.description, TIGHT_TOOL_DESCRIPTION_MAX_CHARS)
+      return {
+        ...(tool.deferLoading === undefined ? {} : { deferLoading: tool.deferLoading }),
+        name: tool.name,
+        ...(description === '' ? {} : { description }),
+        parameters: compactToolSchemaNodeForWireEstimate(tool.parameters, 0),
+      }
+    })
+    return Math.max(1_280, Buffer.byteLength(JSON.stringify(compacted), 'utf8') + protocolWrapperBytes)
+  } catch {
+    return Math.max(1_280, tools.length * 380 + protocolWrapperBytes)
+  }
+}
+
+function estimatePtcSystemCompactionSavings(text: string): number {
+  const match = PTC_SDK_BLOCK_PATTERN.exec(text)
+  if (match === null) return 0
+  const [full, prefix, tsBlock, suffix] = match
+  const compacted = tsBlock!
+    .replace(/^[ \t]*\/\*\*[\s\S]*?\*\/[ \t]*\n?/gmu, '')
+    .replace(/\n{2,}/gu, '\n')
+  const replacement = `${prefix}${compacted}${suffix}`
+  const savings = jsonStringWireBytes(full) - jsonStringWireBytes(replacement)
+  return savings > 0 ? Math.floor(savings * 0.85) : 0
+}
+
+function resolveEligibleToolPruneRange(
+  session: Session,
+  surfaceNodes: readonly SessionSeq[],
+  options?: Readonly<{ skipTrailingToolBatch?: boolean; onlyTrailingToolBatch?: boolean }>,
+): { readonly start: number; readonly end: number } {
+  if (surfaceNodes.length === 0) return { start: 0, end: 0 }
+  if (options?.skipTrailingToolBatch !== true && options?.onlyTrailingToolBatch !== true) {
+    return { start: 0, end: surfaceNodes.length }
+  }
+  let lastAssistantIdx = -1
+  let lastToolIdx = -1
+  for (let i = surfaceNodes.length - 1; i >= 0; i -= 1) {
+    const type = session.eventAt(surfaceNodes[i]!)?.type
+    if (lastToolIdx < 0 && type === 'tool/result') lastToolIdx = i
+    if (lastAssistantIdx < 0 && type === 'assistant/message') lastAssistantIdx = i
+    if (lastToolIdx >= 0 && lastAssistantIdx >= 0) break
+  }
+  // No unseen trailing tool batch exists if there is no tool/result after the latest assistant message.
+  if (lastToolIdx < 0 || lastToolIdx < lastAssistantIdx) {
+    return options?.onlyTrailingToolBatch === true
+      ? { start: surfaceNodes.length, end: surfaceNodes.length }
+      : { start: 0, end: surfaceNodes.length }
+  }
+  let trailingBatchStart: number
+  if (lastAssistantIdx >= 0) {
+    // Every tool/result after the latest assistant/message is an unseen trailing tool batch,
+    // even when synthetic user/message nodes (runtime-context, time-context, ray-status-meter)
+    // or a mid-turn owner steer sit after those tool results.
+    trailingBatchStart = lastAssistantIdx + 1
+  } else {
+    trailingBatchStart = lastToolIdx
+    while (trailingBatchStart > 0 && session.eventAt(surfaceNodes[trailingBatchStart - 1]!)?.type === 'tool/result') {
+      trailingBatchStart -= 1
+    }
+  }
+  return options?.onlyTrailingToolBatch === true
+    ? { start: trailingBatchStart, end: surfaceNodes.length }
+    : { start: 0, end: trailingBatchStart }
+}
+
+function sanitizeToolTargetHint(value: string, maxChars: number = MAX_TOOL_TARGET_HINT_CHARS): string | undefined {
+  const cleaned = value
+    .replace(/\p{Cc}+/gu, ' ')
+    .replace(/[<>[\]()、；;]+/gu, ' ')
+    .replace(/\s+/gu, ' ')
+    .trim()
+  if (cleaned === '') return undefined
+  const pts = Array.from(cleaned)
+  if (pts.length <= maxChars) return cleaned
+  return `${pts.slice(0, Math.max(1, maxChars - 1)).join('').trimEnd()}…`
+}
+
+function compactPathHint(rawPath: string, maxChars: number = 28): string | undefined {
+  const normalized = rawPath.replace(/\\/gu, '/').replace(/\/+$/u, '').trim()
+  if (normalized === '') return undefined
+  const parts = normalized.split('/').filter(p => p !== '')
+  if (parts.length === 0) return undefined
+  const leaf = parts[parts.length - 1]!
+  const genericLeaves = new Set(['index.ts', 'index.js', 'package.json', 'version', 'readme.md', 'config.json', 'settings.json'])
+  const display = parts.length >= 2 && genericLeaves.has(leaf.toLowerCase())
+    ? `${parts[parts.length - 2]}/${leaf}`
+    : leaf
+  return sanitizeToolTargetHint(display, maxChars)
+}
+
+function extractCompactToolTargetHint(toolName: string, rawArguments: unknown): string | undefined {
+  if (typeof rawArguments !== 'string' || rawArguments.trim() === '' || rawArguments.length > 65_536) {
+    return undefined
+  }
+  let parsed: Record<string, unknown>
+  try {
+    const val = JSON.parse(rawArguments) as unknown
+    if (val === null || typeof val !== 'object' || Array.isArray(val)) return undefined
+    parsed = val as Record<string, unknown>
+  } catch {
+    return undefined
+  }
+  const lower = toolName.toLowerCase()
+  const strField = (...keys: readonly string[]): string | undefined => {
+    for (const key of keys) {
+      const val = parsed[key]
+      if (typeof val === 'string' && val.trim() !== '') return val.trim()
+    }
+    return undefined
+  }
+  const intField = (...keys: readonly string[]): number | undefined => {
+    for (const key of keys) {
+      const val = parsed[key]
+      if (typeof val === 'number' && Number.isSafeInteger(val) && val >= 0) return val
+    }
+    return undefined
+  }
+
+  if (
+    lower === 'read' || lower === 'read_file' || lower === 'read_image'
+    || lower === 'edit' || lower === 'write' || lower === 'multi_edit' || lower === 'apply_patch'
+  ) {
+    const rawPath = strField('file_path', 'path', 'target')
+    const base = rawPath === undefined ? undefined : compactPathHint(rawPath, 24)
+    if (base === undefined) return undefined
+    if (lower === 'read' || lower === 'read_file') {
+      const offset = intField('offset')
+      const limit = intField('limit')
+      if (offset !== undefined && offset > 0) {
+        const range = limit !== undefined && limit > 0 ? `:L${offset}+${limit}` : `:L${offset}`
+        return sanitizeToolTargetHint(`${base}${range}`, MAX_TOOL_TARGET_HINT_CHARS)
+      }
+    }
+    return base
+  }
+  if (lower === 'bash' || lower === 'shell' || lower === 'run_command') {
+    const hint = strField('description', 'command', 'cmd')
+    return hint === undefined ? undefined : sanitizeToolTargetHint(hint, MAX_TOOL_TARGET_HINT_CHARS)
+  }
+  if (lower === 'glob') {
+    const pattern = strField('pattern')
+    const dir = strField('path')
+    const base = dir === undefined ? undefined : compactPathHint(dir, 18)
+    const combined = base !== undefined && pattern !== undefined
+      ? `${base}/${pattern}`
+      : (pattern ?? base)
+    return combined === undefined ? undefined : sanitizeToolTargetHint(combined, MAX_TOOL_TARGET_HINT_CHARS)
+  }
+  if (lower === 'grep' || lower === 'ripgrep') {
+    const pattern = strField('pattern', 'query')
+    const dir = strField('path')
+    const base = dir === undefined ? undefined : compactPathHint(dir, 16)
+    const pShort = pattern === undefined ? undefined : sanitizeToolTargetHint(pattern, 18)
+    const combined = pShort !== undefined && base !== undefined
+      ? `${pShort}@${base}`
+      : (pShort ?? base)
+    return combined === undefined ? undefined : sanitizeToolTargetHint(combined, MAX_TOOL_TARGET_HINT_CHARS)
+  }
+  if (lower === 'web_fetch') {
+    const rawUrl = strField('url')
+    if (rawUrl === undefined) return undefined
+    try {
+      const u = new URL(rawUrl)
+      const tail = compactPathHint(u.pathname, 16)
+      return sanitizeToolTargetHint(tail ? `${u.hostname}/${tail}` : u.hostname, MAX_TOOL_TARGET_HINT_CHARS)
+    } catch {
+      return sanitizeToolTargetHint(rawUrl, MAX_TOOL_TARGET_HINT_CHARS)
+    }
+  }
+  const generic = strField('file_path', 'path', 'query', 'pattern', 'url', 'target', 'description', 'command', 'cmd', 'name', 'id')
+  if (generic === undefined) return undefined
+  if (generic.includes('/') && !generic.includes(' ')) {
+    return compactPathHint(generic, MAX_TOOL_TARGET_HINT_CHARS)
+  }
+  return sanitizeToolTargetHint(generic, MAX_TOOL_TARGET_HINT_CHARS)
+}
+
+function isMetaRecallToolEntry(entry: string): boolean {
+  const match = /^seq=\d+\(([^)]+)\)/u.exec(entry.trim())
+  return match !== null && META_RECALL_TOOL_NAMES.has(match[1]!.toLowerCase())
+}
+
+function extractToolSeqEntryKey(entry: string): string {
+  const match = /^seq=\d+/u.exec(entry.trim())
+  return match !== null ? match[0] : entry
+}
+
 function measureContentBlocksWireBytes(content: unknown): number {
   if (!Array.isArray(content)) return 0
   let total = 0
   for (const rawBlock of content) {
     if (rawBlock === null || typeof rawBlock !== 'object') continue
-    const block = rawBlock as { type?: unknown; text?: unknown; name?: unknown; arguments?: unknown }
+    const block = rawBlock as { type?: unknown; id?: unknown; text?: unknown; name?: unknown; arguments?: unknown }
     if (block.type === 'text' && typeof block.text === 'string') {
       total += jsonStringWireBytes(block.text) + 24
     } else if (block.type === 'tool-call') {
+      if (typeof block.id === 'string') total += jsonStringWireBytes(block.id)
       if (typeof block.name === 'string') total += jsonStringWireBytes(block.name)
       if (typeof block.arguments === 'string') total += jsonStringWireBytes(block.arguments)
-      total += 56
+      total += 50
+    } else if (block.type === 'reasoning') {
+      // Stateless ACP serializes reasoning blocks as `{"type":"reasoning-omitted"}` (~29 B with delimiter).
+      total += 29
     } else if (block.type === 'image') {
       total += 128
     }
-    // Reasoning blocks are omitted on stateless ACP wire serialization and do not reliably
-    // represent freed prompt capacity during overflow recovery.
   }
   return total
 }
@@ -964,7 +1240,10 @@ export class RayEpisodicRuntime {
               proactiveBudget !== undefined
               && this.measureEffectiveSurfaceBytes(agent.session) > proactiveBudget
             ) {
-              this.pruneForByteBudget(agent, proactiveBudget, { preferKeepTrailingToolBatch: true })
+              this.pruneForByteBudget(agent, proactiveBudget, {
+                preferKeepTrailingToolBatch: true,
+                isMidTurn: !isTurnStart,
+              })
             }
           } catch (error) {
             this.options.warn?.(`personal-memory: automatic byte-budget prune skipped: ${String(error)}`)
@@ -2325,20 +2604,30 @@ export class RayEpisodicRuntime {
     const headerTools = (agent.session.requestHeader() as { tools?: readonly unknown[] } | undefined)?.tools
     let estimatedToolsBytes = AGY_FALLBACK_TOOLS_OVERHEAD_BYTES
     if (Array.isArray(headerTools)) {
-      if (headerTools.length === 0) {
-        estimatedToolsBytes = 1_024
-      } else {
-        // Approximate TIGHT_TOOL_SCHEMA_COMPACTION output (~360 B per tool + protocol wrapper),
-        // bounded by actual raw serialized JSON size when tools are compact.
-        const rawToolsBytes = Buffer.byteLength(JSON.stringify(headerTools), 'utf8')
-        estimatedToolsBytes = Math.min(rawToolsBytes + 1_024, headerTools.length * 360 + 2_048)
+      // Target TIGHT_TOOL_SCHEMA_COMPACTION (not ULTRA_TIGHT) because traex-acp-provider
+      // runs lossy boundEarlierToolResults before ULTRA_TIGHT; targeting TIGHT preserves
+      // 80-char tool descriptions (including max_chars caps), avoids transient earlier-tool
+      // truncation, and keeps ULTRA_TIGHT (~12 KB) as an untouched emergency safety net.
+      estimatedToolsBytes = headerTools.length === 0
+        ? 1_280
+        : estimateTightToolSchemaBytes(headerTools)
+    }
+    // Skill catalogs on the surface compact non-lossily inside traex-acp-provider under byte
+    // pressure (dropping descriptions down to skill names). Credit 90% of that exact cushion
+    // when a structured skill-catalog with entries is actually on the surface.
+    let compactableSkillCatalogBytes = 0
+    let compactablePtcSystemBytes = 0
+    const surfaceNodes = agent.session.surface.nodes
+    if (surfaceNodes.length > 0) {
+      const headEv = agent.session.eventAt(surfaceNodes[0]!)
+      if (headEv?.type === 'system/message') {
+        const msg = headEv.data as { message?: { content?: unknown }; content?: unknown }
+        const sysText = extractPlainTextFromContent(msg.message?.content ?? msg.content)
+        if (sysText.includes('Program-only SDK bindings:')) {
+          compactablePtcSystemBytes = estimatePtcSystemCompactionSavings(sysText)
+        }
       }
     }
-    // Skill catalogs on the surface compact heavily inside traex-acp-provider under byte pressure
-    // (dropping descriptions down to skill names). Credit a conservative fraction of that cushion
-    // only when a structured skill-catalog with entries is actually on the surface.
-    let compactableSkillCatalogBytes = 0
-    const surfaceNodes = agent.session.surface.nodes
     for (let i = surfaceNodes.length - 1; i >= 0; i -= 1) {
       const ev = agent.session.eventAt(surfaceNodes[i]!)
       if (ev?.type !== 'user/message') continue
@@ -2349,22 +2638,25 @@ export class RayEpisodicRuntime {
       if (data?.source?.kind === 'skill-catalog' && data.source.form === 'catalog') {
         if (Array.isArray(data.source.entries) && data.source.entries.length > 0) {
           const catalogWireBytes = measureContentBlocksWireBytes(data.content)
-          const compactedFloor = data.source.entries.length * 28 + 512
-          compactableSkillCatalogBytes = Math.max(0, Math.floor((catalogWireBytes - compactedFloor) * 0.65))
+          let compactedFloor = 340
+          for (const rawEntry of data.source.entries) {
+            const name = isPlainRecord(rawEntry) && typeof rawEntry.name === 'string' ? rawEntry.name : ''
+            compactedFloor += Buffer.byteLength(name, 'utf8') + 7
+          }
+          compactableSkillCatalogBytes = Math.max(0, Math.floor((catalogWireBytes - compactedFloor) * 0.9))
         }
         break
       }
     }
-    const safeWireCap = Math.floor(AGY_DEFAULT_MAX_PROMPT_BYTES * 0.88)
-    const protocolEnvelopeBytes = 4_096
-    return Math.max(32_000, safeWireCap - estimatedToolsBytes - protocolEnvelopeBytes + compactableSkillCatalogBytes)
+    const safeWireCap = Math.floor(AGY_DEFAULT_MAX_PROMPT_BYTES * 0.97)
+    const serializationDeltaBytes = 1_536
+    return Math.max(
+      32_000,
+      safeWireCap - estimatedToolsBytes - serializationDeltaBytes + compactableSkillCatalogBytes + compactablePtcSystemBytes,
+    )
   }
 
-  private runToolResultPrunerOrFallback(
-    agent: Agent,
-    options?: { readonly skipTrailingToolBatch?: boolean },
-  ): boolean {
-    const prevGen = agent.session.surface.replaceGeneration
+  private resolveDefaultToolPruneTier(agent: Agent): ToolResultPruneTier {
     const pruner = this.getToolResultPruner(agent)
     const prunerCfg = pruner?.config
     const cfgThreshold = typeof prunerCfg?.thresholdChars === 'number' && Number.isSafeInteger(prunerCfg.thresholdChars) && prunerCfg.thresholdChars > 0
@@ -2377,25 +2669,39 @@ export class RayEpisodicRuntime {
       ? Math.min(DEFAULT_TOOL_PRUNE_TAIL_CHARS, prunerCfg.tailChars, Math.max(0, cfgThreshold - cfgHead - 64))
       : Math.min(DEFAULT_TOOL_PRUNE_TAIL_CHARS, Math.max(0, cfgThreshold - cfgHead - 64))
     const scale = cfgThreshold / DEFAULT_TOOL_PRUNE_THRESHOLD_CHARS
-    const thresholdBytes = Math.max(512, Math.floor(DEFAULT_TOOL_PRUNE_THRESHOLD_BYTES * scale))
-    const headBytes = Math.max(128, Math.floor(DEFAULT_TOOL_PRUNE_HEAD_BYTES * scale))
-    const tailBytes = Math.max(64, Math.floor(DEFAULT_TOOL_PRUNE_TAIL_BYTES * scale))
-
-    // Run Ray's episode_recall-annotated pruner FIRST so every trimmed tool output embeds
-    // `episode_recall({ event_seq })` and preserves spill-file paths while honoring any tighter
-    // ToolResultPruner config. Afterwards delegate to an attached pruner (if not skipping trailing)
-    // as a compatibility pass: real DSH ToolResultPruner is a 0-mutation no-op on already-trimmed
-    // nodes, while custom/mock pruners still run cleanly.
-    const res = this.pruneOversizedToolResults(agent.session, {
+    return {
       thresholdChars: cfgThreshold,
       headChars: cfgHead,
       tailChars: cfgTail,
-      thresholdBytes,
-      headBytes,
-      tailBytes,
+      thresholdBytes: Math.max(512, Math.floor(DEFAULT_TOOL_PRUNE_THRESHOLD_BYTES * scale)),
+      headBytes: Math.max(128, Math.floor(DEFAULT_TOOL_PRUNE_HEAD_BYTES * scale)),
+      tailBytes: Math.max(64, Math.floor(DEFAULT_TOOL_PRUNE_TAIL_BYTES * scale)),
+    }
+  }
+
+  private runToolResultPrunerOrFallback(
+    agent: Agent,
+    options?: { readonly skipTrailingToolBatch?: boolean; readonly onlyTrailingToolBatch?: boolean },
+  ): boolean {
+    const prevGen = agent.session.surface.replaceGeneration
+    const pruner = this.getToolResultPruner(agent)
+    const defaultTier = this.resolveDefaultToolPruneTier(agent)
+
+    // Run Ray's episode_recall-annotated pruner FIRST so every trimmed tool output embeds
+    // `episode_recall({ event_seq })` and preserves spill-file paths while honoring any tighter
+    // ToolResultPruner config. Afterwards delegate to an attached pruner (when scanning the full
+    // surface) as a compatibility pass: real DSH ToolResultPruner is a 0-mutation no-op on
+    // already-trimmed nodes, while custom/mock pruners still run cleanly.
+    const res = this.pruneOversizedToolResults(agent.session, {
+      ...defaultTier,
       ...(options?.skipTrailingToolBatch === true ? { skipTrailingToolBatch: true } : {}),
+      ...(options?.onlyTrailingToolBatch === true ? { onlyTrailingToolBatch: true } : {}),
     })
-    if (options?.skipTrailingToolBatch !== true && typeof pruner?.pruneSession === 'function') {
+    if (
+      options?.skipTrailingToolBatch !== true
+      && options?.onlyTrailingToolBatch !== true
+      && typeof pruner?.pruneSession === 'function'
+    ) {
       try {
         pruner.pruneSession(agent.session)
       } catch { /* ignore downstream pruner failures after Ray pruner already ran */ }
@@ -2462,7 +2768,8 @@ export class RayEpisodicRuntime {
       } else if (ev.type === 'assistant/message') {
         totalBytes += measureContentBlocksWireBytes(ev.data.message.content) + 48
       } else if (ev.type === 'tool/result') {
-        totalBytes += measureContentBlocksWireBytes(ev.data.message.content) + 96
+        const callIdLen = String(ev.data.message.toolCallId ?? ev.data.message.source?.callId ?? '').length
+        totalBytes += measureContentBlocksWireBytes(ev.data.message.content) + 104 + callIdLen
       } else if (ev.type === 'system/message') {
         const msg = (ev.data as { message?: { content?: unknown }; content?: unknown })
         totalBytes += measureContentBlocksWireBytes(msg.message?.content ?? msg.content) + 48
@@ -2481,21 +2788,13 @@ export class RayEpisodicRuntime {
       headBytes?: number
       tailBytes?: number
       skipTrailingToolBatch?: boolean
+      onlyTrailingToolBatch?: boolean
     }>,
   ): { readonly prunedCount: number; readonly charsRemoved: number } {
     const surfaceNodes = [...session.surface.nodes]
     if (surfaceNodes.length === 0) return { prunedCount: 0, charsRemoved: 0 }
 
-    let eligibleEnd = surfaceNodes.length
-    if (options.skipTrailingToolBatch === true) {
-      let cursor = surfaceNodes.length - 1
-      while (cursor >= 0 && session.eventAt(surfaceNodes[cursor]!)?.type === 'tool/result') {
-        cursor -= 1
-      }
-      if (cursor < surfaceNodes.length - 1) {
-        eligibleEnd = cursor + 1
-      }
-    }
+    const { start: eligibleStart, end: eligibleEnd } = resolveEligibleToolPruneRange(session, surfaceNodes, options)
 
     const meter = this.ctx.get('tokenMeter' as never, false) as {
       estimateMessage?: (msg: unknown) => number
@@ -2507,7 +2806,7 @@ export class RayEpisodicRuntime {
 
     let prunedCount = 0
     let charsRemoved = 0
-    for (let i = 0; i < eligibleEnd; i += 1) {
+    for (let i = eligibleStart; i < eligibleEnd; i += 1) {
       const seq = surfaceNodes[i]!
       const event = session.eventAt(seq)
       if (event?.type !== 'tool/result') continue
@@ -2713,43 +3012,215 @@ export class RayEpisodicRuntime {
     return collapsed
   }
 
+  private estimateProgressiveToolPruneSavings(
+    session: Session,
+    tier: ToolResultPruneTier,
+    options?: { readonly skipTrailingToolBatch?: boolean; readonly onlyTrailingToolBatch?: boolean },
+  ): number {
+    const surfaceNodes = [...session.surface.nodes]
+    if (surfaceNodes.length === 0) return 0
+    const { start: eligibleStart, end: eligibleEnd } = resolveEligibleToolPruneRange(session, surfaceNodes, options)
+    const thresholdBytes = tier.thresholdBytes ?? Number.POSITIVE_INFINITY
+    const targetBytes = Number.isFinite(thresholdBytes)
+      ? Math.min(thresholdBytes, tier.thresholdChars * 3)
+      : tier.thresholdChars
+    const approxMarkerChars = Math.min(200, Math.max(24, tier.thresholdChars - tier.headChars - tier.tailChars))
+    let estimatedSavings = 0
+    for (let i = eligibleStart; i < eligibleEnd; i += 1) {
+      const ev = session.eventAt(surfaceNodes[i]!)
+      if (ev?.type !== 'tool/result') continue
+      const derived = session.deriveEventMessage(ev)
+      if (derived === null || derived === undefined || derived.role !== 'tool' || !Array.isArray(derived.content)) continue
+      let textChars = 0
+      let textUtf8Bytes = 0
+      let textWireBytes = 0
+      for (const block of derived.content) {
+        if (block.type === 'text' && typeof block.text === 'string') {
+          textChars += block.text.length
+          textUtf8Bytes += Buffer.byteLength(block.text, 'utf8')
+          textWireBytes += jsonStringWireBytes(block.text)
+        }
+      }
+      if (textChars <= tier.thresholdChars && textUtf8Bytes <= thresholdBytes) continue
+      const escapeRatio = textUtf8Bytes > 0 ? textWireBytes / textUtf8Bytes : 1
+      const approxHeadTailChars = tier.headChars + tier.tailChars + approxMarkerChars
+      const approxHeadTailBytes = Number.isFinite(thresholdBytes)
+        ? Math.min(thresholdBytes, (tier.headBytes ?? thresholdBytes) + (tier.tailBytes ?? 0) + approxMarkerChars + 16)
+        : approxHeadTailChars
+      const avgBytesPerChar = textChars > 0 ? textUtf8Bytes / textChars : 1
+      const afterUtf8 = Math.min(
+        textUtf8Bytes,
+        Math.min(targetBytes, Math.max(128, Math.min(approxHeadTailBytes, Math.ceil(approxHeadTailChars * avgBytesPerChar)))),
+      )
+      const afterWire = Math.ceil(afterUtf8 * escapeRatio)
+      if (textWireBytes > afterWire) {
+        estimatedSavings += Math.floor((textWireBytes - afterWire) * 0.95)
+      }
+    }
+    return estimatedSavings
+  }
+
+  private pruneProgressiveToolResultTiers(
+    session: Session,
+    targetEffectiveBytes: number,
+    tiers: readonly ToolResultPruneTier[],
+    options?: { readonly skipTrailingToolBatch?: boolean; readonly onlyTrailingToolBatch?: boolean },
+  ): boolean {
+    const currentBytes = this.measureEffectiveSurfaceBytes(session)
+    const bytesOver = currentBytes - targetEffectiveBytes
+    if (bytesOver <= 0 || tiers.length === 0) return false
+    // Pick the gentlest tier estimated to cover `bytesOver` so we write ONE replacement
+    // per pruned tool result instead of cascading through 3-5 intermediate tiers.
+    let startIdx = tiers.length - 1
+    for (let i = 0; i < tiers.length; i += 1) {
+      if (this.estimateProgressiveToolPruneSavings(session, tiers[i]!, options) >= bytesOver) {
+        startIdx = i
+        break
+      }
+    }
+    for (let i = startIdx; i < tiers.length; i += 1) {
+      const tier = tiers[i]!
+      const res = this.pruneOversizedToolResults(session, {
+        ...tier,
+        ...(options?.skipTrailingToolBatch === true ? { skipTrailingToolBatch: true } : {}),
+        ...(options?.onlyTrailingToolBatch === true ? { onlyTrailingToolBatch: true } : {}),
+      })
+      if (res.prunedCount > 0 && this.measureEffectiveSurfaceBytes(session) <= targetEffectiveBytes) {
+        return true
+      }
+    }
+    return this.measureEffectiveSurfaceBytes(session) <= targetEffectiveBytes
+  }
+
   private pruneForByteBudget(
     agent: Agent,
     targetEffectiveBytes: number,
-    options: Readonly<{ preferKeepTrailingToolBatch?: boolean }> = {},
+    options: Readonly<{ preferKeepTrailingToolBatch?: boolean; isMidTurn?: boolean }> = {},
   ): boolean {
     if (this.measureEffectiveSurfaceBytes(agent.session) <= targetEffectiveBytes) return false
     const startGen = agent.session.surface.replaceGeneration
 
+    // (a) Mid-turn (`step > 1`), collapse unsolicited Step-1 `ray-episodic/recall` first
+    // before touching live working steps (on turn start keep the newest recall intact).
+    this.collapseSurfaceRecallMessages(agent.session, { keepLatest: options.isMidTurn !== true })
+    if (this.measureEffectiveSurfaceBytes(agent.session) <= targetEffectiveBytes) {
+      return agent.session.surface.replaceGeneration > startGen
+    }
+
+    const defaultTier = this.resolveDefaultToolPruneTier(agent)
+    const allTiers: ToolResultPruneTier[] = [
+      defaultTier,
+      ...PROGRESSIVE_TOOL_RESULT_PRUNE_TIERS.filter(
+        tier => tier.thresholdChars < defaultTier.thresholdChars
+          || (tier.thresholdBytes ?? Number.POSITIVE_INFINITY) < (defaultTier.thresholdBytes ?? Number.POSITIVE_INFINITY),
+      ),
+    ]
+
     if (options.preferKeepTrailingToolBatch === true) {
-      this.runToolResultPrunerOrFallback(agent, { skipTrailingToolBatch: true })
+      // (b) Prefer keeping the fresh trailing tool batch verbatim while avoiding double-writes
+      // and avoiding destructive 256-char nuking of compact older steps when a massive trailing
+      // output (>8,192 chars) is mathematically certain to require default trimming anyway.
+      const initialOver = this.measureEffectiveSurfaceBytes(agent.session) - targetEffectiveBytes
+      if (this.estimateProgressiveToolPruneSavings(agent.session, defaultTier, { skipTrailingToolBatch: true }) >= initialOver) {
+        this.pruneOversizedToolResults(agent.session, { ...defaultTier, skipTrailingToolBatch: true })
+        if (this.measureEffectiveSurfaceBytes(agent.session) <= targetEffectiveBytes) {
+          return agent.session.surface.replaceGeneration > startGen
+        }
+      }
+
+      // Archive any prior closed turns before tightening the open turn's working tool results.
+      this.pruneSessionSurface(agent.session, { retainRecentNodes: 0, minPruneNodes: 1 })
+      if (this.measureEffectiveSurfaceBytes(agent.session) <= targetEffectiveBytes) {
+        return agent.session.surface.replaceGeneration > startGen
+      }
+
+      const maxTier = allTiers[allTiers.length - 1]!
+      let remainingOver = this.measureEffectiveSurfaceBytes(agent.session) - targetEffectiveBytes
+      let maxOlderSavings = this.estimateProgressiveToolPruneSavings(agent.session, maxTier, { skipTrailingToolBatch: true })
+
+      if (maxOlderSavings >= remainingOver) {
+        // Older-step tightening ALONE fits in a single pass per tool result (zero double-writes,
+        // fresh trailing outputs stay 100% verbatim, zero open-turn folds).
+        if (this.pruneProgressiveToolResultTiers(agent.session, targetEffectiveBytes, allTiers, { skipTrailingToolBatch: true })) {
+          return agent.session.surface.replaceGeneration > startGen
+        }
+      } else {
+        // Older-step tightening alone cannot cover the gap. If 7+ open-turn steps exist, fold
+        // ONLY ancient steps beyond the 6 most recent assistant steps first (saves step overhead
+        // without wasting rewrites on ancient tool results and may keep the trailing batch verbatim).
+        for (let pass = 0; pass < 4; pass += 1) {
+          const res = this.pruneSessionSurface(agent.session, {
+            retainRecentSteps: 6,
+            minPruneNodes: 1,
+            allowOpenTurnStepPrune: true,
+          })
+          if (!res.pruned) break
+          if (this.measureEffectiveSurfaceBytes(agent.session) <= targetEffectiveBytes) {
+            return true
+          }
+        }
+
+        remainingOver = this.measureEffectiveSurfaceBytes(agent.session) - targetEffectiveBytes
+        maxOlderSavings = this.estimateProgressiveToolPruneSavings(agent.session, maxTier, { skipTrailingToolBatch: true })
+        if (maxOlderSavings >= remainingOver) {
+          if (this.pruneProgressiveToolResultTiers(agent.session, targetEffectiveBytes, allTiers, { skipTrailingToolBatch: true })) {
+            return agent.session.surface.replaceGeneration > startGen
+          }
+        } else {
+          // Even folding ancient steps + tightening every older step to 256 chars cannot fit
+          // the fresh trailing batch: trim oversized (>8,192 chars) trailing outputs FIRST so
+          // compact older steps (e.g. 3–4 KB reads) are not needlessly destroyed before the
+          // inevitable trailing trim frees the bulk of the excess bytes.
+          this.runToolResultPrunerOrFallback(agent, { onlyTrailingToolBatch: true })
+          if (this.measureEffectiveSurfaceBytes(agent.session) <= targetEffectiveBytes) {
+            return agent.session.surface.replaceGeneration > startGen
+          }
+          // Now tighten older steps only as gently as needed for the remaining gap.
+          if (this.pruneProgressiveToolResultTiers(agent.session, targetEffectiveBytes, allTiers, { skipTrailingToolBatch: true })) {
+            return agent.session.surface.replaceGeneration > startGen
+          }
+        }
+      }
+
+      // (c1) If older steps are already tightened and default (>8,192) trailing trim wasn't enough,
+      // apply gentle trailing tiers (4,096 / 2,048) if they alone close the gap before folding recent steps.
+      const gentleTrailingTiers = PROGRESSIVE_TOOL_RESULT_PRUNE_TIERS.slice(0, 2)
+      const remainingAfterOlder = this.measureEffectiveSurfaceBytes(agent.session) - targetEffectiveBytes
+      if (
+        remainingAfterOlder > 0
+        && gentleTrailingTiers.length > 0
+        && this.estimateProgressiveToolPruneSavings(
+          agent.session,
+          gentleTrailingTiers[gentleTrailingTiers.length - 1]!,
+          { onlyTrailingToolBatch: true },
+        ) >= remainingAfterOlder
+      ) {
+        if (this.pruneProgressiveToolResultTiers(
+          agent.session,
+          targetEffectiveBytes,
+          gentleTrailingTiers,
+          { onlyTrailingToolBatch: true },
+        )) {
+          return agent.session.surface.replaceGeneration > startGen
+        }
+      }
     } else {
       this.runToolResultPrunerOrFallback(agent)
-    }
-    this.collapseSurfaceRecallMessages(agent.session, { keepLatest: true })
-    if (this.measureEffectiveSurfaceBytes(agent.session) <= targetEffectiveBytes) {
-      return agent.session.surface.replaceGeneration > startGen
-    }
-
-    this.pruneSessionSurface(agent.session, { retainRecentNodes: 0, minPruneNodes: 1 })
-    if (this.measureEffectiveSurfaceBytes(agent.session) <= targetEffectiveBytes) {
-      return agent.session.surface.replaceGeneration > startGen
-    }
-
-    // If the current open turn alone still exceeds the tight byte budget, trim oversized
-    // trailing tool outputs (preserving generous head+tail and original seq for episode_recall)
-    // BEFORE folding earlier open-turn reasoning/steps into a checkpoint.
-    if (options.preferKeepTrailingToolBatch === true) {
-      this.runToolResultPrunerOrFallback(agent)
+      if (this.measureEffectiveSurfaceBytes(agent.session) <= targetEffectiveBytes) {
+        return agent.session.surface.replaceGeneration > startGen
+      }
+      this.pruneSessionSurface(agent.session, { retainRecentNodes: 0, minPruneNodes: 1 })
       if (this.measureEffectiveSurfaceBytes(agent.session) <= targetEffectiveBytes) {
         return agent.session.surface.replaceGeneration > startGen
       }
     }
 
-    for (const retain of [4, 2]) {
+    // (d) Last resort: fold earlier open-turn steps into a checkpoint while protecting multiple
+    // recent assistant steps by step count (4 -> 2 -> 1) instead of raw surface nodes.
+    for (const retainSteps of [4, 2, 1]) {
       for (let pass = 0; pass < 4; pass += 1) {
         const res = this.pruneSessionSurface(agent.session, {
-          retainRecentNodes: retain,
+          retainRecentSteps: retainSteps,
           minPruneNodes: 1,
           allowOpenTurnStepPrune: true,
         })
@@ -2760,11 +3231,10 @@ export class RayEpisodicRuntime {
       }
     }
 
-    for (const tier of PROGRESSIVE_TOOL_RESULT_PRUNE_TIERS) {
-      const res = this.pruneOversizedToolResults(agent.session, tier)
-      if (res.prunedCount > 0 && this.measureEffectiveSurfaceBytes(agent.session) <= targetEffectiveBytes) {
-        return true
-      }
+    // (e) Single trailing step alone still exceeds the budget (e.g. massive parallel CJK batch):
+    // progressively tighten trailing tool outputs down to fit without dropping any tool node.
+    if (this.pruneProgressiveToolResultTiers(agent.session, targetEffectiveBytes, PROGRESSIVE_TOOL_RESULT_PRUNE_TIERS)) {
+      return true
     }
 
     if (this.measureEffectiveSurfaceBytes(agent.session) > targetEffectiveBytes) {
@@ -2772,6 +3242,49 @@ export class RayEpisodicRuntime {
     }
 
     return agent.session.surface.replaceGeneration > startGen
+  }
+
+  private lookupToolCallForResult(
+    events: readonly SessionEvent[],
+    origSeq: number,
+    callId: string,
+  ): { readonly toolName: string; readonly rawArguments?: string } {
+    if (callId === '') return { toolName: 'tool' }
+    let fallbackToolName: string | undefined
+    for (let i = events.length - 1; i >= 0; i -= 1) {
+      const candidate = events[i]!
+      if (Number(candidate.seq) >= origSeq) continue
+      if (candidate.type === 'tool/call' && String(candidate.data.callId) === callId) {
+        const name = typeof candidate.data.name === 'string' && candidate.data.name.trim() !== ''
+          ? candidate.data.name.trim()
+          : undefined
+        const rawArguments = typeof candidate.data.arguments === 'string' && candidate.data.arguments.trim() !== ''
+          ? candidate.data.arguments
+          : undefined
+        if (rawArguments !== undefined) {
+          return { toolName: name ?? fallbackToolName ?? 'tool', rawArguments }
+        }
+        if (name !== undefined && fallbackToolName === undefined) {
+          fallbackToolName = name
+        }
+      }
+      if (candidate.type === 'assistant/message') {
+        for (const block of candidate.data.message.content) {
+          if (block.type === 'tool-call' && String(block.id) === callId && typeof block.name === 'string' && block.name.trim() !== '') {
+            const rawArguments = typeof block.arguments === 'string' && block.arguments.trim() !== ''
+              ? block.arguments
+              : undefined
+            if (rawArguments !== undefined) {
+              return { toolName: block.name.trim(), rawArguments }
+            }
+            if (fallbackToolName === undefined) {
+              fallbackToolName = block.name.trim()
+            }
+          }
+        }
+      }
+    }
+    return { toolName: fallbackToolName ?? 'tool' }
   }
 
   recallSessionToolOutput(
@@ -2791,52 +3304,86 @@ export class RayEpisodicRuntime {
       throw new Error('personal-memory: event_seq must be a non-negative integer')
     }
     const session = agent.session
-    const origSeq = resolveOriginalSurfaceSeq(session, args.eventSeq)
-    const event = session.eventAt(origSeq as SessionSeq)
-    if (event?.type !== 'tool/result') {
-      return { status: 'unavailable', eventSeq: origSeq }
-    }
-    const op = (event as { surfaceOp?: unknown }).surfaceOp
-    if (op !== undefined && op !== 'append') {
-      return { status: 'unavailable', eventSeq: origSeq }
-    }
-
-    const msg = event.data.message as {
+    const events = session.snapshotEvents()
+    let origSeq = resolveOriginalSurfaceSeq(session, args.eventSeq)
+    const visitedSeqs = new Set<number>()
+    let event: SessionEvent | undefined
+    let toolName = 'tool'
+    let callId = ''
+    let msg: {
       toolCallId?: unknown
       isError?: unknown
       source?: { callId?: unknown }
       content?: unknown
-    }
-    const callId = String(msg.toolCallId ?? msg.source?.callId ?? '')
-    let toolName = 'tool'
-    if (callId !== '') {
-      const events = session.snapshotEvents()
-      for (let i = events.length - 1; i >= 0; i -= 1) {
-        const candidate = events[i]!
-        if (Number(candidate.seq) >= origSeq) continue
-        if (candidate.type === 'tool/call' && String(candidate.data.callId) === callId) {
-          if (typeof candidate.data.name === 'string' && candidate.data.name.trim() !== '') {
-            toolName = candidate.data.name.trim()
+    } | undefined
+
+    for (let depth = 0; depth < MAX_META_RECALL_UNWRAP_DEPTH; depth += 1) {
+      origSeq = resolveOriginalSurfaceSeq(session, origSeq)
+      if (visitedSeqs.has(origSeq)) {
+        return { status: 'unavailable', eventSeq: origSeq }
+      }
+      visitedSeqs.add(origSeq)
+      const candidate = session.eventAt(origSeq as SessionSeq)
+      if (candidate?.type !== 'tool/result') {
+        return { status: 'unavailable', eventSeq: origSeq }
+      }
+      const op = (candidate as { surfaceOp?: unknown }).surfaceOp
+      if (op !== undefined && op !== 'append') {
+        return { status: 'unavailable', eventSeq: origSeq }
+      }
+      const candidateMsg = candidate.data.message as {
+        toolCallId?: unknown
+        isError?: unknown
+        source?: { callId?: unknown }
+        content?: unknown
+      }
+      const candidateCallId = String(candidateMsg.toolCallId ?? candidateMsg.source?.callId ?? '')
+      const callInfo = this.lookupToolCallForResult(events, origSeq, candidateCallId)
+
+      // Transparently unwrap meta-recall chains (`episode_recall({ event_seq: X })` -> `X`)
+      // so recalling a folded/trimmed `episode_recall` event returns the underlying original
+      // tool output directly instead of nested JSON-escaped wrappers.
+      if (callInfo.toolName.toLowerCase() === 'episode_recall' && callInfo.rawArguments !== undefined) {
+        let nestedSeq: number | undefined
+        try {
+          const parsedArgs = JSON.parse(callInfo.rawArguments) as { event_seq?: unknown } | null
+          if (
+            parsedArgs !== null
+            && typeof parsedArgs === 'object'
+            && typeof parsedArgs.event_seq === 'number'
+            && Number.isSafeInteger(parsedArgs.event_seq)
+            && parsedArgs.event_seq >= 0
+          ) {
+            nestedSeq = parsedArgs.event_seq
           }
-          break
+        } catch {
+          nestedSeq = undefined
         }
-        if (candidate.type === 'assistant/message') {
-          for (const block of candidate.data.message.content) {
-            if (block.type === 'tool-call' && String(block.id) === callId && typeof block.name === 'string' && block.name.trim() !== '') {
-              toolName = block.name.trim()
-              break
-            }
-          }
-          if (toolName !== 'tool') break
+        if (nestedSeq !== undefined) {
+          origSeq = nestedSeq
+          continue
         }
       }
+
+      event = candidate
+      msg = candidateMsg
+      callId = candidateCallId
+      toolName = callInfo.toolName
+      break
+    }
+
+    if (event === undefined || msg === undefined) {
+      return { status: 'unavailable', eventSeq: origSeq }
     }
 
     const fullText = extractPlainTextFromContent(msg.content)
     const totalChars = fullText.length
-    const rawMaxChars = typeof args.maxChars === 'number' && Number.isFinite(args.maxChars) ? args.maxChars : 4_096
+    const rawMaxChars = typeof args.maxChars === 'number' && Number.isFinite(args.maxChars)
+      ? Math.trunc(args.maxChars)
+      : DEFAULT_TOOL_OUTPUT_RECALL_CHARS
     const rawOffset = typeof args.offset === 'number' && Number.isFinite(args.offset) ? args.offset : 0
-    const maxChars = Math.max(1, Math.min(4_096, Math.trunc(rawMaxChars)))
+    const clamped = rawMaxChars > MAX_TOOL_OUTPUT_RECALL_CHARS
+    const maxChars = Math.max(1, Math.min(MAX_TOOL_OUTPUT_RECALL_CHARS, rawMaxChars))
     let offset = Math.max(0, Math.trunc(rawOffset))
     let matchFound: boolean | undefined
     if (args.query !== undefined) {
@@ -2886,8 +3433,11 @@ export class RayEpisodicRuntime {
       text,
       offset,
       nextOffset,
+      returnedChars: text.length,
+      maxCharsLimit: MAX_TOOL_OUTPUT_RECALL_CHARS,
       totalChars,
       tainted,
+      ...(clamped ? { clamped: true as const } : {}),
       ...(matchFound === undefined ? {} : { matchFound }),
     }
   }
@@ -3096,14 +3646,14 @@ export class RayEpisodicRuntime {
     if (isComfortSatisfied()) return
 
     // Stage 2: fold EARLIER completed balanced tool-step pairs inside the open turn while
-    // strictly preserving the opening owner prompt, mid-turn steers, and the trailing step.
-    for (const retain of [4, 2]) {
+    // strictly preserving the opening owner prompt, mid-turn steers, and recent assistant steps.
+    for (const retainSteps of [4, 2, 1]) {
       if (signal?.aborted) return
       let satisfied = false
       for (let pass = 0; pass < 4; pass += 1) {
         try {
           const openRes = this.pruneSessionSurface(agent.session, {
-            retainRecentNodes: retain,
+            retainRecentSteps: retainSteps,
             minPruneNodes: 1,
             allowOpenTurnStepPrune: true,
           })
@@ -3924,6 +4474,7 @@ export class RayEpisodicRuntime {
     session: Session,
     options: {
       retainRecentNodes?: number
+      retainRecentSteps?: number
       minPruneNodes?: number
       candidateHeader?: unknown
       allowOpenTurnStepPrune?: boolean
@@ -3933,7 +4484,8 @@ export class RayEpisodicRuntime {
     if (!this.isSessionOrAgentEligible(undefined, session)) {
       return { pruned: false, prunedNodeCount: 0, archivedTurnsCount: 0, shadowedTokenCount: 0, episodeIds: [] }
     }
-    const retainRecentNodes = options.retainRecentNodes ?? this.retainRecentNodes
+    const retainRecentSteps = options.retainRecentSteps
+    const retainRecentNodes = options.retainRecentNodes ?? (retainRecentSteps !== undefined ? 0 : this.retainRecentNodes)
     const minPruneNodes = options.minPruneNodes ?? 4
     const allowOpenTurnStepPrune = options.allowOpenTurnStepPrune === true
     const surfaceNodes = [...session.surface.nodes]
@@ -3999,22 +4551,60 @@ export class RayEpisodicRuntime {
       if (openTurnFirstIdx >= surfaceNodes.length) {
         return { pruned: false, prunedNodeCount: 0, archivedTurnsCount: 0, shadowedTokenCount: 0, episodeIds: [] }
       }
-      const maxEndIdx = endIdx
-      // Partition [openTurnFirstIdx .. maxEndIdx] around human user messages so opening prompt(s)
-      // AND mid-turn/trailing owner steers are never pruned, while allowing balanced assistant/tool
-      // step spans on either side of a mid-turn steer to be folded into an open-turn checkpoint.
+      let maxEndIdx = endIdx
+      if (retainRecentSteps !== undefined && retainRecentSteps > 0) {
+        let seenAssistantSteps = 0
+        let stepMaxEndIdx = openTurnFirstIdx - 1
+        for (let i = surfaceNodes.length - 1; i >= openTurnFirstIdx; i -= 1) {
+          if (session.eventAt(surfaceNodes[i]!)?.type === 'assistant/message') {
+            seenAssistantSteps += 1
+            if (seenAssistantSteps === retainRecentSteps) {
+              stepMaxEndIdx = i - 1
+              break
+            }
+          }
+        }
+        if (seenAssistantSteps < retainRecentSteps || stepMaxEndIdx < openTurnFirstIdx) {
+          return { pruned: false, prunedNodeCount: 0, archivedTurnsCount: 0, shadowedTokenCount: 0, episodeIds: [] }
+        }
+        maxEndIdx = options.retainRecentNodes !== undefined ? Math.min(endIdx, stepMaxEndIdx) : stepMaxEndIdx
+      }
+
+      // Preserve the newest runtime-context snapshot and newest skill-catalog on the surface so
+      // open-turn folding never drops RuntimeContextProjection.retained and triggers identical
+      // 23+ KB runtime-context re-emissions on the very next step.
+      let newestRuntimeContextIdx = -1
+      let newestSkillCatalogIdx = -1
+      for (let i = surfaceNodes.length - 1; i >= minContentIdx; i -= 1) {
+        const ev = session.eventAt(surfaceNodes[i]!)
+        if (ev?.type !== 'user/message') continue
+        const src = (ev.data as { source?: { kind?: unknown; form?: unknown } }).source
+        if (newestRuntimeContextIdx < 0 && src?.kind === 'runtime-context' && src.form === 'snapshot') {
+          newestRuntimeContextIdx = i
+        } else if (newestSkillCatalogIdx < 0 && src?.kind === 'skill-catalog' && src.form === 'catalog') {
+          newestSkillCatalogIdx = i
+        }
+        if (newestRuntimeContextIdx >= 0 && newestSkillCatalogIdx >= 0) break
+      }
+      const isProtectedOpenTurnBarrier = (idx: number): boolean => {
+        if (idx === newestRuntimeContextIdx || idx === newestSkillCatalogIdx) return true
+        const ev = session.eventAt(surfaceNodes[idx]!)
+        return ev?.type === 'user/message' && isHumanUserSessionEvent(ev)
+      }
+
+      // Partition [openTurnFirstIdx .. maxEndIdx] around protected barriers (opening prompt(s),
+      // mid-turn/trailing owner steers, and newest runtime-context / skill-catalog snapshots)
+      // while allowing balanced assistant/tool step spans between them to fold into a checkpoint.
       const candidateSpans: Array<{ start: number; end: number }> = []
       let cursor = openTurnFirstIdx
       while (cursor <= maxEndIdx) {
-        const curEv = session.eventAt(surfaceNodes[cursor]!)
-        if (curEv?.type === 'user/message' && isHumanUserSessionEvent(curEv)) {
+        if (isProtectedOpenTurnBarrier(cursor)) {
           cursor += 1
           continue
         }
         let segLimit = cursor
         while (segLimit <= maxEndIdx) {
-          const ev = session.eventAt(surfaceNodes[segLimit]!)
-          if (ev?.type === 'user/message' && isHumanUserSessionEvent(ev)) break
+          if (isProtectedOpenTurnBarrier(segLimit)) break
           segLimit += 1
         }
         const segMaxEnd = segLimit - 1
@@ -4145,7 +4735,15 @@ export class RayEpisodicRuntime {
     let prunedToolCallCount = 0
     const prunedToolNames = new Set<string>()
     const prunedToolSeqEntries: string[] = []
-    const callNameById = new Map<string, string>()
+    const seenToolSeqKeys = new Set<string>()
+    const pushToolSeqEntry = (entry: string): void => {
+      if (entry === '' || isMetaRecallToolEntry(entry)) return
+      const key = extractToolSeqEntryKey(entry)
+      if (seenToolSeqKeys.has(key)) return
+      seenToolSeqKeys.add(key)
+      prunedToolSeqEntries.push(entry)
+    }
+    const callInfoById = new Map<string, { readonly name: string; readonly hint?: string }>()
 
     const meter = this.ctx.get('tokenMeter' as never) as {
       estimateMessage?: (msg: unknown) => number
@@ -4218,8 +4816,8 @@ export class RayEpisodicRuntime {
             }
             if (Array.isArray(src.prunedToolSeqs)) {
               for (const entry of src.prunedToolSeqs) {
-                if (typeof entry === 'string' && entry.length > 0 && !prunedToolSeqEntries.includes(entry)) {
-                  prunedToolSeqEntries.push(entry)
+                if (typeof entry === 'string' && entry.length > 0) {
+                  pushToolSeqEntry(entry)
                 }
               }
             }
@@ -4237,8 +4835,12 @@ export class RayEpisodicRuntime {
             if (block.type === 'tool-call') {
               prunedToolCallCount += 1
               if (/^[a-zA-Z0-9_.:-]{1,64}$/u.test(block.name)) {
-                callNameById.set(String(block.id), block.name)
-                if (prunedToolNames.size < 8) {
+                const hint = extractCompactToolTargetHint(block.name, block.arguments)
+                callInfoById.set(String(block.id), {
+                  name: block.name,
+                  ...(hint === undefined ? {} : { hint }),
+                })
+                if (!META_RECALL_TOOL_NAMES.has(block.name.toLowerCase()) && prunedToolNames.size < 8) {
                   prunedToolNames.add(block.name)
                 }
               }
@@ -4248,11 +4850,13 @@ export class RayEpisodicRuntime {
       } else if (isOpenTurnStepPrune && ev.type === 'tool/result') {
         const origToolSeq = resolveOriginalSurfaceSeq(session, seq)
         const cid = String(ev.data.message.toolCallId ?? ev.data.message.source?.callId ?? '')
-        const tName = callNameById.get(cid)
-        const label = tName === undefined ? `seq=${origToolSeq}` : `seq=${origToolSeq}(${tName})`
-        if (!prunedToolSeqEntries.includes(label)) {
-          prunedToolSeqEntries.push(label)
+        const callInfo = callInfoById.get(cid)
+        if (callInfo !== undefined && META_RECALL_TOOL_NAMES.has(callInfo.name.toLowerCase())) {
+          continue
         }
+        const baseLabel = callInfo === undefined ? `seq=${origToolSeq}` : `seq=${origToolSeq}(${callInfo.name})`
+        const label = callInfo?.hint === undefined ? baseLabel : `${baseLabel} ${callInfo.hint}`
+        pushToolSeqEntry(label)
       }
     }
 
@@ -4286,9 +4890,9 @@ export class RayEpisodicRuntime {
     })()
 
     const toolSummary = prunedToolNames.size > 0 ? `（工具：${[...prunedToolNames].join(', ')}）` : ''
-    const retainedToolSeqs = prunedToolSeqEntries.slice(-8)
+    const retainedToolSeqs = prunedToolSeqEntries.slice(-MAX_CHECKPOINT_TOOL_SEQ_ENTRIES)
     const toolSeqLine = retainedToolSeqs.length > 0
-      ? `可按需回查工具输出：${retainedToolSeqs.join('、')}（调用 episode_recall({ event_seq, query | offset })）。`
+      ? `可按需回查工具输出：${retainedToolSeqs.join('；')}（调用 episode_recall({ event_seq, query | offset })）。`
       : ''
     const pointerText = isOpenTurnStepPrune
       ? [

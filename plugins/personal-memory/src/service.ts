@@ -1571,7 +1571,12 @@ export class PersonalMemoryService extends Service implements MemoryConsolidatio
 
   pruneEpisodicSession(
     session: Session,
-    options?: { retainRecentNodes?: number; minPruneNodes?: number; allowOpenTurnStepPrune?: boolean },
+    options?: {
+      retainRecentNodes?: number
+      retainRecentSteps?: number
+      minPruneNodes?: number
+      allowOpenTurnStepPrune?: boolean
+    },
   ): RaySurfacePruneResult & { pointerSeq?: SessionSeq } {
     this.assertActive()
     if (this.episodic === undefined) {
