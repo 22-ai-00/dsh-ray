@@ -1,6 +1,6 @@
 {
   "name": "@dsh-ray/assistant-policy",
-  "version": "0.3.17",
+  "version": "0.3.18",
   "description": "A DeepSeek Harness plugin for Assistant Policy.",
   "license": "MIT",
   "type": "module",
