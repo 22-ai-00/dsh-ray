@@ -77,12 +77,21 @@ type ClientContext = {
   inject(dependencies: readonly string[], callback: (runtime: SlotRuntime) => unknown): { dispose(): Promise<void> }
 }
 
-type UiSessionFace = Readonly<{
-  sessionStatus?: Observable<
-    | ReadonlyMap<string, Readonly<{ pendingInteraction?: unknown }>>
-    | Readonly<Record<string, Readonly<{ pendingInteraction?: unknown }> | undefined>>
-  >
-}>
+type UiSessionStatusFace = Observable<
+  | ReadonlyMap<string, Readonly<{ pendingInteraction?: unknown }>>
+  | Readonly<Record<string, Readonly<{ pendingInteraction?: unknown }> | undefined>>
+>
+
+/**
+ * Read the session-status service published separately as `uiSession.sessionStatus`.
+ * Cordis admits a service read through another service's property only when that exact
+ * name is in the reader fiber's `inject` list (DSH 0.3.0-rc.3: `cannot get property
+ * "uiSession.sessionStatus" without inject`). `ctx.get` is the inject-free lookup that
+ * keeps this optional capability safe where the session-status plugin is absent.
+ */
+export function uiSessionStatusOf(ctx: Pick<ClientContext, 'get'>): UiSessionStatusFace | undefined {
+  return ctx.get<UiSessionStatusFace>('uiSession.sessionStatus')
+}
 
 type LocaleFace = Readonly<{
   resolveText?: (value: unknown) => string
@@ -289,10 +298,10 @@ export async function apply(ctx: ClientContext): Promise<() => Promise<void>> {
         for (const listener of fallbackListeners.get(sessionId) ?? []) listener()
       }
       const hasUiSessionStatus = () => {
-        const uiSession = ctx.get<UiSessionFace>('uiSession')
-        return uiSession?.sessionStatus !== undefined
-          && typeof uiSession.sessionStatus.getSnapshot === 'function'
-          && typeof uiSession.sessionStatus.subscribe === 'function'
+        const sessionStatus = uiSessionStatusOf(ctx)
+        return sessionStatus !== undefined
+          && typeof sessionStatus.getSnapshot === 'function'
+          && typeof sessionStatus.subscribe === 'function'
       }
       let disposeFallbackApproval: (() => void) | undefined
       if (!hasUiSessionStatus() && typeof ctx.remote.$on === 'function') {
@@ -609,8 +618,7 @@ export async function apply(ctx: ClientContext): Promise<() => Promise<void>> {
           }
         },
         pendingInteraction: (sessionId) => {
-          const uiSession = ctx.get<UiSessionFace>('uiSession')
-          const statusSnap = uiSession?.sessionStatus?.getSnapshot()
+          const statusSnap = uiSessionStatusOf(ctx)?.getSnapshot()
           if (statusSnap !== undefined) {
             const entry = statusSnap instanceof Map
               ? statusSnap.get(sessionId)
@@ -622,9 +630,9 @@ export async function apply(ctx: ClientContext): Promise<() => Promise<void>> {
         },
         subscribePendingInteraction: (sessionId, listener) => {
           const cleanups: Array<() => void> = []
-          const uiSession = ctx.get<UiSessionFace>('uiSession')
-          if (uiSession?.sessionStatus !== undefined && typeof uiSession.sessionStatus.subscribe === 'function') {
-            cleanups.push(uiSession.sessionStatus.subscribe(listener))
+          const sessionStatus = uiSessionStatusOf(ctx)
+          if (sessionStatus !== undefined && typeof sessionStatus.subscribe === 'function') {
+            cleanups.push(sessionStatus.subscribe(listener))
           }
           let set = fallbackListeners.get(sessionId)
           if (set === undefined) {
