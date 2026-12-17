@@ -587,6 +587,22 @@ function isOverbroadHostRoot(
   return isOverbroadIsolationWritableRoot(candidate, homeDir, rayHome, dshHome, platform)
 }
 
+/**
+ * The macOS Computer Use provider keeps its per-user runtime directory (lock, ready marker and socket)
+ * at `/tmp/dsh-cua-<uid>`. Host subprocess confinement must allow that directory to be written: the
+ * shared native helper refuses to start when its lock open is denied with EPERM, and every Computer Use
+ * call then fails with NATIVE_IO. This is the provider-owned runtime location (a private directory
+ * owned by the current user), not a general temp grant.
+ * @param platform - Host platform; only macOS runs the native Computer Use provider.
+ * @returns The candidate runtime root, or an empty list on other platforms.
+ */
+function cuaRuntimeWritableRoots(platform: NodeJS.Platform): string[] {
+  if (platform !== 'darwin') return []
+  const uid = typeof process.getuid === 'function' ? process.getuid() : undefined
+  if (uid === undefined) return []
+  return [`/tmp/dsh-cua-${uid}`]
+}
+
 export function resolveRayHostDenyPaths(
   resolvers: ReadonlySet<RayHomeResolver>,
   ctx?: Context,
@@ -815,6 +831,7 @@ export function resolveHostIsolationScope(
     ...rayHomeWritableSubtrees,
     cacheDirs.tmpDir,
     cacheDirs.cacheRoot,
+    ...cuaRuntimeWritableRoots(platform),
     ...(tainted || workerFrozen ? [] : extraWritableRoots),
   ]
 

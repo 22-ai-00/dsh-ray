@@ -259,6 +259,27 @@ describe('SM1a unified deny mask, env allowlist, and host isolation contracts', 
     expect(taintedScope.writableRoots).not.toContain(ws2)
     expect(taintedScope.writableRoots).not.toContain(extraWs)
   })
+
+  test.skipIf(process.platform !== 'darwin')('grants the macOS Computer Use runtime directory so its native helper can open its lock', async () => {
+    const root = await makeTempDir('sm1a-cua-')
+    const ws1 = join(root, 'ws1')
+    const dshHome = join(root, 'dsh-home')
+    const homeDir = join(root, 'home')
+    await mkdir(ws1, { mode: 0o700 })
+    await mkdir(dshHome, { mode: 0o700 })
+    await mkdir(homeDir, { mode: 0o700 })
+
+    const scope = resolveHostIsolationScope(undefined, new Set(), {
+      cwd: ws1,
+      options: { dshHome, homeDir },
+    })
+    const uid = process.getuid!()
+    expect(scope.writableRoots).toContain(`/tmp/dsh-cua-${uid}`)
+    expect(scope.writableRoots).toContain(`/private/tmp/dsh-cua-${uid}`)
+    // Only the provider-owned runtime directory is granted, not the shared temp root.
+    expect(scope.writableRoots).not.toContain('/tmp')
+    expect(scope.writableRoots).not.toContain('/private/tmp')
+  })
 })
 
 describe.skipIf(!linuxBwrapReady())('SM1a real Linux bwrap enforcement penetration tests', () => {
