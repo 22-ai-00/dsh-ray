@@ -265,19 +265,20 @@ describe('SM1a unified deny mask, env allowlist, and host isolation contracts', 
     const uid = process.getuid!()
     const appSupport = `/Users/example/Library/Application Support/DeepSeek Harness/Computer Use/${'c'.repeat(64)}/DSH Computer Use.app/Contents/MacOS/dsh-cua-native`
     const argv = [appSupport, '--ensure-shared', '--runtime-key', 'a'.repeat(64), '--runtime-directory', `/tmp/dsh-cua-${uid}`, '--startup-timeout-ms', '5000']
-    expect(isCuaNativeHelperSpawn(argv)).toBe(true)
+    const isHelperDarwin = (args: readonly string[]): boolean => isCuaNativeHelperSpawn(args, 'darwin')
+    expect(isHelperDarwin(argv)).toBe(true)
     const shipped = `/Applications/DeepSeek Harness.app/Contents/Resources/app.asar.unpacked/dsh/node_modules/@deepseek-ai/dsh-cua-macos/native/bin/darwin-arm64/${'d'.repeat(64)}/DSH Computer Use.app/Contents/MacOS/dsh-cua-native`
-    expect(isCuaNativeHelperSpawn([shipped, ...argv.slice(1)])).toBe(true)
+    expect(isHelperDarwin([shipped, ...argv.slice(1)])).toBe(true)
 
     // Bare names, look-alike paths, shell wrappers, other modes and edited fields stay isolated.
-    expect(isCuaNativeHelperSpawn(['dsh-cua-native', ...argv.slice(1)])).toBe(false)
-    expect(isCuaNativeHelperSpawn(['/tmp/DSH Computer Use.app/Contents/MacOS/dsh-cua-native', ...argv.slice(1)])).toBe(false)
-    expect(isCuaNativeHelperSpawn(['/tmp/dsh-cua-native', ...argv.slice(1)])).toBe(false)
-    expect(isCuaNativeHelperSpawn(['/bin/bash', '-c', argv.join(' ')])).toBe(false)
-    expect(isCuaNativeHelperSpawn([appSupport, '--serve', ...argv.slice(2)])).toBe(false)
-    expect(isCuaNativeHelperSpawn([appSupport, ...argv.slice(1, 5), `/tmp/dsh-cua-${uid}0`, ...argv.slice(6)])).toBe(false)
-    expect(isCuaNativeHelperSpawn([appSupport, ...argv.slice(1, 3), 'a'.repeat(63), ...argv.slice(4)])).toBe(false)
-    expect(isCuaNativeHelperSpawn([appSupport, ...argv.slice(1, 7)])).toBe(false)
+    expect(isHelperDarwin(['dsh-cua-native', ...argv.slice(1)])).toBe(false)
+    expect(isHelperDarwin(['/tmp/DSH Computer Use.app/Contents/MacOS/dsh-cua-native', ...argv.slice(1)])).toBe(false)
+    expect(isHelperDarwin(['/tmp/dsh-cua-native', ...argv.slice(1)])).toBe(false)
+    expect(isHelperDarwin(['/bin/bash', '-c', argv.join(' ')])).toBe(false)
+    expect(isHelperDarwin([appSupport, '--serve', ...argv.slice(2)])).toBe(false)
+    expect(isHelperDarwin([appSupport, ...argv.slice(1, 5), `/tmp/dsh-cua-${uid}0`, ...argv.slice(6)])).toBe(false)
+    expect(isHelperDarwin([appSupport, ...argv.slice(1, 3), 'a'.repeat(63), ...argv.slice(4)])).toBe(false)
+    expect(isHelperDarwin([appSupport, ...argv.slice(1, 7)])).toBe(false)
     expect(isCuaNativeHelperSpawn(argv, 'linux')).toBe(false)
   })
 
