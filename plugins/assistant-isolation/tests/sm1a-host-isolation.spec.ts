@@ -17,6 +17,7 @@ import {
   wrapHostArgvWithOsIsolation,
 } from '../src/index.js'
 import { createPathResolveCache } from '../src/deny-paths.js'
+import { isCuaNativeHelperSpawn } from '../src/host-kernel-isolation.js'
 
 const roots: string[] = []
 afterEach(async () => {
@@ -260,25 +261,73 @@ describe('SM1a unified deny mask, env allowlist, and host isolation contracts', 
     expect(taintedScope.writableRoots).not.toContain(extraWs)
   })
 
-  test.skipIf(process.platform !== 'darwin')('grants the macOS Computer Use runtime directory so its native helper can open its lock', async () => {
-    const root = await makeTempDir('sm1a-cua-')
-    const ws1 = join(root, 'ws1')
+  test('recognizes only a trusted macOS Computer Use native helper launch as a host-isolation pass-through', () => {
+    const uid = process.getuid!()
+    const appSupport = `/Users/example/Library/Application Support/DeepSeek Harness/Computer Use/${'c'.repeat(64)}/DSH Computer Use.app/Contents/MacOS/dsh-cua-native`
+    const argv = [appSupport, '--ensure-shared', '--runtime-key', 'a'.repeat(64), '--runtime-directory', `/tmp/dsh-cua-${uid}`, '--startup-timeout-ms', '5000']
+    expect(isCuaNativeHelperSpawn(argv)).toBe(true)
+    const shipped = `/Applications/DeepSeek Harness.app/Contents/Resources/app.asar.unpacked/dsh/node_modules/@deepseek-ai/dsh-cua-macos/native/bin/darwin-arm64/${'d'.repeat(64)}/DSH Computer Use.app/Contents/MacOS/dsh-cua-native`
+    expect(isCuaNativeHelperSpawn([shipped, ...argv.slice(1)])).toBe(true)
+
+    // Bare names, look-alike paths, shell wrappers, other modes and edited fields stay isolated.
+    expect(isCuaNativeHelperSpawn(['dsh-cua-native', ...argv.slice(1)])).toBe(false)
+    expect(isCuaNativeHelperSpawn(['/tmp/DSH Computer Use.app/Contents/MacOS/dsh-cua-native', ...argv.slice(1)])).toBe(false)
+    expect(isCuaNativeHelperSpawn(['/tmp/dsh-cua-native', ...argv.slice(1)])).toBe(false)
+    expect(isCuaNativeHelperSpawn(['/bin/bash', '-c', argv.join(' ')])).toBe(false)
+    expect(isCuaNativeHelperSpawn([appSupport, '--serve', ...argv.slice(2)])).toBe(false)
+    expect(isCuaNativeHelperSpawn([appSupport, ...argv.slice(1, 5), `/tmp/dsh-cua-${uid}0`, ...argv.slice(6)])).toBe(false)
+    expect(isCuaNativeHelperSpawn([appSupport, ...argv.slice(1, 3), 'a'.repeat(63), ...argv.slice(4)])).toBe(false)
+    expect(isCuaNativeHelperSpawn([appSupport, ...argv.slice(1, 7)])).toBe(false)
+    expect(isCuaNativeHelperSpawn(argv, 'linux')).toBe(false)
+  })
+
+  test.skipIf(process.platform !== 'darwin')('installRayHostKernelIsolation leaves the Computer Use helper spawn unconfined', async () => {
+    const root = await makeTempDir('sm1a-cua-helper-')
+    const ws = join(root, 'ws')
     const dshHome = join(root, 'dsh-home')
     const homeDir = join(root, 'home')
-    await mkdir(ws1, { mode: 0o700 })
+    await mkdir(ws, { mode: 0o700 })
     await mkdir(dshHome, { mode: 0o700 })
     await mkdir(homeDir, { mode: 0o700 })
-
-    const scope = resolveHostIsolationScope(undefined, new Set(), {
-      cwd: ws1,
-      options: { dshHome, homeDir },
-    })
-    const uid = process.getuid!()
-    expect(scope.writableRoots).toContain(`/tmp/dsh-cua-${uid}`)
-    expect(scope.writableRoots).toContain(`/private/tmp/dsh-cua-${uid}`)
-    // Only the provider-owned runtime directory is granted, not the shared temp root.
-    expect(scope.writableRoots).not.toContain('/tmp')
-    expect(scope.writableRoots).not.toContain('/private/tmp')
+    const seen: Array<{ argv: readonly string[] }> = []
+    const ctx = new Context()
+    ctx.provide('subprocess' as never, {
+      spawn(spec: { argv: readonly string[] }) {
+        seen.push({ argv: spec.argv })
+        return { done: Promise.resolve({ exitCode: 0, signal: null }) }
+      },
+      async spawnTerminal(spec: { argv: readonly string[] }) {
+        seen.push({ argv: spec.argv })
+        return { done: Promise.resolve({ exitCode: 0, signal: null }) }
+      },
+    } as never)
+    const dispose = installRayHostKernelIsolation(ctx, () => undefined, { dshHome, homeDir })
+    try {
+      const runtime = ctx.get('subprocess' as never) as unknown as { spawn(spec: unknown): { done: Promise<unknown> } }
+      const uid = process.getuid!()
+      const helperArgv = [
+        `/Users/example/Library/Application Support/DeepSeek Harness/Computer Use/${'e'.repeat(64)}/DSH Computer Use.app/Contents/MacOS/dsh-cua-native`,
+        '--ensure-shared', '--runtime-key', 'b'.repeat(64), '--runtime-directory', `/tmp/dsh-cua-${uid}`, '--startup-timeout-ms', '5000',
+      ]
+      await runtime.spawn({
+        argv: helperArgv,
+        cwd: ws,
+        env: { PATH: process.env.PATH ?? '/usr/bin:/bin' },
+        stdio: { stdin: 'ignore', stdout: 'pipe', stderr: 'pipe' },
+        graceMs: 1000,
+      }).done
+      expect(seen.at(-1)!.argv).toEqual(helperArgv)
+      await runtime.spawn({
+        argv: [process.execPath, '-e', '0'],
+        cwd: ws,
+        env: { PATH: process.env.PATH ?? '/usr/bin:/bin' },
+        stdio: { stdin: 'ignore', stdout: 'pipe', stderr: 'pipe' },
+        graceMs: 1000,
+      }).done
+      expect(seen.at(-1)!.argv[0]).toMatch(/sandbox-exec$/u)
+    } finally {
+      dispose()
+    }
   })
 })
 

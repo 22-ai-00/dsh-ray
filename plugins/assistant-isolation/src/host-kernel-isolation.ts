@@ -588,19 +588,39 @@ function isOverbroadHostRoot(
 }
 
 /**
- * The macOS Computer Use provider keeps its per-user runtime directory (lock, ready marker and socket)
- * at `/tmp/dsh-cua-<uid>`. Host subprocess confinement must allow that directory to be written: the
- * shared native helper refuses to start when its lock open is denied with EPERM, and every Computer Use
- * call then fails with NATIVE_IO. This is the provider-owned runtime location (a private directory
- * owned by the current user), not a general temp grant.
- * @param platform - Host platform; only macOS runs the native Computer Use provider.
- * @returns The candidate runtime root, or an empty list on other platforms.
+ * Whether this argv is the macOS Computer Use provider's trusted native helper launch
+ * (`dsh-cua-native --ensure-shared ... --runtime-directory /tmp/dsh-cua-<uid>`).
+ *
+ * The helper must run outside the host seatbelt: besides its `/tmp/dsh-cua-<uid>` runtime
+ * directory it writes its installation and lock files under `~/Library/Application Support`
+ * and uses LaunchServices (NSWorkspace) to start the `--serve` Helper application. Wrapping
+ * it denies those writes (EPERM) or the launch itself, and every Computer Use call then
+ * fails with `NATIVE_IO` / `NATIVE_STARTUP`. The match is exact — executable name, the
+ * shared-helper mode flag and a `/tmp/dsh-cua-` runtime directory — and only the wrapper
+ * pass-through is special; it never widens the sandbox for any other command.
+ * @param argv - The spawn argv being considered for host isolation.
+ * @returns True only for the Computer Use native helper's shared-helper launch.
  */
-function cuaRuntimeWritableRoots(platform: NodeJS.Platform): string[] {
-  if (platform !== 'darwin') return []
-  const uid = typeof process.getuid === 'function' ? process.getuid() : undefined
-  if (uid === undefined) return []
-  return [`/tmp/dsh-cua-${uid}`]
+const CUA_HELPER_EXECUTABLE_PATTERNS = [
+  /\/Library\/Application Support\/DeepSeek Harness\/Computer Use\/[0-9a-f]{64}\/DSH Computer Use(?: Dev)?\.app\/Contents\/MacOS\/dsh-cua-native$/u,
+  /\/node_modules\/@deepseek-ai\/dsh-cua-macos\/native\/bin\/darwin-(?:arm64|x64)\/[0-9a-f]{64}\/DSH Computer Use(?: Dev)?\.app\/Contents\/MacOS\/dsh-cua-native$/u,
+  /\/dsh-cua-macos\/native\/\.build\/prepared\/(?:arm64|x64)\/[0-9a-f]{64}\/DSH Computer Use Dev\.app\/Contents\/MacOS\/dsh-cua-native$/u,
+]
+
+function isTrustedCuaHelperExecutable(program: string): boolean {
+  return posix.isAbsolute(program) && posix.normalize(program) === program
+    && CUA_HELPER_EXECUTABLE_PATTERNS.some(pattern => pattern.test(program))
+}
+
+export function isCuaNativeHelperSpawn(argv: readonly string[], platform: NodeJS.Platform = process.platform): boolean {
+  if (platform !== 'darwin' || argv.length !== 8) return false
+  const [program, mode, keyFlag, runtimeKey, directoryFlag, runtimeDirectory, timeoutFlag, timeout] = argv
+  if (program === undefined || !isTrustedCuaHelperExecutable(program)) return false
+  if (mode !== '--ensure-shared' || keyFlag !== '--runtime-key' || directoryFlag !== '--runtime-directory' || timeoutFlag !== '--startup-timeout-ms') return false
+  if (runtimeKey === undefined || !/^[0-9a-f]{64}$/u.test(runtimeKey)) return false
+  const uid = typeof process.getuid === 'function' ? process.getuid() : -1
+  if (runtimeDirectory !== `/tmp/dsh-cua-${uid}`) return false
+  return timeout !== undefined && /^[1-9][0-9]*$/u.test(timeout)
 }
 
 export function resolveRayHostDenyPaths(
@@ -831,7 +851,6 @@ export function resolveHostIsolationScope(
     ...rayHomeWritableSubtrees,
     cacheDirs.tmpDir,
     cacheDirs.cacheRoot,
-    ...cuaRuntimeWritableRoots(platform),
     ...(tainted || workerFrozen ? [] : extraWritableRoots),
   ]
 
@@ -1676,6 +1695,12 @@ export function installRayHostKernelIsolation(
         const current = state!
         const callTarget = (this ?? rawRuntime) as SubprocessRuntimeLike
         if (current.entries.size === 0) {
+          return current.origSpawn.call(callTarget, spec)
+        }
+        // The built-in Computer Use native helper is a trusted DSH provider that needs TCC and
+        // LaunchServices; the host seatbelt denies its Application Support writes and NSWorkspace
+        // launch (seen as NATIVE_IO/NATIVE_STARTUP). Run exactly that helper launch unconfined.
+        if (isCuaNativeHelperSpawn(spec.argv)) {
           return current.origSpawn.call(callTarget, spec)
         }
         const { resolvers, options: activeOpts } = resolveActiveIsolationConfig(current.entries)
