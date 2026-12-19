@@ -239,11 +239,12 @@ export function registerDeliveryTools(ctx: Context, service: AssistantDeliverySe
   if (workerTickets !== undefined) {
     const ticketDispatchTool = defineTool({
       name: 'ticket_dispatch',
-      description: 'Dispatch a long-running or parallelizable task to a persistent recoverable Ray worker session and return immediately so the front conversation remains responsive.',
+      description: 'Dispatch a long-running, write/shell, or parallelizable task to a persistent recoverable Ray worker session and return immediately so the front conversation remains responsive. If workers are at capacity, the ticket is queued by priority rather than failing.',
       parameters: {
         title: { type: 'string', required: true },
         objective: { type: 'string', required: true },
         scope_summary: { type: 'string' },
+        priority: { type: 'string', enum: ['urgent', 'normal', 'low'] },
         token_budget: { type: 'integer' },
       },
       output: {
@@ -255,6 +256,8 @@ export function registerDeliveryTools(ctx: Context, service: AssistantDeliverySe
             sessionId: { type: 'string', required: true },
             title: { type: 'string', required: true },
             status: { type: 'string', required: true },
+            priority: { type: 'string', required: true },
+            queuePosition: { type: 'integer' },
           },
         },
         render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }],
@@ -264,6 +267,7 @@ export function registerDeliveryTools(ctx: Context, service: AssistantDeliverySe
           title: args.title,
           objective: args.objective,
           ...(args.scope_summary === undefined ? {} : { scopeSummary: args.scope_summary }),
+          ...(args.priority === undefined ? {} : { priority: args.priority }),
           ...(args.token_budget === undefined ? {} : { tokenBudget: args.token_budget }),
         })
         return {
@@ -271,15 +275,17 @@ export function registerDeliveryTools(ctx: Context, service: AssistantDeliverySe
           sessionId: ticket.sessionId,
           title: ticket.title,
           status: ticket.status,
+          priority: ticket.priority,
+          ...(ticket.queuePosition === undefined ? {} : { queuePosition: ticket.queuePosition }),
         }
       },
     })
 
     const ticketListTool = defineTool({
       name: 'ticket_list',
-      description: 'List Ray persistent worker tickets across channels with live status, token usage, handback reason, or result summary.',
+      description: 'List Ray persistent worker tickets across channels with live status, priority, queue position, progress step, token usage, handback reason, or result summary.',
       parameters: {
-        status: { type: 'string', enum: ['running', 'completed', 'handed_back', 'failed'] },
+        status: { type: 'string', enum: ['queued', 'paused', 'running', 'completed', 'handed_back', 'failed', 'cancelled'] },
         limit: { type: 'integer' },
       },
       output: {
@@ -298,6 +304,10 @@ export function registerDeliveryTools(ctx: Context, service: AssistantDeliverySe
                   sessionId: { type: 'string', required: true },
                   title: { type: 'string', required: true },
                   status: { type: 'string', required: true },
+                  priority: { type: 'string', required: true },
+                  queuePosition: { type: 'integer' },
+                  progressStep: { type: 'integer', required: true },
+                  progressSummary: { type: 'string' },
                   usedTokens: { type: 'integer', required: true },
                   resultSummary: { type: 'string' },
                   handbackReason: { type: 'string' },
@@ -324,12 +334,48 @@ export function registerDeliveryTools(ctx: Context, service: AssistantDeliverySe
             sessionId: t.sessionId,
             title: t.title,
             status: t.status,
+            priority: t.priority,
+            ...(t.queuePosition === undefined ? {} : { queuePosition: t.queuePosition }),
+            progressStep: t.progressStep,
+            ...(t.progressSummary === undefined ? {} : { progressSummary: t.progressSummary }),
             usedTokens: t.usedTokens,
             ...(t.resultSummary === undefined ? {} : { resultSummary: t.resultSummary }),
             ...(t.handbackReason === undefined ? {} : { handbackReason: t.handbackReason }),
             ...(t.errorMessage === undefined ? {} : { errorMessage: t.errorMessage }),
             ...(t.narrationText === undefined ? {} : { narrationText: t.narrationText }),
           })),
+        }
+      },
+    })
+
+    const ticketCancelTool = defineTool({
+      name: 'ticket_cancel',
+      description: 'Cancel one specific Ray persistent worker ticket (running, queued, or paused) without affecting any other active workers.',
+      parameters: {
+        ticket_id: { type: 'string', required: true },
+        reason: { type: 'string' },
+      },
+      output: {
+        schema: {
+          type: 'object',
+          additionalProperties: false,
+          properties: {
+            ticketId: { type: 'string', required: true },
+            title: { type: 'string', required: true },
+            status: { type: 'string', required: true },
+          },
+        },
+        render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }],
+      },
+      async execute(args, exec) {
+        const ticket = await workerTickets.cancelTicket(exec.agent, {
+          ticketId: args.ticket_id,
+          ...(args.reason === undefined ? {} : { reason: args.reason }),
+        })
+        return {
+          ticketId: ticket.ticketId,
+          title: ticket.title,
+          status: ticket.status,
         }
       },
     })
@@ -404,7 +450,7 @@ export function registerDeliveryTools(ctx: Context, service: AssistantDeliverySe
 
     const isOwner = (activation: { agent?: unknown }) => service.isOwnerSessionAgent(activation.agent as Parameters<typeof service.isOwnerSessionAgent>[0])
     const isWorker = (activation: { agent?: unknown }) => service.ownsWorkerSessionAgent(activation.agent as Parameters<typeof service.ownsWorkerSessionAgent>[0])
-    for (const ownerTool of [ticketDispatchTool, ticketListTool, ticketFollowupTool]) {
+    for (const ownerTool of [ticketDispatchTool, ticketListTool, ticketFollowupTool, ticketCancelTool]) {
       registerCatalogAwareTool(
         ctx,
         { plugin: 'assistant-delivery', resident: ownerTool.name !== 'ticket_list' },

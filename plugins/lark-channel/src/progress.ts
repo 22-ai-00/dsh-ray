@@ -12,7 +12,52 @@ import {
   formatProgressToolResult,
   formatProgressToolTitle,
 } from './progress-format.js'
+import { renderLarkMessage } from './sdk.js'
 import type { LarkProgressEvent, LarkProgressHandle, LarkTransport } from './types.js'
+
+const INITIAL_STREAM_INTERVAL_MS = 400
+const MAX_STREAM_INTERVAL_MS = 6_400
+const MAX_STREAM_RATE_LIMIT_STRIKES = 3
+
+function markdownRawCard(markdown: string): Readonly<Record<string, unknown>> {
+  const rendered = renderLarkMessage({ markdown })
+  return JSON.parse(rendered.content) as Readonly<Record<string, unknown>>
+}
+
+function isRateLimitError(error: unknown): boolean {
+  if (typeof error === 'object' && error !== null && 'code' in error) {
+    const code = (error as { code?: unknown }).code
+    if (code === 'rate_limited' || code === 'rate-limited' || code === 429) return true
+  }
+  const msg = error instanceof Error ? error.message : String(error)
+  return /rate.?limit|too many requests|\b429\b/iu.test(msg)
+}
+
+interface DeferredForegroundStart {
+  readonly startedIntent: Readonly<DeliveryProgressIntent>
+  readonly buffered: Readonly<DeliveryProgressIntent>[]
+  timer: ReturnType<typeof setTimeout>
+  materialized: boolean
+}
+
+interface WorkerProgressCardState {
+  readonly messageId: string
+  readonly chatId: string
+  lastMarkdown: string
+}
+
+interface StreamDraftState {
+  messageId?: string
+  readonly createdAt: number
+  lastText: string
+  lastEmitAt: number
+  minIntervalMs: number
+  rateLimitStrikes: number
+  disabled: boolean
+}
+
+const STREAM_DRAFT_MAX_ENTRIES = 64
+const STREAM_DRAFT_TTL_MS = 600_000
 
 const MAX_EVENT_CONTENT_CHARS = 4_096
 const MAX_VISIBLE_TEXT_CHARS = 1_500
@@ -192,6 +237,9 @@ function updateEvents(
     const text = todoText(update)
     return text === '' ? [] : textEvents(`todos-${sequence}-${step}`, text)
   }
+  if (update.kind === 'text-stream') {
+    return []
+  }
   if (update.kind === 'paused') return [
     ...textEvents(`paused-${sequence}-${step}`, '任务已保存，维护重启后将自动继续。'),
     progressEvent('RUN_FINISHED', { threadId: chatId, runId: `delivery-${sequence}`, status: 'done' }),
@@ -316,6 +364,9 @@ function consumeToolName(run: LiveProgress, update: DeliveryProgressUpdate): str
 export class LarkProgressPresenter {
   private readonly runs = new Map<string, LiveProgress>()
   private readonly queues = new Map<string, Promise<void>>()
+  private readonly deferredStarts = new Map<string, DeferredForegroundStart>()
+  private readonly workerCards = new Map<string, WorkerProgressCardState>()
+  private readonly streamDrafts = new Map<string, StreamDraftState>()
   private journal: DeliveryProgressJournal | undefined
   private credentialFingerprint: string | undefined
   private closed = false
@@ -331,12 +382,21 @@ export class LarkProgressPresenter {
      * updates, such as native Goal continuation rounds, are not rendered.
      */
     private showBackground = false,
+    private foregroundDelayMs = 0,
   ) {}
 
-  updateOptions(options: { enabled: boolean; details: 'off' | 'direct'; showBackground: boolean }): void {
+  updateOptions(options: {
+    enabled: boolean
+    details: 'off' | 'direct'
+    showBackground: boolean
+    foregroundDelayMs?: number
+  }): void {
     this.enabled = options.enabled
     this.details = options.details
     this.showBackground = options.showBackground
+    if (options.foregroundDelayMs !== undefined) {
+      this.foregroundDelayMs = Math.max(0, Math.trunc(options.foregroundDelayMs))
+    }
   }
 
   bindJournal(journal: DeliveryProgressJournal | undefined, credentialFingerprint: string | undefined): void {
@@ -345,7 +405,135 @@ export class LarkProgressPresenter {
     this.credentialFingerprint = credentialFingerprint
   }
 
-  stop(): void { this.closed = true }
+  stop(): void {
+    this.closed = true
+    for (const deferred of this.deferredStarts.values()) {
+      clearTimeout(deferred.timer)
+    }
+    this.deferredStarts.clear()
+    this.workerCards.clear()
+    this.streamDrafts.clear()
+  }
+
+  consumeStreamDraft(bindingId: string, eventId: string): { readonly messageId: string } | undefined {
+    const key = JSON.stringify([bindingId, eventId])
+    const draft = this.streamDrafts.get(key)
+    this.streamDrafts.delete(key)
+    if (draft?.messageId === undefined) return undefined
+    return { messageId: draft.messageId }
+  }
+
+  private cancelDeferred(key: string): void {
+    const deferred = this.deferredStarts.get(key)
+    if (deferred === undefined) return
+    clearTimeout(deferred.timer)
+    this.deferredStarts.delete(key)
+  }
+
+  private async applyWorkerProgress(key: string, intent: Readonly<DeliveryProgressIntent>): Promise<void> {
+    if (this.closed) return
+    const chatId = intent.target.conversation.chat
+    const update = intent.update
+    const card = this.workerCards.get(key)
+    const terminal = update.kind === 'completed' || update.kind === 'failed' || update.kind === 'paused'
+
+    const bodyFor = (): string | undefined => {
+      if (update.kind === 'started') return '⏳ **后台任务已启动**，正在准备执行…'
+      if (update.kind === 'step') return `⏳ ${bounded(update.text, MAX_VISIBLE_TEXT_CHARS)}`
+      if (update.kind === 'completed') {
+        const prev = card?.lastMarkdown ? `${card.lastMarkdown.replace(/^⏳\s*/u, '')}\n\n` : ''
+        return `${prev}✅ 后台任务已完成。`
+      }
+      if (update.kind === 'paused') {
+        const prev = card?.lastMarkdown ? `${card.lastMarkdown.replace(/^⏳\s*/u, '')}\n\n` : ''
+        return `${prev}⏸️ 后台任务已暂挂或交回前台协调。`
+      }
+      if (update.kind === 'failed') {
+        const prev = card?.lastMarkdown ? `${card.lastMarkdown.replace(/^⏳\s*/u, '')}\n\n` : ''
+        return `${prev}${update.code === 'user-stopped' ? '🛑 后台任务已取消。' : '⚠️ 后台任务未顺利完成。'}`
+      }
+      return undefined
+    }
+    const markdown = bodyFor()
+    if (markdown === undefined) return
+
+    if (card === undefined) {
+      if (terminal) return
+      const res = await this.transport.send(chatId, { markdown }, {
+        requestKey: `worker-progress:${createHash('sha256').update(key).digest('hex').slice(0, 16)}`,
+      })
+      this.workerCards.set(key, { messageId: res.messageId, chatId, lastMarkdown: markdown })
+      return
+    }
+    if (markdown === card.lastMarkdown && !terminal) return
+    card.lastMarkdown = markdown
+    if (this.transport.updateRawCard !== undefined) {
+      await this.transport.updateRawCard(card.messageId, markdownRawCard(markdown), new AbortController().signal)
+    }
+    if (terminal) {
+      this.workerCards.delete(key)
+    }
+  }
+
+  private async applyTextStream(key: string, intent: Readonly<DeliveryProgressIntent>): Promise<void> {
+    if (this.closed || intent.update.kind !== 'text-stream') return
+    if (this.transport.updateRawCard === undefined) return
+    this.cancelDeferred(key)
+    const now = Date.now()
+    let draft = this.streamDrafts.get(key)
+    if (draft === undefined) {
+      for (const [existingKey, existingDraft] of this.streamDrafts) {
+        if ((now - existingDraft.createdAt) >= STREAM_DRAFT_TTL_MS) {
+          this.streamDrafts.delete(existingKey)
+        }
+      }
+      while (this.streamDrafts.size >= STREAM_DRAFT_MAX_ENTRIES) {
+        const oldestKey = this.streamDrafts.keys().next().value
+        if (oldestKey === undefined) break
+        this.streamDrafts.delete(oldestKey)
+      }
+      draft = {
+        createdAt: now,
+        lastText: '',
+        lastEmitAt: 0,
+        minIntervalMs: INITIAL_STREAM_INTERVAL_MS,
+        rateLimitStrikes: 0,
+        disabled: false,
+      }
+      this.streamDrafts.set(key, draft)
+    }
+    if (draft.disabled) return
+    const nextText = bounded(intent.update.text, 12_000)
+    if (nextText === '' || nextText === draft.lastText) return
+    if (draft.lastEmitAt > 0 && (now - draft.lastEmitAt) < draft.minIntervalMs) return
+    const markdown = `${nextText} ▍`
+    try {
+      if (draft.messageId === undefined) {
+        const res = await this.transport.send(intent.target.conversation.chat, { markdown }, {
+          replyTo: intent.eventId,
+          requestKey: `stream-draft:${createHash('sha256').update(key).digest('hex').slice(0, 16)}`,
+        })
+        draft.messageId = res.messageId
+      } else {
+        await this.transport.updateRawCard(draft.messageId, markdownRawCard(markdown), new AbortController().signal)
+      }
+      draft.lastText = nextText
+      draft.lastEmitAt = Date.now()
+      draft.rateLimitStrikes = 0
+      draft.minIntervalMs = INITIAL_STREAM_INTERVAL_MS
+    } catch (error) {
+      if (isRateLimitError(error)) {
+        draft.rateLimitStrikes += 1
+        draft.minIntervalMs = Math.min(MAX_STREAM_INTERVAL_MS, draft.minIntervalMs * 2)
+        draft.lastEmitAt = Date.now()
+        if (draft.rateLimitStrikes >= MAX_STREAM_RATE_LIMIT_STRIKES) {
+          draft.disabled = true
+        }
+        return
+      }
+      throw error
+    }
+  }
 
   private fromRecord(key: string, record: DeliveryProgressRecord): LiveProgress | undefined {
     if (record.providerHandle === undefined) return undefined
@@ -392,6 +580,62 @@ export class LarkProgressPresenter {
     // default. Terminals always pass so an existing foreground card still closes.
     if (intent.origin === 'background'
       && (intent.update.kind === 'started' || (!terminal && !this.showBackground))) return
+    const key = JSON.stringify([intent.bindingId, intent.eventId])
+    if (intent.origin === 'worker') {
+      const previous = this.queues.get(key) ?? Promise.resolve()
+      const current = previous.then(() => this.applyWorkerProgress(key, intent)).catch(this.onFailure)
+      this.queues.set(key, current)
+      await current
+      if (terminal && this.queues.get(key) === current) this.queues.delete(key)
+      return
+    }
+    if (intent.update.kind === 'text-stream') {
+      const previous = this.queues.get(key) ?? Promise.resolve()
+      const current = previous.then(() => this.applyTextStream(key, intent)).catch(this.onFailure)
+      this.queues.set(key, current)
+      await current
+      return
+    }
+    if (intent.update.kind === 'failed') {
+      this.streamDrafts.delete(key)
+    }
+    // Delayed foreground card creation: short fast-lane replies finish within foregroundDelayMs
+    // without popping a robotic "正在处理请求…" card.
+    if (this.foregroundDelayMs > 0) {
+      if (intent.update.kind === 'started' && !this.runs.has(key) && !this.deferredStarts.has(key)) {
+        const deferred: DeferredForegroundStart = {
+          startedIntent: intent,
+          buffered: [],
+          materialized: false,
+          timer: setTimeout(() => {
+            const pending = this.deferredStarts.get(key)
+            if (pending === undefined || pending.materialized || this.closed) return
+            pending.materialized = true
+            this.deferredStarts.delete(key)
+            const prev = this.queues.get(key) ?? Promise.resolve()
+            const flush = prev.then(async () => {
+              await this.apply(key, pending.startedIntent)
+              for (const item of pending.buffered) {
+                await this.apply(key, item)
+              }
+            }).catch(this.onFailure)
+            this.queues.set(key, flush)
+          }, this.foregroundDelayMs),
+        }
+        deferred.timer.unref?.()
+        this.deferredStarts.set(key, deferred)
+        return
+      }
+      const pending = this.deferredStarts.get(key)
+      if (pending !== undefined && !pending.materialized) {
+        if (terminal) {
+          this.cancelDeferred(key)
+          return
+        }
+        pending.buffered.push(intent)
+        return
+      }
+    }
     if (terminal && this.journal !== undefined && this.credentialFingerprint !== undefined) {
       try {
         // This durable write precedes the provider queue. A slow earlier step cannot strand the
@@ -402,7 +646,6 @@ export class LarkProgressPresenter {
         return
       }
     }
-    const key = JSON.stringify([intent.bindingId, intent.eventId])
     const previous = this.queues.get(key) ?? Promise.resolve()
     const current = previous.then(() => this.apply(key, intent)).catch(this.onFailure)
     this.queues.set(key, current)

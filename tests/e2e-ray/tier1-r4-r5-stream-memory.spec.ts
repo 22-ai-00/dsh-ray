@@ -1300,15 +1300,15 @@ describe('Tier 1 — F16: Non-Blocking Front Consciousness & Controlled Workers'
         edb.close()
       }
 
-      // maxConcurrentWorkers: 2 => 1st & 2nd succeed, 3rd rejects fail-closed
+      // maxConcurrentWorkers: 2 => 1st & 2nd run, 3rd queues cleanly by priority
       const t1 = await runtime.dispatchTicket(frontHandle.agent, { title: '并发1', objective: '任务1' })
       const t2 = await runtime.dispatchTicket(frontHandle.agent, { title: '并发2', objective: '任务2' })
       expect(t1.status).toBe('running')
       expect(t2.status).toBe('running')
 
-      await expect(
-        runtime.dispatchTicket(frontHandle.agent, { title: '并发3', objective: '超出并发上限' }),
-      ).rejects.toThrow()
+      const t3 = await runtime.dispatchTicket(frontHandle.agent, { title: '并发3', objective: '超出并发上限' })
+      expect(t3.status).toBe('queued')
+      expect(t3.queuePosition).toBe(1)
     } finally {
       workerGate.resolve()
       await frontHandle.dispose()

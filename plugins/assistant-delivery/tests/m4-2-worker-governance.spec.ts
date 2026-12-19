@@ -284,26 +284,26 @@ describe('M4.2 persistent worker governance, rollup, wakeup and sync mirrors', (
     })
     expect(first.status).toBe('running')
 
-    // Second concurrent dispatch exceeds maxConcurrentWorkers = 1 -> MUST reject
-    await expect(workers.dispatchTicket(frontHandle.agent, {
+    // Second concurrent dispatch exceeds maxConcurrentWorkers = 1 -> safely queues instead of throwing,
+    // while keeping running worker count strictly <= maxConcurrentWorkers (1)
+    const queuedSecond = await workers.dispatchTicket(frontHandle.agent, {
       title: 'Worker Two',
-      objective: 'Blocked by maxConcurrentWorkers=1',
+      objective: 'Queued by maxConcurrentWorkers=1',
       tokenBudget: 100,
-    })).rejects.toThrow(/concurrent/i)
+    })
+    expect(queuedSecond.status).toBe('queued')
+    expect(queuedSecond.queuePosition).toBe(1)
+    expect(workers.listTickets({ status: 'running' })).toHaveLength(1)
 
-    // Hand back first worker so runningCount drops to 0, then dispatch Worker Two -> succeeds
+    // Hand back first worker so runningCount drops to 0 -> queued Worker Two auto-drains to running
     const firstHandle = getWorkerHandle(first.ticketId)
     expect(firstHandle).toBeDefined()
     await workers.handbackTicket(firstHandle!.agent, {
       reason: 'waiting on decision',
       summary: 'paused cleanly',
     })
-
-    const second = await workers.dispatchTicket(frontHandle.agent, {
-      title: 'Worker Two',
-      objective: 'Now allowed because slot opened',
-      tokenBudget: 100,
-    })
+    await workers.drainQueuedWorkers()
+    const second = workers.getTicket(queuedSecond.ticketId)!
     expect(second.status).toBe('running')
 
     // Reviving handed-back Worker One via followupTicket while Worker Two is running -> MUST reject on maxConcurrentWorkers
@@ -756,8 +756,15 @@ describe('M4.2 persistent worker governance, rollup, wakeup and sync mirrors', (
       workers.dispatchTicket(frontHandle.agent, { title: 'Race 3', objective: 'obj 3', tokenBudget: 100 }),
     ])
     const fulfilledDispatches = dispatchResults.filter((r): r is PromiseFulfilledResult<RayWorkerTicketSnapshot> => r.status === 'fulfilled')
-    expect(fulfilledDispatches).toHaveLength(1)
+    expect(fulfilledDispatches).toHaveLength(3)
+    const runningDispatches = fulfilledDispatches.filter(r => r.value.status === 'running')
+    const queuedDispatches = fulfilledDispatches.filter(r => r.value.status === 'queued')
+    expect(runningDispatches).toHaveLength(1)
+    expect(queuedDispatches).toHaveLength(2)
     expect(workers.listTickets({ status: 'running' })).toHaveLength(1)
+    for (const q of queuedDispatches) {
+      await workers.cancelTicket(frontHandle.agent, { ticketId: q.value.ticketId, reason: 'cleanup queued race item' })
+    }
 
     const winner1 = fulfilledDispatches[0]!.value
     await workers.handbackTicket(getWorkerHandle(winner1.ticketId)!.agent, { reason: 'pause 1', summary: 'done 1' })
@@ -886,7 +893,7 @@ const waitMs = Math.max(0, Number(startAtStr) - Date.now());
 if (waitMs > 0) await new Promise(r => setTimeout(r, waitMs));
 try {
   const t = await rt.dispatchTicket(fakeAgent, { title: 'MP', objective: 'multiprocess race', tokenBudget: 50 });
-  console.log(JSON.stringify({ ok: true, ticketId: t.ticketId }));
+  console.log(JSON.stringify({ ok: true, ticketId: t.ticketId, status: t.status }));
 } catch (err) {
   console.log(JSON.stringify({ ok: false, error: err instanceof Error ? err.message : String(err) }));
 } finally {
@@ -900,13 +907,12 @@ try {
       execFileAsync(process.execPath, [childScriptPath, rayHome, root, frontBinding.id, frontBinding.sessionId, String(startAt)]),
       execFileAsync(process.execPath, [childScriptPath, rayHome, root, frontBinding.id, frontBinding.sessionId, String(startAt)]),
     ])
-    const res1 = JSON.parse(p1.stdout.trim()) as { ok: boolean; error?: string }
-    const res2 = JSON.parse(p2.stdout.trim()) as { ok: boolean; error?: string }
+    const res1 = JSON.parse(p1.stdout.trim()) as { ok: boolean; status?: string; error?: string }
+    const res2 = JSON.parse(p2.stdout.trim()) as { ok: boolean; status?: string; error?: string }
     const mpSucceeded = [res1, res2].filter(r => r.ok)
-    const mpRejected = [res1, res2].filter(r => !r.ok)
-    expect(mpSucceeded).toHaveLength(1)
-    expect(mpRejected).toHaveLength(1)
-    expect(mpRejected[0]!.error).toMatch(/maxConcurrentWorkers/i)
+    expect(mpSucceeded).toHaveLength(2)
+    expect(mpSucceeded.filter(r => r.status === 'running')).toHaveLength(1)
+    expect(mpSucceeded.filter(r => r.status === 'queued')).toHaveLength(1)
 
     await service.whenIdle()
     await frontHandle.dispose()

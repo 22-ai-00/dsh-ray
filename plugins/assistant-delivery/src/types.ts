@@ -1066,6 +1066,7 @@ export type DeliveryProgressUpdate =
   | { kind: 'tool-started'; callId: string; toolName: string; argumentsPreview?: string }
   | { kind: 'tool-finished'; callId: string; failed: boolean; resultPreview?: string; code?: string }
   | { kind: 'todos'; todos: readonly DeliveryProgressTodo[] }
+  | { kind: 'text-stream'; text: string; done?: boolean }
   | { kind: 'completed' }
   | { kind: 'paused' }
   | { kind: 'failed'; code?: string }
@@ -1076,15 +1077,35 @@ export interface DeliveryProgressTodo {
 }
 
 /**
- * Which execution produced a progress update (WP19 stage 2c).
+ * Which execution produced a progress update (WP19 stage 2c + Ray persistent workers).
  *
  * `foreground` is the owner's claimed inbound turn (and its automatic answer
  * completion turns) plus Delivery's own lifecycle updates (`started` and the
  * terminal). `background` is any other turn observed while the inbound run is
  * attached to the session, chiefly native Goal continuation rounds and turns
  * that were already running before the inbound message was claimed.
+ * `worker` is a persistent Ray worker ticket progress update keyed by
+ * `worker:<ticketId>`, rendered as one dedicated in-place-updated card.
  */
-export type DeliveryProgressOrigin = 'foreground' | 'background'
+export type DeliveryProgressOrigin = 'foreground' | 'background' | 'worker'
+
+export interface FrontFastLaneConfig {
+  readonly enabled: boolean
+  readonly maxSteps: number
+  readonly maxElapsedMs: number
+  readonly allowedTools?: readonly string[]
+  readonly deniedTools?: readonly string[]
+}
+
+export interface InboundCoalesceConfig {
+  readonly enabled: boolean
+  readonly quietWindowMs: number
+  readonly maxWaitMs: number
+}
+
+export interface BusyFrontSteerConfig {
+  readonly enabled: boolean
+}
 
 /** One presentation-only progress update, correlated to a durable inbound message and binding. */
 export interface DeliveryProgressIntent {

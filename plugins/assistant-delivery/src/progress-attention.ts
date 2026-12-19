@@ -68,6 +68,7 @@ export function progressAttentionText(update: DeliveryProgressUpdate): string {
     case 'tool-started': return [update.toolName, update.argumentsPreview].filter(part => part !== undefined).join('\n')
     case 'tool-finished': return [update.resultPreview, update.code].filter(part => part !== undefined).join('\n')
     case 'todos': return update.todos.map(todo => todo.content).join('\n')
+    case 'text-stream': return update.text
     case 'failed': return update.code ?? ''
     case 'started':
     case 'completed':

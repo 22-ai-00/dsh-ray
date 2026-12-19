@@ -677,12 +677,12 @@ describe('Tier 2 — F16: Controlled Workers BVA, Energy Exhaustion & Isolation'
         expect(t.status).toBe('running')
       }
 
-      await expect(
-        runtime.dispatchTicket(frontHandle.agent, {
-          title: '越界第5个工单',
-          objective: '必须拒绝',
-        }),
-      ).rejects.toThrow()
+      const t5 = await runtime.dispatchTicket(frontHandle.agent, {
+        title: '越界第5个工单',
+        objective: '超并发时进入排队',
+      })
+      expect(t5.status).toBe('queued')
+      expect(t5.queuePosition).toBe(1)
 
       const tdb = new DatabaseSync(join(ws.rayHome, 'state', 'tickets.sqlite'), { readOnly: true })
       try {

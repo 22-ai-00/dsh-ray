@@ -141,6 +141,8 @@ export interface LarkAdapterOptions {
   onDisconnected?(): void
   showProgress?: boolean
   progressDetails?: 'off' | 'direct'
+  /** Delay (ms) before opening a foreground progress card; 0 keeps immediate creation. */
+  progressForegroundDelayMs?: number
   /** WP19 stage 2c: opt in to rendering non-terminal background progress. Default false. */
   showBackgroundProgress?: boolean
   /** SHA-256 of the exact app identity and secret, never the secret itself. */
@@ -734,6 +736,7 @@ export class LarkDeliveryAdapter implements DeliveryAdapter {
       options.progressDetails ?? 'direct',
       error => this.recordPresentationFailure(error),
       options.showBackgroundProgress ?? false,
+      options.progressForegroundDelayMs ?? 0,
     )
   }
 
@@ -821,6 +824,7 @@ export class LarkDeliveryAdapter implements DeliveryAdapter {
       enabled: next.showProgress,
       details: next.progressDetails,
       showBackground: next.showBackgroundProgress,
+      foregroundDelayMs: next.progressForegroundDelayMs,
     })
   }
 
@@ -1342,6 +1346,22 @@ export class LarkDeliveryAdapter implements DeliveryAdapter {
     }
     if (intent.attachment !== undefined) {
       return await this.sendWithAttachment(intent, baseOptions, signal)
+    }
+    // If this reply already opened a live streaming draft card via `text-stream`, finalize that
+    // exact message in place via `updateRawCard` to avoid emitting a duplicate bubble.
+    if ((intent.format === 'markdown' || intent.format === 'plain')
+      && intent.replyToEventId !== undefined
+      && this.transport.updateRawCard !== undefined) {
+      const draft = this.progressPresenter.consumeStreamDraft(intent.bindingId, intent.replyToEventId)
+      if (draft !== undefined) {
+        try {
+          await this.transport.updateRawCard(draft.messageId, rawCard({ markdown: intent.text }), signal)
+          this.markSentReaction(intent)
+          return { outcome: 'accepted', providerMessageId: draft.messageId }
+        } catch {
+          // Fall back cleanly to sending a normal message if in-place finalization failed.
+        }
+      }
     }
     const useMarkdownCard = intent.format === 'markdown'
     let input: import('./types.js').LarkSendInput

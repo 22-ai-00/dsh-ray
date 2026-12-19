@@ -25,6 +25,12 @@ export type {
   OwnerGoalOutcomeFeedbackProof, OwnerGoalOutcomeFeedbackTarget,
 } from './goal-wake-types.js'
 export * from './types.js'
+export type {
+  RayWorkerTicketEventKind,
+  RayWorkerTicketPriority,
+  RayWorkerTicketSnapshot,
+  RayWorkerTicketStatus,
+} from './ray-worker-runtime.js'
 export * from './operator.js'
 export { ReplyReplayBlockedError, replyReplayInputDigest, replyReplayBlockContract } from './reply-replay.js'
 export type { ReplyReplayBlockConfig, ReplyReplayBlockHandle, ReplyReplayBlockSnapshot, ReplyReplayBlockedAttempt } from './reply-replay.js'

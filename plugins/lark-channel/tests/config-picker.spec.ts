@@ -602,7 +602,7 @@ describe('Lark config picker HMAC tokens, Card JSON 2.0, transport form_value, a
     const initialUid = fork.uid
     await vi.waitFor(() => expect(connectSpy).toHaveBeenCalledTimes(1))
     expect(disconnectSpy).toHaveBeenCalledTimes(0)
-    expect(LARK_UX_VOLATILE_FIELDS).toHaveLength(8)
+    expect(LARK_UX_VOLATILE_FIELDS).toHaveLength(9)
 
     // 1. Mutate Cordis Volatile<T> UX refs in fiber.effectiveConfig + emit loader/volatile-update
     const effective = fork.effectiveConfig as unknown as Record<string, unknown>

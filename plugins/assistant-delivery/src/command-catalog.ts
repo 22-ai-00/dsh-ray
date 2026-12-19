@@ -98,10 +98,10 @@ export const DELIVERY_COMMAND_CATALOG: readonly DeliveryCommandDescriptor[] = Ob
   }),
   Object.freeze({
     name: 'tickets',
-    aliases: Object.freeze([]),
+    aliases: Object.freeze(['tasks']),
     category: 'session',
-    helpDescription: '查看文鳐持久后台 Worker 工单状态（仅限 owner）；不进入模型',
-    shortcutDescription: '查看持久后台 Worker 工单状态',
+    helpDescription: '查看后台任务台账（/tasks 或 /tickets，仅限 owner）；不进入模型',
+    shortcutDescription: '查看后台任务台账与排队状态',
     ownerOnly: true,
     dmOnly: false,
     zeroArgs: true,

@@ -17,6 +17,8 @@ export interface Config {
   groupTopicThreads?: boolean
   showProgress?: boolean
   progressDetails?: 'off' | 'direct'
+  /** Delay (ms) before opening a foreground progress card so fast replies stay clean. Default 4000. */
+  progressForegroundDelayMs?: number
   /** WP19 stage 2c: render background progress (native Goal rounds). Default false. */
   showBackgroundProgress?: boolean
   statusReactions?: boolean
@@ -45,6 +47,7 @@ const schema = Schema.object({
   groupTopicThreads: Schema.boolean().default(false).volatile(),
   showProgress: Schema.boolean().default(true).volatile(),
   progressDetails: Schema.union(['off', 'direct'] as const).default('direct').volatile(),
+  progressForegroundDelayMs: Schema.number().step(1).min(0).max(60_000).default(4_000).volatile(),
   showBackgroundProgress: Schema.boolean().default(false).volatile(),
   statusReactions: Schema.boolean().default(true).volatile(),
   maxTextBytes: Schema.number().step(1).min(1).max(1024 * 1024).default(65_536).volatile(),
@@ -73,6 +76,7 @@ const fields = new Set([
   'imageDownloadTimeoutMs',
   'maxTextBytes',
   'progressDetails',
+  'progressForegroundDelayMs',
   'requireMentionInGroups',
   'showBackgroundProgress',
   'showProgress',
@@ -88,6 +92,7 @@ export interface LarkUxConfig {
   groupTopicThreads: boolean
   showProgress: boolean
   progressDetails: 'off' | 'direct'
+  progressForegroundDelayMs: number
   showBackgroundProgress: boolean
   statusReactions: boolean
   maxTextBytes: number
@@ -99,6 +104,7 @@ export const LARK_UX_VOLATILE_FIELDS: ReadonlySet<keyof LarkUxConfig> = new Set(
   'groupTopicThreads',
   'showProgress',
   'progressDetails',
+  'progressForegroundDelayMs',
   'showBackgroundProgress',
   'statusReactions',
   'maxTextBytes',
@@ -188,6 +194,7 @@ export function extractLarkUxConfig(input: unknown): LarkUxConfig {
     groupTopicThreads: parsed.groupTopicThreads,
     showProgress: parsed.showProgress,
     progressDetails: parsed.progressDetails,
+    progressForegroundDelayMs: parsed.progressForegroundDelayMs,
     showBackgroundProgress: parsed.showBackgroundProgress,
     statusReactions: parsed.statusReactions,
     maxTextBytes: parsed.maxTextBytes,

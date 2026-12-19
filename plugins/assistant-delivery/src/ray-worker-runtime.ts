@@ -13,7 +13,7 @@ import { wrapQuarantinedData } from '@dsh-ray/assistant-growth-contract'
 import { externalPrincipalId } from './canonical.js'
 import { installAcpTransientRequestRetry } from './acp-request-retry.js'
 import type { DeliveryStore } from './store.js'
-import type { ConversationBinding, ConversationRef, ModelRouteRef } from './types.js'
+import type { ConversationBinding, ConversationRef, DeliveryProgressUpdate, ModelRouteRef } from './types.js'
 
 declare module '@deepseek-ai/dsh-llm' {
   interface MessageSourceMap {
@@ -39,17 +39,30 @@ declare module '@deepseek-ai/dsh-llm' {
   }
 }
 
-export type RayWorkerTicketStatus = 'running' | 'completed' | 'handed_back' | 'failed'
+export type RayWorkerTicketPriority = 'urgent' | 'normal' | 'low'
+
+export type RayWorkerTicketStatus =
+  | 'queued'
+  | 'paused'
+  | 'running'
+  | 'completed'
+  | 'handed_back'
+  | 'failed'
+  | 'cancelled'
 
 export type RayWorkerTicketEventKind =
   | 'dispatched'
+  | 'queued'
+  | 'paused'
   | 'followup'
   | 'steer'
   | 'completed'
   | 'handed_back'
   | 'failed'
+  | 'cancelled'
   | 'resumed'
   | 'narrated'
+  | 'progress'
 
 export interface RayWorkerTicketSnapshot {
   readonly ticketId: string
@@ -58,6 +71,8 @@ export interface RayWorkerTicketSnapshot {
   readonly objective: string
   readonly scopeSummary: string
   readonly status: RayWorkerTicketStatus
+  readonly priority: RayWorkerTicketPriority
+  readonly queuePosition?: number
   readonly lane: 'owner' | 'free'
   readonly handbackCount: number
   readonly revision: number
@@ -74,6 +89,9 @@ export interface RayWorkerTicketSnapshot {
   readonly reasoningEffort?: string
   readonly tokenBudget?: number
   readonly usedTokens: number
+  readonly progressSummary?: string
+  readonly progressStep: number
+  readonly lastProgressAt?: number
   readonly resultSummary?: string
   readonly handbackReason?: string
   readonly errorMessage?: string
@@ -94,6 +112,7 @@ interface RayWorkerTicketRow {
   objective: string
   scope_summary: string
   status: string
+  priority: string
   lane: string
   handback_count: number
   revision: number
@@ -110,6 +129,9 @@ interface RayWorkerTicketRow {
   reasoning_effort: string | null
   token_budget: number | null
   used_tokens: number
+  progress_summary: string | null
+  progress_step: number
+  last_progress_at: number | null
   result_summary: string | null
   handback_reason: string | null
   error_message: string | null
@@ -171,13 +193,19 @@ export interface RayWorkerRuntimeOptions {
   readonly defaultAgentPreset: string
   readonly defaultProvider: string
   readonly defaultModel: string
+  readonly workerDefaultProvider?: string
+  readonly workerDefaultModel?: string
+  readonly workerDefaultReasoningEffort?: string
   readonly maxOutputTokens: number
+  readonly progressHeartbeatMs?: number
   readonly getAgentPresets: () => Pick<AgentPresets, 'mount' | 'resolve'> | undefined
   readonly getModelSelection: (conversation: ConversationRef) => ModelRouteRef | undefined
+  readonly getWorkerModelSelection?: (conversation: ConversationRef) => ModelRouteRef | undefined
   readonly isOwnerSessionAgent: (agent: Agent | undefined) => boolean
   readonly getRaySelf: () => RaySelfWorkerBridge | undefined
   readonly resolveWritableRootsForDispatch?: (frontAgent: Agent, binding: Readonly<ConversationBinding>) => readonly string[]
   readonly publishNarration: (ticket: RayWorkerTicketSnapshot) => Promise<boolean> | boolean
+  readonly onWorkerProgress?: (ticket: RayWorkerTicketSnapshot, update: DeliveryProgressUpdate) => Promise<void> | void
   readonly wakeFrontOnHandback?: (ticket: RayWorkerTicketSnapshot) => void
   readonly onTicketUpdated?: (ticket: RayWorkerTicketSnapshot) => void
   readonly warn?: (message: string) => void
@@ -186,6 +214,7 @@ export interface RayWorkerRuntimeOptions {
 interface TrackedWorker {
   readonly ticketId: string
   readonly handle: AgentHandle
+  readonly stopHeartbeat: () => void
   readonly cleanup: () => void
   pendingFollowups: number
 }
@@ -220,7 +249,12 @@ function parseFrozenWritableRoots(raw: string | null | undefined): readonly stri
   }
 }
 
-function rowToSnapshot(row: RayWorkerTicketRow): RayWorkerTicketSnapshot {
+function normalizePriority(value: unknown): RayWorkerTicketPriority {
+  if (value === 'urgent' || value === 'low') return value
+  return 'normal'
+}
+
+function rowToSnapshot(row: RayWorkerTicketRow, queuePosition?: number): RayWorkerTicketSnapshot {
   const frozenWritableRoots = parseFrozenWritableRoots(row.frozen_writable_roots_json)
   return Object.freeze({
     ticketId: row.ticket_id,
@@ -229,6 +263,8 @@ function rowToSnapshot(row: RayWorkerTicketRow): RayWorkerTicketSnapshot {
     objective: row.objective,
     scopeSummary: row.scope_summary,
     status: row.status as RayWorkerTicketStatus,
+    priority: normalizePriority(row.priority),
+    ...(queuePosition === undefined ? {} : { queuePosition }),
     lane: row.lane === 'free' ? 'free' : 'owner',
     handbackCount: Number.isFinite(row.handback_count) ? Math.max(0, Math.trunc(row.handback_count)) : 0,
     revision: Number.isFinite(row.revision) ? Math.max(1, Math.trunc(row.revision)) : 1,
@@ -245,6 +281,9 @@ function rowToSnapshot(row: RayWorkerTicketRow): RayWorkerTicketSnapshot {
     ...(row.reasoning_effort === null ? {} : { reasoningEffort: row.reasoning_effort }),
     ...(row.token_budget === null ? {} : { tokenBudget: row.token_budget }),
     usedTokens: row.used_tokens,
+    ...(row.progress_summary === null || row.progress_summary === undefined ? {} : { progressSummary: row.progress_summary }),
+    progressStep: Number.isFinite(row.progress_step) ? Math.max(0, Math.trunc(row.progress_step)) : 0,
+    ...(row.last_progress_at === null || row.last_progress_at === undefined ? {} : { lastProgressAt: row.last_progress_at }),
     ...(row.result_summary === null ? {} : { resultSummary: row.result_summary }),
     ...(row.handback_reason === null ? {} : { handbackReason: row.handback_reason }),
     ...(row.error_message === null ? {} : { errorMessage: row.error_message }),
@@ -323,6 +362,18 @@ function inspectTurnState(events: readonly SessionEvent[]): {
   }
 }
 
+function formatElapsedLabel(createdAt: number, now = Date.now()): string {
+  const elapsedMs = Math.max(0, now - createdAt)
+  const mins = Math.floor(elapsedMs / 60_000)
+  if (mins >= 60) {
+    const hours = Math.floor(mins / 60)
+    const rem = mins % 60
+    return rem > 0 ? `${hours} 小时 ${rem} 分钟` : `${hours} 小时`
+  }
+  if (mins >= 1) return `${mins} 分钟`
+  return `${Math.max(1, Math.round(elapsedMs / 1_000))} 秒`
+}
+
 function buildNaturalNarration(snapshot: RayWorkerTicketSnapshot): string {
   if (snapshot.status === 'completed') {
     const summary = snapshot.resultSummary?.trim()
@@ -338,6 +389,16 @@ function buildNaturalNarration(snapshot: RayWorkerTicketSnapshot): string {
   if (snapshot.status === 'failed') {
     const detail = snapshot.errorMessage ? `（${clipText(snapshot.errorMessage, 240)}）` : ''
     return `后台任务「${snapshot.title}」未顺利完成${detail}，可以随时告诉我是否重试或调整目标。`
+  }
+  if (snapshot.status === 'cancelled') {
+    return `后台任务「${snapshot.title}」已取消。`
+  }
+  if (snapshot.status === 'queued') {
+    const pos = snapshot.queuePosition !== undefined ? `（当前排在第 ${snapshot.queuePosition} 位）` : ''
+    return `后台任务「${snapshot.title}」已加入优先级队列${pos}，前序任务空出槽位后会自动开始。`
+  }
+  if (snapshot.status === 'paused') {
+    return `后台任务「${snapshot.title}」已为高优先级任务暂时让位，稍后将自动续跑。`
   }
   return `后台任务「${snapshot.title}」正在进行中。`
 }
@@ -422,6 +483,7 @@ export class RayWorkerTicketRuntime {
         objective TEXT NOT NULL,
         scope_summary TEXT NOT NULL,
         status TEXT NOT NULL,
+        priority TEXT NOT NULL DEFAULT 'normal',
         lane TEXT NOT NULL DEFAULT 'owner',
         handback_count INTEGER NOT NULL DEFAULT 0,
         revision INTEGER NOT NULL DEFAULT 1,
@@ -438,6 +500,9 @@ export class RayWorkerTicketRuntime {
         reasoning_effort TEXT,
         token_budget INTEGER,
         used_tokens INTEGER NOT NULL DEFAULT 0,
+        progress_summary TEXT,
+        progress_step INTEGER NOT NULL DEFAULT 0,
+        last_progress_at INTEGER,
         result_summary TEXT,
         handback_reason TEXT,
         error_message TEXT,
@@ -469,6 +534,9 @@ export class RayWorkerTicketRuntime {
       );
     `)
     const cols = db.prepare('PRAGMA table_info(ray_tickets)').all() as Array<{ name: string }>
+    if (!cols.some(c => c.name === 'priority')) {
+      db.exec("ALTER TABLE ray_tickets ADD COLUMN priority TEXT NOT NULL DEFAULT 'normal';")
+    }
     if (!cols.some(c => c.name === 'lane')) {
       db.exec("ALTER TABLE ray_tickets ADD COLUMN lane TEXT NOT NULL DEFAULT 'owner';")
     }
@@ -486,6 +554,15 @@ export class RayWorkerTicketRuntime {
     }
     if (!cols.some(c => c.name === 'provenance_json')) {
       db.exec('ALTER TABLE ray_tickets ADD COLUMN provenance_json TEXT;')
+    }
+    if (!cols.some(c => c.name === 'progress_summary')) {
+      db.exec('ALTER TABLE ray_tickets ADD COLUMN progress_summary TEXT;')
+    }
+    if (!cols.some(c => c.name === 'progress_step')) {
+      db.exec('ALTER TABLE ray_tickets ADD COLUMN progress_step INTEGER NOT NULL DEFAULT 0;')
+    }
+    if (!cols.some(c => c.name === 'last_progress_at')) {
+      db.exec('ALTER TABLE ray_tickets ADD COLUMN last_progress_at INTEGER;')
     }
     this.db = db
     this.hydratePersistedSessionRoles()
@@ -753,13 +830,34 @@ export class RayWorkerTicketRuntime {
     return row?.found === 1
   }
 
+  private queueRankMap(): Map<string, number> {
+    if (this.closed || this.db === undefined) return new Map()
+    const rows = this.db.prepare(`
+      SELECT ticket_id
+      FROM ray_tickets
+      WHERE status IN ('queued', 'paused')
+      ORDER BY
+        CASE WHEN lane = 'owner' THEN 1 ELSE 0 END DESC,
+        CASE priority WHEN 'urgent' THEN 3 WHEN 'normal' THEN 2 ELSE 1 END DESC,
+        CASE WHEN status = 'paused' THEN 1 ELSE 0 END DESC,
+        created_at ASC,
+        ticket_id ASC
+    `).all() as unknown as Array<{ ticket_id: string }>
+    const ranks = new Map<string, number>()
+    rows.forEach((row, index) => ranks.set(row.ticket_id, index + 1))
+    return ranks
+  }
+
   listTickets(input: { status?: RayWorkerTicketStatus; limit?: number } = {}): readonly RayWorkerTicketSnapshot[] {
     if (this.closed || this.db === undefined) return []
     const limit = Math.max(1, Math.min(100, Math.floor(input.limit ?? 20)))
     const rows = input.status === undefined
       ? this.db.prepare('SELECT * FROM ray_tickets ORDER BY updated_at DESC LIMIT ?').all(limit) as unknown as RayWorkerTicketRow[]
       : this.db.prepare('SELECT * FROM ray_tickets WHERE status = ? ORDER BY updated_at DESC LIMIT ?').all(input.status, limit) as unknown as RayWorkerTicketRow[]
-    return rows.map(rowToSnapshot)
+    const ranks = rows.some(row => row.status === 'queued' || row.status === 'paused')
+      ? this.queueRankMap()
+      : undefined
+    return rows.map(row => rowToSnapshot(row, ranks?.get(row.ticket_id)))
   }
 
   *iterateTickets(batchSize = 200): IterableIterator<RayWorkerTicketSnapshot> {
@@ -788,7 +886,11 @@ export class RayWorkerTicketRuntime {
   getTicket(ticketId: string): RayWorkerTicketSnapshot | undefined {
     if (this.closed || this.db === undefined) return undefined
     const row = this.getTicketRow(ticketId)
-    return row === undefined ? undefined : rowToSnapshot(row)
+    if (row === undefined) return undefined
+    const pos = (row.status === 'queued' || row.status === 'paused')
+      ? this.queueRankMap().get(row.ticket_id)
+      : undefined
+    return rowToSnapshot(row, pos)
   }
 
   listTicketEvents(ticketId: string, limit = 50): readonly {
@@ -820,18 +922,37 @@ export class RayWorkerTicketRuntime {
     frontAgent: Agent,
     binding: Readonly<ConversationBinding>,
   ): ModelRouteRef {
+    const workerOverride = this.options.getWorkerModelSelection?.(binding.conversation)
+    if (workerOverride !== undefined) return workerOverride
+    if (this.options.workerDefaultProvider !== undefined && this.options.workerDefaultModel !== undefined) {
+      return {
+        provider: this.options.workerDefaultProvider,
+        model: this.options.workerDefaultModel,
+        ...(this.options.workerDefaultReasoningEffort === undefined
+          ? {}
+          : { reasoningEffort: this.options.workerDefaultReasoningEffort }),
+      }
+    }
     const headerEvent = frontAgent.session.snapshotEvents().findLast(event => event.type === 'request/header')
     const headerConfig = headerEvent?.type === 'request/header' ? headerEvent.data.header.config : undefined
     if (headerConfig?.provider && headerConfig.model) {
+      const effort = this.options.workerDefaultReasoningEffort
+        ?? (headerConfig.reasoningEffort === undefined ? undefined : String(headerConfig.reasoningEffort))
       return {
         provider: headerConfig.provider,
         model: headerConfig.model,
-        ...(headerConfig.reasoningEffort === undefined ? {} : { reasoningEffort: String(headerConfig.reasoningEffort) }),
+        ...(effort === undefined ? {} : { reasoningEffort: effort }),
       }
     }
     const stored = this.options.getModelSelection(binding.conversation)
     if (stored !== undefined) return stored
-    return { provider: this.options.defaultProvider, model: this.options.defaultModel }
+    return {
+      provider: this.options.defaultProvider,
+      model: this.options.defaultModel,
+      ...(this.options.workerDefaultReasoningEffort === undefined
+        ? {}
+        : { reasoningEffort: this.options.workerDefaultReasoningEffort }),
+    }
   }
 
   private async resolveWorkerExecutionRoute(
@@ -947,6 +1068,25 @@ export class RayWorkerTicketRuntime {
     await agentPresets?.mount(agentCtx, presetId)
   }
 
+  private drainingQueuePromise: Promise<void> | undefined
+
+  private emitWorkerProgress(ticket: RayWorkerTicketSnapshot, update: DeliveryProgressUpdate): void {
+    const callback = this.options.onWorkerProgress
+    if (callback === undefined || this.closed || this.disposing) return
+    try {
+      void Promise.resolve(callback(ticket, update)).catch(error => {
+        this.options.warn?.(`assistant-delivery: worker progress update failed for ${ticket.ticketId}: ${error instanceof Error ? error.message : String(error)}`)
+      })
+    } catch { /* best-effort presentation */ }
+  }
+
+  private formatWorkerProgressStepText(ticket: RayWorkerTicketSnapshot, step: number, milestone?: string): string {
+    const elapsed = formatElapsedLabel(ticket.createdAt)
+    const stepPart = step > 0 ? `第 ${step} 步` : '准备中'
+    const detailPart = milestone && milestone.trim() !== '' ? ` · 当前：${clipText(milestone, 80)}` : ''
+    return `后台任务「${clipText(ticket.title, 40)}」· 已推进 ${elapsed} · ${stepPart}${detailPart}`
+  }
+
   private observeWorkerHandle(ticketId: string, handle: AgentHandle): TrackedWorker {
     const existing = this.activeWorkers.get(ticketId)
     if (existing !== undefined) {
@@ -955,9 +1095,49 @@ export class RayWorkerTicketRuntime {
     }
     const runtimeCtx = this.runtimeCtx
     const disposers: (() => void)[] = []
+    let currentStep = this.getTicketRow(ticketId)?.progress_step ?? 0
+    let lastMilestone = this.getTicketRow(ticketId)?.progress_summary ?? ''
+    let lastMilestoneEmitAt = 0
+    const MIN_MILESTONE_INTERVAL_MS = 15_000
+    const heartbeatMs = this.options.progressHeartbeatMs ?? 180_000
+
+    const recordProgress = (step: number, summary: string, forceEmit: boolean): void => {
+      if (this.closed || this.disposing || this.db === undefined) return
+      const now = Date.now()
+      currentStep = Math.max(currentStep, step)
+      const cleanSummary = summary.trim()
+      if (cleanSummary !== '') lastMilestone = clipText(cleanSummary, 160)
+      try {
+        this.db.prepare(`
+          UPDATE ray_tickets
+          SET progress_step = ?, progress_summary = ?, last_progress_at = ?, updated_at = ?
+          WHERE ticket_id = ? AND status = 'running'
+        `).run(currentStep, lastMilestone || null, now, now, ticketId)
+      } catch { /* best-effort */ }
+      if (!forceEmit && now - lastMilestoneEmitAt < MIN_MILESTONE_INTERVAL_MS) return
+      const snap = this.getTicket(ticketId)
+      if (snap === undefined || snap.status !== 'running') return
+      lastMilestoneEmitAt = now
+      this.emitWorkerProgress(snap, {
+        kind: 'step',
+        text: this.formatWorkerProgressStepText(snap, currentStep, lastMilestone),
+      })
+    }
+
     if (runtimeCtx !== undefined) {
       disposers.push(runtimeCtx.on('session/event', (session, event) => {
         if (session !== handle.agent.session) return
+        if (event.type === 'step/start') {
+          const stepNum = Number(event.data.step)
+          if (Number.isSafeInteger(stepNum) && stepNum > 0) {
+            recordProgress(stepNum, lastMilestone, stepNum === 1)
+          }
+        } else if (event.type === 'tool/call') {
+          const toolName = typeof event.data.name === 'string' ? event.data.name.trim() : ''
+          if (toolName !== '') {
+            recordProgress(Math.max(1, currentStep), `执行工具 ${toolName}`, false)
+          }
+        }
         if (event.type === 'turn/end' || event.type === 'assistant/message') {
           this.syncTokenUsage(ticketId, handle.agent)
         }
@@ -970,9 +1150,43 @@ export class RayWorkerTicketRuntime {
         void this.reconcileWorkerSettlement(ticketId, handle.agent)
       }))
     }
+    let heartbeatTimer: ReturnType<typeof setInterval> | undefined
+    const stopHeartbeat = (): void => {
+      if (heartbeatTimer !== undefined) {
+        clearInterval(heartbeatTimer)
+        heartbeatTimer = undefined
+      }
+    }
+    if (heartbeatMs > 0) {
+      heartbeatTimer = setInterval(() => {
+        if (this.closed || this.disposing || this.db === undefined) return
+        const snap = this.getTicket(ticketId)
+        if (snap === undefined || snap.status !== 'running') {
+          stopHeartbeat()
+          return
+        }
+        const now = Date.now()
+        lastMilestoneEmitAt = now
+        try {
+          this.db.prepare("UPDATE ray_tickets SET last_progress_at = ? WHERE ticket_id = ? AND status = 'running'")
+            .run(now, ticketId)
+          this.appendEvent(ticketId, 'progress', {
+            step: currentStep,
+            summary: lastMilestone || '推进中',
+          }, now)
+        } catch { /* best-effort */ }
+        this.emitWorkerProgress(snap, {
+          kind: 'step',
+          text: this.formatWorkerProgressStepText(snap, currentStep, lastMilestone || '推进中'),
+        })
+      }, heartbeatMs)
+      heartbeatTimer.unref?.()
+      disposers.push(stopHeartbeat)
+    }
     const tracked: TrackedWorker = {
       ticketId,
       handle,
+      stopHeartbeat,
       pendingFollowups: 0,
       cleanup: () => {
         for (const dispose of disposers) {
@@ -1060,6 +1274,10 @@ export class RayWorkerTicketRuntime {
     }, now)
 
     const finalized = this.getTicket(ticketId)
+    const active = this.activeWorkers.get(ticketId)
+    if (active !== undefined) {
+      active.stopHeartbeat()
+    }
     if (finalized !== undefined) {
       try {
         const raySelf = this.options.getRaySelf()
@@ -1079,9 +1297,14 @@ export class RayWorkerTicketRuntime {
           })
         }
       } catch { /* ignore */ }
+      this.emitWorkerProgress(
+        finalized,
+        nextStatus === 'completed' ? { kind: 'completed' } : { kind: 'failed', code: 'worker-failed' },
+      )
       this.options.onTicketUpdated?.(finalized)
       await this.tryPublishNarration(finalized)
     }
+    void this.drainQueuedWorkers().catch(() => {})
   }
 
   private async tryPublishNarration(ticket: RayWorkerTicketSnapshot): Promise<void> {
@@ -1102,15 +1325,13 @@ export class RayWorkerTicketRuntime {
     }
   }
 
-  private assertDispatchCapacityAndBudget(lane: 'owner' | 'free', tokenBudget: number | null): void {
-    const db = this.assertOpen()
+  private maxConcurrentWorkers(): number {
+    const snap = this.options.getRaySelf()?.energySnapshot?.()
+    return Math.max(1, Math.trunc(snap?.maxConcurrentWorkers ?? 4))
+  }
+
+  private assertEnergyBudget(lane: 'owner' | 'free', tokenBudget: number | null): void {
     const raySelf = this.options.getRaySelf()
-    const snap = raySelf?.energySnapshot?.()
-    const maxWorkers = Math.max(1, Math.trunc(snap?.maxConcurrentWorkers ?? 4))
-    const runningCount = (db.prepare("SELECT COUNT(*) AS c FROM ray_tickets WHERE status = 'running'").get() as { c: number }).c
-    if (runningCount >= maxWorkers) {
-      throw new Error(`assistant-delivery: maxConcurrentWorkers (${maxWorkers}) reached with ${runningCount} active workers`)
-    }
     const requestedTokens = Math.max(1, tokenBudget ?? 1)
     if (lane === 'free') {
       const freeCheck = raySelf?.checkFreeEnergyBudget?.(requestedTokens)
@@ -1125,6 +1346,229 @@ export class RayWorkerTicketRuntime {
     }
   }
 
+  private assertDispatchCapacityAndBudget(lane: 'owner' | 'free', tokenBudget: number | null): void {
+    const db = this.assertOpen()
+    const maxWorkers = this.maxConcurrentWorkers()
+    const runningCount = (db.prepare("SELECT COUNT(*) AS c FROM ray_tickets WHERE status = 'running'").get() as { c: number }).c
+    if (runningCount >= maxWorkers) {
+      throw new Error(`assistant-delivery: maxConcurrentWorkers (${maxWorkers}) reached with ${runningCount} active workers`)
+    }
+    this.assertEnergyBudget(lane, tokenBudget)
+  }
+
+  private async pauseFreeWorkerForPreemption(freeRow: RayWorkerTicketRow, preemptedByTicketId: string): Promise<boolean> {
+    if (this.closed || this.disposing || this.db === undefined) return false
+    const now = Date.now()
+    const changed = this.withWriteTransaction(txDb => {
+      const res = txDb.prepare(`
+        UPDATE ray_tickets
+        SET status = 'paused', revision = revision + 1, updated_at = ?
+        WHERE ticket_id = ? AND status = 'running' AND lane = 'free'
+      `).run(now, freeRow.ticket_id)
+      if (Number(res.changes) === 0) return false
+      this.appendEvent(freeRow.ticket_id, 'paused', {
+        reason: 'preempted-by-urgent-owner-ticket',
+        preemptedByTicketId,
+      }, now)
+      return true
+    })
+    if (!changed) return false
+    const tracked = this.activeWorkers.get(freeRow.ticket_id)
+    if (tracked !== undefined) {
+      this.activeWorkers.delete(freeRow.ticket_id)
+      tracked.cleanup()
+      try {
+        tracked.handle.agent.cancel({ kind: 'hook', reason: 'ray-urgent-owner-preempt' })
+      } catch { /* best-effort */ }
+      try { await tracked.handle.dispose() } catch { /* best-effort */ }
+    }
+    const pausedSnap = this.getTicket(freeRow.ticket_id)
+    if (pausedSnap !== undefined) {
+      this.emitWorkerProgress(pausedSnap, { kind: 'paused' })
+      this.options.onTicketUpdated?.(pausedSnap)
+    }
+    return true
+  }
+
+  private async startWorkerHandleForTicket(
+    initial: RayWorkerTicketSnapshot,
+    mode: 'dispatch' | 'resume-paused',
+  ): Promise<RayWorkerTicketSnapshot> {
+    const ctx = this.runtimeCtx
+    const agents = ctx?.get('agents')
+    const sessions = ctx?.get('sessions')
+    if (ctx === undefined || agents === undefined || sessions === undefined) {
+      throw new Error('assistant-delivery: agent runtime is unavailable for persistent worker dispatch')
+    }
+    const frozenWritableRoots = initial.frozenWritableRoots ?? [initial.workspace]
+    this.options.policy.setSessionIsolationBinding?.(initial.sessionId, {
+      boundWorkspace: initial.workspace,
+      frozenWritableRoots,
+    })
+    if (initial.tainted) {
+      this.options.policy.markSessionTaint?.(initial.sessionId, {
+        source: 'worker-tainted',
+        inherited: true,
+      })
+    }
+    let current = initial
+    const agentPresets = this.options.getAgentPresets()
+    const presetId = agentPresets === undefined
+      ? current.agentPreset
+      : (await agentPresets.resolve(current.agentPreset)).id
+    if (presetId !== current.agentPreset) {
+      this.withWriteTransaction(txDb => {
+        txDb.prepare('UPDATE ray_tickets SET agent_preset = ? WHERE ticket_id = ?').run(presetId, current.ticketId)
+      })
+      current = this.getTicket(current.ticketId) ?? current
+    }
+    const route = await this.resolveWorkerExecutionRoute({
+      provider: current.provider,
+      model: current.model,
+      ...(current.reasoningEffort === undefined ? {} : { reasoningEffort: current.reasoningEffort }),
+    })
+    const handle = mode === 'resume-paused'
+      ? await agents.resume({
+          resumeSessionId: SessionId(current.sessionId),
+          agentOptions: {
+            provider: route.provider,
+            model: route.model,
+            maxTokens: this.options.maxOutputTokens,
+          },
+          setup: async (agentCtx, preparedAgent) => {
+            await this.setupWorkerAgent(agentCtx, preparedAgent, current, presetId, agentPresets)
+          },
+        })
+      : await agents.create({
+          sessionId: SessionId(current.sessionId),
+          meta: {
+            cwd: current.workspace,
+            agentPreset: presetId,
+          },
+          agentOptions: {
+            provider: route.provider,
+            model: route.model,
+            maxTokens: this.options.maxOutputTokens,
+          },
+          setup: async (agentCtx, preparedAgent) => {
+            await this.setupWorkerAgent(agentCtx, preparedAgent, current, presetId, agentPresets)
+          },
+        })
+    const tracked = this.observeWorkerHandle(current.ticketId, handle)
+    await sessions.flush(handle.agent.session)
+    this.emitWorkerProgress(current, { kind: 'started' })
+    this.emitWorkerProgress(current, {
+      kind: 'step',
+      text: this.formatWorkerProgressStepText(current, current.progressStep, mode === 'resume-paused' ? '已恢复执行' : '已启动'),
+    })
+    const promptObjective = current.tainted
+      ? wrapQuarantinedData('untrusted', { kind: 'worker-dispatch', ticket_id: current.ticketId }, current.objective)
+      : current.objective
+    const promptScope = current.tainted
+      ? wrapQuarantinedData('untrusted', { kind: 'worker-dispatch-scope', ticket_id: current.ticketId }, current.scopeSummary)
+      : current.scopeSummary
+    const promptText = mode === 'resume-paused'
+      ? `高优先级任务已空出槽位，请从上次进度继续完成工单「${current.title}」（${current.ticketId}）；如已不再适用或超出边界，请调用 ticket_handback。`
+      : [
+          `请作为文鳐的持久后台 Worker 执行以下工单（${current.ticketId}）：`,
+          `标题：${current.title}`,
+          `目标：${promptObjective}`,
+          `范围边界：${promptScope}`,
+          '请独立完成并给出清晰可向主人转述的最终结论；如果发现范围明显超出或需主人重新决策，请调用 ticket_handback。',
+        ].join('\n')
+    tracked.pendingFollowups += 1
+    try {
+      handle.agent.followup(createUserMessage({
+        content: [{ type: 'text', text: promptText }],
+        source: { kind: 'ray-worker', ticketId: current.ticketId, action: mode === 'resume-paused' ? 'resume' : 'dispatch' },
+      }))
+    } finally {
+      tracked.pendingFollowups = Math.max(0, tracked.pendingFollowups - 1)
+    }
+    this.options.onTicketUpdated?.(current)
+    return current
+  }
+
+  async drainQueuedWorkers(): Promise<number> {
+    if (this.closed || this.disposing || this.db === undefined || this.runtimeCtx === undefined) return 0
+    if (this.drainingQueuePromise !== undefined) {
+      await this.drainingQueuePromise
+      return 0
+    }
+    let started = 0
+    const flight = (async () => {
+      while (!this.closed && !this.disposing && this.db !== undefined) {
+        const maxWorkers = this.maxConcurrentWorkers()
+        const runningCount = (this.db.prepare("SELECT COUNT(*) AS c FROM ray_tickets WHERE status = 'running'").get() as { c: number }).c
+        if (runningCount >= maxWorkers) break
+        const nextRow = this.db.prepare(`
+          SELECT * FROM ray_tickets
+          WHERE status IN ('queued', 'paused')
+          ORDER BY
+            CASE WHEN lane = 'owner' THEN 1 ELSE 0 END DESC,
+            CASE priority WHEN 'urgent' THEN 3 WHEN 'normal' THEN 2 ELSE 1 END DESC,
+            CASE WHEN status = 'paused' THEN 1 ELSE 0 END DESC,
+            created_at ASC,
+            ticket_id ASC
+          LIMIT 1
+        `).get() as RayWorkerTicketRow | undefined
+        if (nextRow === undefined) break
+        const lane = nextRow.lane === 'free' ? 'free' : 'owner'
+        try {
+          this.assertEnergyBudget(lane, nextRow.token_budget)
+        } catch {
+          break
+        }
+        const wasPaused = nextRow.status === 'paused'
+        const now = Date.now()
+        const claimed = this.withWriteTransaction(txDb => {
+          const curRunning = (txDb.prepare("SELECT COUNT(*) AS c FROM ray_tickets WHERE status = 'running'").get() as { c: number }).c
+          if (curRunning >= this.maxConcurrentWorkers()) return undefined
+          const res = txDb.prepare(`
+            UPDATE ray_tickets
+            SET status = 'running', revision = revision + 1, updated_at = ?
+            WHERE ticket_id = ? AND status IN ('queued', 'paused')
+          `).run(now, nextRow.ticket_id)
+          if (Number(res.changes) === 0) return undefined
+          this.appendEvent(nextRow.ticket_id, wasPaused ? 'resumed' : 'dispatched', {
+            fromStatus: nextRow.status,
+            priority: normalizePriority(nextRow.priority),
+            lane,
+          }, now)
+          return this.getTicket(nextRow.ticket_id)
+        })
+        if (claimed === undefined) break
+        try {
+          await this.startWorkerHandleForTicket(claimed, wasPaused ? 'resume-paused' : 'dispatch')
+          started += 1
+        } catch (error) {
+          const failedAt = Date.now()
+          const msg = error instanceof Error ? error.message : String(error)
+          try {
+            this.withWriteTransaction(txDb => {
+              txDb.prepare(`
+                UPDATE ray_tickets
+                SET status = 'failed', revision = revision + 1, error_message = ?, updated_at = ?, completed_at = ?
+                WHERE ticket_id = ? AND status = 'running'
+              `).run(msg, failedAt, failedAt, claimed.ticketId)
+              this.appendEvent(claimed.ticketId, 'failed', { errorMessage: msg }, failedAt)
+            })
+            const failedSnap = this.getTicket(claimed.ticketId)
+            if (failedSnap !== undefined) {
+              this.emitWorkerProgress(failedSnap, { kind: 'failed', code: 'worker-start-failed' })
+              this.options.onTicketUpdated?.(failedSnap)
+            }
+          } catch { /* ignore */ }
+        }
+      }
+    })().finally(() => {
+      if (this.drainingQueuePromise === flight) this.drainingQueuePromise = undefined
+    })
+    this.drainingQueuePromise = flight
+    await flight
+    return started
+  }
+
   async dispatchTicket(
     frontAgent: Agent | undefined,
     input: {
@@ -1133,6 +1577,7 @@ export class RayWorkerTicketRuntime {
       scopeSummary?: string
       tokenBudget?: number
       lane?: 'owner' | 'free'
+      priority?: RayWorkerTicketPriority
     },
   ): Promise<RayWorkerTicketSnapshot> {
     this.assertOpen()
@@ -1153,6 +1598,7 @@ export class RayWorkerTicketRuntime {
     }
     const tokenBudget = input.tokenBudget ?? null
     const lane = input.lane === 'free' ? 'free' : 'owner'
+    const priority: RayWorkerTicketPriority = lane === 'free' ? 'low' : normalizePriority(input.priority)
 
     const ctx = this.runtimeCtx
     const agents = ctx?.get('agents')
@@ -1185,21 +1631,40 @@ export class RayWorkerTicketRuntime {
     const ticketId = `tkt_${randomUUID().replaceAll('-', '').slice(0, 12)}`
     const sessionId = `ray_worker_${randomUUID()}`
 
-    let initial = this.withWriteTransaction(txDb => {
-      this.assertDispatchCapacityAndBudget(lane, tokenBudget)
+    // Preempt a running free-lane autonomous worker when an urgent owner ticket hits the concurrency cap.
+    this.assertEnergyBudget(lane, tokenBudget)
+    if (lane === 'owner' && priority === 'urgent' && this.db !== undefined) {
+      const runningCount = (this.db.prepare("SELECT COUNT(*) AS c FROM ray_tickets WHERE status = 'running'").get() as { c: number }).c
+      if (runningCount >= this.maxConcurrentWorkers()) {
+        const freeRunning = this.db.prepare(
+          "SELECT * FROM ray_tickets WHERE status = 'running' AND lane = 'free' ORDER BY created_at DESC LIMIT 1",
+        ).get() as RayWorkerTicketRow | undefined
+        if (freeRunning !== undefined) {
+          await this.pauseFreeWorkerForPreemption(freeRunning, ticketId)
+        }
+      }
+    }
+
+    const inserted = this.withWriteTransaction(txDb => {
+      this.assertEnergyBudget(lane, tokenBudget)
+      const runningCount = (txDb.prepare("SELECT COUNT(*) AS c FROM ray_tickets WHERE status = 'running'").get() as { c: number }).c
+      const shouldQueue = runningCount >= this.maxConcurrentWorkers()
+      const initialStatus: RayWorkerTicketStatus = shouldQueue ? 'queued' : 'running'
       txDb.prepare(`
         INSERT INTO ray_tickets (
-          ticket_id, session_id, title, objective, scope_summary, status, lane,
+          ticket_id, session_id, title, objective, scope_summary, status, priority, lane,
           handback_count, revision, source_binding_id, source_channel, source_account, source_chat,
           principal_id, workspace, frozen_writable_roots_json, agent_preset, provider, model, reasoning_effort,
           token_budget, used_tokens, tainted, provenance_json, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, 'running', ?, 0, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)
       `).run(
         ticketId,
         sessionId,
         title,
         objective,
         scopeSummary,
+        initialStatus,
+        priority,
         lane,
         binding.id,
         binding.conversation.channel,
@@ -1218,81 +1683,26 @@ export class RayWorkerTicketRuntime {
         now,
         now,
       )
-      this.appendEvent(ticketId, 'dispatched', {
+      this.appendEvent(ticketId, shouldQueue ? 'queued' : 'dispatched', {
         sourceBindingId: binding.id,
         sourceChannel: binding.conversation.channel,
         provider: route.provider,
         model: route.model,
+        priority,
         lane,
         frozenWritableRoots,
         tainted: frontTainted,
       }, now)
-      return this.getTicket(ticketId)!
+      return { snapshot: this.getTicket(ticketId)!, shouldQueue }
     })
 
-    this.options.policy.setSessionIsolationBinding?.(sessionId, {
-      boundWorkspace: binding.workspace,
-      frozenWritableRoots,
-    })
-    if (frontTainted) {
-      this.options.policy.markSessionTaint?.(sessionId, {
-        source: 'worker-tainted',
-        inherited: true,
-      })
+    if (inserted.shouldQueue) {
+      this.options.onTicketUpdated?.(inserted.snapshot)
+      return inserted.snapshot
     }
 
     try {
-      const agentPresets = this.options.getAgentPresets()
-      const presetId = agentPresets === undefined
-        ? binding.agentPreset
-        : (await agentPresets.resolve(binding.agentPreset)).id
-      if (presetId !== binding.agentPreset) {
-        this.withWriteTransaction(txDb => {
-          txDb.prepare('UPDATE ray_tickets SET agent_preset = ? WHERE ticket_id = ?').run(presetId, ticketId)
-        })
-        initial = this.getTicket(ticketId) ?? initial
-      }
-      const handle = await agents.create({
-        sessionId: SessionId(sessionId),
-        meta: {
-          cwd: binding.workspace,
-          agentPreset: presetId,
-        },
-        agentOptions: {
-          provider: route.provider,
-          model: route.model,
-          maxTokens: this.options.maxOutputTokens,
-        },
-        setup: async (agentCtx, preparedAgent) => {
-          await this.setupWorkerAgent(agentCtx, preparedAgent, initial, presetId, agentPresets)
-        },
-      })
-      const tracked = this.observeWorkerHandle(ticketId, handle)
-      await sessions.flush(handle.agent.session)
-      const promptObjective = frontTainted
-        ? wrapQuarantinedData('untrusted', { kind: 'worker-dispatch', ticket_id: ticketId }, objective)
-        : objective
-      const promptScope = frontTainted
-        ? wrapQuarantinedData('untrusted', { kind: 'worker-dispatch-scope', ticket_id: ticketId }, scopeSummary)
-        : scopeSummary
-      const promptText = [
-        `请作为文鳐的持久后台 Worker 执行以下工单（${ticketId}）：`,
-        `标题：${title}`,
-        `目标：${promptObjective}`,
-        `范围边界：${promptScope}`,
-        '请独立完成并给出清晰可向主人转述的最终结论；如果发现范围明显超出或需主人重新决策，请调用 ticket_handback。',
-      ].join('\n')
-      tracked.pendingFollowups += 1
-      try {
-        handle.agent.followup(createUserMessage({
-          content: [{ type: 'text', text: promptText }],
-          source: { kind: 'ray-worker', ticketId, action: 'dispatch' },
-        }))
-      } finally {
-        tracked.pendingFollowups = Math.max(0, tracked.pendingFollowups - 1)
-      }
-      this.options.onTicketUpdated?.(initial)
-      return initial
+      return await this.startWorkerHandleForTicket(inserted.snapshot, 'dispatch')
     } catch (error) {
       const failedAt = Date.now()
       const msg = error instanceof Error ? error.message : String(error)
@@ -1308,8 +1718,61 @@ export class RayWorkerTicketRuntime {
       } catch {
         // Best-effort cleanup if runtime closed concurrently.
       }
+      void this.drainQueuedWorkers().catch(() => {})
       throw error
     }
+  }
+
+  async cancelTicket(
+    frontAgent: Agent | undefined,
+    input: { ticketId: string; reason?: string },
+  ): Promise<RayWorkerTicketSnapshot> {
+    this.assertOpen()
+    if (!this.options.isOwnerSessionAgent(frontAgent) || frontAgent === undefined) {
+      throw new Error('assistant-delivery: ticket_cancel requires an authenticated owner front session')
+    }
+    const cleanTicketId = input.ticketId.trim()
+    if (cleanTicketId === '') {
+      throw new Error('assistant-delivery: ticketId is required to cancel a worker ticket')
+    }
+    const reason = input.reason?.trim() || '由主人主动取消'
+    const now = Date.now()
+    let previousStatus: RayWorkerTicketStatus | undefined
+    const cancelledRow = this.withWriteTransaction(txDb => {
+      const current = this.getTicketRow(cleanTicketId)
+      if (current === undefined) {
+        throw new Error(`assistant-delivery: unknown worker ticket ${cleanTicketId}`)
+      }
+      previousStatus = current.status as RayWorkerTicketStatus
+      if (current.status === 'completed' || current.status === 'cancelled' || current.status === 'failed') {
+        return current
+      }
+      const narration = `后台任务「${current.title}」已取消（${clipText(reason, 160)}）。`
+      txDb.prepare(`
+        UPDATE ray_tickets
+        SET status = 'cancelled', revision = revision + 1, error_message = ?, narration_text = ?,
+            narration_sent = 1, front_narrated = 1, updated_at = ?, completed_at = ?
+        WHERE ticket_id = ?
+      `).run(reason, narration, now, now, cleanTicketId)
+      this.appendEvent(cleanTicketId, 'cancelled', { reason: clipText(reason, 200) }, now)
+      return this.getTicketRow(cleanTicketId)!
+    })
+    const tracked = this.activeWorkers.get(cleanTicketId)
+    if (tracked !== undefined) {
+      this.activeWorkers.delete(cleanTicketId)
+      tracked.cleanup()
+      try {
+        tracked.handle.agent.cancel({ kind: 'user' })
+      } catch { /* best-effort */ }
+      try { await tracked.handle.dispose() } catch { /* best-effort */ }
+    }
+    const snap = this.getTicket(cleanTicketId) ?? rowToSnapshot(cancelledRow)
+    if (previousStatus === 'running' || previousStatus === 'paused') {
+      this.emitWorkerProgress(snap, { kind: 'failed', code: 'user-stopped' })
+    }
+    this.options.onTicketUpdated?.(snap)
+    void this.drainQueuedWorkers().catch(() => {})
+    return snap
   }
 
   async followupTicket(
@@ -1352,10 +1815,40 @@ export class RayWorkerTicketRuntime {
     let ticketLane: 'owner' | 'free' = 'owner'
     let tracked = this.activeWorkers.get(cleanTicketId)
 
+    let queuedOnlyTicket: RayWorkerTicketSnapshot | undefined
     this.withWriteTransaction(txDb => {
       const current = this.getTicketRow(cleanTicketId)
       if (current === undefined) {
         throw new Error(`assistant-delivery: unknown worker ticket ${input.ticketId}`)
+      }
+      if (current.status === 'cancelled') {
+        throw new Error(`assistant-delivery: worker ticket ${cleanTicketId} was cancelled and cannot accept follow-ups`)
+      }
+      if (current.status === 'queued') {
+        const nextObjective = `${current.objective}\n\n[主人补充说明] ${messageText}`
+        txDb.prepare(`
+          UPDATE ray_tickets
+          SET objective = ?, revision = revision + 1, updated_at = ?,
+              source_binding_id = COALESCE(?, source_binding_id),
+              source_channel = COALESCE(?, source_channel),
+              source_account = COALESCE(?, source_account),
+              source_chat = COALESCE(?, source_chat)
+          WHERE ticket_id = ? AND status = 'queued'
+        `).run(
+          nextObjective,
+          now,
+          frontBinding?.id ?? null,
+          frontBinding?.conversation.channel ?? null,
+          frontBinding?.conversation.account ?? null,
+          frontBinding?.conversation.chat ?? null,
+          current.ticket_id,
+        )
+        this.appendEvent(current.ticket_id, 'followup', {
+          mode: 'queued-append',
+          message: clipText(messageText, 400),
+        }, now)
+        queuedOnlyTicket = this.getTicket(current.ticket_id)!
+        return
       }
       row = current
       priorRow = { ...current }
@@ -1412,6 +1905,10 @@ export class RayWorkerTicketRuntime {
         }
       }
     })
+    if (queuedOnlyTicket !== undefined) {
+      this.options.onTicketUpdated?.(queuedOnlyTicket)
+      return { ticket: queuedOnlyTicket, deliveryMode: 'followup' }
+    }
 
     if (tracked === undefined) {
       const revivePromise = (async (): Promise<TrackedWorker> => {
@@ -1610,6 +2107,11 @@ export class RayWorkerTicketRuntime {
         })
       }
     } catch { /* ignore */ }
+    const active = this.activeWorkers.get(row.ticket_id)
+    if (active !== undefined) {
+      active.stopHeartbeat()
+    }
+    this.emitWorkerProgress(updated, { kind: 'paused' })
     this.options.onTicketUpdated?.(updated)
     try {
       this.options.wakeFrontOnHandback?.(updated)
@@ -1617,6 +2119,7 @@ export class RayWorkerTicketRuntime {
       this.options.warn?.(`assistant-delivery: failed to schedule handback front wakeup for ${updated.ticketId}: ${error instanceof Error ? error.message : String(error)}`)
     }
     await this.tryPublishNarration(updated)
+    void this.drainQueuedWorkers().catch(() => {})
     return this.getTicket(row.ticket_id) ?? updated
   }
 
@@ -1705,6 +2208,9 @@ export class RayWorkerTicketRuntime {
           `assistant-delivery: failed to recover worker ticket ${row.ticket_id}: ${error instanceof Error ? error.message : String(error)}`,
         )
       }
+    }
+    if (recovered >= 0) {
+      void this.drainQueuedWorkers().catch(() => {})
     }
     return recovered
   }
@@ -1805,14 +2311,16 @@ export class RayWorkerTicketRuntime {
   renderFrontPromptContext(frontSessionId?: string): string {
     if (this.closed || this.db === undefined) return ''
     const running = this.listTickets({ status: 'running', limit: 8 })
+    const queued = this.listTickets({ status: 'queued', limit: 8 })
+    const paused = this.listTickets({ status: 'paused', limit: 4 })
     const pendingNarration = this.db.prepare(`
       SELECT * FROM ray_tickets
       WHERE status IN ('completed', 'handed_back', 'failed') AND front_narrated = 0
       ORDER BY updated_at DESC LIMIT 6
     `).all() as unknown as RayWorkerTicketRow[]
     const recentTerminal = pendingNarration.length > 0
-      ? pendingNarration.map(rowToSnapshot)
-      : this.listTickets({ limit: 4 }).filter(t => t.status !== 'running')
+      ? pendingNarration.map(row => rowToSnapshot(row))
+      : this.listTickets({ limit: 4 }).filter(t => t.status !== 'running' && t.status !== 'queued' && t.status !== 'paused')
 
     const hasTaintedPendingNarration = pendingNarration.some(row => row.tainted === 1)
     const cleanFrontSessionId = frontSessionId !== undefined ? frontSessionId.trim() : ''
@@ -1830,14 +2338,23 @@ export class RayWorkerTicketRuntime {
     }
 
     const lines = [
-      '## 前台意识与持久 Worker 协作策略',
-      '- 对需要多步调研、长耗时执行或可独立推进的工作，优先用 `ticket_dispatch` 派发持久后台 Worker 并立即自然回应主人，保持对话随时可插话。',
-      '- 当主人中途插话补充需求、修改方向或纠正细节时，不要取消原工单，优先用 `ticket_followup`（`steer` 或 `followup`）把调整路由给对应 Worker；用 `ticket_list` 查看当前进度。',
+      '## 前台意识与持久 Worker 协作策略（快前台模式）',
+      '- 前台只负责秒级短问答、轻量检索与任务调度：凡是需要写文件、跑命令、改配置、调研或多步执行的工作，**立刻调用 `ticket_dispatch`（按需指定 `priority: urgent|normal|low`）派给持久后台 Worker，并用一句自然人话确认后结束本轮**，不要在前台拖延。',
+      '- 主人中途追问、补充细节或改方向时，优先用 `ticket_followup`（`steer` 或 `followup`）把指令路由给对应 Worker；主人明确要求取消某个具体任务时，用 `ticket_cancel` 仅取消该工单（不影响其他任务）；用 `ticket_list` 查看所有工单状态与排队顺位。',
     ]
     if (running.length > 0) {
       lines.push('', '### 正在进行的持久 Worker 工单')
       for (const t of running) {
-        lines.push(`- ${t.ticketId} | ${t.title} | 状态: running | 已用 tokens: ${t.usedTokens}${t.tokenBudget ? `/${t.tokenBudget}` : ''}`)
+        const stepPart = t.progressStep > 0 ? ` · 第 ${t.progressStep} 步` : ''
+        const progPart = t.progressSummary ? ` · ${clipText(t.progressSummary, 60)}` : ''
+        lines.push(`- ${t.ticketId} | [${t.priority}] ${t.title} | 运行中（${formatElapsedLabel(t.createdAt)}${stepPart}${progPart}）`)
+      }
+    }
+    if (queued.length > 0 || paused.length > 0) {
+      lines.push('', '### 排队或暂让位中的工单')
+      for (const t of [...queued, ...paused]) {
+        const pos = t.queuePosition !== undefined ? `第 ${t.queuePosition} 位` : '待唤醒'
+        lines.push(`- ${t.ticketId} | [${t.priority}] ${t.title} | ${t.status === 'paused' ? '已让位待续跑' : `排队中（${pos}）`}`)
       }
     }
     if (pendingNarration.length > 0) {
@@ -1863,25 +2380,35 @@ export class RayWorkerTicketRuntime {
   }
 
   formatTicketsCommandReply(): string {
-    const tickets = this.listTickets({ limit: 12 })
+    const tickets = this.listTickets({ limit: 16 })
     if (tickets.length === 0) {
-      return '当前没有进行中或近期的持久 Worker 工单。'
+      return '当前没有进行中、排队中或近期的后台任务。'
     }
-    const statusLabel = (s: RayWorkerTicketStatus): string =>
-      s === 'running' ? '运行中'
-        : s === 'completed' ? '已完成'
-          : s === 'handed_back' ? '已交回前台'
-            : '失败'
-    const lines = ['文鳐持久 Worker 工单：']
+    const statusLabel = (t: RayWorkerTicketSnapshot): string => {
+      switch (t.status) {
+        case 'running': return `运行中·${formatElapsedLabel(t.createdAt)}`
+        case 'queued': return t.queuePosition !== undefined ? `排队第 ${t.queuePosition} 位` : '排队中'
+        case 'paused': return '已让位待续跑'
+        case 'completed': return '已完成'
+        case 'handed_back': return '已交回前台'
+        case 'cancelled': return '已取消'
+        case 'failed': return '失败'
+      }
+    }
+    const priorityTag = (t: RayWorkerTicketSnapshot): string =>
+      t.lane === 'free' ? '自主' : t.priority === 'urgent' ? '紧急' : t.priority === 'low' ? '低优' : '普通'
+    const lines = ['文鳐后台任务台账（/tasks）：']
     for (const t of tickets) {
       const detail = t.status === 'handed_back'
         ? t.handbackReason ?? t.resultSummary ?? ''
         : t.status === 'completed'
           ? t.resultSummary ?? ''
-          : t.status === 'failed'
+          : t.status === 'failed' || t.status === 'cancelled'
             ? t.errorMessage ?? ''
-            : t.objective
-      lines.push(`- [${statusLabel(t.status)}] ${t.ticketId} · ${t.title}${detail ? `：${clipText(detail, 120)}` : ''}`)
+            : t.progressSummary
+              ? `${t.progressStep > 0 ? `第 ${t.progressStep} 步 · ` : ''}${t.progressSummary}`
+              : t.objective
+      lines.push(`- [${statusLabel(t)}][${priorityTag(t)}] ${t.ticketId} · ${t.title}${detail ? `：${clipText(detail, 120)}` : ''}`)
     }
     return lines.join('\n')
   }

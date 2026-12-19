@@ -135,6 +135,7 @@ import {
   type WorkflowCommand,
 } from './workflow-command.js'
 import type {
+  BusyFrontSteerConfig,
   ConfigPickerIntent,
   ConversationBinding,
   ConversationModelSelection,
@@ -144,6 +145,7 @@ import type {
   DeliveryLearningControlAction,
   DeliveryLearningControlReceipt,
   DeliveryPreferenceEvent,
+  FrontFastLaneConfig,
   InboundEnvelope,
   ModelPickerIntent,
   ModelRouteRef,
@@ -229,6 +231,17 @@ interface DshDeliveryRuntimeOptions {
   policyRef: string
   provider: string
   model: string
+  frontProvider?: string
+  frontModel?: string
+  frontReasoningEffort?: string
+  workerDefaultProvider?: string
+  workerDefaultModel?: string
+  workerDefaultReasoningEffort?: string
+  frontFastLane?: Readonly<FrontFastLaneConfig>
+  busyFrontSteer?: Readonly<BusyFrontSteerConfig>
+  getWorkerModelSelection?(conversation: ConversationRef): ConversationModelSelection | undefined
+  setWorkerModelSelection?(conversation: ConversationRef, route: ModelRouteRef): ConversationModelSelection
+  clearWorkerModelSelection?(conversation: ConversationRef): boolean
   maxOutputTokens: number
   maxAutoContinuationTurns: number
   /** Finite wall-clock budget for one inbound execution, including native tools. */
@@ -1366,47 +1379,14 @@ async function modelCatalog(
   }
 }
 
-async function runModelCommand(
-  argument: string,
+async function validateModelSelectionRoute(
   llm: LlmRuntime,
-  conversation: ConversationRef,
-  defaults: ModelRouteRef,
-  options: DshDeliveryRuntimeOptions,
+  selected: ModelRouteRef,
   signal: AbortSignal,
-  eventId: string,
-): Promise<ModelCommandReply> {
-  const current = options.getModelSelection(conversation)
-  const route = toModelRoute(current ?? defaults)
-  if (argument === '') {
-    return modelCatalog(
-      llm,
-      conversation,
-      route,
-      current === undefined,
-      eventId,
-      Date.now() + options.modelPickerTtlMs,
-      signal,
-    )
-  }
-  if (argument === 'reset') {
-    const epoch = options.beginModelCommand(conversation)
-    const committed = options.commitModelCommand({ conversation, expectedEpoch: epoch })
-    if (!committed.applied) return { text: '模型选择已被更晚的操作取代，请重新发送 /model。' }
-    const changed = current !== undefined
-    return { text: changed
-      ? `已恢复默认模型 ${routeLabel(defaults)}。\n下一条消息起生效，上下文保留。`
-      : `本会话已在使用默认模型 ${routeLabel(defaults)}。` }
-  }
-  if (!argument.startsWith('use ')) {
-    return { text: '用法：/model、/model use <provider/model> [effort]、/model reset' }
-  }
-  const target = argument.slice('use '.length).trim()
-  const selected = parseModelUseTarget(target)
-  if (selected === undefined) return { text: '用法：/model use <provider/model> [effort]' }
+): Promise<{ ok: true } | { ok: false; text: string }> {
   if (!llm.listProviders().some(provider => provider.id === selected.provider)) {
-    return { text: `没有注册 provider “${selected.provider}”。发送 /model 查看当前可用模型。` }
+    return { ok: false, text: `没有注册 provider “${selected.provider}”。发送 /model 查看当前可用模型。` }
   }
-  const epoch = options.beginModelCommand(conversation)
   let info: Awaited<ReturnType<typeof llm.resolveModelInfo>>
   try {
     info = await llm.resolveModelInfo(selected.provider, selected.model, signal)
@@ -1425,7 +1405,7 @@ async function runModelCommand(
       && typeof (error as { code: unknown }).code === 'string'
       ? `（${(error as { code: string }).code}）`
       : ''
-    return { text: `模型 ${routeLabel(selected)} 当前不可用${code}。发送 /model 重新选择。` }
+    return { ok: false, text: `模型 ${routeLabel(selected)} 当前不可用${code}。发送 /model 重新选择。` }
   }
   if (selected.reasoningEffort !== undefined
     && !info.reasoning?.efforts.some(effort => String(effort.id) === selected.reasoningEffort)) {
@@ -1433,8 +1413,131 @@ async function runModelCommand(
     const hint = supported.length > 0
       ? `（可用档位：${supported.join('、')}）`
       : '（该模型无可选 effort 档位）'
-    return { text: `模型 ${selected.provider}/${selected.model} 不支持 effort “${selected.reasoningEffort}”${hint}。发送 /model 重新选择。` }
+    return { ok: false, text: `模型 ${selected.provider}/${selected.model} 不支持 effort “${selected.reasoningEffort}”${hint}。发送 /model 重新选择。` }
   }
+  return { ok: true }
+}
+
+async function runModelCommand(
+  argument: string,
+  llm: LlmRuntime,
+  conversation: ConversationRef,
+  defaults: ModelRouteRef,
+  options: DshDeliveryRuntimeOptions,
+  signal: AbortSignal,
+  eventId: string,
+): Promise<ModelCommandReply> {
+  const current = options.getModelSelection(conversation)
+  const frontDefault: ModelRouteRef = {
+    provider: options.frontProvider ?? defaults.provider,
+    model: options.frontModel ?? defaults.model,
+    ...(options.frontReasoningEffort === undefined ? {} : { reasoningEffort: options.frontReasoningEffort }),
+  }
+  const workerDefault: ModelRouteRef = {
+    provider: options.workerDefaultProvider ?? defaults.provider,
+    model: options.workerDefaultModel ?? defaults.model,
+    ...(options.workerDefaultReasoningEffort === undefined ? {} : { reasoningEffort: options.workerDefaultReasoningEffort }),
+  }
+  const route = toModelRoute(current ?? frontDefault)
+  if (argument === '') {
+    return modelCatalog(
+      llm,
+      conversation,
+      route,
+      current === undefined,
+      eventId,
+      Date.now() + options.modelPickerTtlMs,
+      signal,
+    )
+  }
+  if (argument === 'status') {
+    const workerCurrent = options.getWorkerModelSelection?.(conversation)
+    const frontEffective = current ?? frontDefault
+    const workerEffective = workerCurrent ?? (options.workerDefaultProvider !== undefined && options.workerDefaultModel !== undefined
+      ? workerDefault
+      : current ?? workerDefault)
+    return {
+      text: [
+        '当前双档模型配置：',
+        `- 前台快车道：${routeLabel(frontEffective)}${current === undefined ? '（默认）' : '（已覆盖）'}`,
+        `- 后台 Worker：${routeLabel(workerEffective)}${workerCurrent === undefined ? '（默认）' : '（已覆盖）'}`,
+        '',
+        '用法：/model、/model status、/model front <provider/model> [effort]、/model worker <provider/model> [effort]、/model front reset、/model worker reset、/model reset',
+      ].join('\n'),
+    }
+  }
+  if (argument === 'reset') {
+    const epoch = options.beginModelCommand(conversation)
+    const committed = options.commitModelCommand({ conversation, expectedEpoch: epoch })
+    if (!committed.applied) return { text: '模型选择已被更晚的操作取代，请重新发送 /model。' }
+    const workerCleared = options.clearWorkerModelSelection?.(conversation) ?? false
+    const changed = current !== undefined || workerCleared
+    const frontLabel = routeLabel(frontDefault)
+    const workerLabel = routeLabel(workerDefault)
+    const workerSuffix = workerLabel === frontLabel ? '' : `（后台 Worker：${workerLabel}）`
+    return { text: changed
+      ? `已恢复默认模型 ${frontLabel}${workerSuffix}。\n下一条消息起生效，上下文保留。`
+      : `本会话已在使用默认模型 ${frontLabel}。` }
+  }
+  if (argument === 'worker' || argument.startsWith('worker ')) {
+    const rest = argument.slice('worker'.length).trim()
+    if (rest === '' || rest === 'status') {
+      const workerCurrent = options.getWorkerModelSelection?.(conversation)
+      const effective = workerCurrent ?? workerDefault
+      return { text: `当前后台 Worker 模型：${routeLabel(effective)}${workerCurrent === undefined ? '（默认）' : '（已覆盖）'}。` }
+    }
+    if (rest === 'reset') {
+      if (options.clearWorkerModelSelection === undefined) {
+        return { text: '当前运行环境不支持单独重置后台 Worker 模型。' }
+      }
+      const cleared = options.clearWorkerModelSelection(conversation)
+      return { text: cleared
+        ? `已恢复后台 Worker 默认模型 ${routeLabel(workerDefault)}（新派发的工单起生效）。`
+        : `后台 Worker 已在使用默认模型 ${routeLabel(workerDefault)}。` }
+    }
+    const target = rest.startsWith('use ') ? rest.slice('use '.length).trim() : rest
+    const selected = parseModelUseTarget(target)
+    if (selected === undefined) return { text: '用法：/model worker <provider/model> [effort] 或 /model worker reset' }
+    if (options.setWorkerModelSelection === undefined) {
+      return { text: '当前运行环境不支持单独设置后台 Worker 模型。' }
+    }
+    const valid = await validateModelSelectionRoute(llm, selected, signal)
+    if (!valid.ok) return { text: valid.text }
+    options.setWorkerModelSelection(conversation, selected)
+    return { text: `已将后台 Worker 模型切换为 ${routeLabel(selected)}。\n后续新派发的工单将冻结使用该模型，在途工单不受影响。` }
+  }
+  if (argument === 'front' || argument.startsWith('front ')) {
+    const rest = argument.slice('front'.length).trim()
+    if (rest === '' || rest === 'status') {
+      return { text: `当前前台模型：${routeLabel(route)}${current === undefined ? '（默认）' : '（已覆盖）'}。` }
+    }
+    if (rest === 'reset') {
+      const epoch = options.beginModelCommand(conversation)
+      const committed = options.commitModelCommand({ conversation, expectedEpoch: epoch })
+      if (!committed.applied) return { text: '模型选择已被更晚的操作取代，请重新发送 /model。' }
+      return { text: current !== undefined
+        ? `已恢复前台默认模型 ${routeLabel(frontDefault)}。\n下一条消息起生效，上下文保留。`
+        : `前台已在使用默认模型 ${routeLabel(frontDefault)}。` }
+    }
+    const target = rest.startsWith('use ') ? rest.slice('use '.length).trim() : rest
+    const selected = parseModelUseTarget(target)
+    if (selected === undefined) return { text: '用法：/model front <provider/model> [effort] 或 /model front reset' }
+    const epoch = options.beginModelCommand(conversation)
+    const valid = await validateModelSelectionRoute(llm, selected, signal)
+    if (!valid.ok) return { text: valid.text }
+    const committed = options.commitModelCommand({ conversation, expectedEpoch: epoch, route: selected })
+    if (!committed.applied) return { text: '模型选择已被更晚的操作取代，请重新发送 /model。' }
+    return { text: `已将前台模型切换为 ${routeLabel(selected)}。\n下一条消息起生效，上下文保留。` }
+  }
+  if (!argument.startsWith('use ')) {
+    return { text: '用法：/model、/model status、/model use <provider/model> [effort]、/model front <provider/model> [effort]、/model worker <provider/model> [effort]、/model reset' }
+  }
+  const target = argument.slice('use '.length).trim()
+  const selected = parseModelUseTarget(target)
+  if (selected === undefined) return { text: '用法：/model use <provider/model> [effort]' }
+  const epoch = options.beginModelCommand(conversation)
+  const valid = await validateModelSelectionRoute(llm, selected, signal)
+  if (!valid.ok) return { text: valid.text }
   const same = current !== undefined
     && current.provider === selected.provider
     && current.model === selected.model
@@ -1443,6 +1546,71 @@ async function runModelCommand(
   const committed = options.commitModelCommand({ conversation, expectedEpoch: epoch, route: selected })
   if (!committed.applied) return { text: '模型选择已被更晚的操作取代，请重新发送 /model。' }
   return { text: `已切换到 ${routeLabel(selected)}。\n下一条消息起生效，上下文保留。` }
+}
+
+const DEFAULT_FRONT_FAST_LANE_DENIED_TOOLS: readonly string[] = Object.freeze([
+  'bash',
+  'shell',
+  'edit',
+  'write',
+  'apply_patch',
+  'notebook_edit',
+  'subagent',
+  'automation_propose',
+  'automation_update',
+  'cua_click',
+  'cua_type',
+  'cua_press',
+  'cua_scroll',
+  'cua_drag',
+  'cua_launch',
+  'plugin_create',
+  'plugin_install',
+  'plugin_upgrade',
+])
+
+const FRONT_TICKET_CONTROL_TOOLS = new Set([
+  'ticket_dispatch',
+  'ticket_list',
+  'ticket_followup',
+  'ticket_cancel',
+])
+
+interface ActiveForegroundOwnerTurn {
+  readonly sessionId: string
+  readonly agent: Agent
+  turn: number | undefined
+  readonly tainted: boolean
+  settling: boolean
+  streamDraftEmitted: boolean
+  latestEnvelope: Readonly<InboundEnvelope>
+  outcome: 'processed' | 'not-processed' | undefined
+  readonly settledPromise: Promise<void>
+  readonly resolveSettled: () => void
+}
+
+function resolveFrontFastLaneDeniedTools(
+  config: Readonly<FrontFastLaneConfig>,
+  mountedNames: readonly string[],
+): string[] {
+  const denied = new Set<string>()
+  if (config.allowedTools !== undefined && config.allowedTools.length > 0) {
+    const allowed = new Set([...config.allowedTools, ...FRONT_TICKET_CONTROL_TOOLS])
+    for (const toolName of mountedNames) {
+      if (toolName === 'run_code') continue
+      if (!allowed.has(toolName)) denied.add(toolName)
+    }
+  } else {
+    for (const toolName of DEFAULT_FRONT_FAST_LANE_DENIED_TOOLS) {
+      if (toolName !== 'run_code') denied.add(toolName)
+    }
+  }
+  for (const extra of config.deniedTools ?? []) {
+    if (extra !== 'run_code' && !FRONT_TICKET_CONTROL_TOOLS.has(extra)) {
+      denied.add(extra)
+    }
+  }
+  return [...denied]
 }
 
 function modelCommandFailure(error: unknown): InboundProcessResult {
@@ -2024,6 +2192,7 @@ export class DshDeliveryRuntime implements DeliveryInboundRuntime {
   }
   readonly dispatchControl = 'explicit' as const
   private readonly activeSessionControls = new Map<string, Set<ActiveSessionControl>>()
+  private readonly activeForegroundOwnerTurns = new Map<string, ActiveForegroundOwnerTurn>()
   private readonly configuredAgents = new WeakSet<Agent>()
   private readonly sessionLeases: DeliverySessionLeases
   private disposingReloadCode: ReloadInterruptionFailureCode | undefined
@@ -2041,6 +2210,95 @@ export class DshDeliveryRuntime implements DeliveryInboundRuntime {
   hasActiveSessionControl(sessionId: string): boolean {
     const controls = this.activeSessionControls.get(sessionId)
     return controls !== undefined && controls.size > 0
+  }
+
+  hasActiveForegroundOwnerTurn(sessionId: string): boolean {
+    const active = this.activeForegroundOwnerTurns.get(sessionId)
+    return active !== undefined && active.turn !== undefined && !active.settling && active.agent.status !== 'idle'
+  }
+
+  /**
+   * Inject a clean owner plain-text follow-up into an already-running untainted
+   * foreground owner turn at its next step boundary via `agent.inject()` (`wakeup=false`).
+   * Because `wakeup` is false, a race where the active turn just exited never spawns a
+   * stray unmonitored turn; any unclaimed message is removed from `agent.inbox` and
+   * `'fallback'` is returned so the durable SQLite inbox row runs normally on the next tick.
+   */
+  async trySteerActiveForegroundOwnerTurn(
+    binding: Readonly<ConversationBinding>,
+    envelope: Readonly<InboundEnvelope>,
+    signal?: AbortSignal,
+  ): Promise<'absorbed' | 'fallback'> {
+    if (this.options.busyFrontSteer?.enabled !== true) return 'fallback'
+    if (envelope.kind !== 'text') return 'fallback'
+    if ((envelope.attachments?.length ?? 0) > 0) return 'fallback'
+    const trimmed = envelope.text.trim()
+    if (trimmed === '' || trimmed.startsWith('/')) return 'fallback'
+    if (isUntrustedExternalEnvelope(envelope)) return 'fallback'
+    const activeTurn = this.activeForegroundOwnerTurns.get(binding.sessionId)
+    if (activeTurn === undefined || activeTurn.turn === undefined || activeTurn.tainted || activeTurn.settling || activeTurn.agent.status === 'idle') {
+      return 'fallback'
+    }
+    const steerEventCtx = typeof activeTurn.agent.ctx?.on === 'function' ? activeTurn.agent.ctx : this.ctx
+    const steerMessage = createUserMessage({
+      content: [{ type: 'text', text: envelope.text }],
+      source: {
+        kind: 'delivery',
+        channel: envelope.channel,
+        account: envelope.account,
+        eventId: envelope.eventId,
+        trust: 'untrusted',
+      },
+    })
+    const claimOutcome = await new Promise<'claimed' | 'fallback'>(resolve => {
+      let settled = false
+      const finish = (result: 'claimed' | 'fallback'): void => {
+        if (settled) return
+        settled = true
+        removeClaimed()
+        removeDiscarded()
+        signal?.removeEventListener('abort', onAbort)
+        resolve(result)
+      }
+      const onAbort = (): void => finish('fallback')
+      const removeClaimed = steerEventCtx.on('agent/inbox/claimed', event => {
+        if (event.agent !== activeTurn.agent || event.message.id !== steerMessage.id) return
+        if (activeTurn.turn !== undefined && event.turn === activeTurn.turn) {
+          if (!activeTurn.streamDraftEmitted) {
+            activeTurn.latestEnvelope = envelope
+          }
+          finish('claimed')
+        } else {
+          finish('fallback')
+        }
+      })
+      const removeDiscarded = steerEventCtx.on('agent/inbox/discarded', event => {
+        if (event.agent !== activeTurn.agent || event.message.id !== steerMessage.id) return
+        finish('fallback')
+      })
+      if (signal?.aborted) {
+        finish('fallback')
+        return
+      }
+      signal?.addEventListener('abort', onAbort, { once: true })
+      try {
+        activeTurn.agent.inject(steerMessage)
+      } catch {
+        finish('fallback')
+        return
+      }
+      void activeTurn.settledPromise.then(() => {
+        finish('fallback')
+      })
+    })
+    if (claimOutcome === 'claimed') {
+      await activeTurn.settledPromise
+      return activeTurn.outcome === 'processed' ? 'absorbed' : 'fallback'
+    }
+    try {
+      activeTurn.agent.inbox.remove(steerMessage.id)
+    } catch {}
+    return 'fallback'
   }
 
   private async resumeAgent(
@@ -2860,6 +3118,24 @@ export class DshDeliveryRuntime implements DeliveryInboundRuntime {
         || event.type === 'user/message')) installApprovalStatus()
     })
     await agentPresets?.mount(agentCtx, presetId)
+    const fastLaneConfig = this.options.frontFastLane
+    const frontFastLaneActive = fastLaneConfig?.enabled === true
+      && workerTickets !== undefined
+      && isOwnerFront
+      && !workerTickets.ownsWorkerSession(String(agent.session.id))
+    if (frontFastLaneActive) {
+      const mountedNames = agentCtx.tools.getAll(agent).map(def => def.name)
+      const deniedTools = resolveFrontFastLaneDeniedTools(fastLaneConfig, mountedNames)
+      if (deniedTools.length > 0) {
+        agentCtx.tools.restrict({ deny: deniedTools })
+        const deniedSet = new Set(deniedTools)
+        agentCtx.tools.guard(execution => {
+          if (execution.agent !== agent) return undefined
+          if (!deniedSet.has(execution.name)) return undefined
+          return '前台快车道不直接执行写操作或重工具，请立即调用 ticket_dispatch 派发给后台持久 Worker 执行，然后简短回复主人确认。'
+        })
+      }
+    }
   }
 
   /**
@@ -4715,6 +4991,23 @@ export class DshDeliveryRuntime implements DeliveryInboundRuntime {
         return { outcome: 'not-processed', failureCode: 'inbound-authorization-check-failed', retryable: true }
       }
     }
+    if (command.name === 'tickets' || command.name === 'tasks') {
+      const revoked = authorizationFailure()
+      if (revoked !== undefined) return revoked
+      if (this.options.ownsSession?.(binding.sessionId) === false) {
+        return this.replySessionCommand(binding, envelope, {
+          text: '当前会话非 owner 绑定，无权查看 Ray 持久后台 Worker 票据。',
+          format: 'plain',
+        }, signal, markDispatching)
+      }
+      const workerTickets = this.options.getWorkerTickets?.()
+      return this.replySessionCommand(binding, envelope, {
+        text: workerTickets === undefined
+          ? '当前尚未启用 Ray 持久后台 Worker（assistant-policy.raySelf 未配置 rayHome）。'
+          : workerTickets.formatTicketsCommandReply(),
+        format: 'plain',
+      }, signal, markDispatching)
+    }
     try {
       const agentPresets = this.options.getAgentPresets()
       const presetId = agentPresets === undefined
@@ -4751,21 +5044,6 @@ export class DshDeliveryRuntime implements DeliveryInboundRuntime {
       if (command.name === 'help') {
         return this.replySessionCommand(binding, envelope, {
           text: this.sessionHelp(native),
-          format: 'plain',
-        }, signal, markDispatching)
-      }
-      if (command.name === 'tickets') {
-        if (this.options.ownsSession?.(binding.sessionId) === false) {
-          return this.replySessionCommand(binding, envelope, {
-            text: '当前会话非 owner 绑定，无权查看 Ray 持久后台 Worker 票据。',
-            format: 'plain',
-          }, signal, markDispatching)
-        }
-        const workerTickets = this.options.getWorkerTickets?.()
-        return this.replySessionCommand(binding, envelope, {
-          text: workerTickets === undefined
-            ? '当前尚未启用 Ray 持久后台 Worker（assistant-policy.raySelf 未配置 rayHome）。'
-            : workerTickets.formatTicketsCommandReply(),
           format: 'plain',
         }, signal, markDispatching)
       }
@@ -5025,6 +5303,7 @@ export class DshDeliveryRuntime implements DeliveryInboundRuntime {
     let control: ActiveSessionControl | undefined
     let taskBudget: PausableTaskDeadline | undefined
     let controlledResult: InboundProcessResult
+    const afterLeaseClose: Array<() => void> = []
     try {
       control = this.beginSessionControl(binding.sessionId, lease.signal, allowConcurrentOwner)
       taskBudget = new PausableTaskDeadline(this.options.taskTimeoutMs, () => {
@@ -5047,6 +5326,7 @@ export class DshDeliveryRuntime implements DeliveryInboundRuntime {
         restartContinuation,
         control,
         taskBudget,
+        afterLeaseClose,
       )
     } catch (error) {
       if (control?.command !== undefined && causedByUserCancellation(error)) {
@@ -5063,6 +5343,9 @@ export class DshDeliveryRuntime implements DeliveryInboundRuntime {
       taskBudget?.dispose()
       if (control !== undefined) this.endSessionControl(binding.sessionId, control)
       lease.close()
+      for (const fn of afterLeaseClose) {
+        try { fn() } catch {}
+      }
     }
     if (
       controlledResult.outcome === 'not-processed'
@@ -5110,6 +5393,7 @@ export class DshDeliveryRuntime implements DeliveryInboundRuntime {
     restartContinuation?: RestartRecord,
     activeControl?: ActiveSessionControl,
     taskBudget?: PausableTaskDeadline,
+    afterLeaseClose?: Array<() => void>,
   ): Promise<InboundProcessResult> {
     const fallbackTaskStartedAt = Date.now()
     const plainOwnerBody = isPlainOwnerBody(envelope)
@@ -5358,9 +5642,30 @@ export class DshDeliveryRuntime implements DeliveryInboundRuntime {
     const continuationTask = restartContinuation === undefined ? undefined : restart?.store.getTask(restartContinuation.inboxId)
     if (restartContinuation !== undefined && continuationTask?.model === undefined) throw new Error('assistant-delivery: restart model is not frozen')
     const persistedSelection = restartContinuation === undefined ? this.options.getModelSelection(envelope.conversation) : undefined
-    const requestedRoute = toModelRoute(persistedSelection
+    const workerTickets = this.options.getWorkerTickets?.()
+    const isOwnerFrontSession = (this.options.ownsSession?.(binding.sessionId) ?? true)
+      && !(workerTickets?.ownsWorkerSession(binding.sessionId) ?? false)
+    const frontFastLaneActive = this.options.frontFastLane?.enabled === true
+      && workerTickets !== undefined
+      && isOwnerFrontSession
+      && restartContinuation === undefined
+    const configuredFrontDefault: ModelRouteRef = {
+      provider: this.options.frontProvider ?? this.options.provider,
+      model: this.options.frontModel ?? this.options.model,
+      ...(this.options.frontReasoningEffort !== undefined
+        ? { reasoningEffort: this.options.frontReasoningEffort }
+        : frontFastLaneActive
+          ? { reasoningEffort: 'low' }
+          : {}),
+    }
+    const baseRequested = persistedSelection
       ?? continuationTask?.model ?? prepared?.modelRoute
-      ?? { provider: this.options.provider, model: this.options.model })
+      ?? configuredFrontDefault
+    const requestedRoute = toModelRoute(
+      frontFastLaneActive && baseRequested.reasoningEffort === undefined && persistedSelection === undefined
+        ? { ...baseRequested, reasoningEffort: this.options.frontReasoningEffort ?? 'low' }
+        : baseRequested,
+    )
     const resolvedRoute = await this.resolveExecutionRoute(
       envelope.conversation,
       persistedSelection,
@@ -5389,6 +5694,11 @@ export class DshDeliveryRuntime implements DeliveryInboundRuntime {
     let removeAbort: (() => void) | undefined
     let removeProgress: (() => void) | undefined
     let removeWrapUpPreStep: (() => void) | undefined
+    let removeFastLanePreStep: (() => void) | undefined
+    let removeFastLaneGuard: (() => void) | undefined
+    let removeStreamListener: (() => void) | undefined
+    let registeredActiveTurn: ActiveForegroundOwnerTurn | undefined
+    let autoDispatchedTicket: RayWorkerTicketSnapshot | undefined
     let progressOpen = true
     let restartRun: RestartRun | undefined
     let restartCheckpoint: RestartRecord | undefined
@@ -5633,7 +5943,146 @@ export class DshDeliveryRuntime implements DeliveryInboundRuntime {
         ...(inboundTaintSource !== undefined ? { taintSource: inboundTaintSource } : {}),
         ...(inboundTainted ? { trustTier: 'untrusted-external' as const } : {}),
       } }) : createRestartContinuation({ continuationId: restartContinuation.id, text: restartContinuationText })
-      deliveryTurn = await this.followupTurn(agent, message, claimForegroundTurn, undefined, restartContinuation === undefined ? undefined
+      let resolveActiveTurnSettled!: () => void
+      const activeTurnSettledPromise = new Promise<void>(resolve => {
+        resolveActiveTurnSettled = resolve
+      })
+      if (isOwnerFrontSession && !inboundTainted && restartContinuation === undefined) {
+        registeredActiveTurn = {
+          sessionId: binding.sessionId,
+          agent,
+          turn: undefined,
+          tainted: inboundTainted,
+          settling: false,
+          streamDraftEmitted: false,
+          latestEnvelope: envelope,
+          outcome: undefined,
+          settledPromise: activeTurnSettledPromise,
+          resolveSettled: resolveActiveTurnSettled,
+        }
+        this.activeForegroundOwnerTurns.set(binding.sessionId, registeredActiveTurn)
+      }
+      const origClaimForegroundTurn = claimForegroundTurn
+      const claimForegroundTurnWithSteer = (turn: number): void => {
+        origClaimForegroundTurn(turn)
+        if (registeredActiveTurn !== undefined && registeredActiveTurn.turn === undefined) {
+          registeredActiveTurn.turn = turn
+        }
+      }
+      // Safe final-turn text-stream publishing: ignore reasoning-delta and suppress steps with tool calls.
+      let streamDraftEmitted = false
+      let streamStepTurn: number | undefined
+      let streamStepHadToolCall = false
+      let streamStepBuffer = ''
+      let streamStepStartedAt = 0
+      let streamStepLastEmitAt = 0
+      removeStreamListener = agentEventCtx.on('agent/assistant-stream', ({ agent: streamAgent, frame }) => {
+        if (streamAgent !== agent || !progressOpen || progressTerminal) return
+        if (frame.type === 'start') {
+          const isForegroundStream = foregroundTurns.has(frame.turn)
+            || (foregroundTurn === undefined && currentSessionTurn === frame.turn)
+          if (!isForegroundStream || automaticCompletionTurns.has(frame.turn)) {
+            streamStepTurn = undefined
+            return
+          }
+          streamStepTurn = frame.turn
+          streamStepHadToolCall = false
+          streamStepBuffer = ''
+          streamStepStartedAt = Date.now()
+          streamStepLastEmitAt = 0
+          return
+        }
+        if (streamStepTurn === undefined || streamStepHadToolCall) return
+        if (frame.type === 'chunk') {
+          const chunk = frame.chunk
+          if (chunk.type === 'tool-call-delta'
+            || (chunk.type === 'block-start' && chunk.blockType === 'tool-call')
+            || (chunk.type === 'block-end' && chunk.block.type === 'tool-call')) {
+            streamStepHadToolCall = true
+            return
+          }
+          if (chunk.type === 'text-delta' && chunk.text !== '') {
+            streamStepBuffer += chunk.text
+            const now = Date.now()
+            const crossedThreshold = streamStepBuffer.length >= 120 || (now - streamStepStartedAt) >= 1_500
+            if (crossedThreshold && (now - streamStepLastEmitAt) >= 400) {
+              streamStepLastEmitAt = now
+              streamDraftEmitted = true
+              if (registeredActiveTurn !== undefined) registeredActiveTurn.streamDraftEmitted = true
+              publishProgress({ kind: 'text-stream', text: streamStepBuffer }, 'foreground')
+            }
+          }
+        }
+      })
+
+      let frontTicketActionCalled = false
+      let frontBudgetWrapUpActive = false
+      if (frontFastLaneActive && workerTickets !== undefined && this.options.frontFastLane !== undefined) {
+        const fastLane = this.options.frontFastLane
+        const turnStartedAt = Date.now()
+        const unbindToolObserver = agentEventCtx.on('session/event', (evSession, ev) => {
+          if (evSession !== agent.session || ev.type !== 'tool/call') return
+          if (FRONT_TICKET_CONTROL_TOOLS.has(ev.data.name)) {
+            frontTicketActionCalled = true
+          }
+        })
+        const unbindBudgetGuard = agent.ctx.tools.guard(execution => {
+          if (execution.agent !== agent || !frontBudgetWrapUpActive) return undefined
+          if (FRONT_TICKET_CONTROL_TOOLS.has(execution.name)) return undefined
+          return '前台快车道步数或时长预算已到，请立刻调用 ticket_dispatch 派发给后台持久 Worker，或直接基于已有信息简洁回复主人。'
+        })
+        removeFastLaneGuard = () => {
+          unbindToolObserver()
+          unbindBudgetGuard()
+        }
+        removeFastLanePreStep = agentEventCtx.on('agent/pre-step', async (payload, next) => {
+          const decision = await next()
+          if (decision.kind === 'reject' || payload.signal.aborted || signal.aborted) return decision
+          if (payload.agent !== agent || payload.step <= 1) return decision
+          if (foregroundTurns.size > 0 && !foregroundTurns.has(payload.turn)) return decision
+          if (automaticCompletionTurns.has(payload.turn) || frontTicketActionCalled || autoDispatchedTicket !== undefined) {
+            return decision
+          }
+          const elapsedMs = Date.now() - turnStartedAt
+          const overStep = payload.step >= fastLane.maxSteps
+          const overTime = elapsedMs >= fastLane.maxElapsedMs
+          if (!overStep && !overTime) return decision
+          if (!frontBudgetWrapUpActive) {
+            frontBudgetWrapUpActive = true
+            const notice = createUserMessage({
+              content: [{
+                type: 'text',
+                text: '[前台快车道硬预算提醒：当前前台步数或时长已达上限。请立刻二选一：① 直接基于已有信息简洁回复主人；② 立即调用 ticket_dispatch 将剩余工作派给后台持久 Worker 并回复一句自然确认。本步禁止调用其他工具。]',
+              }],
+              source: {
+                kind: 'assistant-delivery',
+                form: 'notice',
+                summary: 'Fast-lane front step/time budget enforcement notice',
+              },
+            })
+            return { ...decision, messages: [...decision.messages, notice] }
+          }
+          if (payload.step > fastLane.maxSteps || elapsedMs >= fastLane.maxElapsedMs * 2) {
+            try {
+              const objective = inboundText.trim() || '继续完成主人的当前请求'
+              const title = objective.replace(/\s+/gu, ' ').slice(0, 60)
+              autoDispatchedTicket = await workerTickets.dispatchTicket(agent, {
+                title,
+                objective,
+                scopeSummary: '前台超预算自动转交后台持久 Worker',
+              })
+              frontTicketActionCalled = true
+              return { kind: 'reject' }
+            } catch (dispatchError) {
+              this.ctx.logger.warn(
+                `assistant-delivery: fast-lane auto-dispatch failed: ${dispatchError instanceof Error ? dispatchError.message : String(dispatchError)}`,
+              )
+            }
+          }
+          return decision
+        }, { prepend: true })
+      }
+      deliveryTurn = await this.followupTurn(agent, message, claimForegroundTurnWithSteer, undefined, restartContinuation === undefined ? undefined
         : () => admitRestartContinuation(agent, message, { signal,
           authorize: () => {
             this.sessionLeases.assert(String(agent.session.id))
@@ -5682,6 +6131,15 @@ export class DshDeliveryRuntime implements DeliveryInboundRuntime {
         }
         try { this.options.onSessionFlushed?.(binding.sessionId) } catch {}
         signal.throwIfAborted()
+        if (autoDispatchedTicket !== undefined) {
+          const queueNote = autoDispatchedTicket.status === 'queued' && autoDispatchedTicket.queuePosition !== undefined
+            ? `（当前后台已满，排在第 ${autoDispatchedTicket.queuePosition} 位）`
+            : ''
+          const handoffReply = `这件需要多步处理，我已自动转交后台任务「${autoDispatchedTicket.title}」（${autoDispatchedTicket.ticketId}）${queueNote}继续推进，有进展和结果会第一时间告诉你。`
+          assembledText = handoffReply
+          bestEffortText = handoffReply
+          break
+        }
         const cancelled = activeControl?.command
           ?? [...(this.activeSessionControls.get(binding.sessionId) ?? [])].find(c => c.command !== undefined)?.command
         const automaticToolViolation = deliveryTurn !== undefined
@@ -5874,10 +6332,11 @@ export class DshDeliveryRuntime implements DeliveryInboundRuntime {
       // unknown result must never turn the original reply into a claim that
       // the business goal was achieved. A tool-only turn has no reply text.
       if (assembledText.trim() !== '') {
+        const replyEnvelope = streamDraftEmitted ? envelope : (registeredActiveTurn?.latestEnvelope ?? envelope)
         const learning = await this.options.replyCompletedPreferenceTurn(
           agent,
           binding,
-          envelope,
+          replyEnvelope,
           { text: assembledText, format: 'markdown' },
         )
         if (learning === 'unknown') {
@@ -5890,6 +6349,9 @@ export class DshDeliveryRuntime implements DeliveryInboundRuntime {
       signal.throwIfAborted()
       completionPending = true
       acceptanceSucceeded = goalContinuationQuiescent
+      if (registeredActiveTurn !== undefined) {
+        registeredActiveTurn.outcome = 'processed'
+      }
       return { outcome: 'processed' }
     } catch (error) {
       if (causedByUserCancellation(error)) {
@@ -6048,10 +6510,20 @@ export class DshDeliveryRuntime implements DeliveryInboundRuntime {
       )
       return { outcome: 'not-processed', failureCode: 'agent-resume-failed', retryable: true }
     } finally {
+      if (registeredActiveTurn !== undefined) {
+        registeredActiveTurn.settling = true
+        if (registeredActiveTurn.outcome === undefined) registeredActiveTurn.outcome = 'not-processed'
+        if (this.activeForegroundOwnerTurns.get(binding.sessionId) === registeredActiveTurn) {
+          this.activeForegroundOwnerTurns.delete(binding.sessionId)
+        }
+      }
       removeAbort?.()
       removeAcceptanceRequest?.()
       removeProgress?.()
       removeWrapUpPreStep?.()
+      removeFastLanePreStep?.()
+      removeFastLaneGuard?.()
+      removeStreamListener?.()
       progressOpen = false
       let disposed = false
       let maintenanceReady = false
@@ -6132,6 +6604,11 @@ export class DshDeliveryRuntime implements DeliveryInboundRuntime {
           ? { kind: 'completed' } : { kind: 'failed', code: unknownCode })
         // Terminal journal admission precedes the bounded provider drain.
         await drainProgress()
+        if (registeredActiveTurn !== undefined) {
+          const resolveTurn = registeredActiveTurn.resolveSettled
+          if (afterLeaseClose !== undefined) afterLeaseClose.push(resolveTurn)
+          else resolveTurn()
+        }
       }
     }
   }

@@ -2568,6 +2568,8 @@ export class DeliveryStore {
   closeForReload(): void {
     if (this.closed || this.reloading) return
     this.reloading = true
+    this.workerModelSelectionsTableEnsured = false
+    this.continuityHandoffTableEnsured = false
     try { this.database.close() } catch {}
   }
 
@@ -3801,6 +3803,95 @@ export class DeliveryStore {
     `).run(conversationHash(conversation), conversationJson(conversation)).changes === 1
   }
 
+  private workerModelSelectionsTableEnsured = false
+
+  private ensureWorkerModelSelectionsTable(): void {
+    if (this.workerModelSelectionsTableEnsured) return
+    this.database.exec(`
+      CREATE TABLE IF NOT EXISTS conversation_worker_model_selections (
+        conversation_hash TEXT PRIMARY KEY,
+        conversation_json TEXT NOT NULL,
+        provider TEXT NOT NULL,
+        model TEXT NOT NULL,
+        reasoning_effort TEXT,
+        updated_at INTEGER NOT NULL,
+        version INTEGER NOT NULL CHECK (version >= 1)
+      ) STRICT;
+    `)
+    this.workerModelSelectionsTableEnsured = true
+  }
+
+  getWorkerModelSelection(input: ConversationRef): ConversationModelSelection | undefined {
+    this.assertOpen()
+    if (!this.workerModelSelectionsTableEnsured) {
+      const exists = this.database.prepare(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'conversation_worker_model_selections' LIMIT 1",
+      ).get()
+      if (exists === undefined) return undefined
+      this.workerModelSelectionsTableEnsured = true
+    }
+    const conversation = canonicalConversation(input)
+    const row = this.database.prepare(`
+      SELECT provider, model, reasoning_effort, updated_at, version
+      FROM conversation_worker_model_selections
+      WHERE conversation_hash = ? AND conversation_json = ?
+    `).get(conversationHash(conversation), conversationJson(conversation)) as ModelSelectionRow | undefined
+    return row === undefined ? undefined : {
+      provider: row.provider,
+      model: row.model,
+      ...(row.reasoning_effort === null ? {} : { reasoningEffort: row.reasoning_effort }),
+      updatedAt: row.updated_at,
+      version: row.version,
+    }
+  }
+
+  setWorkerModelSelection(
+    input: ConversationRef,
+    route: ModelRouteRef,
+  ): ConversationModelSelection {
+    this.assertOpen()
+    this.ensureWorkerModelSelectionsTable()
+    const conversation = canonicalConversation(input)
+    const provider = modelRoutePart(route.provider, 'provider')
+    const model = modelRoutePart(route.model, 'model')
+    const reasoningEffort = route.reasoningEffort === undefined
+      ? undefined
+      : modelRoutePart(route.reasoningEffort, 'effort')
+    const current = this.getWorkerModelSelection(conversation)
+    if (current?.provider === provider && current.model === model
+      && current.reasoningEffort === reasoningEffort) return current
+    const now = this.now()
+    this.database.prepare(`
+      INSERT INTO conversation_worker_model_selections (
+        conversation_hash, conversation_json, provider, model, reasoning_effort, updated_at, version
+      ) VALUES (?, ?, ?, ?, ?, ?, 1)
+      ON CONFLICT(conversation_hash) DO UPDATE SET
+        conversation_json = excluded.conversation_json,
+        provider = excluded.provider,
+        model = excluded.model,
+        reasoning_effort = excluded.reasoning_effort,
+        updated_at = excluded.updated_at,
+        version = conversation_worker_model_selections.version + 1
+    `).run(conversationHash(conversation), conversationJson(conversation), provider, model, reasoningEffort ?? null, now)
+    return this.getWorkerModelSelection(conversation)!
+  }
+
+  clearWorkerModelSelection(input: ConversationRef): boolean {
+    this.assertOpen()
+    if (!this.workerModelSelectionsTableEnsured) {
+      const exists = this.database.prepare(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'conversation_worker_model_selections' LIMIT 1",
+      ).get()
+      if (exists === undefined) return false
+      this.workerModelSelectionsTableEnsured = true
+    }
+    const conversation = canonicalConversation(input)
+    return this.database.prepare(`
+      DELETE FROM conversation_worker_model_selections
+      WHERE conversation_hash = ? AND conversation_json = ?
+    `).run(conversationHash(conversation), conversationJson(conversation)).changes === 1
+  }
+
   /**
    * Remove one now-invalid persisted effort without replacing a newer model choice.
    *
@@ -4830,6 +4921,78 @@ export class DeliveryStore {
       if (queued.changes !== 1) throw new DeliveryStoreError('conflict', 'inbox queue transition lost a race')
     })
     return this.getInbox(inboxId)!
+  }
+
+  /**
+   * Atomically fold a batch of still-queued owner plain-text inbox rows into the
+   * latest row (preserving its `eventId` as the reply target) and mark absorbed
+   * predecessor rows `processed`. Returns `{ merged: false }` if fewer than 2
+   * rows remain queued or if the combined text would exceed `maxTextBytes`.
+   */
+  coalesceQueuedInboxBatch(inboxIds: readonly string[]): {
+    readonly merged: boolean
+    readonly survivingInboxId?: string
+    readonly absorbedInboxIds?: readonly string[]
+  } {
+    this.assertOpen()
+    if (inboxIds.length <= 1) return { merged: false }
+    return this.transaction(() => {
+      const queued: InboxRecord[] = []
+      for (const id of inboxIds) {
+        const rec = this.getInbox(id)
+        if (rec !== undefined && rec.status === 'queued') queued.push(rec)
+      }
+      if (queued.length <= 1) return { merged: false }
+      const mergedText = queued.map(r => r.envelope.text).join('\n---\n')
+      if (Buffer.byteLength(mergedText, 'utf8') > this.maxTextBytes) {
+        return { merged: false }
+      }
+      const tail = queued[queued.length - 1]!
+      const absorbed = queued.slice(0, -1)
+      const now = this.now()
+      const mergedEnvelope: InboundEnvelope = {
+        ...tail.envelope,
+        text: mergedText,
+        metadata: {
+          ...tail.envelope.metadata,
+          'delivery.coalescedCount': String(queued.length),
+          'delivery.coalescedInboxIds': queued.map(r => r.id).join(','),
+        },
+      }
+      this.database.prepare(
+        "UPDATE inbox_messages SET envelope_json = ?, updated_at = ? WHERE id = ? AND status = 'queued'",
+      ).run(JSON.stringify(mergedEnvelope), now, tail.id)
+      const markAbsorbed = this.database.prepare(`
+        UPDATE inbox_messages
+        SET status = 'processed', next_attempt_at = NULL, claimed_by = NULL,
+            fencing_token = NULL, lease_until = NULL, failure_code = NULL, updated_at = ?
+        WHERE id = ? AND status = 'queued'
+      `)
+      for (const row of absorbed) {
+        markAbsorbed.run(now, row.id)
+      }
+      return {
+        merged: true,
+        survivingInboxId: tail.id,
+        absorbedInboxIds: absorbed.map(r => r.id),
+      }
+    })
+  }
+
+  /**
+   * Atomically mark a still-queued inbox row `processed` after it was absorbed
+   * into an active foreground owner turn via `busyFrontSteer` and that parent
+   * turn completed durably. Returns `true` if transitioned from `queued`.
+   */
+  markQueuedInboxSteeredProcessed(inboxId: string): boolean {
+    this.assertOpen()
+    const now = this.now()
+    return this.database.prepare(`
+      UPDATE inbox_messages
+      SET status = 'processed', next_attempt_at = NULL, claimed_by = NULL,
+          fencing_token = NULL, lease_until = NULL, failure_code = NULL, updated_at = ?
+      WHERE id = ? AND status = 'queued'
+    `).run(now, inboxId).changes === 1
   }
 
   /**

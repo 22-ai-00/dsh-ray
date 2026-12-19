@@ -559,6 +559,7 @@ export class LarkChannelService extends Service {
         .update(JSON.stringify([config.appId, config.domain, appSecret])).digest('hex'),
       showProgress: ux.showProgress,
       progressDetails: ux.progressDetails,
+      progressForegroundDelayMs: ux.progressForegroundDelayMs,
       showBackgroundProgress: ux.showBackgroundProgress,
       statusReactions: ux.statusReactions,
       userQuestionTtlMs: config.userQuestionTtlMs,

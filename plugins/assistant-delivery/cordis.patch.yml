@@ -21,6 +21,17 @@
         agentModel: deepseek-v4-flash
         agentMaxOutputTokens: 8192
         agentMaxAutoContinuationTurns: 2
+        workerProgressIntervalMs: 180000
+        frontFastLane:
+          enabled: true
+          maxSteps: 3
+          maxElapsedMs: 15000
+        inboundCoalesce:
+          enabled: true
+          quietWindowMs: 600
+          maxWaitMs: 2000
+        busyFrontSteer:
+          enabled: true
         modelPickerTtlMs: 900000
         permissionPickerTtlMs: 900000
         toolApprovalTtlMs: 300000

@@ -1056,6 +1056,56 @@ export function extractRayTicketId(session: Session): string | undefined {
   return undefined
 }
 
+const FAST_LANE_SKILL_CATALOG_THRESHOLD_BYTES = 4_096
+const FAST_LANE_SKILL_CATALOG_STUB = '[前台快车道已省略全量技能目录；如需执行技能或多步任务，请调用 ticket_dispatch 派给后台持久 Worker，Worker 拥有完整技能与工具。]'
+
+function isFastLaneFrontAgent(agent: Agent): boolean {
+  try {
+    const tools = agent.ctx?.tools?.getAll?.(agent)
+    if (!Array.isArray(tools) || tools.length === 0) return false
+    const names = new Set(tools.map(t => t.name))
+    return names.has('ticket_dispatch')
+      && !names.has('bash')
+      && !names.has('edit')
+      && !names.has('write')
+  } catch {
+    return false
+  }
+}
+
+function slimOversizedSkillCatalogMessage(message: UserMessage): UserMessage | undefined {
+  const src = message.source as { kind?: unknown } | undefined
+  if (src?.kind !== 'skill-catalog') return undefined
+  const bytes = measureContentBlocksWireBytes(message.content)
+  if (bytes <= FAST_LANE_SKILL_CATALOG_THRESHOLD_BYTES) return undefined
+  return {
+    ...message,
+    content: [{ type: 'text', text: FAST_LANE_SKILL_CATALOG_STUB }],
+  }
+}
+
+function collapseOversizedFrontSkillCatalogOnSurface(session: Session): number {
+  const nodes = [...session.surface.nodes]
+  let collapsed = 0
+  for (const seq of nodes) {
+    const ev = session.eventAt(seq)
+    if (ev?.type !== 'user/message') continue
+    const data = ev.data as { source?: { kind?: unknown }; content?: unknown } | undefined
+    if (data?.source?.kind !== 'skill-catalog') continue
+    const bytes = measureContentBlocksWireBytes(data.content)
+    if (bytes <= FAST_LANE_SKILL_CATALOG_THRESHOLD_BYTES) continue
+    session.append('user/message', {
+      ...ev.data,
+      content: [{ type: 'text', text: FAST_LANE_SKILL_CATALOG_STUB }],
+    }, {
+      surfaceOp: { op: 'replace', startSeq: seq, endSeq: seq },
+      sourceEventSeqs: [seq],
+    })
+    collapsed += 1
+  }
+  return collapsed
+}
+
 export class RayEpisodicRuntime {
   readonly turnsFilePath: string
   readonly databasePath: string
@@ -1254,10 +1304,26 @@ export class RayEpisodicRuntime {
       if (decision.kind === 'reject' || payload.signal?.aborted || this.closed) {
         return decision
       }
+      let effectiveMessages = decision.messages
+      if (agent !== undefined && isFastLaneFrontAgent(agent)) {
+        try {
+          collapseOversizedFrontSkillCatalogOnSurface(agent.session)
+        } catch { /* best-effort fast-lane surface catalog slimming */ }
+        let slimmedAny = false
+        const nextMessages = effectiveMessages.map(msg => {
+          const slimmed = slimOversizedSkillCatalogMessage(msg)
+          if (slimmed !== undefined) {
+            slimmedAny = true
+            return slimmed
+          }
+          return msg
+        })
+        if (slimmedAny) effectiveMessages = nextMessages
+      }
       if (payload.step === 1 && agent !== undefined && this.isSessionOrAgentEligible(agent, agent.session)) {
         let query = ''
-        for (let i = decision.messages.length - 1; i >= 0; i -= 1) {
-          const humanText = extractHumanMessageText(decision.messages[i])
+        for (let i = effectiveMessages.length - 1; i >= 0; i -= 1) {
+          const humanText = extractHumanMessageText(effectiveMessages[i])
           if (humanText !== '') {
             query = humanText
             break
@@ -1284,12 +1350,15 @@ export class RayEpisodicRuntime {
                 : {}),
             },
           })
-          const firstHumanIdx = decision.messages.findIndex(m => isHumanUserMessage(m as never))
+          const firstHumanIdx = effectiveMessages.findIndex(m => isHumanUserMessage(m as never))
           const messages: UserMessage[] = firstHumanIdx < 0
-            ? [recallMsg, ...decision.messages]
-            : [...decision.messages.slice(0, firstHumanIdx), recallMsg, ...decision.messages.slice(firstHumanIdx)]
+            ? [recallMsg, ...effectiveMessages]
+            : [...effectiveMessages.slice(0, firstHumanIdx), recallMsg, ...effectiveMessages.slice(firstHumanIdx)]
           return { ...decision, messages }
         }
+      }
+      if (effectiveMessages !== decision.messages) {
+        return { ...decision, messages: effectiveMessages }
       }
       return decision
     }, { prepend: true }))

@@ -1755,7 +1755,7 @@ export class AssistantPolicyService extends Service {
       : ['skill_run', 'skill_status'].includes(definition.name) ? 'dsh-ray-assistant-skills'
       : ['ray_read_self', 'ray_evolve_self', 'ray_propose_kernel_change', 'capability_catalog'].includes(definition.name) ? ['dsh-ray-assistant-policy', 'AssistantPolicyService']
       : ['ray_plugin_stage_trial', 'ray_plugin_promote', 'ray_plugin_rollback', 'ray_plugin_reverify', 'ray_plugin_list'].includes(definition.name) ? ['dsh-ray-plugin-control-plane', 'PluginControlPlaneService', 'dsh-ray-stateful-hotplug', 'RayStatefulHotplugService']
-      : ['ray_owner_veto', 'ray_home_import', 'ray_teach_export', 'ray_teach_import', 'ticket_dispatch', 'ticket_list', 'ticket_followup', 'ticket_handback'].includes(definition.name) ? ['dsh-ray-assistant-delivery', 'AssistantDeliveryService']
+      : ['ray_owner_veto', 'ray_home_import', 'ray_teach_export', 'ray_teach_import', 'ticket_dispatch', 'ticket_list', 'ticket_followup', 'ticket_cancel', 'ticket_handback'].includes(definition.name) ? ['dsh-ray-assistant-delivery', 'AssistantDeliveryService']
       : undefined
     if (expectedCaller !== undefined) {
       if (!(Array.isArray(expectedCaller)

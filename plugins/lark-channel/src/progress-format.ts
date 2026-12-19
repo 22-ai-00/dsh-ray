@@ -19,6 +19,7 @@ const TOOL_LABELS: Readonly<Record<string, string>> = {
   ticket_dispatch: '派发后台任务',
   ticket_list: '查看后台任务列表',
   ticket_followup: '跟进后台任务',
+  ticket_cancel: '取消后台任务',
   ticket_handback: '回传后台任务结果',
   // Memory & episodes
   memory_search: '搜索个人记忆',

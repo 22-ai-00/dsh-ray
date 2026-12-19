@@ -194,11 +194,13 @@ import {
 } from './types.js'
 import type {
   ActiveOwnerDmTarget,
+  BusyFrontSteerConfig,
   ConfigCategoryId,
   ConfigPickerActionInput,
   ConfigPickerActionResult,
   ConfigPickerIntent,
   ConversationBinding,
+  ConversationModelSelection,
   ConversationRef,
   DeliveryAdapter,
   DeadLetterResolutionResult,
@@ -215,8 +217,11 @@ import type {
   DeliveryPreferencePrincipalAttestation,
   DeliveryPreferenceTurnAttestation,
   DeliveryProgressIntent,
+  DeliveryProgressUpdate,
   DeliveryPresentationUpdate,
   DeliveryToolApprovalRequest,
+  FrontFastLaneConfig,
+  InboundCoalesceConfig,
   DeliveryUserQuestionOutcome,
   DeliveryUserQuestionRequest,
   DeliveryInboundIntakeObserver,
@@ -584,10 +589,20 @@ export interface Config {
   policyRef?: string
   agentProvider?: string
   agentModel?: string
+  frontAgentProvider?: string
+  frontAgentModel?: string
+  frontAgentReasoningEffort?: string
+  workerAgentProvider?: string
+  workerAgentModel?: string
+  workerAgentReasoningEffort?: string
   agentMaxOutputTokens?: number
   agentMaxAutoContinuationTurns?: number
   /** Opt-in foreground wait for an armed native goal round driver. Zero disables it. */
   agentGoalContinuationTimeoutMs?: number
+  workerProgressIntervalMs?: number
+  frontFastLane?: Partial<FrontFastLaneConfig>
+  inboundCoalesce?: Partial<InboundCoalesceConfig>
+  busyFrontSteer?: Partial<BusyFrontSteerConfig>
   modelPickerTtlMs?: number
   permissionPickerTtlMs?: number
   configPickerTtlMs?: number
@@ -987,9 +1002,31 @@ const configSchema = Schema.object({
   policyRef: Schema.string().min(1).default('owner-dm'),
   agentProvider: Schema.string().min(1).default('deepseek-official'),
   agentModel: Schema.string().min(1).default('deepseek-v4-flash'),
+  frontAgentProvider: Schema.string().min(1),
+  frontAgentModel: Schema.string().min(1),
+  frontAgentReasoningEffort: Schema.string().min(1),
+  workerAgentProvider: Schema.string().min(1),
+  workerAgentModel: Schema.string().min(1),
+  workerAgentReasoningEffort: Schema.string().min(1),
   agentMaxOutputTokens: Schema.number().step(1).min(1).default(8_192),
   agentMaxAutoContinuationTurns: Schema.number().step(1).min(0).max(8).default(2),
   agentGoalContinuationTimeoutMs: Schema.number().step(1).min(0).max(300_000).default(0),
+  workerProgressIntervalMs: Schema.number().step(1).min(0).max(3_600_000).default(180_000),
+  frontFastLane: Schema.object({
+    enabled: Schema.boolean().default(false),
+    maxSteps: Schema.number().step(1).min(1).max(64).default(3),
+    maxElapsedMs: Schema.number().step(1).min(1_000).max(600_000).default(15_000),
+    allowedTools: Schema.array(Schema.string().min(1)),
+    deniedTools: Schema.array(Schema.string().min(1)),
+  }),
+  inboundCoalesce: Schema.object({
+    enabled: Schema.boolean().default(false),
+    quietWindowMs: Schema.number().step(1).min(0).max(10_000).default(600),
+    maxWaitMs: Schema.number().step(1).min(0).max(30_000).default(2_000),
+  }),
+  busyFrontSteer: Schema.object({
+    enabled: Schema.boolean().default(false),
+  }),
   modelPickerTtlMs: Schema.number().step(1).min(60_000).max(86_400_000).default(900_000),
   permissionPickerTtlMs: Schema.number().step(1).min(60_000).max(86_400_000).default(900_000),
   configPickerTtlMs: Schema.number().step(1).min(60_000).max(86_400_000).default(900_000),
@@ -1599,6 +1636,19 @@ export class AssistantDeliveryService extends Service {
   private readonly continuityBackgroundFlights = new Set<Promise<void>>()
   private readonly coldContinuityRevisionCache = new Map<string, { revision: string; needsRollover: boolean }>()
   private readonly pendingHandoffFlushSessions = new Set<string>()
+  private readonly pendingCoalesceBatches = new Map<string, {
+    bindingId: string
+    sessionId: string
+    firstAt: number
+    deadlineAt: number
+    timer: ReturnType<typeof setTimeout>
+    inboxIds: string[]
+  }>()
+  private readonly steerFlights = new Set<Promise<void>>()
+  private readonly steeringSessions = new Map<string, number>()
+  private kickTickTimer: ReturnType<typeof setTimeout> | undefined
+  private tickPending = false
+  private activeDeliveryRuntime: DshDeliveryRuntime | undefined
   private continuityController = new AbortController()
   private startupContinuitySweepScheduled = false
   private startupContinuitySweepDone = false
@@ -1788,9 +1838,14 @@ export class AssistantDeliveryService extends Service {
           defaultAgentPreset: config.defaultAgentPreset,
           defaultProvider: config.agentProvider,
           defaultModel: config.agentModel,
+          ...(config.workerAgentProvider === undefined ? {} : { workerDefaultProvider: config.workerAgentProvider }),
+          ...(config.workerAgentModel === undefined ? {} : { workerDefaultModel: config.workerAgentModel }),
+          ...(config.workerAgentReasoningEffort === undefined ? {} : { workerDefaultReasoningEffort: config.workerAgentReasoningEffort }),
           maxOutputTokens: config.agentMaxOutputTokens,
+          progressHeartbeatMs: config.workerProgressIntervalMs,
           getAgentPresets: () => this.context.get('agentPresets'),
           getModelSelection: conversation => this.deliveryStore.getModelSelection(conversation),
+          getWorkerModelSelection: conversation => this.deliveryStore.getWorkerModelSelection(conversation),
           isOwnerSessionAgent: agent => this.isOwnerSessionAgent(agent),
           getRaySelf: () => this.raySelfRuntime(),
           resolveWritableRootsForDispatch: (frontAgent, binding) => {
@@ -1819,6 +1874,7 @@ export class AssistantDeliveryService extends Service {
             ])]
           },
           publishNarration: ticket => this.publishWorkerTicketNarration(ticket),
+          onWorkerProgress: (ticket, update) => this.publishWorkerTicketProgress(ticket, update),
           wakeFrontOnHandback: ticket => this.scheduleHandbackFrontWake(ticket),
           onTicketUpdated: ticket => this.syncWorkerTicketToMirrors(ticket),
           warn: message => this.context.logger.warn(message),
@@ -2076,12 +2132,21 @@ export class AssistantDeliveryService extends Service {
           if (this.config.schedulerEnabled) void this.tick().catch(() => {})
           return
         }
-        if (settled.outcome === 'processed' && settled.bindingId !== undefined) {
-          this.schedulePostTurnContinuityCheck(settled.bindingId)
+        if (settled.outcome === 'processed') {
+          if (settled.bindingId !== undefined) {
+            this.schedulePostTurnContinuityCheck(settled.bindingId)
+          }
+          this.kickTick()
         }
       },
       blockedSessions: () => {
         const blocked = new Set<string>()
+        for (const batch of this.pendingCoalesceBatches.values()) {
+          blocked.add(batch.sessionId)
+        }
+        for (const sessionId of this.steeringSessions.keys()) {
+          blocked.add(sessionId)
+        }
         if (this.restartStore === undefined) return blocked
         for (const req of this.restartStore.listRequests({ statuses: ['resuming'], limit: 100 })) {
           const task = this.restartStore.getTask(req.inboxId)
@@ -2153,6 +2218,17 @@ export class AssistantDeliveryService extends Service {
         isOwnerSessionAgent: agent => this.isOwnerSessionAgent(agent),
         readOwnerApprovalStatus: agent => this.readOwnerApprovalStatus(agent),
         provider: config.agentProvider, model: config.agentModel, maxOutputTokens: config.agentMaxOutputTokens,
+        ...(config.frontAgentProvider === undefined ? {} : { frontProvider: config.frontAgentProvider }),
+        ...(config.frontAgentModel === undefined ? {} : { frontModel: config.frontAgentModel }),
+        ...(config.frontAgentReasoningEffort === undefined ? {} : { frontReasoningEffort: config.frontAgentReasoningEffort }),
+        ...(config.workerAgentProvider === undefined ? {} : { workerDefaultProvider: config.workerAgentProvider }),
+        ...(config.workerAgentModel === undefined ? {} : { workerDefaultModel: config.workerAgentModel }),
+        ...(config.workerAgentReasoningEffort === undefined ? {} : { workerDefaultReasoningEffort: config.workerAgentReasoningEffort }),
+        frontFastLane: config.frontFastLane as FrontFastLaneConfig,
+        busyFrontSteer: config.busyFrontSteer as BusyFrontSteerConfig,
+        getWorkerModelSelection: conversation => this.deliveryStore.getWorkerModelSelection(conversation),
+        setWorkerModelSelection: (conversation, route) => this.deliveryStore.setWorkerModelSelection(conversation, route),
+        clearWorkerModelSelection: conversation => this.deliveryStore.clearWorkerModelSelection(conversation),
         maxAutoContinuationTurns: config.agentMaxAutoContinuationTurns,
         taskTimeoutMs: config.agentTaskTimeoutMs,
         goalContinuationTimeoutMs: config.agentGoalContinuationTimeoutMs,
@@ -2241,12 +2317,16 @@ export class AssistantDeliveryService extends Service {
           ...(reply.permissionPicker === undefined ? {} : { permissionPicker: reply.permissionPicker }),
         }) },
       })
+      this.activeDeliveryRuntime = deliveryRuntime
       const unregister = this.registerInboundRuntime(deliveryRuntime)
       void this.drainModelSelectionSettlements().catch(() => {})
       void this.workerTickets?.recoverUnfinishedTickets().catch(error => {
         this.context.logger.warn(`assistant-delivery: worker ticket recovery failed: ${String(error)}`)
       })
-      return unregister
+      return () => {
+        if (this.activeDeliveryRuntime === deliveryRuntime) this.activeDeliveryRuntime = undefined
+        unregister()
+      }
     })
     // Register behind Policy's risk reviewer, but before the generic Web remote.
     // A plain approval/request listener can be starved by an earlier remote
@@ -6721,6 +6801,12 @@ export class AssistantDeliveryService extends Service {
         targetBinding = await this.maybeRolloverBindingBeforeTurn(binding, recoverySignal)
       }
       record = this.deliveryStore.queueInbox(record.id, targetBinding.id)
+      if (this.launchBusyFrontSteerIfEligible(targetBinding, envelope, record.id)) {
+        this.flushCoalesceBatch(targetBinding.id)
+      } else if (!this.scheduleInboundCoalesceIfEligible(targetBinding, envelope, record.id)) {
+        this.flushCoalesceBatch(targetBinding.id)
+        this.kickTick()
+      }
       return { duplicate: accepted.duplicate, inboxId: record.id, status: record.status }
     })
   }
@@ -9373,10 +9459,12 @@ export class AssistantDeliveryService extends Service {
         : { permissionPicker: input.permissionPicker }),
       replyToEventId: input.replyToEventId,
     }
-    return input.interruptedInboxId === undefined
+    const record = input.interruptedInboxId === undefined
       ? this.deliveryStore.enqueue(intent)
       : this.deliveryStore.enqueueInterruptedInboxNotice({ inboxId: input.interruptedInboxId,
         binding, intent })
+    this.kickTick()
+    return record
   }
 
   /**
@@ -10685,12 +10773,203 @@ export class AssistantDeliveryService extends Service {
     }
   }
 
+  getWorkerModelSelection(conversation: ConversationRef): ConversationModelSelection | undefined {
+    this.assertActive()
+    return this.deliveryStore.getWorkerModelSelection(conversation)
+  }
+
+  setWorkerModelSelection(conversation: ConversationRef, route: ModelRouteRef): ConversationModelSelection {
+    this.assertActive()
+    return this.deliveryStore.setWorkerModelSelection(conversation, route)
+  }
+
+  clearWorkerModelSelection(conversation: ConversationRef): boolean {
+    this.assertActive()
+    return this.deliveryStore.clearWorkerModelSelection(conversation)
+  }
+
+  private kickTick(): void {
+    if (!this.active || this.timer === undefined) return
+    if (this.tickFlight !== undefined) {
+      this.tickPending = true
+      return
+    }
+    if (this.kickTickTimer !== undefined) return
+    this.kickTickTimer = setTimeout(() => {
+      this.kickTickTimer = undefined
+      if (!this.active || this.timer === undefined) return
+      void this.tick().catch(() => {})
+    }, 0)
+    this.kickTickTimer.unref?.()
+  }
+
+  private isInboundCoalesceActive(): boolean {
+    const cfg = this.config.inboundCoalesce as InboundCoalesceConfig
+    return cfg.enabled && cfg.quietWindowMs > 0
+  }
+
+  private isCleanOwnerPlainTextEnvelope(
+    binding: Readonly<ConversationBinding>,
+    envelope: Readonly<InboundEnvelope>,
+  ): boolean {
+    if (envelope.kind !== 'text') return false
+    if ((envelope.attachments?.length ?? 0) > 0) return false
+    const trimmed = envelope.text.trim()
+    if (trimmed === '' || trimmed.startsWith('/')) return false
+    if (envelope.metadata?.senderIsBot === 'true') return false
+    if (envelope.metadata?.['lark.isForwarded'] === 'true') return false
+    const rawType = envelope.metadata?.['lark.rawContentType'] ?? envelope.metadata?.rawContentType
+    if (rawType === 'merge_forward' || rawType === 'interactive' || rawType === 'file'
+      || rawType === 'folder' || rawType === 'audio' || rawType === 'video' || rawType === 'sticker') {
+      return false
+    }
+    const principal = this.deliveryStore.getPrincipal(binding.principal)
+    if (principal?.status !== 'active' || principal.role !== 'owner') return false
+    return true
+  }
+
+  private isCoalesceEligibleEnvelope(
+    binding: Readonly<ConversationBinding>,
+    envelope: Readonly<InboundEnvelope>,
+  ): boolean {
+    if (!this.isCleanOwnerPlainTextEnvelope(binding, envelope)) return false
+    if (this.activeDeliveryRuntime?.hasActiveForegroundOwnerTurn(binding.sessionId) === true) return false
+    return true
+  }
+
+  private launchBusyFrontSteerIfEligible(
+    binding: Readonly<ConversationBinding>,
+    envelope: Readonly<InboundEnvelope>,
+    inboxId: string,
+  ): boolean {
+    const steerCfg = this.config.busyFrontSteer as BusyFrontSteerConfig | undefined
+    if (steerCfg?.enabled !== true) return false
+    const runtime = this.activeDeliveryRuntime
+    if (runtime === undefined || !runtime.hasActiveForegroundOwnerTurn(binding.sessionId)) return false
+    if (!this.isCleanOwnerPlainTextEnvelope(binding, envelope)) return false
+    const sid = binding.sessionId
+    this.steeringSessions.set(sid, (this.steeringSessions.get(sid) ?? 0) + 1)
+    let outcome: 'absorbed' | 'fallback' = 'fallback'
+    let flight!: Promise<void>
+    flight = (async () => {
+      try {
+        outcome = await runtime.trySteerActiveForegroundOwnerTurn(binding, envelope)
+        if (outcome === 'absorbed' && this.active) {
+          this.deliveryStore.markQueuedInboxSteeredProcessed(inboxId)
+        }
+      } catch (error) {
+        this.context.logger.warn(`assistant-delivery: busy-front steer failed: ${String(error)}`)
+      } finally {
+        const remaining = (this.steeringSessions.get(sid) ?? 1) - 1
+        if (remaining <= 0) this.steeringSessions.delete(sid)
+        else this.steeringSessions.set(sid, remaining)
+        this.steerFlights.delete(flight)
+        if ((remaining <= 0 || outcome !== 'absorbed') && this.active) {
+          this.kickTick()
+        }
+      }
+    })()
+    this.steerFlights.add(flight)
+    return true
+  }
+
+  private scheduleInboundCoalesceIfEligible(
+    binding: Readonly<ConversationBinding>,
+    envelope: Readonly<InboundEnvelope>,
+    inboxId: string,
+  ): boolean {
+    if (!this.isInboundCoalesceActive()) return false
+    if (!this.isCoalesceEligibleEnvelope(binding, envelope)) return false
+    const cfg = this.config.inboundCoalesce as InboundCoalesceConfig
+    const now = Date.now()
+    const existing = this.pendingCoalesceBatches.get(binding.id)
+    if (existing !== undefined) {
+      clearTimeout(existing.timer)
+      if (!existing.inboxIds.includes(inboxId)) existing.inboxIds.push(inboxId)
+      const nextDeadline = Math.min(now + cfg.quietWindowMs, existing.firstAt + cfg.maxWaitMs)
+      existing.deadlineAt = nextDeadline
+      const delay = Math.max(0, nextDeadline - now)
+      existing.timer = setTimeout(() => {
+        this.flushCoalesceBatch(binding.id)
+        this.kickTick()
+      }, delay)
+      existing.timer.unref?.()
+      return true
+    }
+    const deadlineAt = Math.min(now + cfg.quietWindowMs, now + cfg.maxWaitMs)
+    const delay = Math.max(0, deadlineAt - now)
+    const timer = setTimeout(() => {
+      this.flushCoalesceBatch(binding.id)
+      this.kickTick()
+    }, delay)
+    timer.unref?.()
+    this.pendingCoalesceBatches.set(binding.id, {
+      bindingId: binding.id,
+      sessionId: binding.sessionId,
+      firstAt: now,
+      deadlineAt,
+      timer,
+      inboxIds: [inboxId],
+    })
+    return true
+  }
+
+  private flushCoalesceBatch(bindingId: string): void {
+    const batch = this.pendingCoalesceBatches.get(bindingId)
+    if (batch === undefined) return
+    clearTimeout(batch.timer)
+    this.pendingCoalesceBatches.delete(bindingId)
+    if (!this.active || batch.inboxIds.length <= 1) return
+    try {
+      this.deliveryStore.coalesceQueuedInboxBatch(batch.inboxIds)
+    } catch (error) {
+      this.context.logger.warn(`assistant-delivery: inbound coalesce batch merge failed: ${String(error)}`)
+    }
+  }
+
+  private async publishWorkerTicketProgress(
+    ticket: Readonly<RayWorkerTicketSnapshot>,
+    update: DeliveryProgressUpdate,
+  ): Promise<void> {
+    if (!this.active) return
+    const binding = this.resolveWakeBindingForTicket(ticket)
+    if (binding === undefined) return
+    const eventId = `worker:${ticket.ticketId}`
+    try { this.progressAttentionAudit.record({ bindingId: binding.id, eventId, origin: 'worker', update }) }
+    catch { this.progressAttentionAuditFailures += 1 }
+    const adapter = this.registry.get(binding.conversation.channel, binding.conversation.account)
+    await adapter?.progress?.({
+      bindingId: binding.id,
+      target: { conversation: binding.conversation, principal: binding.principal },
+      eventId,
+      update,
+      origin: 'worker',
+    })
+  }
+
+  private projectTicketForMirror(
+    ticket: Readonly<RayWorkerTicketSnapshot>,
+  ): Readonly<RayWorkerTicketSnapshot> {
+    if (ticket.status === 'running' || ticket.status === 'completed'
+      || ticket.status === 'handed_back' || ticket.status === 'failed') {
+      return ticket
+    }
+    const mappedStatus: RayWorkerTicketSnapshot['status'] = ticket.status === 'cancelled'
+      ? 'failed'
+      : 'running'
+    return Object.freeze({
+      ...ticket,
+      status: mappedStatus,
+    })
+  }
+
   private syncWorkerTicketToMirrors(ticket: Readonly<RayWorkerTicketSnapshot>): void {
     if (!this.active) return
+    const projected = this.projectTicketForMirror(ticket)
     for (const mirror of [this.workItemsMirror, this.goalsMirror]) {
       if (mirror === undefined || typeof mirror.syncRayWorkerTicket !== 'function') continue
       try {
-        mirror.syncRayWorkerTicket(ticket)
+        mirror.syncRayWorkerTicket(projected)
       } catch {
         // Mirror sync failures must never disrupt worker ticket persistence or narration.
       }
@@ -11110,6 +11389,10 @@ export class AssistantDeliveryService extends Service {
     if (this.tickFlight !== undefined) return await this.tickFlight
     const flight = this.runTick().finally(() => {
       if (this.tickFlight === flight) this.tickFlight = undefined
+      if (this.tickPending && this.active && this.acceptingAdmissions && this.timer !== undefined) {
+        this.tickPending = false
+        this.kickTick()
+      }
     })
     this.tickFlight = flight
     await flight
@@ -11186,6 +11469,7 @@ export class AssistantDeliveryService extends Service {
       Promise.allSettled(this.convergeFlights.values()),
       Promise.allSettled(this.continuityRolloverFlights.values()),
       Promise.allSettled(this.continuityBackgroundFlights),
+      Promise.allSettled(this.steerFlights),
       this.drainHandbackWakes(),
     ])
     while (
@@ -11196,9 +11480,13 @@ export class AssistantDeliveryService extends Service {
         || this.convergeFlights.size > 0
         || this.continuityRolloverFlights.size > 0
         || this.continuityBackgroundFlights.size > 0
+        || this.steerFlights.size > 0
       )
     ) {
       await this.drainHandbackWakes()
+      if (this.steerFlights.size > 0) {
+        await Promise.allSettled(this.steerFlights)
+      }
       if (this.handbackWakeFlights.size > 0) {
         await Promise.all(this.handbackWakeFlights)
       }
@@ -12374,10 +12662,18 @@ export class AssistantDeliveryService extends Service {
 
   private clearSchedulerTimers(): void {
     if (this.timer !== undefined) clearInterval(this.timer)
+    if (this.kickTickTimer !== undefined) clearTimeout(this.kickTickTimer)
+    for (const batch of this.pendingCoalesceBatches.values()) {
+      clearTimeout(batch.timer)
+    }
+    this.pendingCoalesceBatches.clear()
+    this.steeringSessions.clear()
     if (this.modelSelectionRetryTimer !== undefined) clearTimeout(this.modelSelectionRetryTimer)
     if (this.workflowTraceRetryTimer !== undefined) clearTimeout(this.workflowTraceRetryTimer)
     if (this.preferenceProjectionRetryTimer !== undefined) clearTimeout(this.preferenceProjectionRetryTimer)
     this.timer = undefined
+    this.kickTickTimer = undefined
+    this.tickPending = false
     this.modelSelectionRetryTimer = undefined
     this.workflowTraceRetryTimer = undefined
     this.preferenceProjectionRetryTimer = undefined
