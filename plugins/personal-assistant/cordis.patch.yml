@@ -625,6 +625,15 @@
           snapshotLimit: 20
           snapshotMaxBytes: 8192
           snapshotMaxTokens: 2048
+          frontSnapshotLimit: 10
+          frontSnapshotMaxBytes: 3072
+          frontSnapshotMaxTokens: 768
+          workerPreparedCompaction:
+            enabled: true
+            prepareRatio: 0.78
+            retainTailNodes: 6
+            waitTimeoutMs: 8000
+            summaryStrategy: llm-with-fallback
           defaultProposalTtlMs: 900000
           maxImportRecords: 100
           reconcileIntervalMs: 15000
