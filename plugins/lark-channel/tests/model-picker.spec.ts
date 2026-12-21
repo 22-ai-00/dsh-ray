@@ -78,4 +78,27 @@ describe('signed Lark model-picker actions', () => {
     const unicodeToken = signLarkModelPickerAction(secret, unicodeBounded)
     expect(verifyLarkModelPickerAction(secret, unicodeToken, 1_000)).toEqual(unicodeBounded)
   })
+
+  test('round-trips optional dual-model target and target-switch action while rejecting invalid targets', () => {
+    const workerSwitch: LarkModelPickerActionPayload = {
+      ...payload,
+      action: 'target',
+      target: 'worker',
+    }
+    const token = signLarkModelPickerAction(secret, workerSwitch)
+    expect(verifyLarkModelPickerAction(secret, token, 1_000)).toEqual(workerSwitch)
+
+    const frontConfirm: LarkModelPickerActionPayload = {
+      ...payload,
+      action: 'confirm',
+      target: 'front',
+    }
+    expect(verifyLarkModelPickerAction(secret, signLarkModelPickerAction(secret, frontConfirm), 1_000))
+      .toEqual(frontConfirm)
+
+    expect(() => signLarkModelPickerAction(secret, {
+      ...payload,
+      target: 'other' as unknown as 'front',
+    })).toThrowError(expect.objectContaining<Partial<LarkModelPickerError>>({ code: 'invalid' }))
+  })
 })

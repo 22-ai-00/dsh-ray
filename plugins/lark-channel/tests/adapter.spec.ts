@@ -10,6 +10,8 @@ import type {
   InboxStatus,
   InboundEnvelope,
   ModelPickerState,
+  ModelSelectionResult,
+  ModelSelectionTerminalResult,
   OutboundIntent,
 } from '@dsh-ray/assistant-delivery'
 import type {
@@ -1698,6 +1700,174 @@ describe('Lark delivery adapter', () => {
       replyTo: 'om_in', requestKey: 'reply-1:model-picker-fallback',
     })
     expect(transport.addReaction).toHaveBeenCalledWith('om_in', 'DONE')
+  })
+
+  test('supports dual-model front/worker switching and independent two-step confirmation inside one card', async () => {
+    const dualPicker = {
+      ...modelPicker,
+      operationId: 'model-picker-dual',
+      current: { provider: 'codex-subscription', model: 'mini' },
+      workerCurrent: { provider: 'claude-subscription', model: 'sonnet', reasoningEffort: 'high' },
+      initialTarget: 'front' as const,
+    }
+    const drafts: { front?: ModelPickerState; worker?: ModelPickerState } = {}
+    const settlements: { front?: ModelSelectionResult; worker?: ModelSelectionResult } = {}
+    const waiters = new Map<string, (result: ModelSelectionTerminalResult) => void>()
+
+    const transport = new FakeTransport()
+    const loadModelPicker = vi.fn(() => dualPicker)
+    const loadModelPickerSlots = vi.fn(() => ({
+      front: {
+        ...(drafts.front === undefined ? {} : { draft: drafts.front }),
+        ...(settlements.front === undefined ? {} : { settlement: settlements.front }),
+      },
+      worker: {
+        ...(drafts.worker === undefined ? {} : { draft: drafts.worker }),
+        ...(settlements.worker === undefined ? {} : { settlement: settlements.worker }),
+      },
+    }))
+    const advanceModelPicker = vi.fn((input: {
+      target?: 'front' | 'worker'
+      expected: ModelPickerState
+      next: Omit<ModelPickerState, 'revision'>
+    }) => {
+      const slot = input.target ?? 'front'
+      const existing = drafts[slot]
+      if (existing !== undefined && (existing.revision !== input.expected.revision
+        || existing.provider !== input.expected.provider || existing.model !== input.expected.model
+        || existing.reasoningEffort !== input.expected.reasoningEffort)) {
+        return { applied: false, state: existing }
+      }
+      const nextState: ModelPickerState = { ...input.next, revision: (existing?.revision ?? 0) + 1 }
+      drafts[slot] = nextState
+      return { applied: true, state: nextState }
+    })
+    const settleModelSelection = vi.fn((input: { target?: 'front' | 'worker' }) => {
+      const slot = input.target ?? 'front'
+      settlements[slot] = { status: 'pending' }
+      return { status: 'pending' as const }
+    })
+    const awaitModelSelection = vi.fn((input: { target?: 'front' | 'worker' }) => {
+      const slot = input.target ?? 'front'
+      return new Promise<ModelSelectionTerminalResult>(resolve => {
+        waiters.set(slot, result => {
+          settlements[slot] = result
+          resolve(result)
+        })
+      })
+    })
+    const adapter = new LarkDeliveryAdapter({
+      account: 'primary-bot', tenant: 'tenant-a', requireMentionInGroups: true,
+      maxTextBytes: 65_536, staleAfterMs: 60_000,
+    }, transport, {
+      now: () => 1_000,
+      approvalSecret: 'test-secret-at-least-32-characters-long',
+      settleModelSelection,
+      awaitModelSelection,
+      loadModelPicker,
+      loadModelPickerSlots,
+      advanceModelPicker,
+    })
+    await adapter.start({ accept: vi.fn(), receipt: vi.fn() } as unknown as DeliveryAdapterContext)
+
+    await adapter.send(intent({ format: 'model-picker', text: '双档模型配置', modelPicker: dualPicker }),
+      new AbortController().signal)
+    const sent = transport.send.mock.calls.at(-1)![1] as { modelPicker: import('../src/types.ts').LarkModelPickerCard }
+    expect(sent.modelPicker.dualRole?.activeTarget).toBe('front')
+    const initialCard = JSON.parse(renderLarkMessage({ modelPicker: sent.modelPicker }).content) as Record<string, unknown>
+    expect(modelPickerElement(initialCard, 'model_front_route')).toMatchObject({ initial_index: 2, initial_option: 'Mini' })
+
+    // 1. Draft a Front change without confirming yet, then switch to Worker tab.
+    const frontModelChange = await transport.emitCardAction({
+      messageId: 'om_sent', chatId: 'oc_dm', operatorId: 'ou_owner',
+      tag: 'select_static', option: 'codex-subscription/default',
+      value: modelPickerElement(initialCard, 'model_front_route').value,
+    }) as { card: { data: Record<string, unknown> } }
+    expect(modelPickerElement(frontModelChange.card.data, 'model_front_route')).toMatchObject({ initial_option: 'Default' })
+
+    const switchToWorker = await transport.emitCardAction({
+      messageId: 'om_sent', chatId: 'oc_dm', operatorId: 'ou_owner',
+      tag: 'button',
+      value: modelPickerElement(frontModelChange.card.data, 'model_target_worker').value,
+    }) as { card: { data: Record<string, unknown> } }
+    expect(modelPickerElement(switchToWorker.card.data, 'model_worker_provider')).toMatchObject({ initial_option: 'Claude' })
+    expect(modelPickerElement(switchToWorker.card.data, 'model_worker_route')).toMatchObject({ initial_option: 'Sonnet' })
+    expect(modelPickerElement(switchToWorker.card.data, 'model_worker_effort')).toMatchObject({ initial_option: 'High' })
+
+    // 2. Change Worker model to Opus and confirm Worker first.
+    const workerOpus = await transport.emitCardAction({
+      messageId: 'om_sent', chatId: 'oc_dm', operatorId: 'ou_owner',
+      tag: 'select_static', option: 'claude-subscription/opus',
+      value: modelPickerElement(switchToWorker.card.data, 'model_worker_route').value,
+    }) as { card: { data: Record<string, unknown> } }
+    const workerEffort = await transport.emitCardAction({
+      messageId: 'om_sent', chatId: 'oc_dm', operatorId: 'ou_owner',
+      tag: 'select_static', option: 'high',
+      value: modelPickerElement(workerOpus.card.data, 'model_worker_effort').value,
+    }) as { card: { data: Record<string, unknown> } }
+    const workerConfirmRes = await transport.emitCardAction({
+      messageId: 'om_sent', chatId: 'oc_dm', operatorId: 'ou_owner',
+      tag: 'button',
+      value: modelPickerElement(workerEffort.card.data, 'model_worker_confirm').value,
+    })
+    expect(workerConfirmRes).toEqual({ toast: { type: 'info', content: '后台 Worker 模型已提交，正在验证' } })
+    expect(settleModelSelection).toHaveBeenCalledWith(expect.objectContaining({
+      operationId: 'model-picker-dual',
+      target: 'worker',
+      provider: 'claude-subscription',
+      model: 'opus',
+      reasoningEffort: 'high',
+      expectedRevision: 2,
+    }))
+
+    await vi.waitFor(() => expect(waiters.has('worker')).toBe(true))
+    waiters.get('worker')!({
+      status: 'selected',
+      selection: { provider: 'claude-subscription', model: 'opus', reasoningEffort: 'high' },
+    })
+
+    // After Worker settles, card stays interactive, switches back to Front with the preserved Front draft, and shows green banner!
+    await vi.waitFor(() => expect(transport.updateRawCard.mock.calls.length).toBeGreaterThanOrEqual(2))
+    const afterWorkerCard = transport.updateRawCard.mock.calls.at(-1)![1] as Record<string, unknown>
+    expect(JSON.stringify(afterWorkerCard)).toContain('后台 Worker 已切换')
+    expect(modelPickerElement(afterWorkerCard, 'model_front_route')).toMatchObject({ initial_option: 'Default' })
+    expect(modelPickerElements(afterWorkerCard).some(element => element.name === 'model_target_worker')).toBe(false)
+
+    // Stale tap on already-settled Worker tab returns an info toast without mutating the card.
+    const staleWorkerTap = await transport.emitCardAction({
+      messageId: 'om_sent', chatId: 'oc_dm', operatorId: 'ou_owner',
+      tag: 'button',
+      value: modelPickerElement(frontModelChange.card.data, 'model_target_worker').value,
+    })
+    expect(staleWorkerTap).toEqual({
+      toast: { type: 'info', content: '后台 Worker 模型已完成切换；如需再次修改请重新发送 /model' },
+    })
+
+    // 3. Confirm Front on the same card -> transitions to final read-only Dual-Model Summary card!
+    const frontConfirmRes = await transport.emitCardAction({
+      messageId: 'om_sent', chatId: 'oc_dm', operatorId: 'ou_owner',
+      tag: 'button',
+      value: modelPickerElement(afterWorkerCard, 'model_front_confirm').value,
+    })
+    expect(frontConfirmRes).toEqual({ toast: { type: 'info', content: '模型选择已提交，正在验证' } })
+    await vi.waitFor(() => expect(waiters.has('front')).toBe(true))
+    waiters.get('front')!({
+      status: 'selected',
+      selection: { provider: 'codex-subscription', model: 'default' },
+    })
+    await vi.waitFor(() => expect(transport.updateRawCard.mock.calls.length).toBeGreaterThanOrEqual(4))
+    const finalSummaryCard = transport.updateRawCard.mock.calls.at(-1)![1] as {
+      header: { template: string; title: { content: string } }
+    }
+    expect(finalSummaryCard.header).toMatchObject({
+      template: 'green',
+      title: { content: '双档模型配置完成' },
+    })
+    const finalTags = modelPickerElements(finalSummaryCard as unknown as Record<string, unknown>).map(el => el.tag)
+    expect(finalTags).not.toContain('select_static')
+    expect(finalTags).not.toContain('button')
+    expect(JSON.stringify(finalSummaryCard)).toContain('Default')
+    expect(JSON.stringify(finalSummaryCard)).toContain('Opus')
   })
 
   test('sends signed permission choices and settles each exact owner button with all bound state', async () => {

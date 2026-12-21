@@ -1852,6 +1852,107 @@ describe('Card 2.0 structural & plain_text security invariants', () => {
       expect(card.config.summary.content.length).toBeLessThanOrEqual(60)
     }
   })
+
+  test('renders dual-model picker with role switcher, role-scoped controls, notice banner, and dual-summary result card', () => {
+    const dualPickerRendered = renderLarkMessage({
+      modelPicker: {
+        title: '双档模型配置',
+        body: '可分别修改前台快车道与后台 Worker 模型；修改保留上下文。',
+        providerOptions: [{ value: 'deepseek', label: 'DeepSeek' }, { value: 'claude', label: 'Claude' }],
+        modelOptions: [{ value: 'claude/opus', label: 'Opus' }],
+        effortOptions: [{ value: '__default__', label: '默认（由模型决定）' }, { value: 'high', label: 'High' }],
+        initialProvider: 'claude',
+        initialModel: 'claude/opus',
+        initialEffort: 'high',
+        dualRole: {
+          activeTarget: 'worker',
+          front: { label: 'DeepSeek / V4 Flash', statusText: '本次已切换', settled: true },
+          worker: { label: 'Claude / Opus (High)', settled: false },
+          notice: { tone: 'green', text: '**前台快车道已切换**：DeepSeek / V4 Flash' },
+        },
+        callbackValues: {
+          provider: { modelPicker: 'signed-worker-provider' },
+          model: { modelPicker: 'signed-worker-model' },
+          effort: { modelPicker: 'signed-worker-effort' },
+          confirm: { modelPicker: 'signed-worker-confirm' },
+          targetWorker: { modelPicker: 'signed-target-worker' },
+        },
+      },
+    })
+    const dualCard = JSON.parse(dualPickerRendered.content) as {
+      schema: string
+      config: { summary: { content: string } }
+      body: { elements: Array<Record<string, unknown>> }
+    }
+    expect(dualCard.schema).toBe('2.0')
+    expect(dualCard.config.summary.content.length).toBeGreaterThanOrEqual(8)
+    expect(dualCard.config.summary.content.length).toBeLessThanOrEqual(60)
+    const elements = cardElements(dualCard.body.elements)
+    const selects = elements.filter(element => element.tag === 'select_static')
+    expect(selects.map(element => element.name)).toEqual([
+      'model_worker_provider',
+      'model_worker_route',
+      'model_worker_effort',
+    ])
+    // Settled front role omits its switch button; active worker role keeps its button and confirm button.
+    const buttons = elements.filter(element => element.tag === 'button')
+    expect(buttons.map(button => button.name)).toEqual(['model_target_worker', 'model_worker_confirm'])
+    expect(JSON.stringify(dualCard)).toContain('前台快车道已切换')
+    expect(JSON.stringify(dualCard)).toContain('本次已切换')
+    expect(JSON.stringify(dualCard)).toContain('确认切换后台 Worker 模型')
+
+    const dualResultCards = [
+      renderLarkMessage({
+        modelSelectionResult: {
+          status: 'selected',
+          provider: 'DeepSeek',
+          model: 'V4 Flash',
+          effort: '默认（由模型决定）',
+          dualSummary: {
+            front: { status: 'selected', provider: 'DeepSeek', model: 'V4 Flash', effort: '默认（由模型决定）' },
+            worker: { status: 'selected', provider: 'Claude', model: 'Opus', effort: 'High' },
+          },
+        },
+      }),
+      renderLarkMessage({
+        modelSelectionResult: {
+          status: 'pending',
+          target: 'worker',
+          provider: 'Claude',
+          model: 'Opus',
+          effort: 'High',
+        },
+      }),
+      renderLarkMessage({
+        modelSelectionResult: {
+          status: 'rejected',
+          provider: 'DeepSeek',
+          model: 'V4 Flash',
+          effort: '默认',
+          explanation: '后台 Worker 模型切换未生效',
+          dualSummary: {
+            front: { status: 'selected', provider: 'DeepSeek', model: 'V4 Flash', effort: '默认' },
+            worker: {
+              status: 'rejected',
+              provider: 'Claude',
+              model: 'Opus',
+              effort: 'High',
+              explanation: '所选模型当前不可用',
+            },
+          },
+        },
+      }),
+    ]
+    for (const rendered of dualResultCards) {
+      const card = JSON.parse(rendered.content) as { config: { summary: { content: string } } }
+      expect(card.config.summary.content.length).toBeGreaterThanOrEqual(8)
+      expect(card.config.summary.content.length).toBeLessThanOrEqual(60)
+      const tags = cardElements(card).map(element => element.tag)
+      expect(tags).not.toContain('select_static')
+      expect(tags).not.toContain('button')
+      expect(JSON.stringify(card)).not.toContain('"behaviors"')
+    }
+  })
 })
 
 describe('Lark text attachment upload and file message SDK boundary', () => {

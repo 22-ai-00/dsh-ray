@@ -752,13 +752,27 @@ export interface PermissionPickerIntent {
   sessionId: string
 }
 
+export type ModelPickerTarget = 'front' | 'worker'
+
 export interface ModelPickerIntent {
   operationId: string
   expiresAt: number
   current: ModelRouteRef
+  workerCurrent?: ModelRouteRef
+  initialTarget?: ModelPickerTarget
   providers: readonly ModelPickerProvider[]
   models: readonly ModelPickerModel[]
   efforts: readonly ModelPickerEffort[]
+}
+
+export interface ModelPickerSlotSnapshot {
+  readonly draft?: ModelPickerState
+  readonly settlement?: ModelSelectionResult
+}
+
+export interface ModelPickerSlotsSnapshot {
+  readonly front: ModelPickerSlotSnapshot
+  readonly worker: ModelPickerSlotSnapshot
 }
 
 export interface ModelPickerProvider {
@@ -796,6 +810,7 @@ export type ModelSelectionTerminalResult = Exclude<ModelSelectionResult, { statu
 /** Exact, replay-safe identity for one durable model-picker confirmation. */
 export interface ModelSelectionSettlementInput {
   operationId: string
+  target?: ModelPickerTarget
   callbackEventId: string
   callbackChatId: string
   cardMessageId: string

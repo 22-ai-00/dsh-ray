@@ -112,7 +112,9 @@ import type {
   OutboundTextAttachment,
   ModelPickerIntent,
   ModelPickerState,
+  ModelPickerTarget,
   ModelRouteRef,
+  ModelSelectionResult,
   OwnerApprovalForPreferenceInput,
   OwnerRouteAuthority,
   OwnerForegroundTaskSource,
@@ -2352,11 +2354,21 @@ function canonicalPermissionPicker(
   }
 }
 
+function modelPickerSlotOperationId(operationId: string, target: ModelPickerTarget = 'front'): string {
+  return target === 'worker' ? `${operationId}:worker` : operationId
+}
+
+function modelCommandEpochKey(conversation: ConversationRef, target: ModelPickerTarget = 'front'): string {
+  return target === 'worker'
+    ? digest(`worker:${conversationJson(conversation)}`)
+    : conversationHash(conversation)
+}
+
 function canonicalModelPicker(input: ModelPickerIntent | undefined): ModelPickerIntent {
   if (input === undefined || input === null || typeof input !== 'object' || Array.isArray(input)
     || Object.keys(input).some(field => ![
-      'operationId', 'expiresAt', 'current', 'providers', 'models', 'efforts',
-    ].includes(field)) || Object.keys(input).length !== 6) {
+      'operationId', 'expiresAt', 'current', 'workerCurrent', 'initialTarget', 'providers', 'models', 'efforts',
+    ].includes(field))) {
     throw new DeliveryStoreError('invalid-intent', 'model picker intent shape is invalid')
   }
   const operationId = validateBindingText(input.operationId, 'operationId', 256)
@@ -2364,6 +2376,16 @@ function canonicalModelPicker(input: ModelPickerIntent | undefined): ModelPicker
     throw new DeliveryStoreError('invalid-intent', 'model picker expiry is invalid')
   }
   const current = canonicalPickerRoute(input.current)
+  const workerCurrent = input.workerCurrent === undefined
+    ? undefined
+    : canonicalPickerRoute(input.workerCurrent)
+  let initialTarget: ModelPickerTarget | undefined
+  if (input.initialTarget !== undefined) {
+    if (input.initialTarget !== 'front' && input.initialTarget !== 'worker') {
+      throw new DeliveryStoreError('invalid-intent', 'model picker initialTarget is invalid')
+    }
+    initialTarget = input.initialTarget
+  }
   if (!Array.isArray(input.providers) || input.providers.length < 1 || input.providers.length > 20
     || !Array.isArray(input.models) || input.models.length < 1 || input.models.length > 200
     || !Array.isArray(input.efforts) || input.efforts.length > 20) {
@@ -2414,7 +2436,16 @@ function canonicalModelPicker(input: ModelPickerIntent | undefined): ModelPicker
   if (new Set(models.map(entry => `${entry.provider}\0${entry.id}`)).size !== models.length) {
     throw new DeliveryStoreError('invalid-intent', 'model picker models contain duplicates')
   }
-  return { operationId, expiresAt: input.expiresAt, current, providers, models, efforts }
+  return {
+    operationId,
+    expiresAt: input.expiresAt,
+    current,
+    ...(workerCurrent === undefined ? {} : { workerCurrent }),
+    ...(initialTarget === undefined ? {} : { initialTarget }),
+    providers,
+    models,
+    efforts,
+  }
 }
 
 function canonicalPickerRoute(input: ModelPickerIntent['current']): ModelPickerIntent['current'] {
@@ -3931,29 +3962,38 @@ export class DeliveryStore {
     return { applied: true, selection }
   }
 
-  beginModelCommand(input: ConversationRef): number {
+  beginModelCommand(input: ConversationRef, target: ModelPickerTarget = 'front'): number {
     this.assertOpen()
     const conversation = canonicalConversation(input)
-    return this.transaction(() => this.advanceModelCommandEpoch(conversation))
+    return this.transaction(() => this.advanceModelCommandEpoch(conversation, target))
   }
 
   commitModelCommand(input: {
     conversation: ConversationRef
     expectedEpoch: number
     route?: ModelRouteRef
+    target?: ModelPickerTarget
   }): { applied: false } | { applied: true; selection?: ConversationModelSelection } {
     this.assertOpen()
     if (!Number.isSafeInteger(input.expectedEpoch) || input.expectedEpoch < 1) {
       throw new DeliveryStoreError('version-conflict', 'model command epoch is invalid')
     }
+    const target: ModelPickerTarget = input.target ?? 'front'
     const conversation = canonicalConversation(input.conversation)
     const route = input.route === undefined ? undefined : canonicalModelRoute(input.route)
     return this.transaction(() => {
       const current = this.database.prepare(`
         SELECT epoch FROM conversation_model_epochs
         WHERE conversation_hash = ? AND conversation_json = ?
-      `).get(conversationHash(conversation), conversationJson(conversation)) as { epoch: number } | undefined
+      `).get(modelCommandEpochKey(conversation, target), conversationJson(conversation)) as { epoch: number } | undefined
       if (current?.epoch !== input.expectedEpoch) return { applied: false }
+      if (target === 'worker') {
+        if (route === undefined) {
+          this.clearWorkerModelSelection(conversation)
+          return { applied: true }
+        }
+        return { applied: true, selection: this.setWorkerModelSelection(conversation, route) }
+      }
       if (route === undefined) {
         this.clearModelSelection(conversation)
         return { applied: true }
@@ -7686,9 +7726,13 @@ export class DeliveryStore {
     return { ...record, intent }
   }
 
-  getModelPickerState(operationId: string, bindingId: string): ModelPickerState | undefined {
+  getModelPickerState(
+    operationId: string,
+    bindingId: string,
+    target: ModelPickerTarget = 'front',
+  ): ModelPickerState | undefined {
     this.assertOpen()
-    const operation = validateBindingText(operationId, 'operationId', 512)
+    const operation = modelPickerSlotOperationId(validateBindingText(operationId, 'operationId', 512), target)
     const binding = validateBindingText(bindingId, 'bindingId', 256)
     const row = this.database.prepare(`
       SELECT binding_id, revision, provider, model, reasoning_effort
@@ -7697,14 +7741,37 @@ export class DeliveryStore {
     return row === undefined ? undefined : modelPickerStateFromRow(row)
   }
 
+  getModelPickerSettlementStatus(
+    operationId: string,
+    bindingId: string,
+    target: ModelPickerTarget = 'front',
+  ): ModelSelectionResult | undefined {
+    this.assertOpen()
+    const operation = modelPickerSlotOperationId(validateBindingText(operationId, 'operationId', 512), target)
+    const binding = validateBindingText(bindingId, 'bindingId', 256)
+    const row = this.database.prepare(`
+      SELECT status, result_json
+      FROM model_selection_settlements WHERE operation_id = ? AND binding_id = ?
+    `).get(operation, binding) as { status: 'pending' | 'processing' | 'completed'; result_json: string | null } | undefined
+    if (row === undefined) return undefined
+    if (row.status === 'completed' && row.result_json !== null) {
+      return JSON.parse(row.result_json) as ModelSelectionResult
+    }
+    return { status: 'pending' }
+  }
+
   advanceModelPicker(input: {
     operationId: string
+    target?: ModelPickerTarget
     bindingId: string
     expected: ModelPickerState
     next: ModelRouteRef
   }): { applied: boolean; state: ModelPickerState } {
     this.assertOpen()
-    const operationId = validateBindingText(input.operationId, 'operationId', 512)
+    const operationId = modelPickerSlotOperationId(
+      validateBindingText(input.operationId, 'operationId', 512),
+      input.target ?? 'front',
+    )
     const bindingId = validateBindingText(input.bindingId, 'bindingId', 256)
     const expected = canonicalModelPickerState(input.expected)
     const next = canonicalModelRoute(input.next)
@@ -8638,6 +8705,7 @@ export class DeliveryStore {
 
   beginModelSelectionSettlement(input: {
     operationId: string
+    target?: ModelPickerTarget
     bindingId: string
     expected: ModelPickerState
     payload: unknown
@@ -8649,7 +8717,11 @@ export class DeliveryStore {
     result?: unknown
   } {
     this.assertOpen()
-    const operationId = validateBindingText(input.operationId, 'operationId', 512)
+    const target: ModelPickerTarget = input.target ?? 'front'
+    const operationId = modelPickerSlotOperationId(
+      validateBindingText(input.operationId, 'operationId', 512),
+      target,
+    )
     const bindingId = validateBindingText(input.bindingId, 'bindingId', 256)
     const expected = canonicalModelPickerState(input.expected)
     const payloadJson = JSON.stringify({ bindingId, expected, payload: input.payload })
@@ -8695,13 +8767,14 @@ export class DeliveryStore {
         }
       }
       const now = this.now()
-      const commandEpoch = this.advanceModelCommandEpoch(binding.conversation)
+      const epochKey = modelCommandEpochKey(binding.conversation, target)
+      const commandEpoch = this.advanceModelCommandEpoch(binding.conversation, target)
       this.database.prepare(`
         INSERT INTO model_selection_settlements (
           operation_id, binding_id, conversation_hash, command_epoch, payload_hash,
           payload_json, status, result_json, outbox_id, created_at, updated_at
         ) VALUES (?, ?, ?, ?, ?, ?, 'pending', NULL, NULL, ?, ?)
-      `).run(operationId, bindingId, conversationHash(binding.conversation), commandEpoch,
+      `).run(operationId, bindingId, epochKey, commandEpoch,
         payloadHash, payloadJson, now, now)
       return { payloadHash, replayed: false, status: 'pending' as const }
     })
@@ -8709,12 +8782,16 @@ export class DeliveryStore {
 
   getModelSelectionSettlement(input: {
     operationId: string
+    target?: ModelPickerTarget
     bindingId: string
     expected: ModelPickerState
     payload: unknown
   }): { status: 'completed' | 'pending' | 'processing'; result?: unknown } | undefined {
     this.assertOpen()
-    const operationId = validateBindingText(input.operationId, 'operationId', 512)
+    const operationId = modelPickerSlotOperationId(
+      validateBindingText(input.operationId, 'operationId', 512),
+      input.target ?? 'front',
+    )
     const bindingId = validateBindingText(input.bindingId, 'bindingId', 256)
     const expected = canonicalModelPickerState(input.expected)
     const payloadJson = JSON.stringify({ bindingId, expected, payload: input.payload })
@@ -8835,7 +8912,7 @@ export class DeliveryStore {
     operationId: string
     payloadHash: string
     result: unknown
-    selection?: { conversation: ConversationRef; route: ModelRouteRef }
+    selection?: { conversation: ConversationRef; route: ModelRouteRef; target?: ModelPickerTarget }
     reply?: OutboundIntent
     superseded?: { result: unknown; reply?: OutboundIntent }
     ownerId?: string
@@ -8907,7 +8984,11 @@ export class DeliveryStore {
         if (conversationJson(input.selection.conversation) !== conversationJson(reply.target.conversation)) {
           throw new DeliveryStoreError('conflict', 'model selection route and reply target different conversations')
         }
-        this.setModelSelection(input.selection.conversation, input.selection.route)
+        if (input.selection.target === 'worker') {
+          this.setWorkerModelSelection(input.selection.conversation, input.selection.route)
+        } else {
+          this.setModelSelection(input.selection.conversation, input.selection.route)
+        }
       }
       const outbox = reply === undefined ? undefined : this.enqueue(reply)
       const now = this.now()
@@ -11509,8 +11590,8 @@ export class DeliveryStore {
     }
   }
 
-  private advanceModelCommandEpoch(conversation: ConversationRef): number {
-    const hash = conversationHash(conversation)
+  private advanceModelCommandEpoch(conversation: ConversationRef, target: ModelPickerTarget = 'front'): number {
+    const hash = modelCommandEpochKey(conversation, target)
     const json = conversationJson(conversation)
     const now = this.now()
     this.database.prepare(`

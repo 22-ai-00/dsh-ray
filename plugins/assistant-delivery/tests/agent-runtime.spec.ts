@@ -11137,6 +11137,135 @@ describe('real native Delivery Agent runtime', () => {
     await fixture.ctx.fiber.restart()
   })
 
+  test('/model, /model front, and /model worker issue dual-model pickers and settle worker independently of front', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'assistant-delivery-dual-model-picker-'))
+    roots.push(root)
+    const saved = new Map<string, SavedSession>()
+    const fixture = await runtimeHarness(root, saved)
+    const pairing = fixture.service.issuePairing('test', principal)
+    fixture.service.confirmPairing({ challengeId: pairing.challenge.id, principal, code: pairing.code })
+
+    await fixture.service.acceptInbound(message('evt-dual-default', '/model', 'command'))
+    await drive(fixture.service)
+    const defaultPicker = fixture.sends.at(-1)!
+    expect(defaultPicker.format).toBe('model-picker')
+    expect(defaultPicker.modelPicker).toMatchObject({
+      initialTarget: 'front',
+      current: { provider: 'mock', model: 'delivery-model' },
+      workerCurrent: { provider: 'mock', model: 'delivery-model' },
+    })
+
+    await fixture.service.acceptInbound(message('evt-dual-worker-open', '/model worker', 'command'))
+    await drive(fixture.service)
+    const workerPicker = fixture.sends.at(-1)!
+    expect(workerPicker.format).toBe('model-picker')
+    expect(workerPicker.modelPicker).toMatchObject({
+      initialTarget: 'worker',
+      current: { provider: 'mock', model: 'delivery-model' },
+      workerCurrent: { provider: 'mock', model: 'delivery-model' },
+    })
+
+    const cardMsgId = replyProviderMessageId(fixture.service, 'evt-dual-worker-open')
+    const operationId = workerPicker.modelPicker!.operationId
+    const advancedWorker = fixture.service.advanceModelPickerForCallback({
+      operationId,
+      target: 'worker',
+      callbackChatId: conversation.chat,
+      cardMessageId: cardMsgId,
+      bindingId: workerPicker.bindingId,
+      principal,
+      expected: { revision: 0, provider: 'mock', model: 'delivery-model' },
+      next: { provider: 'alternate', model: 'precise', reasoningEffort: 'high' },
+    })
+    expect(advancedWorker).toEqual({
+      applied: true,
+      state: { revision: 1, provider: 'alternate', model: 'precise', reasoningEffort: 'high' },
+    })
+
+    const workerConfirm = {
+      operationId,
+      target: 'worker' as const,
+      callbackEventId: 'cb-dual-worker-confirm',
+      callbackChatId: conversation.chat,
+      cardMessageId: cardMsgId,
+      bindingId: workerPicker.bindingId,
+      principal,
+      provider: 'alternate',
+      modelProvider: 'alternate',
+      model: 'precise',
+      reasoningEffort: 'high',
+      expectedRevision: 1,
+    }
+    expect(fixture.service.settleModelSelection(workerConfirm)).toEqual({ status: 'pending' })
+    const workerWait = fixture.service.awaitModelSelection(workerConfirm, new AbortController().signal)
+    await drive(fixture.service)
+    expect(await workerWait).toEqual({
+      status: 'selected',
+      selection: { provider: 'alternate', model: 'precise', reasoningEffort: 'high' },
+    })
+    expect(fixture.sends.at(-1)?.text).toContain('已将后台 Worker 模型切换为 alternate/precise，effort：high')
+    expect(fixture.service.getWorkerModelSelection(conversation)).toMatchObject({
+      provider: 'alternate', model: 'precise', reasoningEffort: 'high',
+    })
+    expect(runtimeStore(fixture.service).getModelSelection(conversation)).toBeUndefined()
+
+    // Now settle Front on the same dual-model card.
+    const frontConfirm = {
+      operationId,
+      target: 'front' as const,
+      callbackEventId: 'cb-dual-front-confirm',
+      callbackChatId: conversation.chat,
+      cardMessageId: cardMsgId,
+      bindingId: workerPicker.bindingId,
+      principal,
+      provider: 'alternate',
+      modelProvider: 'alternate',
+      model: 'fast',
+      reasoningEffort: 'low',
+      expectedRevision: 0,
+    }
+    expect(fixture.service.settleModelSelection(frontConfirm)).toEqual({ status: 'pending' })
+    const frontWait = fixture.service.awaitModelSelection(frontConfirm, new AbortController().signal)
+    await drive(fixture.service)
+    expect(await frontWait).toEqual({
+      status: 'selected',
+      selection: { provider: 'alternate', model: 'fast', reasoningEffort: 'low' },
+    })
+    expect(runtimeStore(fixture.service).getModelSelection(conversation)).toMatchObject({
+      provider: 'alternate', model: 'fast', reasoningEffort: 'low',
+    })
+    expect(fixture.service.getWorkerModelSelection(conversation)).toMatchObject({
+      provider: 'alternate', model: 'precise', reasoningEffort: 'high',
+    })
+
+    const slots = fixture.service.getModelPickerSlotsForCallback({
+      operationId,
+      callbackChatId: conversation.chat,
+      cardMessageId: cardMsgId,
+      bindingId: workerPicker.bindingId,
+      principal,
+    })
+    expect(slots).toEqual({
+      front: {
+        settlement: { status: 'selected', selection: { provider: 'alternate', model: 'fast', reasoningEffort: 'low' } },
+      },
+      worker: {
+        draft: { revision: 1, provider: 'alternate', model: 'precise', reasoningEffort: 'high' },
+        settlement: { status: 'selected', selection: { provider: 'alternate', model: 'precise', reasoningEffort: 'high' } },
+      },
+    })
+
+    await fixture.service.acceptInbound(message('evt-dual-front-open', '/model front', 'command'))
+    await drive(fixture.service)
+    expect(fixture.sends.at(-1)?.modelPicker).toMatchObject({
+      initialTarget: 'front',
+      current: { provider: 'alternate', model: 'fast', reasoningEffort: 'low' },
+      workerCurrent: { provider: 'alternate', model: 'precise', reasoningEffort: 'high' },
+    })
+
+    await fixture.ctx.fiber.restart()
+  })
+
   test('indexes native business goals for the live owner and restores an awaiting-verification checkpoint', async () => {
     const root = await mkdtemp(join(tmpdir(), 'assistant-delivery-native-goals-'))
     roots.push(root)

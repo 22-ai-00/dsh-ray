@@ -15,7 +15,9 @@ import type {
   DeliveryUserQuestionRequest,
   InboundEnvelope,
   ModelPickerIntent,
+  ModelPickerSlotsSnapshot,
   ModelPickerState,
+  ModelPickerTarget,
   ModelRouteRef,
   ModelSelectionResult,
   ModelSelectionSettlementInput,
@@ -190,8 +192,16 @@ export interface LarkAdapterOptions {
     bindingId: string
     principal: { channel: string; account: string; tenant: string; user: string }
   }): ModelPickerIntent | undefined | Promise<ModelPickerIntent | undefined>
+  loadModelPickerSlots?(input: {
+    operationId: string
+    callbackChatId: string
+    cardMessageId: string
+    bindingId: string
+    principal: { channel: string; account: string; tenant: string; user: string }
+  }): ModelPickerSlotsSnapshot | undefined | Promise<ModelPickerSlotsSnapshot | undefined>
   advanceModelPicker?(input: {
     operationId: string
+    target?: ModelPickerTarget
     callbackChatId: string
     cardMessageId: string
     bindingId: string
@@ -348,6 +358,16 @@ function failureCode(code: string): string {
 function modelPickerFallbackText(intent: Readonly<OutboundIntent>): string {
   const picker = intent.modelPicker
   if (picker === undefined) return intent.text
+  const usageLines = picker.workerCurrent === undefined
+    ? [
+        '切换：/model use <provider/model> [effort]',
+        '恢复默认：/model reset',
+      ]
+    : [
+        '切换前台：/model front <provider/model> [effort]',
+        '切换后台 Worker：/model worker <provider/model> [effort]',
+        '恢复默认：/model front reset | /model worker reset | /model reset',
+      ]
   return [
     '飞书未接受模型选择卡片，已回退为文字目录。',
     intent.text,
@@ -355,8 +375,7 @@ function modelPickerFallbackText(intent: Readonly<OutboundIntent>): string {
     '可用模型：',
     ...picker.models.map(model => `- ${model.provider}/${model.id}${model.name === model.id ? '' : ` — ${model.name}`}`),
     '',
-    '切换：/model use <provider/model> [effort]',
-    '恢复默认：/model reset',
+    ...usageLines,
   ].join('\n')
 }
 
@@ -501,18 +520,20 @@ interface ResolvedModelPicker {
 function resolveModelPicker(
   picker: Readonly<ModelPickerIntent>,
   preferred: { provider?: string; route?: string; effort?: string | null } = {},
+  target: ModelPickerTarget = 'front',
 ): ResolvedModelPicker {
+  const anchor = target === 'worker' ? (picker.workerCurrent ?? picker.current) : picker.current
   const modelsByProvider = new Map<string, ModelPickerIntent['models'][number][]>()
   for (const model of picker.models) {
     const models = modelsByProvider.get(model.provider) ?? []
     models.push(model)
     modelsByProvider.set(model.provider, models)
   }
-  const provider = [preferred.provider, picker.current.provider, ...picker.providers.map(value => value.id)]
+  const provider = [preferred.provider, anchor.provider, ...picker.providers.map(value => value.id)]
     .find(value => value !== undefined && (modelsByProvider.get(value)?.length ?? 0) > 0)
   if (provider === undefined) throw new LarkModelPickerError('invalid', 'model picker has no selectable provider')
   const providerModels = modelsByProvider.get(provider)!
-  const currentRoute = `${picker.current.provider}/${picker.current.model}`
+  const currentRoute = `${anchor.provider}/${anchor.model}`
   const route = [preferred.route, currentRoute]
     .find(value => value !== undefined && providerModels.some(model => `${model.provider}/${model.id}` === value))
     ?? `${providerModels[0]!.provider}/${providerModels[0]!.id}`
@@ -526,9 +547,9 @@ function resolveModelPicker(
     ? defaultEffort
     : preferredEffort !== undefined && linkedEfforts.some(effort => effort.value === preferredEffort)
       ? preferredEffort
-      : route === currentRoute && picker.current.reasoningEffort !== undefined
-        && linkedEfforts.some(effort => effort.value === picker.current.reasoningEffort)
-        ? picker.current.reasoningEffort
+      : route === currentRoute && anchor.reasoningEffort !== undefined
+        && linkedEfforts.some(effort => effort.value === anchor.reasoningEffort)
+        ? anchor.reasoningEffort
         : defaultEffort
   return { modelsByProvider, provider, providerModels, route, selectedModel,
     linkedEfforts, defaultEffort, initialEffort }
@@ -539,29 +560,56 @@ function resolvedModelRoute(resolved: ResolvedModelPicker): ModelRouteRef {
     ...(resolved.initialEffort === resolved.defaultEffort ? {} : { reasoningEffort: resolved.initialEffort }) }
 }
 
+function describePickerRoute(
+  picker: Readonly<ModelPickerIntent> | undefined,
+  route: { provider: string; model: string; effort?: string | null; reasoningEffort?: string | undefined },
+): { provider: string; model: string; effort: string; compact: string } {
+  const provider = picker?.providers.find(value => value.id === route.provider)?.name ?? route.provider
+  const selectedModel = picker?.models.find(value =>
+    value.provider === route.provider && value.id === route.model)
+  const model = selectedModel?.name ?? route.model
+  const rawEffort = route.effort !== undefined ? route.effort : (route.reasoningEffort ?? null)
+  const effort = rawEffort === null
+    ? selectedModel?.effortIds.length === 0
+      ? '默认（该模型无 effort 档位）'
+      : '默认（由模型决定）'
+    : picker?.efforts.find(value => value.id === rawEffort)?.name ?? rawEffort
+  const compact = rawEffort === null
+    ? `${provider} / ${model}`
+    : `${provider} / ${model} (${effort})`
+  return { provider, model, effort, compact }
+}
+
 function modelPickerCard(
   picker: Readonly<ModelPickerIntent>,
   secret: string,
-  capability: Pick<LarkModelPickerActionPayload, 'operationId' | 'bindingId' | 'expiresAt' | 'chatId' | 'revision'>,
+  capability: Pick<LarkModelPickerActionPayload, 'operationId' | 'bindingId' | 'expiresAt' | 'chatId' | 'revision' | 'target'>,
   preferred: { provider?: string; route?: string; effort?: string | null } = {},
+  options: {
+    slots?: Readonly<ModelPickerSlotsSnapshot>
+    notice?: import('./types.js').LarkModelPickerNotice
+  } = {},
 ): import('./types.js').LarkModelPickerCard {
+  const isDual = picker.workerCurrent !== undefined
+  const activeTarget: ModelPickerTarget = capability.target ?? picker.initialTarget ?? 'front'
   const { modelsByProvider, provider, providerModels, route, selectedModel, linkedEfforts,
-    defaultEffort, initialEffort } = resolveModelPicker(picker, preferred)
-  const currentRoute = `${picker.current.provider}/${picker.current.model}`
+    defaultEffort, initialEffort } = resolveModelPicker(picker, preferred, isDual ? activeTarget : 'front')
   const signedState = {
     version: 3 as const,
-    ...capability,
+    operationId: capability.operationId,
+    bindingId: capability.bindingId,
+    expiresAt: capability.expiresAt,
+    chatId: capability.chatId,
+    revision: capability.revision,
     provider,
     model: selectedModel.id,
     effort: initialEffort === defaultEffort ? null : initialEffort,
+    ...(isDual ? { target: activeTarget } : {}),
   }
-  const callbackValue = (action: import('./model-picker.js').LarkModelPickerCallbackAction) => ({
+  const callbackValue = (action: 'confirm' | 'effort' | 'model' | 'provider') => ({
     modelPicker: signLarkModelPickerAction(secret, { ...signedState, action }),
   })
-  const currentEffort = picker.current.reasoningEffort === undefined ? '' : `，effort：${picker.current.reasoningEffort}`
-  return {
-    title: '选择会话模型',
-    body: `当前模型：${currentRoute}${currentEffort}\n\n选择将在下一条消息生效，并保留当前上下文。`,
+  const baseCard = {
     providerOptions: picker.providers
       .filter(value => (modelsByProvider.get(value.id)?.length ?? 0) > 0)
       .map(value => ({ value: value.id, label: value.name })),
@@ -575,11 +623,73 @@ function modelPickerCard(
     initialProvider: provider,
     initialModel: route,
     initialEffort,
+  }
+  if (!isDual) {
+    const currentRoute = `${picker.current.provider}/${picker.current.model}`
+    const currentEffort = picker.current.reasoningEffort === undefined ? '' : `，effort：${picker.current.reasoningEffort}`
+    return {
+      title: '选择会话模型',
+      body: `当前模型：${currentRoute}${currentEffort}\n\n选择将在下一条消息生效，并保留当前上下文。`,
+      ...baseCard,
+      callbackValues: {
+        provider: callbackValue('provider'),
+        model: callbackValue('model'),
+        effort: callbackValue('effort'),
+        confirm: callbackValue('confirm'),
+      },
+    }
+  }
+  const summarizeRole = (
+    role: ModelPickerTarget,
+    baseRoute: ModelRouteRef,
+  ): import('./types.js').LarkModelPickerRoleSummary => {
+    const settlement = options.slots?.[role]?.settlement
+    if (settlement?.status === 'selected') {
+      return {
+        label: describePickerRoute(picker, settlement.selection).compact,
+        statusText: '本次已切换',
+        settled: true,
+      }
+    }
+    if (settlement?.status === 'rejected') {
+      return {
+        label: describePickerRoute(picker, baseRoute).compact,
+        statusText: '本次未生效',
+        settled: true,
+        rejected: true,
+      }
+    }
+    return {
+      label: describePickerRoute(picker, baseRoute).compact,
+      settled: false,
+    }
+  }
+  const frontSummary = summarizeRole('front', picker.current)
+  const workerSummary = summarizeRole('worker', picker.workerCurrent!)
+  const targetCallback = (target: ModelPickerTarget) => ({
+    modelPicker: signLarkModelPickerAction(secret, {
+      ...signedState,
+      action: 'target',
+      target,
+    }),
+  })
+  return {
+    title: '双档模型配置',
+    body: '可分别修改前台快车道与后台 Worker 模型；修改保留上下文。',
+    ...baseCard,
+    dualRole: {
+      activeTarget,
+      front: frontSummary,
+      worker: workerSummary,
+      ...(options.notice === undefined ? {} : { notice: options.notice }),
+    },
     callbackValues: {
       provider: callbackValue('provider'),
       model: callbackValue('model'),
       effort: callbackValue('effort'),
       confirm: callbackValue('confirm'),
+      ...(frontSummary.settled === true ? {} : { targetFront: targetCallback('front') }),
+      ...(workerSummary.settled === true ? {} : { targetWorker: targetCallback('worker') }),
     },
   }
 }
@@ -598,25 +708,73 @@ function modelSelectionRejectionMessage(reason: Extract<ModelSelectionResult, { 
 
 function modelSelectionResultCard(
   result: ModelSelectionResult,
-  payload: Pick<LarkModelPickerActionPayload, 'provider' | 'model' | 'effort'>,
+  payload: Pick<LarkModelPickerActionPayload, 'provider' | 'model' | 'effort' | 'target'>,
   picker: Readonly<ModelPickerIntent> | undefined,
 ): import('./types.js').LarkModelSelectionResultCard {
   const route = result.status === 'selected'
     ? { ...result.selection, effort: result.selection.reasoningEffort ?? null }
     : payload
-  const provider = picker?.providers.find(value => value.id === route.provider)?.name ?? route.provider
-  const selectedModel = picker?.models.find(value =>
-    value.provider === route.provider && value.id === route.model)
-  const model = selectedModel?.name ?? route.model
-  const effort = route.effort === null
-    ? selectedModel?.effortIds.length === 0
-      ? '默认（该模型无 effort 档位）'
-      : '默认（由模型决定）'
-    : picker?.efforts.find(value => value.id === route.effort)?.name ?? route.effort
-  const routeCard = { provider, model, effort }
+  const described = describePickerRoute(picker, route)
+  const routeCard = {
+    provider: described.provider,
+    model: described.model,
+    effort: described.effort,
+    ...(payload.target === undefined ? {} : { target: payload.target }),
+  }
   return result.status === 'rejected'
     ? { status: 'rejected', explanation: modelSelectionRejectionMessage(result.reason), ...routeCard }
     : { status: result.status, ...routeCard }
+}
+
+function dualModelSelectionResultCard(
+  picker: Readonly<ModelPickerIntent>,
+  frontResult: ModelSelectionTerminalResult,
+  workerResult: ModelSelectionTerminalResult,
+  fallbackFront: { provider: string; model: string; effort: string | null },
+  fallbackWorker: { provider: string; model: string; effort: string | null },
+): import('./types.js').LarkModelSelectionResultCard {
+  const toSlot = (
+    res: ModelSelectionTerminalResult,
+    fallback: { provider: string; model: string; effort: string | null },
+  ): import('./types.js').LarkModelSelectionDualSlotSummary => {
+    const described = res.status === 'selected'
+      ? describePickerRoute(picker, res.selection)
+      : describePickerRoute(picker, fallback)
+    return res.status === 'selected'
+      ? { status: 'selected', provider: described.provider, model: described.model, effort: described.effort }
+      : {
+          status: 'rejected',
+          provider: described.provider,
+          model: described.model,
+          effort: described.effort,
+          explanation: modelSelectionRejectionMessage(res.reason),
+        }
+  }
+  const front = toSlot(frontResult, fallbackFront)
+  const worker = toSlot(workerResult, fallbackWorker)
+  const overallSelected = front.status === 'selected' && worker.status === 'selected'
+  if (overallSelected) {
+    return {
+      status: 'selected',
+      provider: front.provider,
+      model: front.model,
+      effort: front.effort,
+      dualSummary: { front, worker },
+    }
+  }
+  const explanation = front.status === 'rejected' && worker.status === 'rejected'
+    ? '前台与后台模型切换均未生效，请重新发送 /model。'
+    : front.status === 'rejected'
+      ? (front.explanation ?? '前台模型切换未生效')
+      : (worker.explanation ?? '后台 Worker 模型切换未生效')
+  return {
+    status: 'rejected',
+    explanation,
+    provider: front.provider,
+    model: front.model,
+    effort: front.effort,
+    dualSummary: { front, worker },
+  }
 }
 
 function callbackCard(input: import('./types.js').LarkSendInput): Readonly<Record<string, unknown>> {
@@ -661,6 +819,7 @@ export class LarkDeliveryAdapter implements DeliveryAdapter {
   private readonly verifyOwnerDmOperator: LarkAdapterOptions['verifyOwnerDmOperator']
   private readonly settleBlindCredential: LarkAdapterOptions['settleBlindCredential']
   private readonly loadModelPicker: LarkAdapterOptions['loadModelPicker']
+  private readonly loadModelPickerSlots: LarkAdapterOptions['loadModelPickerSlots']
   private readonly advanceModelPicker: LarkAdapterOptions['advanceModelPicker']
   private statusReactions: boolean
   private readonly userQuestionTtlMs: number
@@ -726,6 +885,7 @@ export class LarkDeliveryAdapter implements DeliveryAdapter {
     this.verifyOwnerDmOperator = options.verifyOwnerDmOperator
     this.settleBlindCredential = options.settleBlindCredential
     this.loadModelPicker = options.loadModelPicker
+    this.loadModelPickerSlots = options.loadModelPickerSlots
     this.advanceModelPicker = options.advanceModelPicker
     this.statusReactions = options.statusReactions ?? true
     this.userQuestionTtlMs = options.userQuestionTtlMs ?? 24 * 60 * 60 * 1_000
@@ -1461,6 +1621,7 @@ export class LarkDeliveryAdapter implements DeliveryAdapter {
         expiresAt: picker.expiresAt,
         chatId: conversation.chat,
         revision: 0,
+        ...(picker.workerCurrent === undefined ? {} : { target: picker.initialTarget ?? 'front' }),
       }) }
     } else if (useMarkdownCard) {
       input = { markdown: intent.text }
@@ -2189,9 +2350,88 @@ export class LarkDeliveryAdapter implements DeliveryAdapter {
     this.modelSelectionUpdates.clear()
   }
 
+  private buildSettledModelCard(
+    result: ModelSelectionTerminalResult,
+    payload: Pick<LarkModelPickerActionPayload, 'operationId' | 'bindingId' | 'expiresAt' | 'chatId' | 'provider' | 'model' | 'effort' | 'target'>,
+    picker: Readonly<ModelPickerIntent> | undefined,
+    slots: Readonly<ModelPickerSlotsSnapshot> | undefined,
+  ): import('./types.js').LarkSendInput {
+    if (picker === undefined || picker.workerCurrent === undefined || this.approvalSecret === undefined) {
+      return { modelSelectionResult: modelSelectionResultCard(result, payload, picker) }
+    }
+    const target: ModelPickerTarget = payload.target ?? 'front'
+    const otherTarget: ModelPickerTarget = target === 'front' ? 'worker' : 'front'
+    const mergedSlots: ModelPickerSlotsSnapshot = {
+      front: target === 'front' ? { ...slots?.front, settlement: result } : (slots?.front ?? {}),
+      worker: target === 'worker' ? { ...slots?.worker, settlement: result } : (slots?.worker ?? {}),
+    }
+    const otherSettlement = mergedSlots[otherTarget].settlement
+    if (otherSettlement !== undefined && otherSettlement.status !== 'pending') {
+      const frontFallback = mergedSlots.front.draft !== undefined
+        ? { provider: mergedSlots.front.draft.provider, model: mergedSlots.front.draft.model, effort: mergedSlots.front.draft.reasoningEffort ?? null }
+        : target === 'front'
+          ? { provider: payload.provider, model: payload.model, effort: payload.effort }
+          : { provider: picker.current.provider, model: picker.current.model, effort: picker.current.reasoningEffort ?? null }
+      const workerFallback = mergedSlots.worker.draft !== undefined
+        ? { provider: mergedSlots.worker.draft.provider, model: mergedSlots.worker.draft.model, effort: mergedSlots.worker.draft.reasoningEffort ?? null }
+        : target === 'worker'
+          ? { provider: payload.provider, model: payload.model, effort: payload.effort }
+          : { provider: picker.workerCurrent.provider, model: picker.workerCurrent.model, effort: picker.workerCurrent.reasoningEffort ?? null }
+      const frontTerminal = (target === 'front' ? result : otherSettlement) as ModelSelectionTerminalResult
+      const workerTerminal = (target === 'worker' ? result : otherSettlement) as ModelSelectionTerminalResult
+      return {
+        modelSelectionResult: dualModelSelectionResultCard(
+          picker,
+          frontTerminal,
+          workerTerminal,
+          frontFallback,
+          workerFallback,
+        ),
+      }
+    }
+    if (this.now() >= picker.expiresAt) {
+      return { modelSelectionResult: modelSelectionResultCard(result, payload, picker) }
+    }
+    const notice: import('./types.js').LarkModelPickerNotice = result.status === 'selected'
+      ? (() => {
+          const described = describePickerRoute(picker, result.selection)
+          const text = target === 'front'
+            ? `**前台快车道已切换**：${described.provider} / ${described.model}（effort：${described.effort}），下一条消息起生效。\n如需修改后台 Worker，可直接选择后确认。`
+            : `**后台 Worker 已切换**：${described.provider} / ${described.model}（effort：${described.effort}），后续新派发工单生效。\n如需修改前台快车道，可直接选择后确认。`
+          return { tone: 'green', text }
+        })()
+      : {
+          tone: 'orange',
+          text: `**${target === 'front' ? '前台快车道' : '后台 Worker'}切换未生效**：${modelSelectionRejectionMessage(result.reason)}\n如需修改${otherTarget === 'front' ? '前台快车道' : '后台 Worker'}，可直接选择后确认。`,
+        }
+    const otherDraft = mergedSlots[otherTarget].draft
+    return {
+      modelPicker: modelPickerCard(
+        picker,
+        this.approvalSecret,
+        {
+          operationId: payload.operationId,
+          bindingId: payload.bindingId,
+          expiresAt: payload.expiresAt,
+          chatId: payload.chatId,
+          revision: otherDraft?.revision ?? 0,
+          target: otherTarget,
+        },
+        otherDraft === undefined
+          ? {}
+          : {
+              provider: otherDraft.provider,
+              route: `${otherDraft.provider}/${otherDraft.model}`,
+              effort: otherDraft.reasoningEffort ?? null,
+            },
+        { slots: mergedSlots, notice },
+      ),
+    }
+  }
+
   private startModelSelectionFinalUpdate(
     input: ModelSelectionSettlementInput,
-    payload: Pick<LarkModelPickerActionPayload, 'provider' | 'model' | 'effort'>,
+    payload: Pick<LarkModelPickerActionPayload, 'operationId' | 'bindingId' | 'expiresAt' | 'chatId' | 'provider' | 'model' | 'effort' | 'target'>,
     picker: Readonly<ModelPickerIntent> | undefined,
   ): void {
     const awaitModelSelection = this.awaitModelSelection
@@ -2224,9 +2464,23 @@ export class LarkDeliveryAdapter implements DeliveryAdapter {
         })
         .then(async result => {
           if (result === undefined || controller.signal.aborted) return
-          await updateRawCard(input.cardMessageId, rawCard({
-            modelSelectionResult: modelSelectionResultCard(result, payload, picker),
-          }), controller.signal)
+          let slots: ModelPickerSlotsSnapshot | undefined
+          if (picker?.workerCurrent !== undefined && this.loadModelPickerSlots !== undefined) {
+            try {
+              slots = await this.loadModelPickerSlots({
+                operationId: input.operationId,
+                callbackChatId: input.callbackChatId,
+                cardMessageId: input.cardMessageId,
+                bindingId: input.bindingId,
+                principal: input.principal,
+              })
+            } catch {
+              // Fall back to local merged state when slots lookup is unavailable.
+            }
+          }
+          await updateRawCard(input.cardMessageId, rawCard(
+            this.buildSettledModelCard(result, payload, picker, slots),
+          ), controller.signal)
         })
         .catch(error => {
           if (!controller.signal.aborted) this.recordPresentationFailure(error)
@@ -2898,6 +3152,81 @@ export class LarkDeliveryAdapter implements DeliveryAdapter {
     const token = callback.modelPicker
     const payload = verifyLarkModelPickerAction(this.approvalSecret, token, this.now())
     if (payload.chatId !== action.chatId) throw new LarkModelPickerError('invalid', 'Lark model picker chat does not match')
+    const principal = { channel: 'lark', account: this.account, tenant: this.config.tenant, user: action.operatorId }
+    const loadSlotsIfDual = async (picker: Readonly<ModelPickerIntent> | undefined): Promise<ModelPickerSlotsSnapshot | undefined> => {
+      if (picker?.workerCurrent === undefined || this.loadModelPickerSlots === undefined) return undefined
+      try {
+        return await this.loadModelPickerSlots({
+          operationId: payload.operationId,
+          callbackChatId: action.chatId,
+          cardMessageId: action.messageId,
+          bindingId: payload.bindingId,
+          principal,
+        })
+      } catch {
+        return undefined
+      }
+    }
+    if (payload.action === 'target') {
+      if (action.tag !== 'button' || (payload.target !== 'front' && payload.target !== 'worker')) {
+        throw new LarkModelPickerError('invalid', 'Lark model picker target action is invalid')
+      }
+      if (this.loadModelPicker === undefined) {
+        throw new LarkModelPickerError('invalid', 'Lark model picker navigation is unavailable')
+      }
+      let picker: ModelPickerIntent | undefined
+      try {
+        picker = await this.loadModelPicker({
+          operationId: payload.operationId,
+          callbackChatId: action.chatId,
+          cardMessageId: action.messageId,
+          bindingId: payload.bindingId,
+          principal,
+        })
+      } catch (error) {
+        this.recordPresentationFailure(error)
+        return { toast: { type: 'warning', content: '模型选择已结束，请重新发送 /model' } }
+      }
+      if (picker === undefined || picker.workerCurrent === undefined
+        || picker.operationId !== payload.operationId || picker.expiresAt !== payload.expiresAt) {
+        return { toast: { type: 'warning', content: '模型选择已结束，请重新发送 /model' } }
+      }
+      const slots = await loadSlotsIfDual(picker)
+      const targetSlot = slots?.[payload.target]
+      if (targetSlot?.settlement !== undefined) {
+        return {
+          toast: {
+            type: 'info',
+            content: payload.target === 'front'
+              ? '前台模型已完成切换；如需再次修改请重新发送 /model'
+              : '后台 Worker 模型已完成切换；如需再次修改请重新发送 /model',
+          },
+        }
+      }
+      const draft = targetSlot?.draft
+      return callbackCard({
+        modelPicker: modelPickerCard(
+          picker,
+          this.approvalSecret,
+          {
+            operationId: payload.operationId,
+            bindingId: payload.bindingId,
+            expiresAt: payload.expiresAt,
+            chatId: payload.chatId,
+            revision: draft?.revision ?? 0,
+            target: payload.target,
+          },
+          draft === undefined
+            ? {}
+            : {
+                provider: draft.provider,
+                route: `${draft.provider}/${draft.model}`,
+                effort: draft.reasoningEffort ?? null,
+              },
+          slots === undefined ? {} : { slots },
+        ),
+      })
+    }
     if (payload.action !== 'confirm') {
       const selectedOption = action.option
       if (this.loadModelPicker === undefined || this.advanceModelPicker === undefined
@@ -2914,7 +3243,7 @@ export class LarkDeliveryAdapter implements DeliveryAdapter {
           callbackChatId: action.chatId,
           cardMessageId: action.messageId,
           bindingId: payload.bindingId,
-          principal: { channel: 'lark', account: this.account, tenant: this.config.tenant, user: action.operatorId },
+          principal,
         })
       } catch (error) {
         this.recordPresentationFailure(error)
@@ -2928,6 +3257,7 @@ export class LarkDeliveryAdapter implements DeliveryAdapter {
         bindingId: payload.bindingId,
         expiresAt: payload.expiresAt,
         chatId: payload.chatId,
+        ...(payload.target === undefined ? {} : { target: payload.target }),
       }
       let preferred: { provider?: string; route?: string; effort?: string | null }
       if (payload.action === 'provider') {
@@ -2962,15 +3292,16 @@ export class LarkDeliveryAdapter implements DeliveryAdapter {
           effort: selectedOption === defaultEffort ? null : selectedOption,
         }
       }
-      const next = resolvedModelRoute(resolveModelPicker(picker, preferred))
+      const next = resolvedModelRoute(resolveModelPicker(picker, preferred, payload.target ?? 'front'))
       let advanced: { applied: boolean; state: ModelPickerState }
       try {
         advanced = await this.advanceModelPicker({
           operationId: payload.operationId,
+          ...(payload.target === undefined ? {} : { target: payload.target }),
           callbackChatId: action.chatId,
           cardMessageId: action.messageId,
           bindingId: payload.bindingId,
-          principal: { channel: 'lark', account: this.account, tenant: this.config.tenant, user: action.operatorId },
+          principal,
           expected: { revision: payload.revision, provider: payload.provider, model: payload.model,
             ...(payload.effort === null ? {} : { reasoningEffort: payload.effort }) },
           next,
@@ -2980,13 +3311,14 @@ export class LarkDeliveryAdapter implements DeliveryAdapter {
         return { toast: { type: 'warning', content: '模型选择已结束，请重新发送 /model' } }
       }
       const state = advanced.state
+      const slots = await loadSlotsIfDual(picker)
       return callbackCard({ modelPicker: modelPickerCard(picker, this.approvalSecret, {
         ...capability, revision: state.revision,
       }, {
         provider: state.provider,
         route: `${state.provider}/${state.model}`,
         effort: state.reasoningEffort ?? null,
-      }) })
+      }, slots === undefined ? {} : { slots }) })
     }
     if (action.tag !== 'button') {
       throw new LarkModelPickerError('invalid', 'Lark model picker confirmation action is invalid')
@@ -2997,11 +3329,12 @@ export class LarkDeliveryAdapter implements DeliveryAdapter {
     try {
       const settlementInput: ModelSelectionSettlementInput = {
         operationId: payload.operationId,
+        ...(payload.target === undefined ? {} : { target: payload.target }),
         callbackEventId,
         callbackChatId: action.chatId,
         cardMessageId: action.messageId,
         bindingId: payload.bindingId,
-        principal: { channel: 'lark', account: this.account, tenant: this.config.tenant, user: action.operatorId },
+        principal,
         provider: payload.provider,
         modelProvider: payload.provider,
         model: payload.model,
@@ -3017,12 +3350,7 @@ export class LarkDeliveryAdapter implements DeliveryAdapter {
             callbackChatId: action.chatId,
             cardMessageId: action.messageId,
             bindingId: payload.bindingId,
-            principal: {
-              channel: 'lark',
-              account: this.account,
-              tenant: this.config.tenant,
-              user: action.operatorId,
-            },
+            principal,
           })
         } catch {
           // Settlement already succeeded. Catalog labels are optional presentation data,
@@ -3031,15 +3359,19 @@ export class LarkDeliveryAdapter implements DeliveryAdapter {
       }
       if (settlement.status === 'pending') {
         this.startModelSelectionFinalUpdate(settlementInput, payload, picker)
+        return {
+          toast: {
+            type: 'info',
+            content: payload.target === 'worker' ? '后台 Worker 模型已提交，正在验证' : '模型选择已提交，正在验证',
+          },
+        }
       }
-      if (settlement.status === 'pending') {
-        return { toast: { type: 'info', content: '模型选择已提交，正在验证' } }
-      }
+      const slots = await loadSlotsIfDual(picker)
       return {
         toast: settlement.status === 'selected'
-          ? { type: 'success', content: '模型已切换' }
-          : { type: 'warning', content: '模型切换未生效' },
-        ...callbackCard({ modelSelectionResult: modelSelectionResultCard(settlement, payload, picker) }),
+          ? { type: 'success', content: payload.target === 'worker' ? '后台 Worker 模型已切换' : '模型已切换' }
+          : { type: 'warning', content: payload.target === 'worker' ? '后台 Worker 模型切换未生效' : '模型切换未生效' },
+        ...callbackCard(this.buildSettledModelCard(settlement, payload, picker, slots)),
       }
     } catch (error) {
       this.recordPresentationFailure(error)

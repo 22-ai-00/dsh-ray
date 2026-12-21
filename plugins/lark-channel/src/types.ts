@@ -127,6 +127,18 @@ export interface LarkUserQuestionResultCard {
   summary: string
 }
 
+export interface LarkModelPickerRoleSummary {
+  label: string
+  statusText?: string
+  settled?: boolean
+  rejected?: boolean
+}
+
+export interface LarkModelPickerNotice {
+  tone: 'green' | 'orange' | 'blue'
+  text: string
+}
+
 export interface LarkModelPickerCard {
   title: string
   body: string
@@ -136,7 +148,16 @@ export interface LarkModelPickerCard {
   initialProvider?: string
   initialModel?: string
   initialEffort?: string
-  callbackValues: Readonly<Record<'confirm' | 'effort' | 'model' | 'provider', { modelPicker: string }>>
+  dualRole?: {
+    activeTarget: 'front' | 'worker'
+    front: LarkModelPickerRoleSummary
+    worker: LarkModelPickerRoleSummary
+    notice?: LarkModelPickerNotice
+  }
+  callbackValues: Readonly<Record<'confirm' | 'effort' | 'model' | 'provider', { modelPicker: string }>> & {
+    readonly targetFront?: { modelPicker: string }
+    readonly targetWorker?: { modelPicker: string }
+  }
 }
 
 interface LarkModelSelectionRoute {
@@ -145,10 +166,21 @@ interface LarkModelSelectionRoute {
   effort: string
 }
 
+export interface LarkModelSelectionDualSlotSummary extends LarkModelSelectionRoute {
+  status: 'selected' | 'rejected'
+  explanation?: string
+}
+
 export type LarkModelSelectionResultCard =
-  | ({ status: 'pending' } & LarkModelSelectionRoute)
-  | ({ status: 'selected' } & LarkModelSelectionRoute)
-  | ({ status: 'rejected'; explanation: string } & LarkModelSelectionRoute)
+  | ({ status: 'pending'; target?: 'front' | 'worker' } & LarkModelSelectionRoute)
+  | ({ status: 'selected'; target?: 'front' | 'worker'; dualSummary?: {
+    front: LarkModelSelectionDualSlotSummary
+    worker: LarkModelSelectionDualSlotSummary
+  } } & LarkModelSelectionRoute)
+  | ({ status: 'rejected'; target?: 'front' | 'worker'; explanation: string; dualSummary?: {
+    front: LarkModelSelectionDualSlotSummary
+    worker: LarkModelSelectionDualSlotSummary
+  } } & LarkModelSelectionRoute)
 
 export type LarkPermissionLevel = 'ask' | 'auto' | 'full'
 

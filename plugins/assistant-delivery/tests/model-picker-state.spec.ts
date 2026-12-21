@@ -252,4 +252,104 @@ describe('durable model-picker state', () => {
     expect(f.store.listOutbox({ bindingId: f.binding.id })).toEqual([])
     f.store.close()
   })
+
+  test('isolates front and worker picker drafts, settlements, and command epochs on one operationId', async () => {
+    const f = await fixture()
+    const frontDraft = f.store.advanceModelPicker({
+      operationId: 'picker-dual',
+      target: 'front',
+      bindingId: f.binding.id,
+      expected: { revision: 0, provider: 'codex', model: 'default' },
+      next: { provider: 'deepseek', model: 'v4-flash' },
+    })
+    expect(frontDraft).toEqual({
+      applied: true,
+      state: { revision: 1, provider: 'deepseek', model: 'v4-flash' },
+    })
+    const workerDraft = f.store.advanceModelPicker({
+      operationId: 'picker-dual',
+      target: 'worker',
+      bindingId: f.binding.id,
+      expected: { revision: 0, provider: 'codex', model: 'default' },
+      next: { provider: 'claude', model: 'opus', reasoningEffort: 'high' },
+    })
+    expect(workerDraft).toEqual({
+      applied: true,
+      state: { revision: 1, provider: 'claude', model: 'opus', reasoningEffort: 'high' },
+    })
+    expect(f.store.getModelPickerState('picker-dual', f.binding.id, 'front')).toEqual(frontDraft.state)
+    expect(f.store.getModelPickerState('picker-dual', f.binding.id, 'worker')).toEqual(workerDraft.state)
+
+    // Begin settlements for both front and worker concurrently: neither supersedes the other.
+    const frontPending = f.store.beginModelSelectionSettlement({
+      operationId: 'picker-dual',
+      target: 'front',
+      bindingId: f.binding.id,
+      expected: frontDraft.state,
+      payload: { target: 'front', callbackEventId: 'cb-front' },
+    })
+    const workerPending = f.store.beginModelSelectionSettlement({
+      operationId: 'picker-dual',
+      target: 'worker',
+      bindingId: f.binding.id,
+      expected: workerDraft.state,
+      payload: { target: 'worker', callbackEventId: 'cb-worker' },
+    })
+    expect(f.store.getModelPickerSettlementStatus('picker-dual', f.binding.id, 'front')).toEqual({ status: 'pending' })
+    expect(f.store.getModelPickerSettlementStatus('picker-dual', f.binding.id, 'worker')).toEqual({ status: 'pending' })
+
+    const frontResult = { status: 'selected' as const, selection: { provider: 'deepseek', model: 'v4-flash' } }
+    const workerResult = { status: 'selected' as const, selection: { provider: 'claude', model: 'opus', reasoningEffort: 'high' } }
+    const superseded = { status: 'rejected' as const, reason: 'selection-superseded' as const }
+    expect(f.store.completeModelSelectionSettlement({
+      operationId: 'picker-dual',
+      payloadHash: frontPending.payloadHash,
+      result: frontResult,
+      selection: { conversation: f.conversation, route: frontResult.selection, target: 'front' },
+      reply: f.reply('model-selection:cb-front:reply', 'front ok'),
+      superseded: { result: superseded, reply: f.reply('model-selection:cb-front:reply', 'superseded') },
+    })).toEqual(frontResult)
+    expect(f.store.completeModelSelectionSettlement({
+      operationId: 'picker-dual:worker',
+      payloadHash: workerPending.payloadHash,
+      result: workerResult,
+      selection: { conversation: f.conversation, route: workerResult.selection, target: 'worker' },
+      reply: f.reply('model-selection:cb-worker:reply', 'worker ok'),
+      superseded: { result: superseded, reply: f.reply('model-selection:cb-worker:reply', 'superseded') },
+    })).toEqual(workerResult)
+
+    expect(f.store.getModelSelection(f.conversation)).toMatchObject({ provider: 'deepseek', model: 'v4-flash' })
+    expect(f.store.getWorkerModelSelection(f.conversation)).toMatchObject({
+      provider: 'claude', model: 'opus', reasoningEffort: 'high',
+    })
+    expect(f.store.getModelPickerSettlementStatus('picker-dual', f.binding.id, 'front')).toEqual(frontResult)
+    expect(f.store.getModelPickerSettlementStatus('picker-dual', f.binding.id, 'worker')).toEqual(workerResult)
+
+    // A newer worker text command supersedes an older worker card settlement without affecting front.
+    const olderWorker = f.store.beginModelSelectionSettlement({
+      operationId: 'picker-dual-2',
+      target: 'worker',
+      bindingId: f.binding.id,
+      expected: { revision: 0, provider: 'claude', model: 'sonnet' },
+      payload: { target: 'worker', callbackEventId: 'cb-worker-old' },
+    })
+    const workerCmdEpoch = f.store.beginModelCommand(f.conversation, 'worker')
+    expect(f.store.commitModelCommand({
+      conversation: f.conversation,
+      expectedEpoch: workerCmdEpoch,
+      target: 'worker',
+      route: { provider: 'alternate', model: 'newer-worker' },
+    })).toMatchObject({ applied: true, selection: { provider: 'alternate', model: 'newer-worker' } })
+    expect(f.store.completeModelSelectionSettlement({
+      operationId: 'picker-dual-2:worker',
+      payloadHash: olderWorker.payloadHash,
+      result: { status: 'selected', selection: { provider: 'claude', model: 'sonnet' } },
+      selection: { conversation: f.conversation, route: { provider: 'claude', model: 'sonnet' }, target: 'worker' },
+      reply: f.reply('model-selection:cb-worker-old:reply', 'old worker'),
+      superseded: { result: superseded, reply: f.reply('model-selection:cb-worker-old:reply', 'superseded worker') },
+    })).toEqual(superseded)
+    expect(f.store.getWorkerModelSelection(f.conversation)).toMatchObject({ provider: 'alternate', model: 'newer-worker' })
+    expect(f.store.getModelSelection(f.conversation)).toMatchObject({ provider: 'deepseek', model: 'v4-flash' })
+    f.store.close()
+  })
 })

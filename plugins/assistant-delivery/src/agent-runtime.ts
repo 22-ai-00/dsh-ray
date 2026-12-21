@@ -148,6 +148,7 @@ import type {
   FrontFastLaneConfig,
   InboundEnvelope,
   ModelPickerIntent,
+  ModelPickerTarget,
   ModelRouteRef,
   PermissionPickerIntent,
   PermissionPickerLevel,
@@ -355,11 +356,12 @@ interface DshDeliveryRuntimeOptions {
     binding: Readonly<ConversationBinding>,
     envelope: Readonly<InboundEnvelope>,
   ): boolean
-  beginModelCommand(conversation: ConversationRef): number
+  beginModelCommand(conversation: ConversationRef, target?: ModelPickerTarget): number
   commitModelCommand(input: {
     conversation: ConversationRef
     expectedEpoch: number
     route?: ModelRouteRef
+    target?: ModelPickerTarget
   }): { applied: false } | { applied: true; selection?: ConversationModelSelection }
   modelPickerTtlMs: number
   configPickerTtlMs?: number
@@ -1243,6 +1245,7 @@ interface ProviderCatalogSnapshot {
 function allocateCatalogModels(
   catalogs: readonly ProviderCatalogSnapshot[],
   current: Readonly<ModelRouteRef>,
+  secondary?: Readonly<ModelRouteRef>,
 ): Map<string, readonly ProviderModelEntry[]> {
   const nonEmpty = catalogs.filter(
     (catalog): catalog is { provider: ProviderListEntry; models: readonly ProviderModelEntry[] } =>
@@ -1251,17 +1254,22 @@ function allocateCatalogModels(
   let selected = nonEmpty
   if (nonEmpty.length > MAX_CATALOG_PROVIDERS) {
     selected = nonEmpty.slice(0, MAX_CATALOG_PROVIDERS)
-    if (!selected.some(catalog => catalog.provider.id === current.provider)) {
-      const currentCatalog = nonEmpty.find(catalog => catalog.provider.id === current.provider)
-      if (currentCatalog !== undefined) {
-        selected = [...selected.slice(0, MAX_CATALOG_PROVIDERS - 1), currentCatalog]
+    const pinnedProviders = [current.provider, secondary?.provider]
+      .filter((id): id is string => id !== undefined)
+    for (const pinned of pinnedProviders) {
+      if (selected.some(catalog => catalog.provider.id === pinned)) continue
+      const pinnedCatalog = nonEmpty.find(catalog => catalog.provider.id === pinned)
+      if (pinnedCatalog === undefined) continue
+      const replaceIndex = selected.findLastIndex(catalog => !pinnedProviders.includes(catalog.provider.id))
+      if (replaceIndex >= 0) {
+        selected = selected.map((entry, idx) => idx === replaceIndex ? pinnedCatalog : entry)
       }
     }
   }
   const quotas = selected.map(catalog => ({
     catalog,
     allocated: 0,
-    isCurrent: catalog.provider.id === current.provider,
+    isCurrent: catalog.provider.id === current.provider || catalog.provider.id === secondary?.provider,
   }))
   let remaining = MAX_CATALOG_MODELS
   while (remaining > 0) {
@@ -1284,13 +1292,21 @@ function allocateCatalogModels(
     }
   }
   const visibleByProvider = new Map<string, readonly ProviderModelEntry[]>()
-  for (const { catalog, allocated, isCurrent } of quotas) {
+  for (const { catalog, allocated } of quotas) {
     if (allocated <= 0) continue
     const slice = catalog.models.slice(0, allocated)
-    if (isCurrent && !slice.some(model => model.id === current.model)) {
-      const currentEntry = catalog.models.find(model => model.id === current.model)
-      if (currentEntry !== undefined) {
-        slice[slice.length - 1] = currentEntry
+    const pinnedModels: string[] = []
+    if (catalog.provider.id === current.provider) pinnedModels.push(current.model)
+    if (secondary !== undefined && catalog.provider.id === secondary.provider && !pinnedModels.includes(secondary.model)) {
+      pinnedModels.push(secondary.model)
+    }
+    for (const pinnedModelId of pinnedModels) {
+      if (slice.some(model => model.id === pinnedModelId)) continue
+      const pinnedEntry = catalog.models.find(model => model.id === pinnedModelId)
+      if (pinnedEntry === undefined) continue
+      const replaceIndex = slice.findLastIndex(model => !pinnedModels.includes(model.id))
+      if (replaceIndex >= 0) {
+        slice[replaceIndex] = pinnedEntry
       }
     }
     visibleByProvider.set(catalog.provider.id, slice)
@@ -1303,6 +1319,9 @@ async function modelCatalog(
   conversation: ConversationRef,
   current: ModelRouteRef,
   isDefault: boolean,
+  workerCurrent: ModelRouteRef,
+  workerIsDefault: boolean,
+  initialTarget: ModelPickerTarget,
   eventId: string,
   expiresAt: number,
   signal: AbortSignal,
@@ -1315,9 +1334,10 @@ async function modelCatalog(
       return { provider, models: undefined }
     }
   }))
-  const visibleByProvider = allocateCatalogModels(catalogs, current)
+  const visibleByProvider = allocateCatalogModels(catalogs, current, workerCurrent)
   const fallback = [
-    `当前模型：${routeLabel(current)}${isDefault ? '（默认）' : ''}`,
+    `当前前台快车道模型：${routeLabel(current)}${isDefault ? '（默认）' : ''}`,
+    `当前后台 Worker 模型：${routeLabel(workerCurrent)}${workerIsDefault ? '（默认）' : ''}`,
     '',
     '可用模型（来自 DSH 实时目录）：',
   ]
@@ -1338,7 +1358,15 @@ async function modelCatalog(
     hidden += catalog.models.length - visibleModels.length
     for (const model of visibleModels) {
       const route = `${catalog.provider.id}/${model.id}`
-      const marker = catalog.provider.id === current.provider && model.id === current.model ? '（当前）' : ''
+      const isFront = catalog.provider.id === current.provider && model.id === current.model
+      const isWorker = catalog.provider.id === workerCurrent.provider && model.id === workerCurrent.model
+      const marker = isFront && isWorker
+        ? '（当前前台 & Worker）'
+        : isFront
+          ? '（当前前台）'
+          : isWorker
+            ? '（当前 Worker）'
+            : ''
       const display = model.name === model.id ? '' : ` — ${model.name}`
       fallback.push(`- ${route}${display}${marker}`)
       visibleProviders.set(catalog.provider.id, {
@@ -1350,7 +1378,12 @@ async function modelCatalog(
   }
   if (providers.length === 0) fallback.push('- 当前没有已注册的模型 provider')
   if (hidden > 0) fallback.push(`- 另有 ${hidden} 个模型未展示`)
-  fallback.push('', '切换：/model use <provider/model> [effort]', '恢复默认：/model reset')
+  fallback.push(
+    '',
+    '切换：/model use <provider/model> [effort]',
+    '分档切换：/model front <provider/model> [effort] | /model worker <provider/model> [effort]',
+    '恢复默认：/model front reset | /model worker reset | /model reset',
+  )
   if (models.length === 0) return { text: fallback.join('\n'), format: 'plain' }
   const resolved = await Promise.allSettled(models.map(model => llm.resolveModelInfo(model.provider, model.id, signal)))
   const efforts = new Map<string, string>()
@@ -1367,12 +1400,14 @@ async function modelCatalog(
     return { ...model, effortIds: [...effortIds] }
   })
   return {
-    text: `当前模型：${routeLabel(current)}${isDefault ? '（默认）' : ''}`,
+    text: `当前前台模型：${routeLabel(current)}${isDefault ? '（默认）' : ''}；后台 Worker：${routeLabel(workerCurrent)}${workerIsDefault ? '（默认）' : ''}`,
     format: 'model-picker',
     modelPicker: {
       operationId: modelPickerOperationId(conversation, eventId),
       expiresAt,
       current,
+      workerCurrent,
+      initialTarget,
       providers: [...visibleProviders.values()],
       models: linkedModels,
       efforts: [...efforts].map(([id, name]) => ({ id, name })),
@@ -1430,6 +1465,7 @@ async function runModelCommand(
   eventId: string,
 ): Promise<ModelCommandReply> {
   const current = options.getModelSelection(conversation)
+  const workerCurrent = options.getWorkerModelSelection?.(conversation)
   const frontDefault: ModelRouteRef = {
     provider: options.frontProvider ?? defaults.provider,
     model: options.frontModel ?? defaults.model,
@@ -1441,38 +1477,46 @@ async function runModelCommand(
     ...(options.workerDefaultReasoningEffort === undefined ? {} : { reasoningEffort: options.workerDefaultReasoningEffort }),
   }
   const route = toModelRoute(current ?? frontDefault)
+  const workerEffective = toModelRoute(workerCurrent ?? (options.workerDefaultProvider !== undefined && options.workerDefaultModel !== undefined
+    ? workerDefault
+    : current ?? workerDefault))
   if (argument === '') {
     return modelCatalog(
       llm,
       conversation,
       route,
       current === undefined,
+      workerEffective,
+      workerCurrent === undefined,
+      'front',
       eventId,
       Date.now() + options.modelPickerTtlMs,
       signal,
     )
   }
   if (argument === 'status') {
-    const workerCurrent = options.getWorkerModelSelection?.(conversation)
     const frontEffective = current ?? frontDefault
-    const workerEffective = workerCurrent ?? (options.workerDefaultProvider !== undefined && options.workerDefaultModel !== undefined
-      ? workerDefault
-      : current ?? workerDefault)
     return {
       text: [
         '当前双档模型配置：',
         `- 前台快车道：${routeLabel(frontEffective)}${current === undefined ? '（默认）' : '（已覆盖）'}`,
         `- 后台 Worker：${routeLabel(workerEffective)}${workerCurrent === undefined ? '（默认）' : '（已覆盖）'}`,
         '',
-        '用法：/model、/model status、/model front <provider/model> [effort]、/model worker <provider/model> [effort]、/model front reset、/model worker reset、/model reset',
+        '用法：/model、/model status、/model front [provider/model [effort]|reset]、/model worker [provider/model [effort]|reset]、/model reset',
       ].join('\n'),
     }
   }
   if (argument === 'reset') {
-    const epoch = options.beginModelCommand(conversation)
-    const committed = options.commitModelCommand({ conversation, expectedEpoch: epoch })
+    const epoch = options.beginModelCommand(conversation, 'front')
+    const committed = options.commitModelCommand({ conversation, expectedEpoch: epoch, target: 'front' })
     if (!committed.applied) return { text: '模型选择已被更晚的操作取代，请重新发送 /model。' }
-    const workerCleared = options.clearWorkerModelSelection?.(conversation) ?? false
+    let workerCleared = false
+    if (options.clearWorkerModelSelection !== undefined) {
+      const workerEpoch = options.beginModelCommand(conversation, 'worker')
+      const workerCommitted = options.commitModelCommand({ conversation, expectedEpoch: workerEpoch, target: 'worker' })
+      if (!workerCommitted.applied) return { text: '模型选择已被更晚的操作取代，请重新发送 /model。' }
+      workerCleared = workerCurrent !== undefined
+    }
     const changed = current !== undefined || workerCleared
     const frontLabel = routeLabel(frontDefault)
     const workerLabel = routeLabel(workerDefault)
@@ -1483,17 +1527,31 @@ async function runModelCommand(
   }
   if (argument === 'worker' || argument.startsWith('worker ')) {
     const rest = argument.slice('worker'.length).trim()
-    if (rest === '' || rest === 'status') {
-      const workerCurrent = options.getWorkerModelSelection?.(conversation)
-      const effective = workerCurrent ?? workerDefault
-      return { text: `当前后台 Worker 模型：${routeLabel(effective)}${workerCurrent === undefined ? '（默认）' : '（已覆盖）'}。` }
+    if (rest === '') {
+      return modelCatalog(
+        llm,
+        conversation,
+        route,
+        current === undefined,
+        workerEffective,
+        workerCurrent === undefined,
+        'worker',
+        eventId,
+        Date.now() + options.modelPickerTtlMs,
+        signal,
+      )
+    }
+    if (rest === 'status') {
+      return { text: `当前后台 Worker 模型：${routeLabel(workerEffective)}${workerCurrent === undefined ? '（默认）' : '（已覆盖）'}。` }
     }
     if (rest === 'reset') {
       if (options.clearWorkerModelSelection === undefined) {
         return { text: '当前运行环境不支持单独重置后台 Worker 模型。' }
       }
-      const cleared = options.clearWorkerModelSelection(conversation)
-      return { text: cleared
+      const workerEpoch = options.beginModelCommand(conversation, 'worker')
+      const workerCommitted = options.commitModelCommand({ conversation, expectedEpoch: workerEpoch, target: 'worker' })
+      if (!workerCommitted.applied) return { text: '模型选择已被更晚的操作取代，请重新发送 /model。' }
+      return { text: workerCurrent !== undefined
         ? `已恢复后台 Worker 默认模型 ${routeLabel(workerDefault)}（新派发的工单起生效）。`
         : `后台 Worker 已在使用默认模型 ${routeLabel(workerDefault)}。` }
     }
@@ -1503,19 +1561,40 @@ async function runModelCommand(
     if (options.setWorkerModelSelection === undefined) {
       return { text: '当前运行环境不支持单独设置后台 Worker 模型。' }
     }
+    const workerEpoch = options.beginModelCommand(conversation, 'worker')
     const valid = await validateModelSelectionRoute(llm, selected, signal)
     if (!valid.ok) return { text: valid.text }
-    options.setWorkerModelSelection(conversation, selected)
+    const workerCommitted = options.commitModelCommand({
+      conversation,
+      expectedEpoch: workerEpoch,
+      route: selected,
+      target: 'worker',
+    })
+    if (!workerCommitted.applied) return { text: '模型选择已被更晚的操作取代，请重新发送 /model。' }
     return { text: `已将后台 Worker 模型切换为 ${routeLabel(selected)}。\n后续新派发的工单将冻结使用该模型，在途工单不受影响。` }
   }
   if (argument === 'front' || argument.startsWith('front ')) {
     const rest = argument.slice('front'.length).trim()
-    if (rest === '' || rest === 'status') {
+    if (rest === '') {
+      return modelCatalog(
+        llm,
+        conversation,
+        route,
+        current === undefined,
+        workerEffective,
+        workerCurrent === undefined,
+        'front',
+        eventId,
+        Date.now() + options.modelPickerTtlMs,
+        signal,
+      )
+    }
+    if (rest === 'status') {
       return { text: `当前前台模型：${routeLabel(route)}${current === undefined ? '（默认）' : '（已覆盖）'}。` }
     }
     if (rest === 'reset') {
-      const epoch = options.beginModelCommand(conversation)
-      const committed = options.commitModelCommand({ conversation, expectedEpoch: epoch })
+      const epoch = options.beginModelCommand(conversation, 'front')
+      const committed = options.commitModelCommand({ conversation, expectedEpoch: epoch, target: 'front' })
       if (!committed.applied) return { text: '模型选择已被更晚的操作取代，请重新发送 /model。' }
       return { text: current !== undefined
         ? `已恢复前台默认模型 ${routeLabel(frontDefault)}。\n下一条消息起生效，上下文保留。`
@@ -1524,10 +1603,10 @@ async function runModelCommand(
     const target = rest.startsWith('use ') ? rest.slice('use '.length).trim() : rest
     const selected = parseModelUseTarget(target)
     if (selected === undefined) return { text: '用法：/model front <provider/model> [effort] 或 /model front reset' }
-    const epoch = options.beginModelCommand(conversation)
+    const epoch = options.beginModelCommand(conversation, 'front')
     const valid = await validateModelSelectionRoute(llm, selected, signal)
     if (!valid.ok) return { text: valid.text }
-    const committed = options.commitModelCommand({ conversation, expectedEpoch: epoch, route: selected })
+    const committed = options.commitModelCommand({ conversation, expectedEpoch: epoch, route: selected, target: 'front' })
     if (!committed.applied) return { text: '模型选择已被更晚的操作取代，请重新发送 /model。' }
     return { text: `已将前台模型切换为 ${routeLabel(selected)}。\n下一条消息起生效，上下文保留。` }
   }

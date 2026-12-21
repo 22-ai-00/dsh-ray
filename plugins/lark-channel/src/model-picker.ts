@@ -1,5 +1,7 @@
 import { createHmac, timingSafeEqual } from 'node:crypto'
 
+export type LarkModelPickerTarget = 'front' | 'worker'
+
 export interface LarkModelPickerActionPayload {
   version: 3
   operationId: string
@@ -11,10 +13,12 @@ export interface LarkModelPickerActionPayload {
   effort: string | null
   action: LarkModelPickerCallbackAction
   revision: number
+  target?: LarkModelPickerTarget
 }
 
-export type LarkModelPickerCallbackAction = 'confirm' | 'effort' | 'model' | 'provider'
-const callbackActions: readonly LarkModelPickerCallbackAction[] = ['confirm', 'effort', 'model', 'provider']
+export type LarkModelPickerCallbackAction = 'confirm' | 'effort' | 'model' | 'provider' | 'target'
+const callbackActions: readonly LarkModelPickerCallbackAction[] = ['confirm', 'effort', 'model', 'provider', 'target']
+const pickerTargets: readonly LarkModelPickerTarget[] = ['front', 'worker']
 
 export interface LarkModelPickerCallbackValue {
   modelPicker: string
@@ -43,11 +47,17 @@ function validateSecret(secret: string): void {
 }
 
 function canonical(input: LarkModelPickerActionPayload): LarkModelPickerActionPayload {
-  if (input === null || typeof input !== 'object' || Array.isArray(input)
-    || Object.keys(input).some(field => ![
-      'version', 'operationId', 'bindingId', 'expiresAt', 'chatId', 'provider', 'model', 'effort', 'action', 'revision',
-    ].includes(field))
-    || Object.keys(input).length !== 10
+  if (input === null || typeof input !== 'object' || Array.isArray(input)) {
+    throw new LarkModelPickerError('invalid', 'model picker action payload is invalid')
+  }
+  const keys = Object.keys(input)
+  const hasTarget = Object.prototype.hasOwnProperty.call(input, 'target') && input.target !== undefined
+  const allowedFields = [
+    'version', 'operationId', 'bindingId', 'expiresAt', 'chatId', 'provider', 'model', 'effort', 'action', 'revision',
+    ...(hasTarget ? ['target'] : []),
+  ]
+  if (keys.some(field => !allowedFields.includes(field))
+    || keys.length !== allowedFields.length
     || input.version !== 3
     || typeof input.operationId !== 'string' || !identifierPattern.test(input.operationId)
     || typeof input.bindingId !== 'string' || !identifierPattern.test(input.bindingId)
@@ -57,13 +67,15 @@ function canonical(input: LarkModelPickerActionPayload): LarkModelPickerActionPa
     || (input.effort !== null && !routePart(input.effort, 128))
     || !callbackActions.includes(input.action)
     || !Number.isSafeInteger(input.revision) || input.revision < 0
-    || !Number.isSafeInteger(input.expiresAt) || input.expiresAt < 1) {
+    || !Number.isSafeInteger(input.expiresAt) || input.expiresAt < 1
+    || (hasTarget && (typeof input.target !== 'string' || !pickerTargets.includes(input.target)))) {
     throw new LarkModelPickerError('invalid', 'model picker action payload is invalid')
   }
   return { version: 3, operationId: input.operationId, bindingId: input.bindingId,
     expiresAt: input.expiresAt, chatId: input.chatId,
     provider: input.provider, model: input.model, effort: input.effort, action: input.action,
-    revision: input.revision }
+    revision: input.revision,
+    ...(hasTarget ? { target: input.target } : {}) }
 }
 
 export function parseLarkModelPickerCallback(value: unknown): LarkModelPickerCallbackValue {

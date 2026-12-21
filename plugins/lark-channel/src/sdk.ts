@@ -870,6 +870,8 @@ export const LARK_MODEL_PICKER_CONTROLS = Object.freeze({
   model: 'model_route',
   effort: 'model_effort',
   confirm: 'model_confirm',
+  targetFront: 'model_target_front',
+  targetWorker: 'model_target_worker',
 })
 
 export const LARK_PERMISSION_PICKER_CONTROLS = Object.freeze({
@@ -1233,32 +1235,162 @@ export function renderLarkMessage(input: LarkSendInput): { msgType: 'file' | 'in
   }
   if ('modelSelectionResult' in input) {
     const result = input.modelSelectionResult
-    const presentation = result.status === 'pending'
-      ? {
-          template: 'blue',
-          color: 'blue',
-          background: 'blue-50',
-          title: '模型选择已提交',
-          subtitle: '正在验证；验证成功后将从下一条消息生效，并保留当前上下文。',
-          summary: '模型选择已提交，正在验证中',
-        }
-      : result.status === 'selected'
+    if (result.status !== 'pending' && result.dualSummary !== undefined) {
+      const { front, worker } = result.dualSummary
+      const bothSelected = front.status === 'selected' && worker.status === 'selected'
+      const bothRejected = front.status === 'rejected' && worker.status === 'rejected'
+      const header = bothSelected
         ? {
             template: 'green',
-            color: 'green',
-            background: 'green-50',
-            title: '模型切换成功',
-            subtitle: '已完成验证；下一条消息起生效，并保留当前上下文。',
-            summary: '模型切换已生效，下一条消息启用',
+            title: '双档模型配置完成',
+            subtitle: '前台快车道与后台 Worker 模型均已更新并生效。',
+            summary: '前台与后台 Worker 模型均已切换生效',
+          }
+        : bothRejected
+          ? {
+              template: 'orange',
+              title: '双档模型切换未生效',
+              subtitle: '前台与后台模型切换均未生效，请重新发送 /model。',
+              summary: '双档模型切换未生效，请查看说明详情',
+            }
+          : {
+              template: 'orange',
+              title: '双档模型部分生效',
+              subtitle: '其中一个模型切换成功，另一个未生效，请查看下方明细。',
+              summary: '双档模型部分切换生效，请查看下方明细',
+            }
+      const slotCard = (
+        heading: string,
+        slot: import('./types.js').LarkModelSelectionDualSlotSummary,
+        last = false,
+      ) => {
+        const ok = slot.status === 'selected'
+        const color = ok ? 'green' : 'orange'
+        const bg = ok ? 'green-50' : 'orange-50'
+        const border = ok ? 'green-200' : 'orange-200'
+        const badge = ok ? '已切换' : '未生效'
+        const col = (label: string, val: string) => ({
+          tag: 'column',
+          width: 'weighted',
+          weight: 1,
+          padding: '6px 8px 6px 8px',
+          direction: 'vertical',
+          vertical_spacing: '2px',
+          elements: [
+            { tag: 'markdown', content: `**<font color='${color}'>${label}</font>**`, text_align: 'left' },
+            { tag: 'div', text: { tag: 'plain_text', content: val } },
+          ],
+        })
+        return {
+          tag: 'interactive_container',
+          width: 'fill',
+          corner_radius: '8px',
+          has_border: true,
+          border_color: border,
+          background_style: bg,
+          padding: '10px 12px 10px 12px',
+          direction: 'vertical',
+          vertical_spacing: '6px',
+          margin: last ? '0px 0px 0px 0px' : '0px 0px 8px 0px',
+          elements: [
+            { tag: 'markdown', content: `**<font color='${color}'>${heading}（${badge}）</font>**`, text_align: 'left' },
+            {
+              tag: 'column_set',
+              flex_mode: 'flow',
+              horizontal_spacing: '6px',
+              columns: [
+                col('Provider', slot.provider),
+                col('模型', slot.model),
+                col('Effort', slot.effort),
+              ],
+            },
+            ...(slot.explanation === undefined ? [] : [{
+              tag: 'div',
+              text: { tag: 'plain_text', content: slot.explanation },
+            }]),
+          ],
+        }
+      }
+      return {
+        msgType: 'interactive',
+        content: JSON.stringify({
+          schema: '2.0',
+          config: {
+            compact_width: false,
+            update_multi: true,
+            enable_forward_interaction: false,
+            summary: { content: header.summary },
+          },
+          header: {
+            template: header.template,
+            title: { tag: 'plain_text', content: header.title },
+            subtitle: { tag: 'plain_text', content: header.subtitle },
+            icon: { tag: 'standard_icon', token: 'myai_colorful' },
+          },
+          body: {
+            padding: '12px 12px 16px 12px',
+            elements: [
+              slotCard('前台快车道', front),
+              slotCard('后台 Worker', worker, true),
+            ],
+          },
+        }),
+      }
+    }
+    const isWorker = result.target === 'worker'
+    const presentation = result.status === 'pending'
+      ? isWorker
+        ? {
+            template: 'blue',
+            color: 'blue',
+            background: 'blue-50',
+            title: '后台 Worker 模型已提交',
+            subtitle: '正在验证；验证成功后将对后续新派发工单生效，在途工单不受影响。',
+            summary: '后台 Worker 模型已提交，正在验证中',
           }
         : {
-            template: 'orange',
-            color: 'orange',
-            background: 'orange-50',
-            title: '模型切换未生效',
-            subtitle: result.explanation,
-            summary: '模型切换未生效，请查看说明详情',
+            template: 'blue',
+            color: 'blue',
+            background: 'blue-50',
+            title: '模型选择已提交',
+            subtitle: '正在验证；验证成功后将从下一条消息生效，并保留当前上下文。',
+            summary: '模型选择已提交，正在验证中',
           }
+      : result.status === 'selected'
+        ? isWorker
+          ? {
+              template: 'green',
+              color: 'green',
+              background: 'green-50',
+              title: '后台 Worker 模型切换成功',
+              subtitle: '已完成验证；后续新派发工单生效，在途工单不受影响。',
+              summary: '后台 Worker 模型已生效，新工单启用',
+            }
+          : {
+              template: 'green',
+              color: 'green',
+              background: 'green-50',
+              title: '模型切换成功',
+              subtitle: '已完成验证；下一条消息起生效，并保留当前上下文。',
+              summary: '模型切换已生效，下一条消息启用',
+            }
+        : isWorker
+          ? {
+              template: 'orange',
+              color: 'orange',
+              background: 'orange-50',
+              title: '后台 Worker 模型切换未生效',
+              subtitle: result.explanation,
+              summary: '后台 Worker 模型未生效，请查看说明',
+            }
+          : {
+              template: 'orange',
+              color: 'orange',
+              background: 'orange-50',
+              title: '模型切换未生效',
+              subtitle: result.explanation,
+              summary: '模型切换未生效，请查看说明详情',
+            }
     const field = (label: string, value: string) => ({
       tag: 'column',
       width: 'weighted',
@@ -1306,13 +1438,13 @@ export function renderLarkMessage(input: LarkSendInput): { msgType: 'file' | 'in
   }
   if ('modelPicker' in input) {
     const picker = input.modelPicker
-    const callback = (action: import('./model-picker.js').LarkModelPickerCallbackAction) => picker.callbackValues[action]
+    const callback = (action: 'confirm' | 'effort' | 'model' | 'provider') => picker.callbackValues[action]
     const select = (
       name: string,
       placeholder: string,
       options: readonly { value: string; label: string }[],
       initial: string | undefined,
-      action: import('./model-picker.js').LarkModelPickerCallbackAction,
+      action: 'effort' | 'model' | 'provider',
     ) => {
       const value = callback(action)
       // Lark resolves `initial_option` against the option's displayed text, not its
@@ -1365,6 +1497,162 @@ export function renderLarkMessage(input: LarkSendInput): { msgType: 'file' | 'in
         control,
       ],
     })
+    const dualRole = picker.dualRole
+    if (dualRole === undefined) {
+      return {
+        msgType: 'interactive',
+        content: JSON.stringify({
+          schema: '2.0',
+          config: {
+            update_multi: true,
+            enable_forward_interaction: false,
+            summary: { content: '请选择当前会话使用的模型路由与档位' },
+          },
+          header: {
+            template: 'blue',
+            title: { tag: 'plain_text', content: picker.title },
+            subtitle: { tag: 'plain_text', content: picker.body },
+            icon: { tag: 'standard_icon', token: 'myai_colorful' },
+          },
+          body: { padding: '12px 12px 20px 12px', elements: [
+            field('分组 / Provider', '先选分组，模型与 effort 会随之更新', select(
+              LARK_MODEL_PICKER_CONTROLS.provider, '请选择模型分组',
+              picker.providerOptions, picker.initialProvider, 'provider')),
+            field('模型', '该分组下当前可用的模型', select(
+              LARK_MODEL_PICKER_CONTROLS.model, '请选择模型',
+              picker.modelOptions, picker.initialModel, 'model')),
+            field('Effort 程度', '仅对支持 effort 档位的模型生效', select(
+              LARK_MODEL_PICKER_CONTROLS.effort, '请选择 effort',
+              picker.effortOptions, picker.initialEffort, 'effort'), true),
+            { tag: 'button', name: LARK_MODEL_PICKER_CONTROLS.confirm, type: 'primary', width: 'fill',
+              icon: { tag: 'standard_icon', token: 'done_outlined' },
+              text: { tag: 'plain_text', content: '确认选择' }, value: confirmValue,
+              behaviors: [{ type: 'callback', value: confirmValue }] },
+          ] },
+        }),
+      }
+    }
+    const isFrontActive = dualRole.activeTarget === 'front'
+    const roleControlPrefix = isFrontActive ? 'model_front' : 'model_worker'
+    const roleColumn = (
+      role: 'front' | 'worker',
+      summary: import('./types.js').LarkModelPickerRoleSummary,
+      buttonValue: { modelPicker: string } | undefined,
+    ) => {
+      const active = dualRole.activeTarget === role
+      const title = role === 'front' ? '前台快车道' : '后台 Worker'
+      const desc = role === 'front' ? '快速回复与日常分流' : '深度任务与工具执行'
+      const settledColor = summary.rejected === true ? 'orange' : 'green'
+      const borderColor = summary.settled === true
+        ? (summary.rejected === true ? 'orange-200' : 'green-200')
+        : active ? 'blue-300' : 'grey-200'
+      const backgroundStyle = summary.settled === true
+        ? (summary.rejected === true ? 'orange-50' : 'green-50')
+        : active ? 'blue-50' : 'grey-50'
+      const headingColor = summary.settled === true ? settledColor : active ? 'blue' : 'grey'
+      const controlElements: Record<string, unknown>[] = summary.settled === true
+        ? [{
+            tag: 'markdown',
+            content: `**<font color='${settledColor}'>${summary.statusText ?? '本次已完成切换'}</font>**`,
+            text_align: 'left',
+          }]
+        : buttonValue === undefined
+          ? []
+          : [{
+              tag: 'button',
+              name: role === 'front' ? LARK_MODEL_PICKER_CONTROLS.targetFront : LARK_MODEL_PICKER_CONTROLS.targetWorker,
+              type: active ? 'primary' : 'default',
+              size: 'small',
+              width: 'fill',
+              text: {
+                tag: 'plain_text',
+                content: role === 'front'
+                  ? (active ? '正在修改前台' : '修改前台模型')
+                  : (active ? '正在修改 Worker' : '修改后台 Worker'),
+              },
+              value: buttonValue,
+              behaviors: [{ type: 'callback', value: buttonValue }],
+            }]
+      return {
+        tag: 'column',
+        width: 'weighted',
+        weight: 1,
+        elements: [{
+          tag: 'interactive_container',
+          behaviors: [],
+          width: 'fill',
+          corner_radius: '8px',
+          has_border: true,
+          border_color: borderColor,
+          background_style: backgroundStyle,
+          padding: '10px 10px 10px 10px',
+          direction: 'vertical',
+          vertical_spacing: '4px',
+          elements: [
+            { tag: 'markdown', content: `**<font color='${headingColor}'>${title}</font>**`, text_align: 'left' },
+            { tag: 'markdown', content: `<font color='grey'>${desc}</font>`, text_size: 'notation', text_align: 'left' },
+            { tag: 'div', text: { tag: 'plain_text', content: summary.label } },
+            ...controlElements,
+          ],
+        }],
+      }
+    }
+    const bodyElements: Record<string, unknown>[] = []
+    if (dualRole.notice !== undefined) {
+      bodyElements.push({
+        ...surfaceContainer(dualRole.notice.tone, [
+          { tag: 'markdown', content: dualRole.notice.text, text_align: 'left' },
+        ]),
+        margin: '0px 0px 8px 0px',
+      })
+    }
+    bodyElements.push(
+      {
+        tag: 'column_set',
+        flex_mode: 'bisect',
+        horizontal_spacing: '8px',
+        margin: '0px 0px 10px 0px',
+        columns: [
+          roleColumn('front', dualRole.front, picker.callbackValues.targetFront),
+          roleColumn('worker', dualRole.worker, picker.callbackValues.targetWorker),
+        ],
+      },
+      {
+        tag: 'markdown',
+        content: isFrontActive
+          ? "**<font color='blue'>正在配置：前台快车道模型</font>**"
+          : "**<font color='blue'>正在配置：后台 Worker 模型</font>**",
+        text_align: 'left',
+      },
+      field('分组 / Provider', '先选分组，模型与 effort 会随之更新', select(
+        `${roleControlPrefix}_provider`, '请选择模型分组',
+        picker.providerOptions, picker.initialProvider, 'provider')),
+      field('模型', '该分组下当前可用的模型', select(
+        `${roleControlPrefix}_route`, '请选择模型',
+        picker.modelOptions, picker.initialModel, 'model')),
+      field('Effort 程度', '仅对支持 effort 档位的模型生效', select(
+        `${roleControlPrefix}_effort`, '请选择 effort',
+        picker.effortOptions, picker.initialEffort, 'effort'), true),
+      {
+        tag: 'button',
+        name: `${roleControlPrefix}_confirm`,
+        type: 'primary',
+        width: 'fill',
+        icon: { tag: 'standard_icon', token: 'done_outlined' },
+        text: {
+          tag: 'plain_text',
+          content: isFrontActive ? '确认切换前台模型' : '确认切换后台 Worker 模型',
+        },
+        value: confirmValue,
+        behaviors: [{ type: 'callback', value: confirmValue }],
+      },
+      {
+        tag: 'markdown',
+        content: "<font color='grey'>支持在同一张卡片中分别确认两个模型；恢复默认可发送 /model front reset 或 /model worker reset</font>",
+        text_size: 'notation',
+        text_align: 'left',
+      },
+    )
     return {
       msgType: 'interactive',
       content: JSON.stringify({
@@ -1372,7 +1660,7 @@ export function renderLarkMessage(input: LarkSendInput): { msgType: 'file' | 'in
         config: {
           update_multi: true,
           enable_forward_interaction: false,
-          summary: { content: '请选择当前会话使用的模型路由与档位' },
+          summary: { content: '可分别切换前台快车道与后台 Worker 模型' },
         },
         header: {
           template: 'blue',
@@ -1380,21 +1668,7 @@ export function renderLarkMessage(input: LarkSendInput): { msgType: 'file' | 'in
           subtitle: { tag: 'plain_text', content: picker.body },
           icon: { tag: 'standard_icon', token: 'myai_colorful' },
         },
-        body: { padding: '12px 12px 20px 12px', elements: [
-          field('分组 / Provider', '先选分组，模型与 effort 会随之更新', select(
-            LARK_MODEL_PICKER_CONTROLS.provider, '请选择模型分组',
-            picker.providerOptions, picker.initialProvider, 'provider')),
-          field('模型', '该分组下当前可用的模型', select(
-            LARK_MODEL_PICKER_CONTROLS.model, '请选择模型',
-            picker.modelOptions, picker.initialModel, 'model')),
-          field('Effort 程度', '仅对支持 effort 档位的模型生效', select(
-            LARK_MODEL_PICKER_CONTROLS.effort, '请选择 effort',
-            picker.effortOptions, picker.initialEffort, 'effort'), true),
-          { tag: 'button', name: LARK_MODEL_PICKER_CONTROLS.confirm, type: 'primary', width: 'fill',
-            icon: { tag: 'standard_icon', token: 'done_outlined' },
-            text: { tag: 'plain_text', content: '确认选择' }, value: confirmValue,
-            behaviors: [{ type: 'callback', value: confirmValue }] },
-        ] },
+        body: { padding: '12px 12px 16px 12px', elements: bodyElements },
       }),
     }
   }

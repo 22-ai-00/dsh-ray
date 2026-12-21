@@ -569,6 +569,7 @@ export class LarkChannelService extends Service {
       awaitModelSelection: (value, signal) => delivery.awaitModelSelection(value, signal),
       settlePermissionSelection: value => delivery.settlePermissionSelection(value),
       loadModelPicker: value => delivery.getModelPickerForCallback(value),
+      loadModelPickerSlots: value => delivery.getModelPickerSlotsForCallback(value),
       advanceModelPicker: value => delivery.advanceModelPickerForCallback(value),
       settleConfigAction: value => delivery.settleConfigAction(value),
       verifyOwnerDmOperator: value => typeof delivery.isVerifiedOwnerDmOperator === 'function'

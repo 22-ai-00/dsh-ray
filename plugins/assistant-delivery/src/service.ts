@@ -239,7 +239,9 @@ import type {
   InboundEnvelope,
   InboxRecord,
   ModelPickerIntent,
+  ModelPickerSlotsSnapshot,
   ModelPickerState,
+  ModelPickerTarget,
   ModelRouteRef,
   ModelSelectionResult,
   ModelSelectionSettlementInput,
@@ -1276,6 +1278,7 @@ function pickerIncludesRoute(picker: Readonly<ModelPickerIntent>, route: Readonl
 }
 
 interface ModelSelectionPayload {
+  target?: ModelPickerTarget
   callbackEventId: string
   callbackChatId: string
   cardMessageId: string
@@ -1286,6 +1289,10 @@ interface ModelSelectionPayload {
   model: string
   reasoningEffort: string | null
   expectedRevision: number
+}
+
+function modelPickerSlotOperationId(operationId: string, target: ModelPickerTarget = 'front'): string {
+  return target === 'worker' ? `${operationId}:worker` : operationId
 }
 
 interface ModelSelectionWaiter {
@@ -1333,7 +1340,8 @@ function isModelSelectionPayload(value: unknown): value is ModelSelectionPayload
   if (value === null || typeof value !== 'object') return false
   const payload = value as Partial<ModelSelectionPayload>
   const principal = payload.principal as Partial<ExternalPrincipalKey> | undefined
-  return typeof payload.callbackEventId === 'string'
+  return (payload.target === undefined || payload.target === 'front' || payload.target === 'worker')
+    && typeof payload.callbackEventId === 'string'
     && typeof payload.callbackChatId === 'string'
     && typeof payload.cardMessageId === 'string'
     && typeof payload.bindingId === 'string'
@@ -2345,7 +2353,7 @@ export class AssistantDeliveryService extends Service {
         dispatchVersionQuery: (binding, envelope, query) =>
           this.dispatchVersionQuery(binding, envelope, query),
         authorizePermissionReply: (binding, envelope) => this.authorizePermissionReply(binding, envelope),
-        beginModelCommand: conversation => this.deliveryStore.beginModelCommand(conversation),
+        beginModelCommand: (conversation, target) => this.deliveryStore.beginModelCommand(conversation, target),
         commitModelCommand: input => this.deliveryStore.commitModelCommand(input),
         progress: async (binding, eventId, update, origin) => {
           // WP19 stage 2c: audit only; the send path below is unchanged.
@@ -2686,6 +2694,7 @@ export class AssistantDeliveryService extends Service {
 
   settleModelSelection(input: ModelSelectionSettlementInput): ModelSelectionResult {
     this.assertActive()
+    const target: ModelPickerTarget = input.target ?? 'front'
     const binding = this.deliveryStore.getBinding(input.bindingId)
     const current = this.deliveryStore.getPrincipal(input.principal)
     if (binding?.status !== 'active' || current?.status !== 'active'
@@ -2711,9 +2720,12 @@ export class AssistantDeliveryService extends Service {
     const authorization = this.policy.authorize({ subject: { kind: 'external', id: externalPrincipalId(current.principal) },
       action: 'ingest', resource: { kind: 'message', id: `model-selection:${binding.id}` },
       context: { initiator: 'external' } },
-    { idempotencyKey: `model-selection:${input.operationId}:${input.callbackEventId}` })
+    { idempotencyKey: target === 'worker'
+      ? `model-selection:${input.operationId}:worker:${input.callbackEventId}`
+      : `model-selection:${input.operationId}:${input.callbackEventId}` })
     if (authorization.effect !== 'allow') throw policyDenied(authorization)
     const payload: ModelSelectionPayload = {
+      ...(input.target === undefined ? {} : { target: input.target }),
       callbackEventId: input.callbackEventId,
       callbackChatId: input.callbackChatId,
       cardMessageId: input.cardMessageId,
@@ -2727,6 +2739,7 @@ export class AssistantDeliveryService extends Service {
     }
     const settlement = this.deliveryStore.beginModelSelectionSettlement({
       operationId: input.operationId,
+      ...(input.target === undefined ? {} : { target: input.target }),
       bindingId: input.bindingId,
       expected,
       payload,
@@ -2742,6 +2755,8 @@ export class AssistantDeliveryService extends Service {
     signal: AbortSignal,
   ): Promise<ModelSelectionTerminalResult | undefined> {
     this.assertActive()
+    const target: ModelPickerTarget = input.target ?? 'front'
+    const waiterKey = modelPickerSlotOperationId(input.operationId, target)
     const expected: ModelPickerState = {
       revision: input.expectedRevision,
       provider: input.modelProvider,
@@ -2749,6 +2764,7 @@ export class AssistantDeliveryService extends Service {
       ...(input.reasoningEffort === undefined ? {} : { reasoningEffort: input.reasoningEffort }),
     }
     const payload: ModelSelectionPayload = {
+      ...(input.target === undefined ? {} : { target: input.target }),
       callbackEventId: input.callbackEventId,
       callbackChatId: input.callbackChatId,
       cardMessageId: input.cardMessageId,
@@ -2761,7 +2777,11 @@ export class AssistantDeliveryService extends Service {
       expectedRevision: input.expectedRevision,
     }
     const read = () => this.deliveryStore.getModelSelectionSettlement({
-      operationId: input.operationId, bindingId: input.bindingId, expected, payload,
+      operationId: input.operationId,
+      ...(input.target === undefined ? {} : { target: input.target }),
+      bindingId: input.bindingId,
+      expected,
+      payload,
     })
     const current = read()
     if (current?.result !== undefined) return current.result as ModelSelectionTerminalResult
@@ -2777,9 +2797,9 @@ export class AssistantDeliveryService extends Service {
         if (waiter.pollTimer !== undefined) clearTimeout(waiter.pollTimer)
         if (waiter.deadlineTimer !== undefined) clearTimeout(waiter.deadlineTimer)
         signal.removeEventListener('abort', waiter.abort)
-        const waiters = this.modelSelectionWaiters.get(input.operationId)
+        const waiters = this.modelSelectionWaiters.get(waiterKey)
         waiters?.delete(waiter)
-        if (waiters?.size === 0) this.modelSelectionWaiters.delete(input.operationId)
+        if (waiters?.size === 0) this.modelSelectionWaiters.delete(waiterKey)
         resolve(result)
       }
       const waiter: ModelSelectionWaiter = { abort: () => finish(undefined), resolve: finish }
@@ -2789,9 +2809,9 @@ export class AssistantDeliveryService extends Service {
         if (waiter.pollTimer !== undefined) clearTimeout(waiter.pollTimer)
         if (waiter.deadlineTimer !== undefined) clearTimeout(waiter.deadlineTimer)
         signal.removeEventListener('abort', waiter.abort)
-        const currentWaiters = this.modelSelectionWaiters.get(input.operationId)
+        const currentWaiters = this.modelSelectionWaiters.get(waiterKey)
         currentWaiters?.delete(waiter)
-        if (currentWaiters?.size === 0) this.modelSelectionWaiters.delete(input.operationId)
+        if (currentWaiters?.size === 0) this.modelSelectionWaiters.delete(waiterKey)
         reject(error)
       }
       const poll = () => {
@@ -2812,9 +2832,9 @@ export class AssistantDeliveryService extends Service {
           fail(error)
         }
       }
-      const waiters = this.modelSelectionWaiters.get(input.operationId) ?? new Set<ModelSelectionWaiter>()
+      const waiters = this.modelSelectionWaiters.get(waiterKey) ?? new Set<ModelSelectionWaiter>()
       waiters.add(waiter)
-      this.modelSelectionWaiters.set(input.operationId, waiters)
+      this.modelSelectionWaiters.set(waiterKey, waiters)
       signal.addEventListener('abort', waiter.abort, { once: true })
       waiter.deadlineTimer = setTimeout(() => finish(undefined), MODEL_SELECTION_WAIT_TIMEOUT_MS)
       waiter.deadlineTimer.unref?.()
@@ -2834,6 +2854,7 @@ export class AssistantDeliveryService extends Service {
 
   advanceModelPickerForCallback(input: {
     operationId: string
+    target?: ModelPickerTarget
     callbackChatId: string
     cardMessageId: string
     bindingId: string
@@ -2861,6 +2882,7 @@ export class AssistantDeliveryService extends Service {
     }
     return this.deliveryStore.advanceModelPicker({
       operationId: input.operationId,
+      ...(input.target === undefined ? {} : { target: input.target }),
       bindingId: input.bindingId,
       expected: input.expected,
       next: input.next,
@@ -2887,6 +2909,36 @@ export class AssistantDeliveryService extends Service {
       || record.providerMessageId !== input.cardMessageId) return undefined
     const picker = record.intent.modelPicker
     return picker === undefined || Date.now() >= picker.expiresAt ? undefined : picker
+  }
+
+  getModelPickerSlotsForCallback(input: {
+    operationId: string
+    callbackChatId: string
+    cardMessageId: string
+    bindingId: string
+    principal: ExternalPrincipalKey
+  }): ModelPickerSlotsSnapshot | undefined {
+    this.assertActive()
+    const binding = this.deliveryStore.getBinding(input.bindingId)
+    const current = this.deliveryStore.getPrincipal(input.principal)
+    if (binding?.status !== 'active' || current?.status !== 'active'
+      || binding.conversation.chat !== input.callbackChatId
+      || JSON.stringify(binding.principal) !== JSON.stringify(current.principal)) {
+      throw new AssistantDeliveryError('missing-binding', 'model callback principal or chat does not own the active binding')
+    }
+    const record = this.deliveryStore.getModelPickerRecord(input.operationId, input.bindingId)
+    if (record === undefined || !['accepted', 'delivered', 'read'].includes(record.status)
+      || record.providerMessageId !== input.cardMessageId
+      || record.intent.modelPicker === undefined) return undefined
+    const readSlot = (target: ModelPickerTarget) => {
+      const draft = this.deliveryStore.getModelPickerState(input.operationId, input.bindingId, target)
+      const settlement = this.deliveryStore.getModelPickerSettlementStatus(input.operationId, input.bindingId, target)
+      return {
+        ...(draft === undefined ? {} : { draft }),
+        ...(settlement === undefined ? {} : { settlement }),
+      }
+    }
+    return { front: readSlot('front'), worker: readSlot('worker') }
   }
 
   private configOperationId(conversation: Readonly<ConversationRef>, eventId: string): string {
@@ -13648,6 +13700,7 @@ export class AssistantDeliveryService extends Service {
           resource: { kind: 'message', id: `model-selection:${binding.id}` },
           context: { initiator: 'external' },
         }).effect === 'allow'
+        const target: ModelPickerTarget = payload.target ?? 'front'
         const complete = (
           binding: ConversationBinding,
           result: ModelSelectionTerminalResult,
@@ -13666,7 +13719,7 @@ export class AssistantDeliveryService extends Service {
             operationId: claim.operationId,
             payloadHash: claim.payloadHash,
             result,
-            ...(selection === undefined ? {} : { selection: { conversation: binding.conversation, route: selection } }),
+            ...(selection === undefined ? {} : { selection: { conversation: binding.conversation, route: selection, target } }),
             reply: reply(text),
             superseded: {
               result: superseded,
@@ -13769,10 +13822,13 @@ export class AssistantDeliveryService extends Service {
           model: payload.model,
           ...(payload.reasoningEffort === null ? {} : { reasoningEffort: payload.reasoningEffort }),
         }
-        complete(binding, { status: 'selected', selection },
-          `已切换到 ${payload.provider}/${payload.model}${payload.reasoningEffort === null
-            ? '，effort：默认'
-            : `，effort：${payload.reasoningEffort}`}。下一条消息起生效，上下文保留。`, selection)
+        const effortSuffix = payload.reasoningEffort === null
+          ? '，effort：默认'
+          : `，effort：${payload.reasoningEffort}`
+        const confirmationText = target === 'worker'
+          ? `已将后台 Worker 模型切换为 ${payload.provider}/${payload.model}${effortSuffix}。后续新派发的工单将冻结使用该模型，在途工单不受影响。`
+          : `已切换到 ${payload.provider}/${payload.model}${effortSuffix}。下一条消息起生效，上下文保留。`
+        complete(binding, { status: 'selected', selection }, confirmationText, selection)
       }))
     }
   }
