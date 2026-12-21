@@ -1,7 +1,7 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type { AdapterRegistrationHandle, LlmConfigurableProvider, LlmRuntime } from '@deepseek-ai/dsh-llm'
 import { resolveInvocationSandboxMode, type TurnIsolationScopeProvider } from '@dsh-ray/assistant-isolation'
-import { createAgentLoopRequestAttestor, registerLlmRouteCapability } from '@dsh-ray/llm-route-capabilities'
+import { createAgentLoopRequestAttestor, registerLlmRouteCapability, type ToolCallMode } from '@dsh-ray/llm-route-capabilities'
 import {
   ACP_PROVIDER_ROUTES,
   AGY_PROVIDER_ROUTE,
@@ -56,6 +56,9 @@ export {
   TraexAcpAdapter,
   version,
 }
+export { AGY_DSH_RELAY_AGENT_NAME } from './agy-agent-dir.js'
+export { AGY_DSH_MCP_SERVER_NAME, AgyLoopbackMcpServer } from './agy-mcp-server.js'
+export { AgyNativePool } from './agy-pool.js'
 export { CatalogObservationCache, catalogCacheKey, DEFAULT_CATALOG_CACHE_TTL_MS } from './catalog-cache.js'
 export { resolveAcpCommand } from './command-resolve.js'
 export { ACP_USAGE_DSH_MAPPING_GATE } from './acp-client.js'
@@ -121,7 +124,7 @@ export function apply(ctx: Context, input?: TraexAcpProviderConfig): void {
   const requestAttestor = createAgentLoopRequestAttestor(ctx.agents, ACP_PROVIDER_ROUTES, reference => ctx.llm.fileRequestText(reference))
   let adapter: TraexAcpAdapter | undefined
   let adapterRegistration: AdapterRegistrationHandle | (() => void) | undefined
-  const capabilityDisposers = new Map<AcpProviderRoute, () => void>()
+  const capabilityDisposers = new Map<AcpProviderRoute, { readonly mode: ToolCallMode; readonly dispose: () => void }>()
 
   const ensureAdapter = (config: TraexAcpProviderConfig): TraexAcpAdapter => {
     if (adapter !== undefined) {
@@ -183,19 +186,29 @@ export function apply(ctx: Context, input?: TraexAcpProviderConfig): void {
 
   const syncCapabilities = (routes: readonly AcpProviderRoute[]): void => {
     const desired = new Set<AcpProviderRoute>(routes)
-    for (const [route, dispose] of capabilityDisposers.entries()) {
+    for (const [route, entry] of capabilityDisposers.entries()) {
       if (!desired.has(route)) {
         capabilityDisposers.delete(route)
-        dispose()
+        entry.dispose()
       }
     }
     for (const route of routes) {
-      if (!capabilityDisposers.has(route)) {
-        capabilityDisposers.set(route, registerLlmRouteCapability(ctx.llm, {
-          provider: route,
-          toolCalls: 'bridge',
-        }))
+      const desiredMode: ToolCallMode = route === AGY_PROVIDER_ROUTE && currentConfig.agyNativeSession
+        ? 'native'
+        : 'bridge'
+      const existing = capabilityDisposers.get(route)
+      if (existing !== undefined && existing.mode === desiredMode) continue
+      if (existing !== undefined) {
+        capabilityDisposers.delete(route)
+        existing.dispose()
       }
+      capabilityDisposers.set(route, {
+        mode: desiredMode,
+        dispose: registerLlmRouteCapability(ctx.llm, {
+          provider: route,
+          toolCalls: desiredMode,
+        }),
+      })
     }
   }
 
@@ -237,7 +250,7 @@ export function apply(ctx: Context, input?: TraexAcpProviderConfig): void {
   }
 
   const disposeAll = (): void => {
-    for (const dispose of [...capabilityDisposers.values()].reverse()) dispose()
+    for (const entry of [...capabilityDisposers.values()].reverse()) entry.dispose()
     capabilityDisposers.clear()
     if (typeof adapterRegistration === 'function') adapterRegistration()
     adapterRegistration = undefined

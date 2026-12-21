@@ -83,9 +83,11 @@ function delayWithAbort(delayMs: number, signal: AbortSignal): Promise<boolean> 
  * Install bounded per-step automatic retry for side-effect-free external ACP transient failures
  * (`ACP_PROTOCOL_ERROR` / pre-output `ACP_PROCESS_FAILED`) on `agy-agent` and `traex-agent`.
  *
- * External ACP providers run as stateless text-only subprocesses with native tools disabled;
- * when a step fails before any assistant text delta or tool call is emitted, retrying that
- * single model request avoids aborting long multi-step turns on stochastic protocol glitches.
+ * Both stateless bridge (`traex-agent`) and native persistent (`agy-agent`, where DSH still owns
+ * every tool execution via the inventory-only loopback MCP server) preserve side-effect-free
+ * pre-output retry safety: when a step fails before any assistant text delta or tool call is
+ * emitted, retrying that single model request avoids aborting long multi-step turns on stochastic
+ * protocol or transport glitches.
  */
 export function installAcpTransientRequestRetry(
   agentCtx: Agent['ctx'],

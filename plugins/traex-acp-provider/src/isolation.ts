@@ -127,6 +127,12 @@ export function wrapTraexWithOsIsolation(input: {
   readonly command: string
   readonly args: readonly string[]
   readonly cwd: string
+  /**
+   * Optional process-level cwd (e.g. a read-only ephemeral agent directory for `agy --agent dsh-relay`)
+   * passed to the OS isolation wrapper as `--chdir` / launch cwd while keeping `writableRoots`
+   * scoped to `workspaceRoot` + state directories.
+   */
+  readonly processCwd?: string
   readonly env: NodeJS.ProcessEnv
   readonly sessionId?: string
   readonly turnIsolationScope?: TurnIsolationScope
@@ -184,7 +190,7 @@ export function wrapTraexWithOsIsolation(input: {
   }
   const wrapped = wrapHostArgvWithOsIsolation({
     argv: [input.command, ...input.args],
-    cwd: workspaceRoot,
+    cwd: input.processCwd ?? workspaceRoot,
     denyPaths,
     writableRoots: [workspaceRoot, ...stateWritableDirs],
     sandboxCacheDirs,

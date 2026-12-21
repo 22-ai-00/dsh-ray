@@ -52,6 +52,18 @@ export interface TraexAcpProviderConfig {
   agyDisableTelemetry: boolean
   /** Session permission mode selected after `agy acp` `session/new`. */
   agyMode: AgySessionMode
+  /**
+   * Enable native persistent Antigravity ACP sessions (warm `agy acp` process pool, ephemeral
+   * tool-less `--agent dsh-relay`, `_meta.antigravity.systemPrompt.append`, incremental turns,
+   * and local loopback inventory-only MCP-over-HTTP native function calling).
+   */
+  agyNativeSession: boolean
+  /** Maximum warm `agy acp` processes retained in the pool (0 disables process pooling). */
+  agyPoolMaxProcesses: number
+  /** Idle TTL (ms) before unused warm `agy acp` processes and ACP sessions are closed. */
+  agyPoolIdleTtlMs: number
+  /** Maximum concurrent/cached live ACP sessions multiplexed on one warm `agy acp` process. */
+  agyMaxSessionsPerProcess: number
   /** Whole ACP prompt deadline. */
   timeoutMs: number
   /** Advertised context capacity (tokens) reported for `traex-agent` compaction checks. */
@@ -120,6 +132,10 @@ const schema = Schema.object({
   agyIncludeDefaultCustomizations: Schema.boolean().default(false),
   agyDisableTelemetry: Schema.boolean().default(true).volatile(),
   agyMode: Schema.union(['default', 'plan'] as const).default('default').volatile(),
+  agyNativeSession: Schema.boolean().default(true).volatile(),
+  agyPoolMaxProcesses: Schema.natural().min(0).max(4).default(2),
+  agyPoolIdleTtlMs: Schema.natural().min(5_000).max(60 * 60_000).default(10 * 60_000),
+  agyMaxSessionsPerProcess: Schema.natural().min(1).max(32).default(8),
   timeoutMs: Schema.natural().min(1_000).max(60 * 60_000).default(10 * 60_000),
   contextWindow: Schema.natural().min(4_096).max(10_000_000).default(200_000),
   agyContextWindow: Schema.natural().min(4_096).max(10_000_000).default(DEFAULT_AGY_CONTEXT_WINDOW),
@@ -147,6 +163,7 @@ export const TRAEX_ACP_VOLATILE_FIELDS: ReadonlySet<keyof TraexAcpProviderConfig
   'agyCommand',
   'agyDisableTelemetry',
   'agyMode',
+  'agyNativeSession',
   'logDiagnostics',
 ])
 

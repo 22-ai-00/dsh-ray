@@ -17,7 +17,7 @@ const MAX_ATTACHMENT_ID_DESCRIPTION_CHARS = 192
 const MAX_ATTACHMENT_MEDIA_TYPE_DESCRIPTION_CHARS = 48
 const MAX_ATTACHMENT_NAME_DESCRIPTION_CHARS = 128
 
-const OFFLOADED_IMAGE_PLACEHOLDER =
+export const OFFLOADED_IMAGE_PLACEHOLDER =
   '[image omitted to keep the request within its image limit; older images are omitted first. If this image is still needed, read its file again when a path is available; otherwise ask the user to attach it again.]'
 const ATTACHED_ACP_IMAGE_INSTRUCTION =
   ' Attached ACP image blocks follow this JSON request in 1-based order: each {"type":"image","index":N,...} entry in conversation or tool-result content corresponds to the Nth attached image.'
@@ -207,25 +207,25 @@ const EARLIER_TOOL_RESULT_TRUNCATION_SUFFIX =
   '…[earlier tool output truncated to fit local ACP prompt byte limit; re-read specific line range if needed]'
 const EARLIER_TOOL_RESULT_BYTE_CAPS = [2_048, 1_024, 512, 256, 0] as const
 
-interface ToolSchemaCompactionPolicy {
+export interface ToolSchemaCompactionPolicy {
   readonly toolDescriptionMaxChars: number
   readonly paramDescriptionMaxChars: number
   readonly stripParamDescriptionsFromDepth: number
 }
 
-const DEFAULT_TOOL_SCHEMA_COMPACTION: ToolSchemaCompactionPolicy = {
+export const DEFAULT_TOOL_SCHEMA_COMPACTION: ToolSchemaCompactionPolicy = {
   toolDescriptionMaxChars: COMPACTED_TOOL_DESCRIPTION_MAX_CHARS,
   paramDescriptionMaxChars: COMPACTED_PARAM_DESCRIPTION_MAX_CHARS,
   stripParamDescriptionsFromDepth: 2,
 }
 
-const TIGHT_TOOL_SCHEMA_COMPACTION: ToolSchemaCompactionPolicy = {
+export const TIGHT_TOOL_SCHEMA_COMPACTION: ToolSchemaCompactionPolicy = {
   toolDescriptionMaxChars: TIGHT_TOOL_DESCRIPTION_MAX_CHARS,
   paramDescriptionMaxChars: 0,
   stripParamDescriptionsFromDepth: 1,
 }
 
-const ULTRA_TIGHT_TOOL_SCHEMA_COMPACTION: ToolSchemaCompactionPolicy = {
+export const ULTRA_TIGHT_TOOL_SCHEMA_COMPACTION: ToolSchemaCompactionPolicy = {
   toolDescriptionMaxChars: 0,
   paramDescriptionMaxChars: 0,
   stripParamDescriptionsFromDepth: 1,
@@ -303,7 +303,7 @@ function compactSchemaNode(
   return result
 }
 
-function projectAvailableTools(
+export function projectAvailableTools(
   tools: readonly ToolSchema[],
   policy: ToolSchemaCompactionPolicy,
 ): Array<Record<string, unknown>> {
@@ -333,7 +333,7 @@ function safeCodeUnitBoundary(text: string, index: number): number {
   return index
 }
 
-function sliceUtf8Bounded(text: string, maxBytes: number): string {
+export function sliceUtf8Bounded(text: string, maxBytes: number): string {
   if (maxBytes <= 0 || text.length === 0) return ''
   if (Buffer.byteLength(text, 'utf8') <= maxBytes) return text
   let low = 0
@@ -415,7 +415,7 @@ function compactSkillCatalogText(source: SkillCatalogSource, maxDescChars: numbe
 
 const PTC_SDK_BLOCK_PATTERN = /(Program-only SDK bindings:\n\n```ts\n)([\s\S]*?)(\n```)/u
 
-function compactPtcSystemPromptText(text: string, aggressive: boolean): string {
+export function compactPtcSystemPromptText(text: string, aggressive: boolean): string {
   const match = PTC_SDK_BLOCK_PATTERN.exec(text)
   if (match === null) return text
   const [full, prefix, tsBlock, suffix] = match
@@ -508,7 +508,7 @@ function isEpisodicRecallMessage(message: RequestMessage): boolean {
  * snapshots, replaced `skill-catalog` messages, and empty/superseded `ray-status-meter` tombstones
  * before serializing.
  */
-function effectiveMessages(messages: readonly RequestMessage[]): readonly RequestMessage[] {
+export function effectiveMessages(messages: readonly RequestMessage[]): readonly RequestMessage[] {
   let newestRuntimeContext = -1
   let newestCatalog = -1
   let newestStatusMeter = -1

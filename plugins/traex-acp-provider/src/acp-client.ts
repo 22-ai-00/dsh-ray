@@ -294,6 +294,7 @@ export const SAFE_TRAEX_ARGS = [
 export interface BuildAgyArgsOptions {
   readonly includeDefaultCustomizations?: boolean
   readonly disableTelemetry?: boolean
+  readonly agent?: 'dsh-relay'
 }
 
 /** Build the strict fixed argv allowlist for `agy acp` (never passing `--dangerously-skip-permissions` or top-level-only flags). */
@@ -301,6 +302,7 @@ export function buildAgyArgs(options: BuildAgyArgsOptions = {}): readonly string
   return [
     'acp',
     '--sandbox',
+    ...(options.agent === 'dsh-relay' ? ['--agent', 'dsh-relay'] : []),
     ...(options.includeDefaultCustomizations ? [] : ['--include-default-customizations=false']),
     ...(options.disableTelemetry === false ? [] : ['--disable-telemetry']),
     '--stdio',
@@ -310,7 +312,7 @@ export function buildAgyArgs(options: BuildAgyArgsOptions = {}): readonly string
 // Known CLI ACP identities across verified versions. Keep exact allowlists per backend:
 // accepting an arbitrary ACP agent would grant it the local account-backed route.
 const TRAE_ACP_AGENT_NAMES = new Set(['traex-acp', 'traecli-acp'])
-const AGY_ACP_AGENT_NAMES = new Set(['Antigravity ACP Server'])
+export const AGY_ACP_AGENT_NAMES = new Set(['Antigravity ACP Server'])
 const AGY_AUTH_METHOD_IDS = new Set([
   'oauth-personal',
   'oauth-business',
@@ -331,6 +333,10 @@ const ALLOWED_AGY_ARGS: readonly (readonly string[])[] = [
   buildAgyArgs({ includeDefaultCustomizations: true, disableTelemetry: true }),
   buildAgyArgs({ includeDefaultCustomizations: false, disableTelemetry: false }),
   buildAgyArgs({ includeDefaultCustomizations: true, disableTelemetry: false }),
+  buildAgyArgs({ includeDefaultCustomizations: false, disableTelemetry: true, agent: 'dsh-relay' }),
+  buildAgyArgs({ includeDefaultCustomizations: true, disableTelemetry: true, agent: 'dsh-relay' }),
+  buildAgyArgs({ includeDefaultCustomizations: false, disableTelemetry: false, agent: 'dsh-relay' }),
+  buildAgyArgs({ includeDefaultCustomizations: true, disableTelemetry: false, agent: 'dsh-relay' }),
 ]
 
 function exactArgs(actual: readonly string[], expected: readonly string[]): boolean {
@@ -354,7 +360,7 @@ const BACKEND_SPECS: Record<AcpBackend, BackendSpec> = {
   },
 }
 
-const defaults = {
+export const ACP_TRANSPORT_DEFAULTS = {
   timeoutMs: 10 * 60_000,
   killGraceMs: 3_000,
   maxMessageBytes: 2 * 1024 * 1024,
@@ -363,6 +369,12 @@ const defaults = {
   maxOutputBytes: 2 * 1024 * 1024,
   maxStderrBytes: 32 * 1024,
 } as const
+
+const defaults = ACP_TRANSPORT_DEFAULTS
+
+export function isSafeAgyArgs(args: readonly string[]): boolean {
+  return ALLOWED_AGY_ARGS.some(allowed => exactArgs(args, allowed))
+}
 
 interface ValidatedLimits {
   readonly timeoutMs: number
@@ -388,7 +400,7 @@ const providerEndpointEnvName = /^(?:OPENAI|CODEX|AZURE_OPENAI|ANTHROPIC|XAI)_(?
 const proxyEnvName = /^(?:HTTP|HTTPS|ALL)_PROXY$/i
 const envName = /^[A-Za-z_][A-Za-z0-9_]*$/
 
-const defaultSpawn: SpawnProcess = (command, args, options) => nodeSpawn(command, [...args], {
+export const defaultSpawn: SpawnProcess = (command, args, options) => nodeSpawn(command, [...args], {
   ...options,
   stdio: [...options.stdio],
 }) as SpawnedProcess
@@ -1164,13 +1176,13 @@ function validateSelectCatalog(
   return option
 }
 
-function validateModelCatalog(
+export function validateModelCatalog(
   options: readonly SessionConfigOption[] | null | undefined,
 ): Extract<SessionConfigOption, { type: 'select' }> {
   return validateSelectCatalog(options, option => option.category === 'model' || option.id === 'model', true)
 }
 
-function validateReasoningCatalog(
+export function validateReasoningCatalog(
   options: readonly SessionConfigOption[] | null | undefined,
 ): Extract<SessionConfigOption, { type: 'select' }> | undefined {
   return validateSelectCatalog(
@@ -1180,7 +1192,7 @@ function validateReasoningCatalog(
   )
 }
 
-function tryValidateReasoningCatalog(
+export function tryValidateReasoningCatalog(
   options: readonly SessionConfigOption[] | null | undefined,
 ): Extract<SessionConfigOption, { type: 'select' }> | undefined {
   try {
@@ -1195,13 +1207,13 @@ function tryValidateReasoningCatalog(
   }
 }
 
-function validateModeCatalog(
+export function validateModeCatalog(
   options: readonly SessionConfigOption[] | null | undefined,
 ): Extract<SessionConfigOption, { type: 'select' }> | undefined {
   return validateSelectCatalog(options, option => option.category === 'mode' || option.id === 'mode', false)
 }
 
-function catalogReasoning(
+export function catalogReasoning(
   option: Extract<SessionConfigOption, { type: 'select' }>,
 ): CatalogModelReasoning {
   return {
@@ -1216,7 +1228,7 @@ function catalogReasoning(
   }
 }
 
-function buildCatalogObservation(
+export function buildCatalogObservation(
   modelOption: Extract<SessionConfigOption, { type: 'select' }>,
   reasoningByModel: ReadonlyMap<string, CatalogModelReasoning>,
   completeReasoning: boolean,
@@ -1240,7 +1252,7 @@ function buildCatalogObservation(
   }
 }
 
-function selectValues(option: Extract<SessionConfigOption, { type: 'select' }>): string[] {
+export function selectValues(option: Extract<SessionConfigOption, { type: 'select' }>): string[] {
   return selectEntries(option).map(entry => entry.value)
 }
 
@@ -1249,7 +1261,7 @@ function selectValues(option: Extract<SessionConfigOption, { type: 'select' }>):
  * `_meta` and any unknown keys are dropped; optional counts stay undefined when absent, and a real
  * zero is preserved. This is a diagnostic record, never a DSH `TokenUsage` mapping.
  */
-function snapshotUsage(usage: PromptResponse['usage']): AcpUsageSnapshot | undefined {
+export function snapshotUsage(usage: PromptResponse['usage']): AcpUsageSnapshot | undefined {
   if (usage === undefined || usage === null) return undefined
   if (!validTokenCount(usage.inputTokens)
     || !validTokenCount(usage.outputTokens)
@@ -1277,7 +1289,7 @@ function validOptionalTokenCount(value: unknown): value is number | null | undef
   return value === undefined || value === null || validTokenCount(value)
 }
 
-function selectEntries(option: Extract<SessionConfigOption, { type: 'select' }>) {
+export function selectEntries(option: Extract<SessionConfigOption, { type: 'select' }>) {
   return option.options.flatMap(entry => 'group' in entry ? entry.options : [entry])
 }
 
@@ -1285,7 +1297,7 @@ function throwIfFatal(error: TraexAcpError | undefined): void {
   if (error !== undefined) throw error
 }
 
-function normalizeFailure(error: unknown, backend: AcpBackend = 'traex'): TraexAcpError {
+export function normalizeFailure(error: unknown, backend: AcpBackend = 'traex'): TraexAcpError {
   if (error instanceof TraexAcpError) return error
   if (error instanceof RequestError && error.code === -32000) {
     return new TraexAcpError('auth', failureMessage('auth', backend))
@@ -1293,13 +1305,13 @@ function normalizeFailure(error: unknown, backend: AcpBackend = 'traex'): TraexA
   return new TraexAcpError('protocol', failureMessage('protocol', backend))
 }
 
-function processFailure(error: unknown, backend: AcpBackend = 'traex'): TraexAcpError {
+export function processFailure(error: unknown, backend: AcpBackend = 'traex'): TraexAcpError {
   const systemCode = error !== null && typeof error === 'object' && 'code' in error
     && typeof error.code === 'string' ? error.code : undefined
   return new TraexAcpError('process', failureMessage('process', backend), systemCode)
 }
 
-function failureMessage(failure: TraexAcpFailure, backend: AcpBackend = 'traex'): string {
+export function failureMessage(failure: TraexAcpFailure, backend: AcpBackend = 'traex'): string {
   const label = backend === 'agy' ? 'Antigravity' : 'TraeX'
   const messages: Record<TraexAcpFailure, string> = {
     abort: `${label} ACP execution was aborted`,
@@ -1501,7 +1513,7 @@ function validClientResponse(method: string, result: unknown, backend: AcpBacken
   return false
 }
 
-function validPromptResponse(value: unknown): boolean {
+export function validPromptResponse(value: unknown): boolean {
   if (!zPromptResponse.safeParse(value).success) return false
   const response = jsonObject(value)
   if (response === undefined || !own(response, 'usage') || response.usage === null || response.usage === undefined) {
@@ -1518,7 +1530,7 @@ function validPromptResponse(value: unknown): boolean {
 }
 
 /** The SDK's generated initialize schema deliberately skips malformed optional fields. */
-function validInitializeResponse(value: unknown, backend: AcpBackend): boolean {
+export function validInitializeResponse(value: unknown, backend: AcpBackend): boolean {
   if (!zInitializeResponse.safeParse(value).success) return false
   const response = jsonObject(value)
   if (response === undefined) return false
@@ -1570,11 +1582,11 @@ function isTraeSsoAuthMethod(value: unknown): boolean {
   return isAgentAuthMethod(value, TRAE_SSO_IDS)
 }
 
-function isAgyAuthMethod(value: unknown): boolean {
+export function isAgyAuthMethod(value: unknown): boolean {
   return isAgentAuthMethod(value, AGY_AUTH_METHOD_IDS)
 }
 
-function validRawConfigOptions(value: unknown): boolean {
+export function validRawConfigOptions(value: unknown): boolean {
   const response = jsonObject(value)
   if (response === undefined || !own(response, 'configOptions')) return true
   if (response.configOptions === null) return true
@@ -1586,13 +1598,13 @@ function validRawConfigOptions(value: unknown): boolean {
   })
 }
 
-function cancelledPermissionResponse(value: unknown): boolean {
+export function cancelledPermissionResponse(value: unknown): boolean {
   const response = jsonObject(value)
   const outcome = jsonObject(response?.outcome)
   return outcome?.outcome === 'cancelled'
 }
 
-function validJsonRpcError(value: unknown): boolean {
+export function validJsonRpcError(value: unknown): boolean {
   const error = jsonObject(value)
   if (error === undefined) return false
   const allowed = own(error, 'data') ? ['code', 'message', 'data'] : ['code', 'message']
@@ -1604,7 +1616,7 @@ function validJsonRpcError(value: unknown): boolean {
   return Number.isSafeInteger(error.code) && typeof error.message === 'string'
 }
 
-function parseJsonObject(line: Buffer): JsonObject {
+export function parseJsonObject(line: Buffer): JsonObject {
   if (!isUtf8(line)) throw new TraexAcpError('protocol')
   const text = line.toString('utf8').trim()
   if (text.length === 0) throw new TraexAcpError('protocol')
@@ -1619,24 +1631,24 @@ function parseJsonObject(line: Buffer): JsonObject {
   }
 }
 
-function jsonObject(value: unknown): JsonObject | undefined {
+export function jsonObject(value: unknown): JsonObject | undefined {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
     ? value as JsonObject
     : undefined
 }
 
-function own(value: JsonObject, key: string): boolean {
+export function own(value: JsonObject, key: string): boolean {
   return Object.prototype.hasOwnProperty.call(value, key)
 }
 
-function exactKeys(value: JsonObject, allowed: readonly string[]): void {
+export function exactKeys(value: JsonObject, allowed: readonly string[]): void {
   if (Object.keys(value).length !== allowed.length
     || Object.keys(value).some(key => !allowed.includes(key))) {
     throw new TraexAcpError('protocol')
   }
 }
 
-function rpcIdKey(value: unknown): string {
+export function rpcIdKey(value: unknown): string {
   if (typeof value === 'string' && value.length > 0) return `s:${value}`
   if (typeof value === 'number' && Number.isSafeInteger(value)) return `n:${String(value)}`
   throw new TraexAcpError('protocol')
@@ -1715,7 +1727,7 @@ class BoundedNdjsonTransform extends Transform {
   }
 }
 
-class BoundedBytes {
+export class BoundedBytes {
   private readonly chunks: Buffer[] = []
   private bytes = 0
 

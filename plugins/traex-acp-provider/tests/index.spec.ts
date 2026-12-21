@@ -78,7 +78,7 @@ describe('dsh-ray-traex-acp-provider', () => {
     const agyFiber = await ctx.plugin(Plugin, agyOnlyConfig)
     expect(ctx.llm.listProviders()).toEqual([{ id: 'agy-agent', name: 'Antigravity Agent (local ACP)' }])
     expect(resolveLlmRouteCapability(ctx.llm, 'agy-agent', 'default'))
-      .toEqual({ provider: 'agy-agent', toolCalls: 'bridge' })
+      .toEqual({ provider: 'agy-agent', toolCalls: 'native' })
     await agyFiber.dispose()
     expect(ctx.llm.listProviders()).toEqual([])
 
@@ -90,7 +90,7 @@ describe('dsh-ray-traex-acp-provider', () => {
     expect(resolveLlmRouteCapability(ctx.llm, 'traex-agent', 'default'))
       .toEqual({ provider: 'traex-agent', toolCalls: 'bridge' })
     expect(resolveLlmRouteCapability(ctx.llm, 'agy-agent', 'default'))
-      .toEqual({ provider: 'agy-agent', toolCalls: 'bridge' })
+      .toEqual({ provider: 'agy-agent', toolCalls: 'native' })
     await bothFiber.dispose()
     expect(ctx.llm.listProviders()).toEqual([])
     expect(resolveLlmRouteCapability(ctx.llm, 'traex-agent', 'default')).toBeUndefined()
@@ -178,7 +178,21 @@ describe('dsh-ray-traex-acp-provider', () => {
     expect(ctx.llm.listProviders()).toEqual([{ id: 'agy-agent', name: 'Antigravity Agent (local ACP)' }])
     expect(resolveLlmRouteCapability(ctx.llm, 'agy-agent', 'default')).toEqual({
       provider: 'agy-agent',
+      toolCalls: 'native',
+    })
+
+    writeVolatile(effective['agyNativeSession'], false)
+    fiber.ctx.emit(self as unknown as Context, 'loader/volatile-update' as never, [['agyNativeSession']])
+    expect(resolveLlmRouteCapability(ctx.llm, 'agy-agent', 'default')).toEqual({
+      provider: 'agy-agent',
       toolCalls: 'bridge',
+    })
+
+    writeVolatile(effective['agyNativeSession'], true)
+    fiber.ctx.emit(self as unknown as Context, 'loader/volatile-update' as never, [['agyNativeSession']])
+    expect(resolveLlmRouteCapability(ctx.llm, 'agy-agent', 'default')).toEqual({
+      provider: 'agy-agent',
+      toolCalls: 'native',
     })
 
     const initialUid = fiber.uid

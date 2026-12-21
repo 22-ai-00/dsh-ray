@@ -21,17 +21,20 @@ import {
   discoverTraexAcpModels,
   runTraexAcpText,
   SAFE_TRAEX_ARGS,
+  TraexAcpError,
   type AcpBackend,
   type CatalogObservation,
   type CatalogModel,
   type ProviderFailureContext,
   type PromptSubmissionState,
   type RunTraexAcpOptions,
+  type SpawnProcess,
   type TraexAcpInvocation,
   type TraexAcpCatalogInvocation,
   type TraexAcpPromptImage,
   type TraexSuccessfulStopReason,
 } from './acp-client.js'
+import { AgyNativePool } from './agy-pool.js'
 import { verifyTraexAuth, type TraexAuthVerifier } from './auth.js'
 import { CatalogObservationCache, type CatalogCacheKeyParts, type CachedCatalog } from './catalog-cache.js'
 import { resolveAcpCommand, type AcpCommandResolver } from './command-resolve.js'
@@ -153,6 +156,8 @@ export interface AdapterDependencies {
   runText?: TraexAcpTextRunner
   discoverModels?: TraexAcpCatalogDiscoverer
   verifyAuth?: TraexAuthVerifier
+  /** Optional process spawner injected into the native persistent `agy` pool (tests only). */
+  spawn?: SpawnProcess
   /** Optional resolver for bare executable names (e.g. `traex`, `agy`); tests may inject a stub. */
   resolveCommand?: AcpCommandResolver
   /** Receives bounded stderr tails or fixed, credential-free adapter diagnostics. */
@@ -402,6 +407,9 @@ export class TraexAcpAdapter extends LlmAdapter {
   private cwd: string
   private readonly runText: TraexAcpTextRunner
   private readonly discoverModels: TraexAcpCatalogDiscoverer
+  private readonly hasCustomRunText: boolean
+  private readonly hasCustomDiscoverModels: boolean
+  private readonly agyPool: AgyNativePool
   private readonly verifyAuthOverride: TraexAuthVerifier | undefined
   private readonly resolveCommand: AcpCommandResolver
   private readonly onDiagnostic: AdapterDependencies['onDiagnostic']
@@ -424,8 +432,14 @@ export class TraexAcpAdapter extends LlmAdapter {
   ) {
     super()
     this.cwd = resolve(config.cwd)
+    this.hasCustomRunText = dependencies.runText !== undefined
+    this.hasCustomDiscoverModels = dependencies.discoverModels !== undefined
     this.runText = dependencies.runText ?? runTraexAcpText
     this.discoverModels = dependencies.discoverModels ?? discoverTraexAcpModels
+    this.agyPool = new AgyNativePool(
+      config,
+      dependencies.spawn !== undefined ? { spawn: dependencies.spawn } : {},
+    )
     this.verifyAuthOverride = dependencies.verifyAuth
     this.resolveCommand = dependencies.resolveCommand ?? resolveAcpCommand
     this.onDiagnostic = dependencies.onDiagnostic
@@ -449,6 +463,17 @@ export class TraexAcpAdapter extends LlmAdapter {
   updateConfig(next: TraexAcpProviderConfig): void {
     this.config = next
     this.cwd = resolve(next.cwd)
+    this.agyPool.updateConfig(next)
+  }
+
+  /** Inspect warm native `agy` pool counters (diagnostics and tests). */
+  peekAgyPoolStats(): ReturnType<AgyNativePool['stats']> {
+    return this.agyPool.stats()
+  }
+
+  /** Sweep idle native `agy` sessions/workers on demand (tests). */
+  sweepAgyPoolIdle(now?: number): Promise<void> {
+    return this.agyPool.sweepIdle(now)
   }
 
   private inputModalitiesFor(catalog: CatalogObservation | undefined): readonly ('text' | 'image')[] {
@@ -661,28 +686,39 @@ export class TraexAcpAdapter extends LlmAdapter {
         }), effectiveSignal, spec.label)
       }
       if (effectiveSignal.aborted) throw abortReason(effectiveSignal, spec.label)
-      const catalogInvocation: TraexAcpCatalogInvocation = {
-        ...(spec.backend === 'traex' ? {} : { backend: spec.backend }),
-        command,
-        args: spec.args(this.config),
-        cwd: discoveryCwd,
-      }
-      const catalog = await waitForAbort(this.discoverModels(catalogInvocation, {
-        timeoutMs: discoveryTimeoutMs,
-        killGraceMs: this.config.killGraceMs,
-        maxMessageBytes: this.config.maxMessageBytes,
-        maxProtocolBytes: this.config.maxProtocolBytes,
-        maxProtocolMessages: this.config.maxProtocolMessages,
-        maxOutputBytes: this.config.maxOutputBytes,
-        maxStderrBytes: this.config.maxStderrBytes,
-        extraEnvNames: this.config.extraEnvNames,
-        // Directory discovery never forwards child stderr, even if bounded. Its contents may
-        // include credentials or identity; callers receive only this fixed diagnostic.
-        onDiagnostic: () => {
-          if (!effectiveSignal.aborted) this.reportCatalogDiagnostic(catalogStderrDiagnostic(spec.label))
-        },
-        signal: effectiveSignal,
-      }), effectiveSignal, spec.label)
+      const catalog = spec.backend === 'agy' && this.config.agyNativeSession && !this.hasCustomDiscoverModels
+        ? await waitForAbort(this.agyPool.discoverModels({
+            command,
+            cwd: discoveryCwd,
+            timeoutMs: discoveryTimeoutMs,
+            signal: effectiveSignal,
+            // Directory discovery never forwards child stderr, even if bounded. Its contents may
+            // include credentials or identity; callers receive only this fixed diagnostic.
+            onDiagnostic: () => {
+              if (!effectiveSignal.aborted) this.reportCatalogDiagnostic(catalogStderrDiagnostic(spec.label))
+            },
+          }), effectiveSignal, spec.label)
+        : await waitForAbort(this.discoverModels({
+            ...(spec.backend === 'traex' ? {} : { backend: spec.backend }),
+            command,
+            args: spec.args(this.config),
+            cwd: discoveryCwd,
+          }, {
+            timeoutMs: discoveryTimeoutMs,
+            killGraceMs: this.config.killGraceMs,
+            maxMessageBytes: this.config.maxMessageBytes,
+            maxProtocolBytes: this.config.maxProtocolBytes,
+            maxProtocolMessages: this.config.maxProtocolMessages,
+            maxOutputBytes: this.config.maxOutputBytes,
+            maxStderrBytes: this.config.maxStderrBytes,
+            extraEnvNames: this.config.extraEnvNames,
+            // Directory discovery never forwards child stderr, even if bounded. Its contents may
+            // include credentials or identity; callers receive only this fixed diagnostic.
+            onDiagnostic: () => {
+              if (!effectiveSignal.aborted) this.reportCatalogDiagnostic(catalogStderrDiagnostic(spec.label))
+            },
+            signal: effectiveSignal,
+          }), effectiveSignal, spec.label)
       if (effectiveSignal.aborted) throw abortReason(effectiveSignal, spec.label)
       this.handleCatalogObserved(spec, catalog)
       return catalog
@@ -833,6 +869,74 @@ export class TraexAcpAdapter extends LlmAdapter {
           throw connectorFailure(command, error, spec.label)
         } finally {
           authProbeDurationMs = performance.now() - authStartedAt
+        }
+      }
+
+      // Native persistent `agy acp` path (warm process pool + tool-less custom agent + loopback MCP
+      // native function calling + incremental multi-turn sessions). Falls through to the legacy
+      // stateless `dsh-tool-calls/v1` bridge only when `agyNativeSession` is disabled, a test injects
+      // `runText`, or an older `agy` CLI does not advertise `mcpCapabilities.http: true`.
+      if (spec.backend === 'agy' && this.config.agyNativeSession && !this.hasCustomRunText) {
+        const requestSessionId = typeof options.sessionId === 'string' ? options.sessionId : undefined
+        const turnIsolationScope = this.resolveTurnIsolationScope?.(requestSessionId)
+        const sandboxMode = this.resolveSandboxMode?.(requestSessionId)
+        const attachments = this.getAttachments()
+        let fallbackToLegacy = false
+        phase = 'stream'
+        try {
+          cwd = this.trustedCwd(options)
+          for await (const event of this.agyPool.streamTurn({
+            command,
+            cwd,
+            options,
+            signal,
+            allowImages: attachments !== undefined,
+            hydrateImages: refs => hydratePromptImages(refs, attachments, signal, spec.label),
+            onDiagnostic: diagnostic => this.reportDiagnostic(redactDiagnostic(diagnostic)),
+            onCatalogObserved: observation => this.handleCatalogObserved(spec, observation),
+            onSettled: context => { transportContext = context },
+            ...(turnIsolationScope !== undefined ? { turnIsolationScope } : {}),
+            ...(sandboxMode !== undefined ? { sandboxMode } : {}),
+          })) {
+            if (event.kind === 'fallback-legacy') {
+              fallbackToLegacy = true
+              transportContext = undefined
+              break
+            }
+            if (event.chunk.type === 'text-delta' && event.chunk.text.length > 0) {
+              assistantTextForwarded = true
+            }
+            yield event.chunk
+          }
+        } catch (error: unknown) {
+          if (error instanceof TrustedSessionCwdError) {
+            outcome = 'preflight'
+            throw connectorFailure(command, error, spec.label)
+          }
+          if (signal.aborted) {
+            const reason = abortReason(signal, spec.label)
+            outcome = reason.cause === 'timeout' ? 'timeout' : 'aborted'
+            throw reason
+          }
+          if (error instanceof LlmError || (error instanceof Error && error.cause === 'prompt-limit')) {
+            outcome = 'preflight'
+            throw preflightFailure(error, spec.label)
+          }
+          if (!(error instanceof TraexAcpError) && error instanceof Error && error.cause === undefined) {
+            outcome = 'preflight'
+            throw preflightFailure(error, spec.label)
+          }
+          if (error instanceof Error && error.cause === 'auth') {
+            const key = this.catalogKeyParts(spec)
+            this.catalogCache.invalidate(key)
+            this.streamCatalogCache.invalidate(key)
+          }
+          outcome = outcomeFor(error)
+          throw connectorFailure(command, error, spec.label)
+        }
+        if (!fallbackToLegacy) {
+          outcome = 'ok'
+          return
         }
       }
 
@@ -1020,9 +1124,21 @@ export class TraexAcpAdapter extends LlmAdapter {
     if (!this.lifecycle.signal.aborted) {
       this.lifecycle.abort(new Error('ACP provider unloaded', { cause: 'abort' }))
     }
+    this.agyPool.shutdown()
     this.catalogRefreshInFlight.clear()
     this.catalogCache.clear()
     this.streamCatalogCache.clear()
+  }
+
+  /** Await full teardown of pooled `agy` processes, loopback MCP server, and temp agent directory. */
+  async shutdownAsync(): Promise<void> {
+    if (!this.lifecycle.signal.aborted) {
+      this.lifecycle.abort(new Error('ACP provider unloaded', { cause: 'abort' }))
+    }
+    this.catalogRefreshInFlight.clear()
+    this.catalogCache.clear()
+    this.streamCatalogCache.clear()
+    await this.agyPool.shutdownAsync()
   }
 }
 
