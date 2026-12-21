@@ -996,7 +996,7 @@ describe('Tier 1 R3: Open-Ended Autonomous Evolution, Cognition & 11-Metric Tele
         ideaId: 'bva-hold',
         source: 'event',
         title: 'BVA hold',
-        summary: 'below 0.35',
+        summary: 'below 0.42',
         interestHint: 0.2,
         ownerValueHint: 0.2,
         autoExplore: false,
@@ -1007,9 +1007,9 @@ describe('Tier 1 R3: Open-Ended Autonomous Evolution, Cognition & 11-Metric Tele
         ideaId: 'bva-silent',
         source: 'dreaming',
         title: 'BVA silent_explore',
-        summary: 'between 0.35 and 0.55',
-        interestHint: 0.4,
-        ownerValueHint: 0.4,
+        summary: 'between 0.42 and 0.62',
+        interestHint: 0.5,
+        ownerValueHint: 0.5,
         autoExplore: false,
       })
       expect(silentRes?.idea.tier).toBe('silent_explore')
@@ -1018,9 +1018,9 @@ describe('Tier 1 R3: Open-Ended Autonomous Evolution, Cognition & 11-Metric Tele
         ideaId: 'bva-mention',
         source: 'conversation',
         title: 'BVA natural_mention',
-        summary: 'between 0.55 and 0.72',
-        interestHint: 0.6,
-        ownerValueHint: 0.6,
+        summary: 'between 0.62 and 0.76',
+        interestHint: 0.68,
+        ownerValueHint: 0.68,
         autoExplore: false,
       })
       expect(mentionRes?.idea.tier).toBe('natural_mention')
@@ -1040,7 +1040,7 @@ describe('Tier 1 R3: Open-Ended Autonomous Evolution, Cognition & 11-Metric Tele
         ideaId: 'bva-propose',
         source: 'web-learning',
         title: 'BVA propose_work',
-        summary: 'above 0.72 with external effect',
+        summary: 'above 0.76 with external effect',
         interestHint: 0.85,
         ownerValueHint: 0.85,
         requiresExternalEffect: true,

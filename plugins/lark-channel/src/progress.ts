@@ -628,12 +628,27 @@ export class LarkProgressPresenter {
       }
       const pending = this.deferredStarts.get(key)
       if (pending !== undefined && !pending.materialized) {
-        if (terminal) {
+        if (intent.update.kind === 'completed') {
           this.cancelDeferred(key)
           return
         }
-        pending.buffered.push(intent)
-        return
+        if (intent.update.kind === 'failed' || intent.update.kind === 'paused') {
+          // Always materialize the card before failed/paused terminals so RUN_ERROR / pause notices are never lost.
+          this.cancelDeferred(key)
+          const prev = this.queues.get(key) ?? Promise.resolve()
+          const materialized = prev.then(async () => {
+            await this.apply(key, pending.startedIntent)
+            for (const item of pending.buffered) {
+              await this.apply(key, item)
+            }
+          }).catch(this.onFailure)
+          this.queues.set(key, materialized)
+          await materialized
+          // Fall through to journal.stageTerminal + apply(key, intent) below.
+        } else {
+          pending.buffered.push(intent)
+          return
+        }
       }
     }
     if (terminal && this.journal !== undefined && this.credentialFingerprint !== undefined) {

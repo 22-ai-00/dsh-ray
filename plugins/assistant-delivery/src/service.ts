@@ -12136,7 +12136,7 @@ export class AssistantDeliveryService extends Service {
     if (this.runtime?.hasActiveSessionControl?.(sessionId) === true) return true
     if (options?.ignoreSessionLease !== true && this.sessionLeases?.hasActiveHolder?.(sessionId) === true) return true
     const agents = this.context.get('agents')
-    const liveAgent = agents?.get(SessionId(sessionId))
+    const liveAgent = typeof agents?.get === 'function' ? agents.get(SessionId(sessionId)) : undefined
     if (liveAgent !== undefined) {
       if (liveAgent.status !== 'idle') return true
       if (liveAgent.inbox.nextTurn.length > 0 || liveAgent.inbox.nextStep.length > 0) return true

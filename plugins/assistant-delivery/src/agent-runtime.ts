@@ -3143,9 +3143,9 @@ export class DshDeliveryRuntime implements DeliveryInboundRuntime {
       const mountedNames = agentCtx.tools.getAll(agent).map(def => def.name)
       const deniedTools = resolveFrontFastLaneDeniedTools(fastLaneConfig, mountedNames)
       if (deniedTools.length > 0) {
-        agentCtx.tools.restrict({ deny: deniedTools })
+        agentCtx.tools.restrict?.({ deny: deniedTools })
         const deniedSet = new Set(deniedTools)
-        agentCtx.tools.guard(execution => {
+        agentCtx.tools.guard?.(execution => {
           if (execution.agent !== agent) return undefined
           if (!deniedSet.has(execution.name)) return undefined
           return '前台快车道不直接执行写操作或重工具，请立即调用 ticket_dispatch 派发给后台持久 Worker 执行，然后简短回复主人确认。'

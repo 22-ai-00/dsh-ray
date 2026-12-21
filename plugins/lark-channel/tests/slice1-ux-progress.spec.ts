@@ -60,12 +60,22 @@ describe('Slice 1: Lark human-like progress, worker single-card, and streaming f
     expect(writeProgress).toHaveBeenCalled()
     await presenter.publish({ ...slowBase, update: { kind: 'completed' } })
 
-    // 3. stop() cancels pending deferred timer cleanly
+    // 3. Fast failed turn within foregroundDelayMs STILL materializes the progress card and emits RUN_ERROR
+    const failBase: Omit<DeliveryProgressIntent, 'update'> = { bindingId: 'b1', eventId: 'om_fast_fail', target, origin: 'foreground' }
+    await presenter.publish({ ...failBase, update: { kind: 'started' } })
+    await presenter.publish({ ...failBase, update: { kind: 'failed', code: 'ACP_PROTOCOL_ERROR' } })
+    expect(createProgress).toHaveBeenCalledTimes(2)
+    const runErrors = (writeProgress.mock.calls as unknown as Array<[unknown, Array<{ eventType: string }>]>)
+      .flatMap(([, events]) => events)
+      .filter(ev => ev.eventType === 'RUN_ERROR')
+    expect(runErrors.length).toBeGreaterThanOrEqual(1)
+
+    // 4. stop() cancels pending deferred timer cleanly
     const stopBase: Omit<DeliveryProgressIntent, 'update'> = { bindingId: 'b1', eventId: 'om_stop', target, origin: 'foreground' }
     await presenter.publish({ ...stopBase, update: { kind: 'started' } })
     presenter.stop()
     await new Promise(r => setTimeout(r, 120))
-    expect(createProgress).toHaveBeenCalledTimes(1)
+    expect(createProgress).toHaveBeenCalledTimes(2)
   })
 
   test('origin: worker maintains one in-place Markdown card without createProgress while background remains hidden', async () => {
