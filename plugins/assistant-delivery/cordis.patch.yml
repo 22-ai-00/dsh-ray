@@ -32,6 +32,14 @@
           maxWaitMs: 2000
         busyFrontSteer:
           enabled: true
+        timeoutHandoffToWorker: true
+        workerCompletionJudge:
+          enabled: true
+          maxRounds: 2
+        backgroundFailureDigest:
+          enabled: true
+          checkIntervalMs: 900000
+          cooldownMs: 21600000
         modelPickerTtlMs: 900000
         permissionPickerTtlMs: 900000
         toolApprovalTtlMs: 300000

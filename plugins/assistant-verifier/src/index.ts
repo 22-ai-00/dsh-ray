@@ -27,6 +27,14 @@ export type {
   HotplugPluginCertificationInput,
   HotplugPluginCertificationResult,
 } from './hotplug-admission.js'
+export { evaluateWorkerCompletionRules } from './worker-completion-judge.js'
+export type {
+  WorkerCompletionEvidence,
+  WorkerCompletionJudgeInput,
+  WorkerCompletionJudgeResult,
+  WorkerCompletionSessionEvent,
+  WorkerCompletionVerdict,
+} from './worker-completion-judge.js'
 
 export function apply(ctx: Context, config: Config): void {
   new AssistantVerifierService(ctx, config)

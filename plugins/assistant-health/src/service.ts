@@ -4,6 +4,13 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import Schema from '@deepseek-ai/schemastery'
 import type { AssistantPolicyService } from '@dsh-ray/assistant-policy'
 import { registerAssistantHealthTool } from './tools.js'
+import {
+  buildBackgroundFailureDigest,
+  type BackgroundFailureDigest,
+  type BackgroundFailureDigestItem,
+} from './failure-digest.js'
+export { buildBackgroundFailureDigest }
+export type { BackgroundFailureDigest, BackgroundFailureDigestItem }
 
 export const providerIds = [
   'assistantPolicy',
@@ -901,6 +908,16 @@ export class AssistantHealthService extends Service {
       )
     }
     return this.snapshot()
+  }
+
+  /**
+   * Collect a deduplicated, human-readable digest of actionable recurring background failures
+   * (e.g. `circuit-open`, `dreaming` scheduler failure, memory-learning errors, delivery dead-letters).
+   * Returns `undefined` when all background subsystems are healthy.
+   */
+  collectBackgroundFailureDigest(): BackgroundFailureDigest | undefined {
+    this.assertActive()
+    return buildBackgroundFailureDigest(this.snapshot())
   }
 
   private snapshot(): AssistantHealthReport {

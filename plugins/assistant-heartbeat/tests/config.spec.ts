@@ -27,11 +27,22 @@ describe('heartbeat configuration', () => {
       overlap: 'queue-one', retrySafety: 'never', maxRetries: 0,
       maxOutputTokens: 512, maxToolCalls: 4, budgetId: 'heartbeat-daily', budgetAmount: 512,
       approvalBindingId: 'binding-approval',
-      deliveryBindingId: 'binding-owner', deliverySuppressExact: ['HEARTBEAT_OK'],
+      deliveryBindingId: 'binding-owner', deliverySuppressExact: ['HEARTBEAT_OK', '[SILENT]'],
     })
     expect(definition.prompt).toContain('<heartbeat_scratch revision="abc123">')
     expect(definition.prompt).toContain('Review unresolved work.')
     expect(definition.prompt).toContain('HEARTBEAT_OK')
+    expect(definition.prompt).toContain('[SILENT]')
+  })
+
+  test('defaults to 60-minute daytime cadence (08:00-22:00) when intervalMinutes is omitted', () => {
+    const { intervalMinutes: _omitted, ...withoutInterval } = profile()
+    const normalized = normalizeHeartbeatConfig({ heartbeats: [withoutInterval] })
+    expect(normalized.heartbeats[0]!.intervalMinutes).toBe(60)
+    const definition = heartbeatDefinition(normalized.heartbeats[0]!, 'Inspect stalled tickets and health.', 'hourly')
+    expect(definition.schedule).toEqual({
+      kind: 'cron', expression: '0 8-21 * * *', timezone: 'Asia/Shanghai',
+    })
   })
 
   test('forwards an approval-only route without creating a result delivery sink', () => {
@@ -70,7 +81,9 @@ describe('heartbeat configuration', () => {
   test('suppresses only empty/no-op output', () => {
     expect(shouldDeliverHeartbeatOutput('')).toBe(false)
     expect(shouldDeliverHeartbeatOutput('  HEARTBEAT_OK  ')).toBe(false)
+    expect(shouldDeliverHeartbeatOutput('  [SILENT]  ')).toBe(false)
     expect(shouldDeliverHeartbeatOutput('HEARTBEAT_OK\nA risk exists.')).toBe(true)
+    expect(shouldDeliverHeartbeatOutput('[SILENT]\nA blocked worker needs attention.')).toBe(true)
     expect(shouldDeliverHeartbeatOutput('A risk exists.')).toBe(true)
   })
 

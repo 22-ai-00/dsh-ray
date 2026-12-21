@@ -33,6 +33,12 @@ import {
   type HotplugPluginCertificationResult,
 } from './hotplug-admission.js'
 
+import {
+  evaluateWorkerCompletionRules,
+  type WorkerCompletionJudgeInput,
+  type WorkerCompletionJudgeResult,
+} from './worker-completion-judge.js'
+
 export { Config } from './config.js'
 
 /** Exact Host-owned key used to inspect a configured acceptance profile. */
@@ -1035,6 +1041,11 @@ export class AssistantVerifierService extends Service<Config> {
       if (signal.aborted) abort()
       else signal.addEventListener('abort', abort, { once: true })
     })
+  }
+
+  evaluateWorkerCompletion(input: WorkerCompletionJudgeInput): WorkerCompletionJudgeResult {
+    this.#assertActive()
+    return evaluateWorkerCompletionRules(input)
   }
 
   #assertActive(): void { if (!this.#active) throw new Error('assistant-verifier: disposed') }

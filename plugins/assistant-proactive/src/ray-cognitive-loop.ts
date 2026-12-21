@@ -123,11 +123,38 @@ export interface RaySchedulerStatus {
 }
 
 const DEFAULT_TUNING: RayIdeaTuning = {
-  naturalMentionThreshold: 0.55,
+  naturalMentionThreshold: 0.62,
   proposeWorkThreshold: 0.72,
-  silentExploreThreshold: 0.35,
+  silentExploreThreshold: 0.42,
   dailyNaturalMentionCap: 3,
   updatedAt: 0,
+}
+
+const TRIVIAL_IDEA_TOKENS = new Set([
+  'hi', 'hello', 'hey', 'ok', 'okay', 'yes', 'no', 'yep', 'nope', 'sure',
+  'thanks', 'thank', 'thx', 'ping', 'pong', 'test', 'testing', 'haha', 'lol',
+  '好的', '好', '嗯', '嗯嗯', '谢谢', '收到', '在吗', '你好', '您好', '嗨', '哈喽',
+  '测试', '哈哈', '哈哈哈', '知道了', '明白', '行', '可以', '没问题', 'ok了', '好哒', '好滴',
+])
+
+function isTrivialIdeaSignal(title: string, summary: string): boolean {
+  const stripNorm = (value: string): string => value
+    .normalize('NFC')
+    .toLowerCase()
+    .replace(/[\s\p{P}\p{S}]+/gu, '')
+  const normTitle = stripNorm(title)
+  const normSummary = stripNorm(summary)
+  const combinedNorm = normTitle === normSummary ? normTitle : `${normTitle}${normSummary}`
+  if (combinedNorm.length < 6) return true
+  if (TRIVIAL_IDEA_TOKENS.has(normTitle) && (normSummary === '' || TRIVIAL_IDEA_TOKENS.has(normSummary))) {
+    return true
+  }
+  const tokens = tokenize(`${title} ${summary}`)
+  if (tokens.size === 0) return true
+  if (tokens.size <= 2 && [...tokens].every(token => TRIVIAL_IDEA_TOKENS.has(token))) {
+    return true
+  }
+  return false
 }
 
 const MAX_CANDIDATE_OUTCOMES = 200
@@ -472,13 +499,45 @@ export class RayCognitiveLoopRuntime {
         created_at INTEGER NOT NULL
       );
       CREATE INDEX IF NOT EXISTS idx_ray_reflections_cadence ON ray_reflections(cadence, created_at DESC);
+      CREATE TABLE IF NOT EXISTS ray_reflection_cursors (
+        cadence TEXT PRIMARY KEY,
+        last_run_at INTEGER NOT NULL
+      );
     `)
     const ideaCols = db.prepare('PRAGMA table_info(ray_ideas)').all() as Array<{ name: string }>
     if (!ideaCols.some(c => c.name === 'last_mentioned_at')) {
       db.exec('ALTER TABLE ray_ideas ADD COLUMN last_mentioned_at INTEGER;')
     }
     this.db = db
+    this.loadPersistedReflectionCursors()
     try { chmodSync(this.databasePath, 0o600) } catch { /* ignore */ }
+  }
+
+  private loadPersistedReflectionCursors(): void {
+    if (this.db === undefined) return
+    const latestByCadence = new Map<string, number>()
+    const reflectionRows = this.db.prepare(
+      'SELECT cadence, MAX(created_at) AS latest FROM ray_reflections GROUP BY cadence',
+    ).all() as Array<{ cadence: string; latest: number | null }>
+    for (const row of reflectionRows) {
+      if (typeof row.latest === 'number' && Number.isFinite(row.latest) && row.latest > 0) {
+        latestByCadence.set(row.cadence, row.latest)
+      }
+    }
+    const cursorRows = this.db.prepare(
+      'SELECT cadence, last_run_at FROM ray_reflection_cursors',
+    ).all() as Array<{ cadence: string; last_run_at: number | null }>
+    for (const row of cursorRows) {
+      if (typeof row.last_run_at === 'number' && Number.isFinite(row.last_run_at) && row.last_run_at > 0) {
+        latestByCadence.set(row.cadence, Math.max(latestByCadence.get(row.cadence) ?? 0, row.last_run_at))
+      }
+    }
+    const daily = latestByCadence.get('daily-diary')
+    const weekly = latestByCadence.get('weekly-review')
+    const stage = latestByCadence.get('stage-review')
+    if (daily !== undefined) this.lastDailyAt = daily
+    if (weekly !== undefined) this.lastWeeklyAt = weekly
+    if (stage !== undefined) this.lastStageAt = stage
   }
 
   checkpoint(): void {
@@ -1009,14 +1068,14 @@ export class RayCognitiveLoopRuntime {
     const weeklyIntervalMs = this.schedulerOptions.weeklyIntervalMs ?? SEVEN_DAYS_MS
     const stageIntervalMs = this.schedulerOptions.stageIntervalMs ?? THIRTY_DAYS_MS
 
-    if (nowMs - Math.max(this.bootedAt, this.lastDailyAt) >= dailyIntervalMs) {
+    if (nowMs - this.lastDailyAt >= dailyIntervalMs) {
       const res = this.runReflection('daily-diary', { nowMs })
       if (res.ok) {
         this.lastDailyAt = nowMs
         triggered.push('daily-diary')
       }
     }
-    if (nowMs - Math.max(this.bootedAt, this.lastWeeklyAt) >= weeklyIntervalMs) {
+    if (nowMs - this.lastWeeklyAt >= weeklyIntervalMs) {
       const res = this.runReflection('weekly-review', { nowMs })
       if (res.ok) {
         this.lastWeeklyAt = nowMs
@@ -1024,7 +1083,7 @@ export class RayCognitiveLoopRuntime {
       }
     }
     const activeStageGoals = this.raySelf.snapshot(0).selfModel.stageGoals.filter(g => g.status === 'active').length
-    const stageDue = nowMs - Math.max(this.bootedAt, this.lastStageAt) >= stageIntervalMs
+    const stageDue = nowMs - this.lastStageAt >= stageIntervalMs
       || (nowMs > this.bootedAt && activeStageGoals === 0)
     if (stageDue) {
       const res = this.runReflection('stage-review', { nowMs })
@@ -1975,20 +2034,73 @@ export class RayCognitiveLoopRuntime {
   }): { idea: RayIdeaRecord; explorationConsumed: boolean } {
     const db = this.assertOpen()
     const now = Date.now()
-    const ideaId = input.ideaId ?? `idea-${randomUUID()}`
-    const topic = (input.topic ?? input.title).trim()
-    const interestScore = this.scoreInterest(topic, input.title, input.summary, input.interestHint)
-    const defaultValue = input.source === 'conversation' || input.source === 'reflection' ? 0.65
-      : input.source === 'dreaming' ? 0.6
-        : 0.55
-    const ownerValueScore = clamp(input.ownerValueHint ?? defaultValue, 0, 1)
-    const combinedScore = clamp(interestScore * 0.45 + ownerValueScore * 0.55, 0, 1)
+    const title = input.title.trim()
+    const summary = input.summary.trim()
+    const topic = (input.topic ?? title).trim()
     const requiresExternalEffect = Boolean(input.requiresExternalEffect)
-    const tier = this.classifyTier({
-      combinedScore,
-      requiresExternalEffect,
-      ...(input.internalOnly === undefined ? {} : { internalOnly: input.internalOnly }),
-    })
+    const sigTokens = tokenize(`${topic} ${title}`)
+
+    // Near-duplicate suppression for auto-ingested signals within the last 7 days.
+    if (input.ideaId === undefined && sigTokens.size > 0) {
+      const recentRows = db.prepare(`
+        SELECT * FROM ray_ideas
+        WHERE created_at >= ? AND status NOT IN ('annoyed','rejected')
+        ORDER BY updated_at DESC LIMIT 50
+      `).all(now - SEVEN_DAYS_MS) as unknown as IdeaRow[]
+      for (const existingRow of recentRows) {
+        if (tokenOverlap(sigTokens, tokenize(`${existingRow.topic} ${existingRow.title}`)) >= 0.85) {
+          db.prepare('UPDATE ray_ideas SET updated_at = ? WHERE idea_id = ?').run(now, existingRow.idea_id)
+          const refreshed = db.prepare('SELECT * FROM ray_ideas WHERE idea_id = ?').get(existingRow.idea_id) as unknown as IdeaRow
+          return { idea: rowToIdea(refreshed), explorationConsumed: false }
+        }
+      }
+    }
+
+    const ideaId = input.ideaId ?? `idea-${randomUUID()}`
+    const trivial = input.interestHint === undefined
+      && input.ownerValueHint === undefined
+      && !requiresExternalEffect
+      && isTrivialIdeaSignal(title, summary)
+
+    let interestScore: number
+    let ownerValueScore: number
+    let combinedScore: number
+    let tier: RayIdeaTier
+
+    if (trivial) {
+      interestScore = 0.05
+      ownerValueScore = 0.05
+      combinedScore = 0.05
+      tier = 'hold'
+    } else {
+      interestScore = this.scoreInterest(topic, title, summary, input.interestHint)
+      const richTokens = tokenize(`${title} ${summary}`).size
+      const richnessBonus = (richTokens >= 4 ? 0.08 : 0) + (summary.length >= 24 ? 0.07 : 0)
+      const defaultValue = input.source === 'reflection' || input.source === 'dreaming'
+        ? clamp(0.5 + richnessBonus, 0, 1)
+        : input.source === 'conversation'
+          ? clamp(0.42 + richnessBonus, 0, 1)
+          : clamp(0.45 + richnessBonus, 0, 1)
+      ownerValueScore = clamp(input.ownerValueHint ?? defaultValue, 0, 1)
+      combinedScore = clamp(interestScore * 0.45 + ownerValueScore * 0.55, 0, 1)
+      tier = this.classifyTier({
+        combinedScore,
+        requiresExternalEffect,
+        ...(input.internalOnly === undefined ? {} : { internalOnly: input.internalOnly }),
+      })
+
+      // Respect prior owner annoyance/rejection (1-turn /veto or explicit negative feedback).
+      if (!requiresExternalEffect && tier !== 'hold' && sigTokens.size > 0) {
+        const suppressedRows = db.prepare(`
+          SELECT topic, title FROM ray_ideas
+          WHERE status IN ('annoyed','rejected') AND updated_at >= ?
+          ORDER BY updated_at DESC LIMIT 50
+        `).all(now - THIRTY_DAYS_MS) as unknown as Array<{ topic: string; title: string }>
+        if (suppressedRows.some(r => tokenOverlap(sigTokens, tokenize(`${r.topic} ${r.title}`)) >= 0.6)) {
+          tier = 'hold'
+        }
+      }
+    }
 
     db.prepare(`
       INSERT OR REPLACE INTO ray_ideas (
@@ -1999,8 +2111,8 @@ export class RayCognitiveLoopRuntime {
     `).run(
       ideaId,
       input.source,
-      input.title.trim(),
-      input.summary.trim(),
+      title,
+      summary,
       topic,
       interestScore,
       ownerValueScore,
@@ -2013,7 +2125,8 @@ export class RayCognitiveLoopRuntime {
 
     let explorationConsumed = false
     if (
-      !requiresExternalEffect
+      !trivial
+      && !requiresExternalEffect
       && input.autoExplore !== false
       && (tier === 'silent_explore' || (tier === 'natural_mention' && combinedScore >= this.tuning.silentExploreThreshold))
     ) {
@@ -2404,6 +2517,11 @@ export class RayCognitiveLoopRuntime {
       INSERT INTO ray_reflections (reflection_id, cadence, summary, tokens_used, artifact_path, created_at)
       VALUES (?, ?, ?, ?, ?, ?)
     `).run(reflectionId, cadence, summary, tokenCost, artifactPath, now)
+    db.prepare(`
+      INSERT INTO ray_reflection_cursors (cadence, last_run_at)
+      VALUES (?, ?)
+      ON CONFLICT(cadence) DO UPDATE SET last_run_at = MAX(last_run_at, excluded.last_run_at)
+    `).run(cadence, now)
 
     this.raySelf.recordAutobiography({
       kind: 'reflection',

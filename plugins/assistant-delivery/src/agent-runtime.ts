@@ -239,6 +239,8 @@ interface DshDeliveryRuntimeOptions {
   workerDefaultReasoningEffort?: string
   frontFastLane?: Readonly<FrontFastLaneConfig>
   busyFrontSteer?: Readonly<BusyFrontSteerConfig>
+  /** When enabled, foreground owner turns that hit `taskTimeoutMs` hand off to a continuation worker ticket instead of dead-lettering. */
+  timeoutHandoffToWorker?: boolean
   getWorkerModelSelection?(conversation: ConversationRef): ConversationModelSelection | undefined
   setWorkerModelSelection?(conversation: ConversationRef, route: ModelRouteRef): ConversationModelSelection
   clearWorkerModelSelection?(conversation: ConversationRef): boolean
@@ -6401,6 +6403,56 @@ export class DshDeliveryRuntime implements DeliveryInboundRuntime {
           const recordId = prepared?.inboxId ?? foregroundExecution
           if (recordId !== undefined) {
             try { this.options.recordInterruptedTurnSummary?.(recordId, 'agent-task-timeout', summary) } catch {}
+          }
+          // Q6 Slice 3: hand off timed-out owner foreground turns to a persistent continuation Worker
+          // instead of dropping into 30-minute dead-letter, when opted in and authorized.
+          const workerTickets = this.options.getWorkerTickets?.()
+          if (
+            this.options.timeoutHandoffToWorker === true
+            && isOwnerFrontSession
+            && restartContinuation === undefined
+            && handle !== undefined
+            && workerTickets !== undefined
+            && checkAuthorization() === 'authorized'
+          ) {
+            try {
+              await sessions.flush(handle.agent.session).catch(() => false)
+              const rawUserText = envelope.text.trim()
+              const title = rawUserText.length > 0
+                ? (rawUserText.length <= 48 ? rawUserText : `${rawUserText.slice(0, 47)}…`)
+                : '超时转后台续跑任务'
+              const partialOutput = finalAssistant(events, turnFrom, deliveryTurn)
+              const mutatingTotal = summary.completedMutations + summary.pendingMutations
+              const mutationNote = mutatingTotal > 0
+                ? `前台超时前已触发 ${mutatingTotal} 次写入类工具（完成 ${summary.completedMutations} 次，未完成 ${summary.pendingMutations} 次），接手时请先核对当前状态，避免重复写入。`
+                : '前台超时前尚未产生写入副作用。'
+              const partialNote = partialOutput.text.trim() !== ''
+                ? `\n前台已有部分进展：${partialOutput.text.trim().slice(0, 400)}`
+                : ''
+              const objective = [
+                `原始请求：${rawUserText || title}`,
+                `转交背景：前台执行达到超时上限，已自动转交给持久后台 Worker 续跑。${mutationNote}${partialNote}`,
+                '请继续完成该目标并在验证无误后汇总最终结果；如遇阻塞或需主人决策请调用 ticket_handback。',
+              ].join('\n')
+              const ticket = await workerTickets.dispatchTicket(handle.agent, {
+                title,
+                objective,
+                scopeSummary: title,
+                priority: 'normal',
+                lane: 'owner',
+              })
+              const queueNote = ticket.status === 'queued' && ticket.queuePosition !== undefined
+                ? `（当前排在第 ${ticket.queuePosition} 位）`
+                : ''
+              this.options.replyCommand(binding, envelope.eventId, {
+                text: `这个任务在前台耗时较长，我已自动转交给后台任务「${ticket.title}」（${ticket.ticketId}）${queueNote}继续完成，避免超时中断；推进进度和最终结果会主动汇报给你。`,
+                format: 'plain',
+              })
+              publishProgress({ kind: 'completed' })
+              return { outcome: 'processed' }
+            } catch {
+              // Fall through to standard timeout diagnosis if worker dispatch is unavailable (e.g. energy exhausted).
+            }
           }
           publishProgress({ kind: 'failed', code: 'agent-task-timeout' })
           // Preserve an exact durable diagnosis so the existing interruption

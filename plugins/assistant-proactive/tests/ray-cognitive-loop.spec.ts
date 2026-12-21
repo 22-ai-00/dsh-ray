@@ -3,7 +3,7 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { StreamChunk } from '@deepseek-ai/dsh-llm'
 import { AssistantPolicyService } from '@dsh-ray/assistant-policy'
 import { existsSync, readFileSync, writeFileSync } from 'node:fs'
-import { mkdtemp, rm } from 'node:fs/promises'
+import { mkdir, mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -983,5 +983,120 @@ describe('RayCognitiveLoopRuntime M3.2 scheduler, human-message filter, LLM expl
 
     const bio = raySelf.snapshot(20).recentAutobiography
     expect(bio.some(e => e.targetRef === `memory-consolidation:reflection:${reflRes.reflection!.reflectionId}`)).toBe(true)
+  })
+
+  test('persists lastDailyAt/lastWeeklyAt across restarts and filters trivial, duplicate, and annoyed/vetoed ideas', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'ray-cog-slice3-'))
+    roots.push(root)
+    const rayHome = join(root, 'ray-home')
+    const workspace = join(root, 'workspace')
+    await mkdir(workspace, { recursive: true })
+
+    // 1) Boot #1: run daily-diary and weekly-review at an old timestamp (26 hours ago)
+    const ctx1 = new Context()
+    contexts.push(ctx1)
+    await ctx1.plugin(AssistantPolicyService, {
+      databasePath: join(root, 'policy1.sqlite'),
+      rayHome,
+      toolDefaultEffect: 'allow',
+    })
+    await ctx1.assistantPolicy.raySelf!.whenReady()
+    await ctx1.plugin(AssistantProactiveService, {
+      databasePath: join(root, 'proactive1.sqlite'),
+      profiles: [],
+    })
+    const loop1 = ctx1.assistantProactive.rayCognitiveRuntime()!
+    const oldTs = Date.now() - 26 * 3_600_000
+    expect(loop1.runReflection('daily-diary', { nowMs: oldTs }).ok).toBe(true)
+    expect(loop1.runReflection('weekly-review', { nowMs: oldTs }).ok).toBe(true)
+
+    // Trivial greetings/chitchat stay on 'hold' with zero free-energy exploration
+    const trivialHi = loop1.ingestSignal({
+      source: 'conversation',
+      title: 'hi',
+      summary: 'hi',
+      autoExplore: true,
+    })
+    expect(trivialHi.idea.tier).toBe('hold')
+    expect(trivialHi.explorationConsumed).toBe(false)
+
+    const trivialOk = loop1.ingestSignal({
+      source: 'conversation',
+      title: '好的！',
+      summary: '收到，谢谢',
+      autoExplore: true,
+    })
+    expect(trivialOk.idea.tier).toBe('hold')
+    expect(trivialOk.explorationConsumed).toBe(false)
+
+    // Near-duplicate auto-ingested signal is deduplicated instead of re-spending free energy
+    const firstSubstantive = loop1.ingestSignal({
+      source: 'dreaming',
+      title: 'Optimize Ray episodic recall cache eviction policy',
+      summary: 'Evaluate LRU cache eviction thresholds for episodic recall blocks across long sessions',
+      topic: 'episodic-recall-cache',
+      autoExplore: false,
+    })
+    const duplicateSignal = loop1.ingestSignal({
+      source: 'dreaming',
+      title: 'Optimize Ray episodic recall cache eviction policy',
+      summary: 'Evaluate LRU cache eviction thresholds for episodic recall blocks across long sessions',
+      topic: 'episodic-recall-cache',
+      autoExplore: true,
+    })
+    expect(duplicateSignal.idea.ideaId).toBe(firstSubstantive.idea.ideaId)
+    expect(duplicateSignal.explorationConsumed).toBe(false)
+
+    // Annoyed/vetoed topic downgrades future related ideas to 'hold'
+    const annoyedSeed = loop1.ingestSignal({
+      ideaId: 'idea-annoy-seed',
+      source: 'event',
+      title: 'Daily stock price push reminder',
+      summary: 'Send stock price notifications every morning automatically',
+      topic: 'stock-price-reminder',
+      interestHint: 0.85,
+      ownerValueHint: 0.85,
+      autoExplore: false,
+    })
+    loop1.recordReaction(annoyedSeed.idea.ideaId, 'annoyed')
+    const afterAnnoy = loop1.ingestSignal({
+      ideaId: 'idea-annoy-follow',
+      source: 'event',
+      title: 'Daily stock price push reminder update',
+      summary: 'Another stock price notification idea',
+      topic: 'stock-price-reminder',
+      interestHint: 0.85,
+      ownerValueHint: 0.85,
+      autoExplore: true,
+    })
+    expect(afterAnnoy.idea.tier).toBe('hold')
+    expect(afterAnnoy.explorationConsumed).toBe(false)
+
+    await loop1.dispose()
+    await ctx1.fiber.dispose()
+
+    // 2) Boot #2 on the SAME rayHome: persisted lastDailyAt/lastWeeklyAt survive restart!
+    const ctx2 = new Context()
+    contexts.push(ctx2)
+    await ctx2.plugin(AssistantPolicyService, {
+      databasePath: join(root, 'policy2.sqlite'),
+      rayHome,
+      toolDefaultEffect: 'allow',
+    })
+    await ctx2.assistantPolicy.raySelf!.whenReady()
+    await ctx2.plugin(AssistantProactiveService, {
+      databasePath: join(root, 'proactive2.sqlite'),
+      profiles: [],
+    })
+    const loop2 = ctx2.assistantProactive.rayCognitiveRuntime()!
+    const status2 = loop2.schedulerStatus()
+    expect(status2.lastDailyAt).toBe(oldTs)
+    expect(status2.lastWeeklyAt).toBe(oldTs)
+
+    // Because lastDailyAt was 26h ago (> 24h), daily-diary triggers on tick without resetting to bootedAt,
+    // while weekly-review (26h < 7d) does NOT re-trigger prematurely!
+    const tick = loop2.tickReflections(Date.now())
+    expect(tick.triggered).toContain('daily-diary')
+    expect(tick.triggered).not.toContain('weekly-review')
   })
 })

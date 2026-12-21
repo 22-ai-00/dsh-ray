@@ -63,6 +63,31 @@ export type RayWorkerTicketEventKind =
   | 'resumed'
   | 'narrated'
   | 'progress'
+  | 'verification_continue'
+
+export type RayWorkerCompletionVerdict = 'done' | 'continue' | 'blocked'
+
+export interface RayWorkerCompletionJudgeInput {
+  readonly ticketId: string
+  readonly title: string
+  readonly objective: string
+  readonly scopeSummary: string
+  readonly assistantText: string
+  readonly turnEndKind?: string
+  readonly errorMessage?: string
+  readonly events: readonly SessionEvent[]
+  readonly verificationRound: number
+  readonly maxVerificationRounds: number
+  readonly usedTokens: number
+  readonly tokenBudget?: number
+}
+
+export interface RayWorkerCompletionJudgeResult {
+  readonly verdict: RayWorkerCompletionVerdict
+  readonly code: string
+  readonly reason: string
+  readonly followupGuidance?: string
+}
 
 export interface RayWorkerTicketSnapshot {
   readonly ticketId: string
@@ -75,6 +100,7 @@ export interface RayWorkerTicketSnapshot {
   readonly queuePosition?: number
   readonly lane: 'owner' | 'free'
   readonly handbackCount: number
+  readonly verificationRound: number
   readonly revision: number
   readonly sourceBindingId?: string
   readonly sourceChannel?: string
@@ -115,6 +141,7 @@ interface RayWorkerTicketRow {
   priority: string
   lane: string
   handback_count: number
+  verification_round: number
   revision: number
   source_binding_id: string | null
   source_channel: string | null
@@ -205,6 +232,12 @@ export interface RayWorkerRuntimeOptions {
   readonly getRaySelf: () => RaySelfWorkerBridge | undefined
   readonly resolveWritableRootsForDispatch?: (frontAgent: Agent, binding: Readonly<ConversationBinding>) => readonly string[]
   readonly publishNarration: (ticket: RayWorkerTicketSnapshot) => Promise<boolean> | boolean
+  readonly notifyRestartRecovered?: (tickets: readonly RayWorkerTicketSnapshot[]) => Promise<boolean> | boolean
+  readonly workerCompletionJudge?: {
+    readonly enabled: boolean
+    readonly maxRounds: number
+    readonly evaluate: (input: RayWorkerCompletionJudgeInput) => RayWorkerCompletionJudgeResult | undefined
+  }
   readonly onWorkerProgress?: (ticket: RayWorkerTicketSnapshot, update: DeliveryProgressUpdate) => Promise<void> | void
   readonly wakeFrontOnHandback?: (ticket: RayWorkerTicketSnapshot) => void
   readonly onTicketUpdated?: (ticket: RayWorkerTicketSnapshot) => void
@@ -267,6 +300,7 @@ function rowToSnapshot(row: RayWorkerTicketRow, queuePosition?: number): RayWork
     ...(queuePosition === undefined ? {} : { queuePosition }),
     lane: row.lane === 'free' ? 'free' : 'owner',
     handbackCount: Number.isFinite(row.handback_count) ? Math.max(0, Math.trunc(row.handback_count)) : 0,
+    verificationRound: Number.isFinite(row.verification_round) ? Math.max(0, Math.trunc(row.verification_round)) : 0,
     revision: Number.isFinite(row.revision) ? Math.max(1, Math.trunc(row.revision)) : 1,
     ...(row.source_binding_id === null ? {} : { sourceBindingId: row.source_binding_id }),
     ...(row.source_channel === null ? {} : { sourceChannel: row.source_channel }),
@@ -486,6 +520,7 @@ export class RayWorkerTicketRuntime {
         priority TEXT NOT NULL DEFAULT 'normal',
         lane TEXT NOT NULL DEFAULT 'owner',
         handback_count INTEGER NOT NULL DEFAULT 0,
+        verification_round INTEGER NOT NULL DEFAULT 0,
         revision INTEGER NOT NULL DEFAULT 1,
         source_binding_id TEXT,
         source_channel TEXT,
@@ -542,6 +577,9 @@ export class RayWorkerTicketRuntime {
     }
     if (!cols.some(c => c.name === 'handback_count')) {
       db.exec('ALTER TABLE ray_tickets ADD COLUMN handback_count INTEGER NOT NULL DEFAULT 0;')
+    }
+    if (!cols.some(c => c.name === 'verification_round')) {
+      db.exec('ALTER TABLE ray_tickets ADD COLUMN verification_round INTEGER NOT NULL DEFAULT 0;')
     }
     if (!cols.some(c => c.name === 'revision')) {
       db.exec('ALTER TABLE ray_tickets ADD COLUMN revision INTEGER NOT NULL DEFAULT 1;')
@@ -1240,14 +1278,167 @@ export class RayWorkerTicketRuntime {
     const now = Date.now()
     const usedTokens = Math.max(row.used_tokens, this.syncSessionTokenUsage(ticketId, String(agent.session.id), events))
     const assistantText = extractLastAssistantText(agent)
+    const workerScope = this.options.policy.resolveTurnIsolationScope?.(String(agent.session.id))
+    const finalTainted = row.tainted === 1 || workerScope?.tainted === true
+
+    // Independent Body Kernel completion verifier (`done` / `continue` / `blocked`).
+    const judge = this.options.workerCompletionJudge
+    if (turnState.settledCompleted && judge?.enabled === true) {
+      const judgeResult = judge.evaluate({
+        ticketId: row.ticket_id,
+        title: row.title,
+        objective: row.objective,
+        scopeSummary: row.scope_summary,
+        assistantText,
+        ...(turnState.turnEndKind === undefined ? {} : { turnEndKind: turnState.turnEndKind }),
+        ...(turnState.errorMessage === undefined ? {} : { errorMessage: turnState.errorMessage }),
+        events,
+        verificationRound: Number.isFinite(row.verification_round) ? Math.max(0, Math.trunc(row.verification_round)) : 0,
+        maxVerificationRounds: judge.maxRounds,
+        usedTokens,
+        ...(row.token_budget === null ? {} : { tokenBudget: row.token_budget }),
+      })
+      if (judgeResult !== undefined && judgeResult.verdict === 'continue') {
+        const lane = row.lane === 'free' ? 'free' : 'owner'
+        let budgetAllowed = true
+        try {
+          this.assertEnergyBudget(lane, 1)
+        } catch {
+          budgetAllowed = false
+        }
+        if (budgetAllowed && tracked !== undefined) {
+          const nextRound = (Number.isFinite(row.verification_round) ? Math.max(0, Math.trunc(row.verification_round)) : 0) + 1
+          const bumped = this.db.prepare(`
+            UPDATE ray_tickets
+            SET verification_round = ?, revision = revision + 1, used_tokens = ?, updated_at = ?
+            WHERE ticket_id = ? AND status = 'running' AND verification_round = ?
+          `).run(nextRound, usedTokens, now, ticketId, row.verification_round ?? 0)
+          if (Number(bumped.changes) === 0) return
+          this.appendEvent(ticketId, 'verification_continue', {
+            round: nextRound,
+            maxRounds: judge.maxRounds,
+            code: judgeResult.code,
+            reason: clipText(judgeResult.reason, 300),
+          }, now)
+          const continuingSnap = this.getTicket(ticketId)
+          if (continuingSnap !== undefined) {
+            this.emitWorkerProgress(continuingSnap, {
+              kind: 'step',
+              text: this.formatWorkerProgressStepText(
+                continuingSnap,
+                continuingSnap.progressStep,
+                `独立验收补验（第 ${nextRound}/${judge.maxRounds} 轮）：${clipText(judgeResult.reason, 60)}`,
+              ),
+            })
+            this.options.onTicketUpdated?.(continuingSnap)
+          }
+          const guidance = judgeResult.followupGuidance ?? judgeResult.reason
+          tracked.pendingFollowups += 1
+          try {
+            agent.followup(createUserMessage({
+              content: [{
+                type: 'text',
+                text: `[独立完成裁判反馈 第 ${nextRound}/${judge.maxRounds} 轮] 尚未通过完成校验（${judgeResult.code}）：${judgeResult.reason}\n${guidance}`,
+              }],
+              source: { kind: 'ray-worker', ticketId: row.ticket_id, action: 'followup' },
+            }))
+          } finally {
+            tracked.pendingFollowups = Math.max(0, tracked.pendingFollowups - 1)
+          }
+          return
+        }
+        // Budget exhausted or worker handle missing -> escalate cleanly to owner handback (`blocked`).
+        const blockerReason = budgetAllowed
+          ? judgeResult.reason
+          : `能量预算不足，无法继续自动补验（${judgeResult.reason}）`
+        const draftBlocked = rowToSnapshot({
+          ...row,
+          status: 'handed_back',
+          handback_count: row.handback_count + 1,
+          revision: row.revision + 1,
+          used_tokens: usedTokens,
+          handback_reason: blockerReason,
+          result_summary: assistantText !== '' ? clipText(assistantText) : (row.result_summary ?? blockerReason),
+          error_message: null,
+          tainted: finalTainted ? 1 : 0,
+          updated_at: now,
+          completed_at: now,
+        })
+        const blockedNarration = buildNaturalNarration(draftBlocked)
+        const updatedBlocked = this.db.prepare(`
+          UPDATE ray_tickets
+          SET status = 'handed_back', handback_count = handback_count + 1, revision = revision + 1,
+              used_tokens = ?, handback_reason = ?, result_summary = ?, error_message = NULL,
+              narration_text = ?, narration_sent = 0, front_narrated = 0, tainted = ?,
+              updated_at = ?, completed_at = ?
+          WHERE ticket_id = ? AND status = 'running'
+        `).run(usedTokens, blockerReason, draftBlocked.resultSummary ?? null, blockedNarration, finalTainted ? 1 : 0, now, now, ticketId)
+        if (Number(updatedBlocked.changes) === 0) return
+        this.appendEvent(ticketId, 'handed_back', {
+          judgeCode: budgetAllowed ? judgeResult.code : 'energy-budget-exhausted',
+          reason: clipText(blockerReason, 300),
+        }, now)
+        const activeBlocked = this.activeWorkers.get(ticketId)
+        if (activeBlocked !== undefined) activeBlocked.stopHeartbeat()
+        const finalizedBlocked = this.getTicket(ticketId)
+        if (finalizedBlocked !== undefined) {
+          this.emitWorkerProgress(finalizedBlocked, { kind: 'paused' })
+          this.options.onTicketUpdated?.(finalizedBlocked)
+          try { this.options.wakeFrontOnHandback?.(finalizedBlocked) } catch {}
+          await this.tryPublishNarration(finalizedBlocked)
+        }
+        void this.drainQueuedWorkers().catch(() => {})
+        return
+      }
+      if (judgeResult !== undefined && judgeResult.verdict === 'blocked') {
+        const blockerReason = judgeResult.reason
+        const draftBlocked = rowToSnapshot({
+          ...row,
+          status: 'handed_back',
+          handback_count: row.handback_count + 1,
+          revision: row.revision + 1,
+          used_tokens: usedTokens,
+          handback_reason: blockerReason,
+          result_summary: assistantText !== '' ? clipText(assistantText) : (row.result_summary ?? blockerReason),
+          error_message: null,
+          tainted: finalTainted ? 1 : 0,
+          updated_at: now,
+          completed_at: now,
+        })
+        const blockedNarration = buildNaturalNarration(draftBlocked)
+        const updatedBlocked = this.db.prepare(`
+          UPDATE ray_tickets
+          SET status = 'handed_back', handback_count = handback_count + 1, revision = revision + 1,
+              used_tokens = ?, handback_reason = ?, result_summary = ?, error_message = NULL,
+              narration_text = ?, narration_sent = 0, front_narrated = 0, tainted = ?,
+              updated_at = ?, completed_at = ?
+          WHERE ticket_id = ? AND status = 'running'
+        `).run(usedTokens, blockerReason, draftBlocked.resultSummary ?? null, blockedNarration, finalTainted ? 1 : 0, now, now, ticketId)
+        if (Number(updatedBlocked.changes) === 0) return
+        this.appendEvent(ticketId, 'handed_back', {
+          judgeCode: judgeResult.code,
+          reason: clipText(blockerReason, 300),
+        }, now)
+        const activeBlocked = this.activeWorkers.get(ticketId)
+        if (activeBlocked !== undefined) activeBlocked.stopHeartbeat()
+        const finalizedBlocked = this.getTicket(ticketId)
+        if (finalizedBlocked !== undefined) {
+          this.emitWorkerProgress(finalizedBlocked, { kind: 'paused' })
+          this.options.onTicketUpdated?.(finalizedBlocked)
+          try { this.options.wakeFrontOnHandback?.(finalizedBlocked) } catch {}
+          await this.tryPublishNarration(finalizedBlocked)
+        }
+        void this.drainQueuedWorkers().catch(() => {})
+        return
+      }
+    }
+
     const nextStatus: RayWorkerTicketStatus = turnState.settledCompleted ? 'completed' : 'failed'
     const resultSummary = assistantText !== '' ? clipText(assistantText) : row.result_summary
     const errorMessage = nextStatus === 'failed'
       ? (turnState.errorMessage ?? `turn ended with ${turnState.turnEndKind ?? 'unknown'}`)
       : null
 
-    const workerScope = this.options.policy.resolveTurnIsolationScope?.(String(agent.session.id))
-    const finalTainted = row.tainted === 1 || workerScope?.tainted === true
     const draft = rowToSnapshot({
       ...row,
       status: nextStatus,
@@ -2143,6 +2334,7 @@ export class RayWorkerTicketRuntime {
     const pendingRows = db.prepare('SELECT * FROM ray_tickets WHERE status = ? ORDER BY created_at ASC')
       .all('running') as unknown as RayWorkerTicketRow[]
     let recovered = 0
+    const resumedRunningTickets: RayWorkerTicketSnapshot[] = []
     const agentPresets = this.options.getAgentPresets()
 
     for (const row of pendingRows) {
@@ -2201,11 +2393,25 @@ export class RayWorkerTicketRuntime {
           }
         }
         const latest = this.getTicket(row.ticket_id)
-        if (latest !== undefined) this.options.onTicketUpdated?.(latest)
+        if (latest !== undefined) {
+          this.options.onTicketUpdated?.(latest)
+          if (latest.status === 'running') {
+            resumedRunningTickets.push(latest)
+          }
+        }
         recovered += 1
       } catch (error) {
         this.options.warn?.(
           `assistant-delivery: failed to recover worker ticket ${row.ticket_id}: ${error instanceof Error ? error.message : String(error)}`,
+        )
+      }
+    }
+    if (resumedRunningTickets.length > 0 && this.options.notifyRestartRecovered !== undefined) {
+      try {
+        await this.options.notifyRestartRecovered(resumedRunningTickets)
+      } catch (error) {
+        this.options.warn?.(
+          `assistant-delivery: failed to publish restart recovery notice: ${error instanceof Error ? error.message : String(error)}`,
         )
       }
     }

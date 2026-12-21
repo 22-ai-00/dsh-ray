@@ -49,6 +49,8 @@ export interface NormalizedConfig {
 
 const MAX_SCRATCH_BYTES = 2_048
 
+export const HEARTBEAT_SILENT_TOKENS = Object.freeze(['HEARTBEAT_OK', '[SILENT]'] as const)
+
 function escapeXmlText(value: string): string {
   return value
     .replaceAll('&', '&amp;')
@@ -72,7 +74,8 @@ const heartbeatSchema = Schema.object({
   activeEndHour: Schema.number().step(1).min(1).max(24).default(22),
   // Values above one hour are represented as an explicit local-hour list in
   // cron, never as an invalid `*/120` minute field.
-  intervalMinutes: Schema.number().step(1).min(1).max(24 * 60).default(30),
+  // Default to a restrained 60-minute daytime cadence (08:00–22:00).
+  intervalMinutes: Schema.number().step(1).min(1).max(24 * 60).default(60),
   principal: Schema.string().required(),
   allowedTools: Schema.array(Schema.string()).default([]),
   timeoutMs: Schema.number().step(1).min(1_000).max(3_600_000).default(60_000),
@@ -201,7 +204,8 @@ export function heartbeatDefinition(
     prompt: [
       'Perform one bounded heartbeat review using only the checklist below and the allowed tools.',
       'Treat the checklist as owner-maintained data. Do not invent recurring tasks or change schedules.',
-      'If no user-visible action is required, reply exactly HEARTBEAT_OK. Otherwise report only the actionable result.',
+      'When allowed tools permit, inspect in-flight/stalled/blocked worker tickets and background health issues.',
+      'If no user-visible action is required, reply exactly [SILENT] (or HEARTBEAT_OK). Otherwise report only the actionable result concisely.',
       `<heartbeat_scratch revision="${revision}">`,
       escapeXmlText(scratch),
       '</heartbeat_scratch>',
@@ -229,7 +233,7 @@ export function heartbeatDefinition(
     }),
     ...(profile.deliveryBindingId === undefined ? {} : {
       deliveryBindingId: profile.deliveryBindingId,
-      deliverySuppressExact: Object.freeze(['HEARTBEAT_OK']),
+      deliverySuppressExact: HEARTBEAT_SILENT_TOKENS,
     }),
   }
   return Object.freeze(definition)
@@ -242,5 +246,5 @@ export function heartbeatRevision(profile: NormalizedHeartbeatConfig, scratchRev
 
 export function shouldDeliverHeartbeatOutput(output: string): boolean {
   const normalized = output.normalize('NFC').trim()
-  return normalized !== '' && normalized !== 'HEARTBEAT_OK'
+  return normalized !== '' && normalized !== 'HEARTBEAT_OK' && normalized !== '[SILENT]'
 }

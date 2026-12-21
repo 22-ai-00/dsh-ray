@@ -97,7 +97,12 @@ import {
   type SessionContinuityConfig,
 } from './session-continuity.js'
 import { parseOwnerVetoArgs } from './session-commands.js'
-import { RayWorkerTicketRuntime, type RayWorkerTicketSnapshot } from './ray-worker-runtime.js'
+import {
+  RayWorkerTicketRuntime,
+  type RayWorkerCompletionJudgeInput,
+  type RayWorkerCompletionJudgeResult,
+  type RayWorkerTicketSnapshot,
+} from './ray-worker-runtime.js'
 import type { OwnerApprovalStatusRead } from './approval-status-context.js'
 import { DeliverySessionLeases, SessionLeaseUnavailable } from './session-lease-runtime.js'
 import { NativeWebOwner, type NativeWebOwnerConfig, type NativeWebOwnerAccess } from './native-web-owner.js'
@@ -603,6 +608,19 @@ export interface Config {
   frontFastLane?: Partial<FrontFastLaneConfig>
   inboundCoalesce?: Partial<InboundCoalesceConfig>
   busyFrontSteer?: Partial<BusyFrontSteerConfig>
+  /** When enabled, timed-out foreground owner turns hand off to a continuation worker ticket instead of dead-lettering. */
+  timeoutHandoffToWorker?: boolean
+  /** Independent Body Kernel completion judge settings for persistent worker settlement. */
+  workerCompletionJudge?: {
+    enabled?: boolean
+    maxRounds?: number
+  }
+  /** Periodic cooldown-deduplicated owner digest for recurring background failures (`circuit-open` / `dreaming`). */
+  backgroundFailureDigest?: {
+    enabled?: boolean
+    checkIntervalMs?: number
+    cooldownMs?: number
+  }
   modelPickerTtlMs?: number
   permissionPickerTtlMs?: number
   configPickerTtlMs?: number
@@ -1026,6 +1044,16 @@ const configSchema = Schema.object({
   }),
   busyFrontSteer: Schema.object({
     enabled: Schema.boolean().default(false),
+  }),
+  timeoutHandoffToWorker: Schema.boolean().default(false),
+  workerCompletionJudge: Schema.object({
+    enabled: Schema.boolean().default(false),
+    maxRounds: Schema.number().step(1).min(1).max(5).default(2),
+  }),
+  backgroundFailureDigest: Schema.object({
+    enabled: Schema.boolean().default(false),
+    checkIntervalMs: Schema.number().step(1).min(1_000).max(86_400_000).default(15 * 60_000),
+    cooldownMs: Schema.number().step(1).min(1_000).max(7 * 86_400_000).default(6 * 60 * 60_000),
   }),
   modelPickerTtlMs: Schema.number().step(1).min(60_000).max(86_400_000).default(900_000),
   permissionPickerTtlMs: Schema.number().step(1).min(60_000).max(86_400_000).default(900_000),
@@ -1725,6 +1753,10 @@ export class AssistantDeliveryService extends Service {
   private runtime: DeliveryInboundRuntime | undefined
   private drainingRuntime: DeliveryInboundRuntime | undefined
   private readonly workerTickets: RayWorkerTicketRuntime | undefined
+  private backgroundFailureDigestTimer: ReturnType<typeof setInterval> | undefined
+  private lastFailureDigestFingerprint: string | undefined
+  private failureDigestEpoch = 0
+  private lastFailureDigestNotifiedAt = 0
   private workItemsMirror: WorkerTicketSyncMirror | undefined
   private goalsMirror: WorkerTicketSyncMirror | undefined
   private readonly dispatchedHandbackKeys = new Set<string>()
@@ -1874,6 +1906,18 @@ export class AssistantDeliveryService extends Service {
             ])]
           },
           publishNarration: ticket => this.publishWorkerTicketNarration(ticket),
+          notifyRestartRecovered: tickets => this.publishWorkerRestartRecoveryNotice(tickets),
+          workerCompletionJudge: {
+            enabled: config.workerCompletionJudge?.enabled === true,
+            maxRounds: config.workerCompletionJudge?.maxRounds ?? 2,
+            evaluate: (input: RayWorkerCompletionJudgeInput): RayWorkerCompletionJudgeResult | undefined => {
+              const verifier = this.context.get('assistantVerifier' as never, false) as {
+                evaluateWorkerCompletion?: (req: RayWorkerCompletionJudgeInput) => RayWorkerCompletionJudgeResult
+              } | undefined
+              if (typeof verifier?.evaluateWorkerCompletion !== 'function') return undefined
+              return verifier.evaluateWorkerCompletion(input)
+            },
+          },
           onWorkerProgress: (ticket, update) => this.publishWorkerTicketProgress(ticket, update),
           wakeFrontOnHandback: ticket => this.scheduleHandbackFrontWake(ticket),
           onTicketUpdated: ticket => this.syncWorkerTicketToMirrors(ticket),
@@ -2226,6 +2270,7 @@ export class AssistantDeliveryService extends Service {
         ...(config.workerAgentReasoningEffort === undefined ? {} : { workerDefaultReasoningEffort: config.workerAgentReasoningEffort }),
         frontFastLane: config.frontFastLane as FrontFastLaneConfig,
         busyFrontSteer: config.busyFrontSteer as BusyFrontSteerConfig,
+        timeoutHandoffToWorker: config.timeoutHandoffToWorker === true,
         getWorkerModelSelection: conversation => this.deliveryStore.getWorkerModelSelection(conversation),
         setWorkerModelSelection: (conversation, route) => this.deliveryStore.setWorkerModelSelection(conversation, route),
         clearWorkerModelSelection: conversation => this.deliveryStore.clearWorkerModelSelection(conversation),
@@ -2400,7 +2445,19 @@ export class AssistantDeliveryService extends Service {
       ctx.logger.warn(`assistant-delivery: failed to reconcile stale session leases on startup: ${String(error)}`)
     }
     if (config.schedulerEnabled) this.start()
+    if (config.backgroundFailureDigest?.enabled === true) {
+      const checkIntervalMs = Math.max(1_000, config.backgroundFailureDigest.checkIntervalMs ?? 15 * 60_000)
+      this.backgroundFailureDigestTimer = setInterval(() => {
+        if (!this.active) return
+        void this.runBackgroundFailureDigestCheck(Date.now()).catch(() => {})
+      }, checkIntervalMs)
+      this.backgroundFailureDigestTimer.unref?.()
+    }
     ctx.effect(() => async () => {
+      if (this.backgroundFailureDigestTimer !== undefined) {
+        clearInterval(this.backgroundFailureDigestTimer)
+        this.backgroundFailureDigestTimer = undefined
+      }
       const leases = this.sessionLeases
       this.acceptingAdmissions = false
       this.drainingRuntime ??= this.runtime
@@ -11120,10 +11177,129 @@ export class AssistantDeliveryService extends Service {
   }
 
   private publishWorkerTicketNarration(ticket: Readonly<RayWorkerTicketSnapshot>): boolean {
-    if (!this.active || !ticket.narrationText) return false
-    const sourceBinding = ticket.sourceBindingId === undefined
-      ? undefined
-      : this.deliveryStore.getBinding(ticket.sourceBindingId)
+    if (!this.active || !ticket.narrationText || ticket.sourceBindingId === undefined) return false
+    const baseIdempotencyKey = `ray-worker:${ticket.ticketId}:${ticket.status}:${ticket.revision ?? ticket.updatedAt}`
+    return this.publishOwnerNoticeForBinding({
+      sourceBindingId: ticket.sourceBindingId,
+      sourceId: 'assistant-delivery/worker-tickets',
+      baseIdempotencyKey,
+      text: ticket.narrationText,
+    })
+  }
+
+  private publishWorkerRestartRecoveryNotice(tickets: readonly RayWorkerTicketSnapshot[]): boolean {
+    if (!this.active || tickets.length === 0) return false
+    const byBinding = new Map<string, RayWorkerTicketSnapshot[]>()
+    for (const ticket of tickets) {
+      if (ticket.sourceBindingId === undefined) continue
+      const list = byBinding.get(ticket.sourceBindingId)
+      if (list !== undefined) list.push(ticket)
+      else byBinding.set(ticket.sourceBindingId, [ticket])
+    }
+    let emittedAny = false
+    for (const [bindingId, group] of byBinding.entries()) {
+      const sortedIds = group.map(t => t.ticketId).sort().join(',')
+      const lines = [
+        group.length === 1
+          ? '服务刚刚重启完成，我已自动恢复继续处理在途后台任务：'
+          : `服务刚刚重启完成，我已自动恢复继续处理以下 ${group.length} 个在途后台任务：`,
+        ...group.map(t => `- 「${t.title}」（${t.ticketId}）`),
+        '完成后会主动向你汇报进展和结论。',
+      ]
+      const sent = this.publishOwnerNoticeForBinding({
+        sourceBindingId: bindingId,
+        sourceId: 'assistant-delivery/worker-tickets',
+        baseIdempotencyKey: `ray-worker-restart:${this.restartInvocationId}:${bindingId}:${sortedIds}`,
+        text: lines.join('\n'),
+      })
+      if (sent) emittedAny = true
+    }
+    return emittedAny
+  }
+
+  /**
+   * Inspect optional `assistantHealth.collectBackgroundFailureDigest()` and send at most one
+   * deduplicated owner digest per failure fingerprint within `cooldownMs`. Resets cooldown when
+   * all background subsystems return to healthy.
+   */
+  async runBackgroundFailureDigestCheck(nowMs = Date.now()): Promise<{
+    readonly notified: boolean
+    readonly reason: string
+    readonly fingerprint?: string
+  }> {
+    if (!this.active) return { notified: false, reason: 'inactive' }
+    const health = this.context.get('assistantHealth' as never, false) as {
+      collectBackgroundFailureDigest?: () => {
+        readonly fingerprint: string
+        readonly text: string
+      } | undefined
+    } | undefined
+    if (typeof health?.collectBackgroundFailureDigest !== 'function') {
+      return { notified: false, reason: 'health-unavailable' }
+    }
+    let digest: { readonly fingerprint: string; readonly text: string } | undefined
+    try {
+      digest = health.collectBackgroundFailureDigest()
+    } catch {
+      return { notified: false, reason: 'health-error' }
+    }
+    if (digest === undefined) {
+      if (this.lastFailureDigestFingerprint !== undefined) {
+        this.failureDigestEpoch += 1
+      }
+      this.lastFailureDigestFingerprint = undefined
+      return { notified: false, reason: 'healthy' }
+    }
+    const cooldownMs = Math.max(1_000, this.config.backgroundFailureDigest?.cooldownMs ?? 6 * 60 * 60_000)
+    if (
+      this.lastFailureDigestFingerprint === digest.fingerprint
+      && nowMs - this.lastFailureDigestNotifiedAt < cooldownMs
+    ) {
+      return { notified: false, reason: 'cooldown', fingerprint: digest.fingerprint }
+    }
+
+    const bucket = Math.floor(nowMs / cooldownMs)
+    const baseIdempotencyKey = `bg-failure-digest:${digest.fingerprint}:${this.failureDigestEpoch}:${bucket}`
+    let emitted = false
+    const ownerBindings = this.deliveryStore.listActiveBindings()
+      .filter(b => this.hasActivePrincipal(b))
+      .filter(b => this.deliveryStore.getPrincipal(b.principal)?.role === 'owner')
+
+    if (ownerBindings.length > 0) {
+      // Group by canonical owner root or fallback to first active owner binding.
+      const seenRoots = new Set<string>()
+      for (const binding of ownerBindings) {
+        const principal = this.deliveryStore.getPrincipal(binding.principal)
+        const rootKey = this.deliveryStore.resolveCanonicalOwnerRoot(principal) ?? binding.id
+        if (seenRoots.has(rootKey)) continue
+        seenRoots.add(rootKey)
+        if (this.publishOwnerNoticeForBinding({
+          sourceBindingId: binding.id,
+          sourceId: 'assistant-delivery/background-failure-digest',
+          baseIdempotencyKey,
+          text: digest.text,
+        })) {
+          emitted = true
+        }
+      }
+    }
+
+    if (!emitted) {
+      return { notified: false, reason: 'no-owner-target', fingerprint: digest.fingerprint }
+    }
+    this.lastFailureDigestFingerprint = digest.fingerprint
+    this.lastFailureDigestNotifiedAt = nowMs
+    return { notified: true, reason: 'notified', fingerprint: digest.fingerprint }
+  }
+
+  private publishOwnerNoticeForBinding(input: {
+    readonly sourceBindingId: string
+    readonly sourceId: string
+    readonly baseIdempotencyKey: string
+    readonly text: string
+  }): boolean {
+    if (!this.active || !input.text) return false
+    const sourceBinding = this.deliveryStore.getBinding(input.sourceBindingId)
     if (sourceBinding === undefined || sourceBinding.status !== 'active' || !this.hasActivePrincipal(sourceBinding)) {
       return false
     }
@@ -11143,7 +11319,7 @@ export class AssistantDeliveryService extends Service {
         candidates.set(b.id, b)
       }
     }
-    // Ensure linked Web owner surfaces also receive worker narrations even if Web hasn't opened yet.
+    // Ensure linked Web owner surfaces also receive notices even if Web hasn't opened yet.
     for (const webPrincipal of this.deliveryStore.listActiveCanonicalWebPrincipals(rootOwnerId)) {
       const hasWebBinding = [...candidates.values()].some(b =>
         b.conversation.channel === 'web'
@@ -11173,7 +11349,7 @@ export class AssistantDeliveryService extends Service {
       }
     }
 
-    const baseIdempotencyKey = `ray-worker:${ticket.ticketId}:${ticket.status}:${ticket.revision ?? ticket.updatedAt}`
+    const baseIdempotencyKey = input.baseIdempotencyKey
     const attention = { purpose: 'result' as const }
     let emitted = false
 
@@ -11189,7 +11365,7 @@ export class AssistantDeliveryService extends Service {
         try {
           if (matchingRoute !== undefined && targetPrincipal.role === 'owner') {
             this.enqueueOwnerNotification({
-              sourceId: 'assistant-delivery/worker-tickets',
+              sourceId: input.sourceId,
               ownerRouteId: matchingRoute.id,
               scope: {
                 principalId: externalPrincipalId(target.principal),
@@ -11200,7 +11376,7 @@ export class AssistantDeliveryService extends Service {
               },
               sessionId: target.sessionId,
               idempotencyKey: targetKey,
-              text: ticket.narrationText,
+              text: input.text,
               expiresAt: Date.now() + 86_400_000,
               attention,
             })
@@ -11210,15 +11386,15 @@ export class AssistantDeliveryService extends Service {
           const webKey = `${baseIdempotencyKey}:web:${target.id}`
           const expiresAt = Date.now() + 86_400_000
           this.enqueueBackgroundAuthorized({
-            sourceId: 'assistant-delivery/worker-tickets',
+            sourceId: input.sourceId,
             workspace: target.workspace,
             bindingId: target.id,
             idempotencyKey: webKey,
-            text: ticket.narrationText,
+            text: input.text,
             format: 'plain',
             metadata: {
               'dsh.native-notice': 'v1',
-              'dsh.native-notice.sourceId': 'assistant-delivery/worker-tickets',
+              'dsh.native-notice.sourceId': input.sourceId,
               'dsh.native-notice.expiresAt': String(expiresAt),
               'dsh.native-notice.ownerRecordId': targetPrincipal.id,
               'dsh.native-notice.ownerVersion': String(targetPrincipal.version),
@@ -11238,10 +11414,10 @@ export class AssistantDeliveryService extends Service {
       if (matchingRoute !== undefined) {
         try {
           this.enqueueBackgroundRoute({
-            sourceId: 'assistant-delivery/worker-tickets',
+            sourceId: input.sourceId,
             authorityId: matchingRoute.id,
             idempotencyKey: targetKey,
-            text: ticket.narrationText,
+            text: input.text,
             format: 'plain',
             attention,
           })
@@ -11253,11 +11429,11 @@ export class AssistantDeliveryService extends Service {
       }
       try {
         this.enqueueBackground({
-          sourceId: 'assistant-delivery/worker-tickets',
+          sourceId: input.sourceId,
           workspace: target.workspace,
           bindingId: target.id,
           idempotencyKey: targetKey,
-          text: ticket.narrationText,
+          text: input.text,
           format: 'plain',
           attention,
         })
