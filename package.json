@@ -1,6 +1,6 @@
 {
   "name": "dsh-ray",
-  "version": "0.3.21",
+  "version": "0.3.22",
   "private": true,
   "description": "A scalable monorepo for community DeepSeek Harness plugins.",
   "license": "MIT",
