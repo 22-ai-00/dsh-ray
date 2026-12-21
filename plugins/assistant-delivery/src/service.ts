@@ -87,12 +87,14 @@ import {
   DEFAULT_CONTINUITY_MAX_BYTES,
   DEFAULT_CONTINUITY_MAX_EVENTS,
   DEFAULT_CONTINUITY_MAX_PERSISTED_BYTES,
+  DEFAULT_CONTINUITY_PREWARM_RATIO,
   estimateSessionEventsBytes,
   hasOpenTurnInSessionEvents,
   resolveSessionContinuityConfig,
   type ContinuityHandoffPayload,
   type ContinuityRolloverOutcome,
   type ContinuityRolloverReason,
+  type PreparedContinuityRollover,
   type ResolvedSessionContinuityConfig,
   type SessionContinuityConfig,
 } from './session-continuity.js'
@@ -1074,6 +1076,8 @@ const configSchema = Schema.object({
     maxPersistedBytes: Schema.number().step(1).min(1_024).max(512 * 1024 * 1024).default(DEFAULT_CONTINUITY_MAX_PERSISTED_BYTES),
     handoffMaxBytes: Schema.number().step(1).min(512).max(128 * 1024).default(DEFAULT_CONTINUITY_HANDOFF_MAX_BYTES),
     handoffMaxTurns: Schema.number().step(1).min(1).max(64).default(DEFAULT_CONTINUITY_HANDOFF_MAX_TURNS),
+    prewarmEnabled: Schema.boolean().default(true),
+    prewarmRatio: Schema.number().min(0.5).max(0.95).default(DEFAULT_CONTINUITY_PREWARM_RATIO),
   }),
   peerAgents: Schema.array(Schema.object({
     channel: Schema.string().min(1).required(),
@@ -1661,6 +1665,8 @@ export class AssistantDeliveryService extends Service {
   private convergeController = new AbortController()
   private readonly convergedEpisodicImports = new WeakMap<object, Set<string>>()
   private readonly continuityRolloverFlights = new Map<string, Promise<ContinuityRolloverOutcome>>()
+  private readonly continuityPrewarmFlights = new Map<string, Promise<PreparedContinuityRollover | undefined>>()
+  private readonly preparedContinuityRollovers = new Map<string, PreparedContinuityRollover>()
   private readonly continuityBackgroundFlights = new Set<Promise<void>>()
   private readonly coldContinuityRevisionCache = new Map<string, { revision: string; needsRollover: boolean }>()
   private readonly pendingHandoffFlushSessions = new Set<string>()
@@ -2025,7 +2031,9 @@ export class AssistantDeliveryService extends Service {
       this.mirrorCanonicalTurnEndReply(session, event)
     })
     ctx.on('session/disposed', session => {
-      this.pendingHandoffFlushSessions.delete(String(session.id))
+      const sid = String(session.id)
+      this.pendingHandoffFlushSessions.delete(sid)
+      this.preparedContinuityRollovers.delete(sid)
     })
     ctx.on('agent/pre-step', async (payload, next) => {
       const decision = await next()
@@ -2516,6 +2524,7 @@ export class AssistantDeliveryService extends Service {
         try { unreg() } catch {}
       }
       await this.workerTickets?.dispose()
+      this.preparedContinuityRollovers.clear()
       await this.registry.stop()
       this.restartStore?.close()
       this.deliveryStore.close()
@@ -11644,6 +11653,7 @@ export class AssistantDeliveryService extends Service {
       this.restartFlight,
       Promise.allSettled(this.convergeFlights.values()),
       Promise.allSettled(this.continuityRolloverFlights.values()),
+      Promise.allSettled(this.continuityPrewarmFlights.values()),
       Promise.allSettled(this.continuityBackgroundFlights),
       Promise.allSettled(this.steerFlights),
       this.drainHandbackWakes(),
@@ -11655,6 +11665,7 @@ export class AssistantDeliveryService extends Service {
         || this.pendingHandbackWakes.size > 0
         || this.convergeFlights.size > 0
         || this.continuityRolloverFlights.size > 0
+        || this.continuityPrewarmFlights.size > 0
         || this.continuityBackgroundFlights.size > 0
         || this.steerFlights.size > 0
       )
@@ -11671,6 +11682,9 @@ export class AssistantDeliveryService extends Service {
       }
       if (this.continuityRolloverFlights.size > 0) {
         await Promise.allSettled(this.continuityRolloverFlights.values())
+      }
+      if (this.continuityPrewarmFlights.size > 0) {
+        await Promise.allSettled(this.continuityPrewarmFlights.values())
       }
       if (this.continuityBackgroundFlights.size > 0) {
         await Promise.allSettled(this.continuityBackgroundFlights)
@@ -12169,6 +12183,238 @@ export class AssistantDeliveryService extends Service {
     })
   }
 
+  /** Read-only inspection of any background pre-warmed rollover bundle for a session. */
+  getPreparedContinuityRollover(sessionId: string): PreparedContinuityRollover | undefined {
+    return this.preparedContinuityRollovers.get(sessionId)
+  }
+
+  /**
+   * Asynchronously pre-archive turns and pre-build the continuity handoff bundle
+   * for a session approaching its rollover threshold, without mutating the live
+   * session or rotating the binding.
+   */
+  async prewarmContinuityForBinding(
+    conversation: ConversationRef,
+    options?: {
+      readonly force?: boolean
+      readonly signal?: AbortSignal
+    },
+  ): Promise<PreparedContinuityRollover | undefined> {
+    this.assertActive()
+    const signal = options?.signal === undefined
+      ? this.continuityController.signal
+      : AbortSignal.any([this.continuityController.signal, options.signal])
+    const binding = this.deliveryStore.getActiveBinding(conversation)
+    if (binding === undefined || binding.status !== 'active') return undefined
+    return await this.maybePrewarmContinuity(binding, signal, { force: options?.force === true })
+  }
+
+  private resolveInspectionLastSeq(
+    inspection: {
+      readonly eventCount: number
+      readonly liveSession?: import('@deepseek-ai/dsh-session').Session
+      readonly coldEvents?: readonly SessionEvent[]
+    },
+  ): number {
+    if (inspection.liveSession !== undefined) {
+      return Number(inspection.liveSession.seq)
+    }
+    if (inspection.coldEvents !== undefined && inspection.coldEvents.length > 0) {
+      return Number(inspection.coldEvents[inspection.coldEvents.length - 1]!.seq)
+    }
+    return inspection.eventCount
+  }
+
+  private isInContinuityPrewarmBand(
+    inspection: {
+      readonly needsRollover: boolean
+      readonly eventCount: number
+      readonly estimatedBytes: number
+      readonly persistedBytes?: number
+    },
+  ): boolean {
+    if (inspection.needsRollover) return true
+    const ratio = this.continuityConfig.prewarmRatio
+    const prewarmEvents = Math.max(1, Math.floor(this.continuityConfig.maxEvents * ratio))
+    const prewarmBytes = Math.max(1, Math.floor(this.continuityConfig.maxBytes * ratio))
+    const prewarmPersisted = Math.max(1, Math.floor(this.continuityConfig.maxPersistedBytes * ratio))
+    return inspection.eventCount >= prewarmEvents
+      || inspection.estimatedBytes >= prewarmBytes
+      || (inspection.persistedBytes !== undefined && inspection.persistedBytes >= prewarmPersisted)
+  }
+
+  private async maybePrewarmContinuity(
+    binding: ConversationBinding,
+    signal: AbortSignal,
+    options?: { readonly force?: boolean },
+  ): Promise<PreparedContinuityRollover | undefined> {
+    if (!this.active || !this.acceptingAdmissions || signal.aborted) return undefined
+    if (!options?.force && (!this.continuityConfig.enabled || !this.continuityConfig.prewarmEnabled)) {
+      return undefined
+    }
+    if (this.hasPendingRestartForContinuity()) return undefined
+    const sid = binding.sessionId
+    if (this.continuityRolloverFlights.has(sid)) return undefined
+    const existingFlight = this.continuityPrewarmFlights.get(sid)
+    if (existingFlight !== undefined) return await existingFlight
+
+    const run = (async (): Promise<PreparedContinuityRollover | undefined> => {
+      if (this.isBindingSessionBusyInProcess(sid, { ignoreSessionLease: true })) return undefined
+      const inspection = await this.inspectSessionForContinuity(binding, signal, {
+        requireEvents: options?.force === true,
+      })
+      if (signal.aborted || !this.active || !this.acceptingAdmissions) return undefined
+      if (inspection.hasOpenTurn) return undefined
+      if (!options?.force && !this.isInContinuityPrewarmBand(inspection)) return undefined
+
+      const lastSeq = this.resolveInspectionLastSeq(inspection)
+      const existingPrepared = this.preparedContinuityRollovers.get(sid)
+      if (existingPrepared !== undefined && existingPrepared.lastSeq === lastSeq) {
+        return existingPrepared
+      }
+
+      const isOwner = this.ownsSession(sid)
+      const personalMemory = this.context.get('personalMemory' as never) as {
+        isEpisodicSessionArchived?: (
+          sessionId: string,
+          opts?: { readonly revision?: string; readonly eventCount?: number },
+        ) => boolean
+        captureEpisodicSessionTurns?: (session: import('@deepseek-ai/dsh-session').Session) => readonly string[]
+        importEpisodicSessionEvents?: (req: {
+          sessionId: string
+          channel: string
+          events: readonly SessionEvent[]
+          origin?: string
+          delegationDepth?: number
+          revision?: string
+        }) => { importedTurns: number; episodeIds: readonly string[] }
+        buildEpisodicContinuityHandoff?: (req: {
+          sessionId: string
+          fallbackSessionIds?: readonly string[]
+          maxBytes?: number
+          maxTurns?: number
+        }) => ContinuityHandoffPayload | undefined
+        episodicRuntime?: () => {
+          captureSessionTurns?: (session: import('@deepseek-ai/dsh-session').Session) => readonly string[]
+          buildContinuityHandoff?: (req: {
+            sessionId: string
+            fallbackSessionIds?: readonly string[]
+            maxBytes?: number
+            maxTurns?: number
+          }) => ContinuityHandoffPayload | undefined
+        } | undefined
+      } | undefined
+
+      let capturedEpisodeIds: readonly string[] = []
+      if (inspection.liveSession !== undefined) {
+        const sessions = this.context.get('sessions')
+        if (sessions !== undefined) {
+          await sessions.flush(inspection.liveSession)
+        }
+        if (isOwner) {
+          try {
+            const episodic = personalMemory?.episodicRuntime?.()
+            if (typeof personalMemory?.captureEpisodicSessionTurns === 'function') {
+              capturedEpisodeIds = personalMemory.captureEpisodicSessionTurns(inspection.liveSession)
+            } else if (typeof episodic?.captureSessionTurns === 'function') {
+              capturedEpisodeIds = episodic.captureSessionTurns(inspection.liveSession)
+            }
+          } catch (error) {
+            this.context.logger.warn(
+              `assistant-delivery: prewarm episodic capture failed for ${this.sessionLogFingerprint(sid)}: ${String(error)}`,
+            )
+          }
+        }
+      } else if (inspection.coldEvents !== undefined && isOwner) {
+        try {
+          const alreadyArchived = typeof personalMemory?.isEpisodicSessionArchived === 'function'
+            && personalMemory.isEpisodicSessionArchived(sid, {
+              ...(inspection.coldRevision === undefined ? {} : { revision: inspection.coldRevision }),
+              eventCount: inspection.eventCount,
+            }) === true
+          if (!alreadyArchived) {
+            const imported = personalMemory?.importEpisodicSessionEvents?.({
+              sessionId: sid,
+              channel: binding.conversation.channel,
+              events: inspection.coldEvents,
+              ...(inspection.coldHeader?.origin === undefined ? {} : { origin: inspection.coldHeader.origin }),
+              ...(inspection.coldHeader?.delegationDepth === undefined ? {} : { delegationDepth: inspection.coldHeader.delegationDepth }),
+              ...(inspection.coldRevision === undefined ? {} : { revision: inspection.coldRevision }),
+            })
+            if (imported !== undefined) capturedEpisodeIds = imported.episodeIds
+          }
+        } catch (error) {
+          this.context.logger.warn(
+            `assistant-delivery: prewarm cold import failed for ${this.sessionLogFingerprint(sid)}: ${String(error)}`,
+          )
+        }
+      }
+
+      if (signal.aborted || !this.active || !this.acceptingAdmissions) return undefined
+
+      let handoff: ContinuityHandoffPayload | undefined
+      if (isOwner) {
+        const canonical = this.deliveryStore.getCanonicalOwnerSessionBySessionId(sid)
+        const fallbackSessionIds = canonical === undefined
+          ? undefined
+          : canonical.convergedFromSessions.slice(-4).reverse()
+        const handoffReq = {
+          sessionId: sid,
+          ...(fallbackSessionIds === undefined || fallbackSessionIds.length === 0 ? {} : { fallbackSessionIds }),
+          maxBytes: this.continuityConfig.handoffMaxBytes,
+          maxTurns: this.continuityConfig.handoffMaxTurns,
+        }
+        try {
+          if (typeof personalMemory?.buildEpisodicContinuityHandoff === 'function') {
+            handoff = personalMemory.buildEpisodicContinuityHandoff(handoffReq)
+          } else {
+            handoff = personalMemory?.episodicRuntime?.()?.buildContinuityHandoff?.(handoffReq)
+          }
+        } catch (error) {
+          this.context.logger.warn(
+            `assistant-delivery: prewarm episodic handoff build failed for ${this.sessionLogFingerprint(sid)}: ${String(error)}`,
+          )
+        }
+      }
+      if (handoff === undefined) {
+        const fallbackEvents = inspection.liveSession?.snapshotEvents() ?? inspection.coldEvents
+        if (fallbackEvents !== undefined && fallbackEvents.length > 0) {
+          handoff = buildFallbackContinuityHandoff({
+            events: fallbackEvents,
+            defaultChannel: binding.conversation.channel,
+            isOwner,
+            episodeIds: capturedEpisodeIds,
+            maxBytes: this.continuityConfig.handoffMaxBytes,
+            maxTurns: this.continuityConfig.handoffMaxTurns,
+          })
+        }
+      }
+      if (handoff === undefined) return undefined
+
+      const prepared: PreparedContinuityRollover = Object.freeze({
+        sessionId: sid,
+        preparedAt: Date.now(),
+        lastSeq,
+        eventCount: inspection.eventCount,
+        estimatedBytes: inspection.estimatedBytes,
+        capturedEpisodeIds: Object.freeze([...capturedEpisodeIds]),
+        handoff,
+      })
+      // Only publish if the binding is still active for this session.
+      const latest = this.deliveryStore.getActiveBinding(binding.conversation)
+      if (latest === undefined || latest.sessionId !== sid) return undefined
+      this.preparedContinuityRollovers.set(sid, prepared)
+      return prepared
+    })().finally(() => {
+      if (this.continuityPrewarmFlights.get(sid) === run) {
+        this.continuityPrewarmFlights.delete(sid)
+      }
+    })
+
+    this.continuityPrewarmFlights.set(sid, run)
+    return await run
+  }
+
   private schedulePostTurnContinuityCheck(bindingId: string): void {
     if (!this.active || !this.acceptingAdmissions) return
     if (!this.continuityConfig.enabled || this.runtime === undefined) return
@@ -12179,11 +12425,19 @@ export class AssistantDeliveryService extends Service {
       await this.runConversationTransition(binding.conversation, async () => {
         const latest = this.deliveryStore.getActiveBinding(binding.conversation)
         if (latest === undefined || latest.id !== binding.id) return
-        await this.performSilentContinuityRollover({
+        const outcome = await this.performSilentContinuityRollover({
           binding: latest,
           reason: 'post-turn',
           signal: this.continuityController.signal,
         })
+        if (
+          !outcome.rolledOver
+          && outcome.skippedReason === 'below-threshold'
+          && this.continuityConfig.prewarmEnabled
+          && !this.continuityController.signal.aborted
+        ) {
+          await this.maybePrewarmContinuity(latest, this.continuityController.signal)
+        }
       })
     })
   }
@@ -12623,7 +12877,23 @@ export class AssistantDeliveryService extends Service {
       } | undefined
 
       let capturedEpisodeIds: readonly string[] = []
-      if (!skipOldSessionRead && inspection !== undefined) {
+      let handoff: ContinuityHandoffPayload | undefined
+      let usedPreparedHandoff = false
+      const preparedCandidate = !skipOldSessionRead && inspection !== undefined
+        ? this.preparedContinuityRollovers.get(sid)
+        : undefined
+      const currentLastSeq = inspection === undefined ? undefined : this.resolveInspectionLastSeq(inspection)
+      if (
+        preparedCandidate !== undefined
+        && currentLastSeq !== undefined
+        && preparedCandidate.lastSeq === currentLastSeq
+      ) {
+        capturedEpisodeIds = preparedCandidate.capturedEpisodeIds
+        handoff = preparedCandidate.handoff
+        usedPreparedHandoff = true
+      }
+
+      if (!usedPreparedHandoff && !skipOldSessionRead && inspection !== undefined) {
         if (inspection.liveSession !== undefined) {
           const sessions = this.context.get('sessions')
           if (sessions !== undefined) {
@@ -12675,9 +12945,8 @@ export class AssistantDeliveryService extends Service {
         return { rolledOver: false, skippedReason: 'aborted' }
       }
 
-      // Build compact zero-LLM verbatim continuity handoff.
-      let handoff: ContinuityHandoffPayload | undefined
-      if (isOwner) {
+      // Build compact zero-LLM verbatim continuity handoff unless reused from background prewarm.
+      if (!usedPreparedHandoff && isOwner) {
         const canonical = this.deliveryStore.getCanonicalOwnerSessionBySessionId(sid)
         const fallbackSessionIds = canonical === undefined
           ? undefined
@@ -12700,7 +12969,7 @@ export class AssistantDeliveryService extends Service {
           )
         }
       }
-      if (handoff === undefined && !skipOldSessionRead && inspection !== undefined) {
+      if (!usedPreparedHandoff && handoff === undefined && !skipOldSessionRead && inspection !== undefined) {
         const fallbackEvents = inspection.liveSession?.snapshotEvents() ?? inspection.coldEvents
         if (fallbackEvents !== undefined && fallbackEvents.length > 0) {
           handoff = buildFallbackContinuityHandoff({
@@ -12795,6 +13064,7 @@ export class AssistantDeliveryService extends Service {
 
       this.coldContinuityRevisionCache.delete(sid)
       this.pendingHandoffFlushSessions.delete(sid)
+      this.preparedContinuityRollovers.delete(sid)
       if (this.ownsSession(rotated.binding.sessionId)) {
         this.pinCanonicalFrontConsciousness(rotated.binding.sessionId)
         const canonical = rotated.canonical ?? this.deliveryStore.getCanonicalOwnerSessionBySessionId(rotated.binding.sessionId)
@@ -12823,6 +13093,7 @@ export class AssistantDeliveryService extends Service {
         nextGeneration: rotated.binding.generation,
         handoffTurnCount: handoff?.includedTurnCount ?? 0,
         episodeIds: handoff?.episodeIds ?? capturedEpisodeIds,
+        usedPreparedHandoff,
       }
     })().finally(() => {
       if (this.continuityRolloverFlights.get(sid) === run) {
@@ -12901,12 +13172,15 @@ export class AssistantDeliveryService extends Service {
             timeout.unref?.()
           }),
         ])
-    const continuityDrain = this.continuityRolloverFlights.size === 0 && this.continuityBackgroundFlights.size === 0
+    const continuityDrain = this.continuityRolloverFlights.size === 0
+      && this.continuityPrewarmFlights.size === 0
+      && this.continuityBackgroundFlights.size === 0
       ? undefined
       : Promise.race([
           Promise.allSettled([
-            ...this.continuityRolloverFlights.values(),
-            ...this.continuityBackgroundFlights,
+            ...Array.from(this.continuityRolloverFlights.values()),
+            ...Array.from(this.continuityPrewarmFlights.values()),
+            ...Array.from(this.continuityBackgroundFlights),
           ]).then(() => {}),
           new Promise<void>(resolve => {
             const timeout = setTimeout(resolve, Math.max(1, Math.floor(this.config.leaseMs / 3)))

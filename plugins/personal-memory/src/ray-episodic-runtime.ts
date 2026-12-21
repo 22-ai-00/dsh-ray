@@ -2,7 +2,7 @@ declare module '@deepseek-ai/dsh-llm' {
   interface MessageSourceMap {
     'ray-episodic': {
       kind: 'ray-episodic'
-      form?: 'recall' | 'snapshot' | 'open-turn-checkpoint' | 'continuity-handoff'
+      form?: 'recall' | 'snapshot' | 'open-turn-checkpoint' | 'continuity-handoff' | 'worker-prepared-compaction'
       episodeIds: readonly string[]
       prunedSteps?: number
       prunedToolCalls?: number
@@ -43,6 +43,10 @@ import {
   type TrustTier,
 } from '@dsh-ray/assistant-growth-contract'
 import type { AssistantPolicyService } from '@dsh-ray/assistant-policy'
+import {
+  WorkerPreparedCompactionManager,
+  type WorkerPreparedCompactionConfig,
+} from './worker-prepared-compaction.js'
 
 export interface RayEpisodeSummary {
   readonly episodeId: string
@@ -133,6 +137,7 @@ export interface RayEpisodicRuntimeOptions {
   readonly idleSplitMs?: number
   readonly maxSurfaceNodes?: number
   readonly retainRecentNodes?: number
+  readonly workerPreparedCompaction?: WorkerPreparedCompactionConfig
   readonly warn?: (message: string) => void
 }
 
@@ -1059,7 +1064,7 @@ export function extractRayTicketId(session: Session): string | undefined {
 const FAST_LANE_SKILL_CATALOG_THRESHOLD_BYTES = 4_096
 const FAST_LANE_SKILL_CATALOG_STUB = '[前台快车道已省略全量技能目录；如需执行技能或多步任务，请调用 ticket_dispatch 派给后台持久 Worker，Worker 拥有完整技能与工具。]'
 
-function isFastLaneFrontAgent(agent: Agent): boolean {
+export function isFastLaneFrontAgent(agent: Agent): boolean {
   try {
     const tools = agent.ctx?.tools?.getAll?.(agent)
     if (!Array.isArray(tools) || tools.length === 0) return false
@@ -1123,6 +1128,7 @@ export class RayEpisodicRuntime {
   private readonly activeTurnQueries = new Map<string, string>()
   private readonly overflowRetries = new WeakMap<Agent, number>()
   private readonly overflowAgents = new WeakMap<Session, Agent>()
+  private readonly workerPreparedCompaction: WorkerPreparedCompactionManager
   private taughtMemStat: { mtimeMs: number; size: number } | undefined
   private taughtReflStat: { mtimeMs: number; size: number } | undefined
 
@@ -1135,6 +1141,19 @@ export class RayEpisodicRuntime {
     this.idleSplitMs = options.idleSplitMs ?? DEFAULT_IDLE_SPLIT_MS
     this.maxSurfaceNodes = options.maxSurfaceNodes ?? DEFAULT_MAX_SURFACE_NODES
     this.retainRecentNodes = options.retainRecentNodes ?? DEFAULT_RETAIN_RECENT_NODES
+    this.workerPreparedCompaction = new WorkerPreparedCompactionManager(ctx, {
+      ...(options.workerPreparedCompaction === undefined ? {} : { config: options.workerPreparedCompaction }),
+      estimateMessageTokens: msg => {
+        const meter = this.ctx.get('tokenMeter' as never, false) as {
+          estimateMessage?: (m: unknown) => number
+        } | undefined
+        if (typeof meter?.estimateMessage === 'function') {
+          return meter.estimateMessage(msg)
+        }
+        return estimateFallbackTokens(typeof msg === 'string' ? msg : JSON.stringify(msg))
+      },
+      ...(options.warn === undefined ? {} : { warn: options.warn }),
+    })
 
     mkdirSync(dirname(this.turnsFilePath), { recursive: true, mode: 0o700 })
     this.openDb()
@@ -1219,11 +1238,16 @@ export class RayEpisodicRuntime {
       const sid = String(agent.session.id)
       this.activeTurnQueries.delete(sid)
       this.overflowRetries.delete(agent)
+      this.workerPreparedCompaction.cancelSession(sid, 'agent-disposed')
       const disposeComp = this.agentCompactionDisposers.get(agent)
       if (disposeComp !== undefined) {
         this.agentCompactionDisposers.delete(agent)
         try { disposeComp() } catch {}
       }
+    }))
+
+    this.disposers.push(ctx.on('session/disposed', session => {
+      this.workerPreparedCompaction.cancelSession(String(session.id), 'session-disposed')
     }))
 
     this.disposers.push(ctx.on('agent/inbox/claimed', ({ agent, message }) => {
@@ -1276,8 +1300,16 @@ export class RayEpisodicRuntime {
                 undefined,
                 payload.signal,
               )
-              if (pressure !== undefined && pressure.totalTokens >= pressure.thresholdTokens) {
-                this.pruneForTokenPressure(agent, pressure.thresholdTokens, pressure.candidateHeader)
+              if (pressure !== undefined) {
+                const handledByPrepared = await this.handleWorkerPreparedCompaction(
+                  agent,
+                  pressure,
+                  payload.signal,
+                  { allowEpisodeRecall: true },
+                )
+                if (!handledByPrepared && pressure.totalTokens >= pressure.thresholdTokens) {
+                  this.pruneForTokenPressure(agent, pressure.thresholdTokens, pressure.candidateHeader)
+                }
               }
             }
           } catch (error) {
@@ -1297,6 +1329,30 @@ export class RayEpisodicRuntime {
             }
           } catch (error) {
             this.options.warn?.(`personal-memory: automatic byte-budget prune skipped: ${String(error)}`)
+          }
+        } else if (
+          agent !== undefined
+          && this.workerPreparedCompaction.isEnabled()
+          && this.isWorkerSession(agent.session)
+        ) {
+          this.ensureAgentCompactionCoordinated(agent)
+          try {
+            const comp = this.getCompactionService(agent)
+            if (comp !== undefined && comp.config?.auto !== false) {
+              const pressure = await this.resolveCompactionThresholdAndPressure(
+                agent,
+                payload.modelSelection,
+                undefined,
+                payload.signal,
+              )
+              if (pressure !== undefined) {
+                await this.handleWorkerPreparedCompaction(agent, pressure, payload.signal, {
+                  allowEpisodeRecall: false,
+                })
+              }
+            }
+          } catch (error) {
+            this.options.warn?.(`personal-memory: worker-free prepared compaction pre-step skipped: ${String(error)}`)
           }
         }
       }
@@ -1506,6 +1562,53 @@ export class RayEpisodicRuntime {
 
   isSessionEligible(agent: Agent | undefined): boolean {
     return this.isSessionOrAgentEligible(agent, agent?.session)
+  }
+
+  workerPreparedCompactionManager(): WorkerPreparedCompactionManager {
+    return this.workerPreparedCompaction
+  }
+
+  private isWorkerSession(session: Session | undefined): boolean {
+    if (session === undefined) return false
+    const sessionId = String(session.id).trim()
+    if (sessionId.startsWith('ray_worker_')) return true
+    const raySelf = this.options.policy.raySelf as {
+      getSessionRole?: (id: string) => string
+    } | undefined
+    const role = raySelf?.getSessionRole?.(sessionId)
+    if (role === 'worker' || role === 'worker-free') return true
+    const delivery = this.ctx.get('assistantDelivery' as never, false) as {
+      workerTicketsRuntime?: () => { ownsWorkerSession?: (id: string) => boolean } | undefined
+    } | undefined
+    try {
+      return delivery?.workerTicketsRuntime?.()?.ownsWorkerSession?.(sessionId) === true
+    } catch {
+      return false
+    }
+  }
+
+  private async handleWorkerPreparedCompaction(
+    agent: Agent,
+    pressure: Readonly<{ totalTokens: number; thresholdTokens: number; candidateHeader?: unknown }>,
+    signal: AbortSignal | undefined,
+    options: { readonly allowEpisodeRecall: boolean },
+  ): Promise<boolean> {
+    if (this.closed || !this.workerPreparedCompaction.isEnabled() || !this.isWorkerSession(agent.session)) {
+      return false
+    }
+    if (pressure.totalTokens >= pressure.thresholdTokens) {
+      const splice = await this.workerPreparedCompaction.takeOrWaitForPreparedSplice(agent, signal, {
+        allowEpisodeRecall: options.allowEpisodeRecall,
+        ...(options.allowEpisodeRecall ? { captureTurns: () => this.captureSessionTurns(agent.session) } : {}),
+      })
+      if (!splice.spliced) return false
+      const afterTokens = this.measureSessionTokens(agent.session)
+      return afterTokens !== undefined && afterTokens < pressure.thresholdTokens
+    }
+    this.workerPreparedCompaction.maybeStartBackgroundPrepare(agent, pressure, {
+      allowEpisodeRecall: options.allowEpisodeRecall,
+    })
+    return false
   }
 
   isSessionArchived(
@@ -2257,10 +2360,25 @@ export class RayEpisodicRuntime {
           return null
         }
         const pressure = await this.resolveCompactionThresholdAndPressure(agent, undefined, undefined, signal)
-        if (pressure !== undefined && pressure.totalTokens >= pressure.thresholdTokens) {
-          this.pruneForTokenPressure(agent, pressure.thresholdTokens, pressure.candidateHeader)
+        if (pressure !== undefined) {
+          const handledByPrepared = await this.handleWorkerPreparedCompaction(agent, pressure, signal, {
+            allowEpisodeRecall: true,
+          })
+          if (!handledByPrepared && pressure.totalTokens >= pressure.thresholdTokens) {
+            this.pruneForTokenPressure(agent, pressure.thresholdTokens, pressure.candidateHeader)
+          }
         }
         return null
+      }
+      if (!this.closed && trigger === 'pressure' && this.workerPreparedCompaction.isEnabled() && this.isWorkerSession(agent?.session)) {
+        if (signal?.aborted) return null
+        const pressure = await this.resolveCompactionThresholdAndPressure(agent, undefined, undefined, signal)
+        if (pressure !== undefined) {
+          const handledByPrepared = await this.handleWorkerPreparedCompaction(agent, pressure, signal, {
+            allowEpisodeRecall: false,
+          })
+          if (handledByPrepared) return null
+        }
       }
       if (orig === undefined) return null
       return orig.call(rawObj, agent, trigger, signal)
@@ -2280,10 +2398,30 @@ export class RayEpisodicRuntime {
           header as { config?: { provider?: string; model?: string; maxTokens?: number } } | undefined,
           signal,
         )
-        if (pressure !== undefined && pressure.totalTokens >= pressure.thresholdTokens) {
-          this.pruneForTokenPressure(agent, pressure.thresholdTokens, pressure.candidateHeader)
+        if (pressure !== undefined) {
+          const handledByPrepared = await this.handleWorkerPreparedCompaction(agent, pressure, signal, {
+            allowEpisodeRecall: true,
+          })
+          if (!handledByPrepared && pressure.totalTokens >= pressure.thresholdTokens) {
+            this.pruneForTokenPressure(agent, pressure.thresholdTokens, pressure.candidateHeader)
+          }
         }
         return null
+      }
+      if (!this.closed && this.workerPreparedCompaction.isEnabled() && this.isWorkerSession(agent?.session)) {
+        if (signal?.aborted) return null
+        const pressure = await this.resolveCompactionThresholdAndPressure(
+          agent,
+          undefined,
+          header as { config?: { provider?: string; model?: string; maxTokens?: number } } | undefined,
+          signal,
+        )
+        if (pressure !== undefined) {
+          const handledByPrepared = await this.handleWorkerPreparedCompaction(agent, pressure, signal, {
+            allowEpisodeRecall: false,
+          })
+          if (handledByPrepared) return null
+        }
       }
       if (orig === undefined) return null
       return orig.call(rawObj, agent, header, signal, requireBelowThreshold)
@@ -5117,6 +5255,7 @@ export class RayEpisodicRuntime {
   dispose(): void {
     if (this.closed) return
     this.closed = true
+    this.workerPreparedCompaction.dispose()
     this.activeTurnQueries.clear()
     this.taughtMemStat = undefined
     this.taughtReflStat = undefined

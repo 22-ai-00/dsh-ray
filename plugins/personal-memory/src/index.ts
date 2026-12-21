@@ -13,6 +13,23 @@ export type {
   RaySessionToolOutputRecallResult,
   RaySurfacePruneResult,
 } from './ray-episodic-runtime.js'
+export {
+  buildStructuredWorkerCheckpoint,
+  computePrefixStructuralDigest,
+  planWorkerCompactionWindow,
+  resolveWorkerPreparedCompactionConfig,
+  WorkerPreparedCompactionManager,
+} from './worker-prepared-compaction.js'
+export type {
+  PreparedWorkerSummary,
+  ResolvedWorkerPreparedCompactionConfig,
+  WorkerCompactionWindow,
+  WorkerPreparedCompactionConfig,
+  WorkerPreparedCompactionStats,
+  WorkerPreparedSessionState,
+  WorkerPreparedSpliceResult,
+  WorkerPreparedSummarizer,
+} from './worker-prepared-compaction.js'
 export * from './types.js'
 export { validateMemoryLearningAdoptionGrant } from './learning-adoptions.js'
 

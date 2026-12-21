@@ -3126,6 +3126,20 @@ export class DshDeliveryRuntime implements DeliveryInboundRuntime {
       && isOwnerFront
       && !workerTickets.ownsWorkerSession(String(agent.session.id))
     if (frontFastLaneActive) {
+      agentCtx.inject(['systemPrompt'], promptCtx => promptCtx.systemPrompt.context({
+        name: 'assistant-delivery:front-core-working-memory',
+        order: 242,
+        text: () => {
+          const raw = workerTickets.renderFrontPromptContext(String(agent.session.id))
+          if (raw === '') return ''
+          const withRecall = `${raw}\n- 如需回查更早的对话原话、决定、配置或文件细节，请直接调用 episode_recall({ query | episode_id }) 按需召回，不要凭印象猜测。`
+          const buf = Buffer.from(withRecall, 'utf8')
+          if (buf.length <= 4_096) return withRecall
+          let end = 4_090
+          while (end > 0 && (buf[end]! & 0xc0) === 0x80) end -= 1
+          return `${buf.subarray(0, end).toString('utf8')}…`
+        },
+      }))
       const mountedNames = agentCtx.tools.getAll(agent).map(def => def.name)
       const deniedTools = resolveFrontFastLaneDeniedTools(fastLaneConfig, mountedNames)
       if (deniedTools.length > 0) {

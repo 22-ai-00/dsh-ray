@@ -40,6 +40,7 @@ export type {
   ContinuityHandoffPayload,
   ContinuityRolloverOutcome,
   ContinuityRolloverReason,
+  PreparedContinuityRollover,
   SessionContinuityConfig,
 } from './session-continuity.js'
 export { externalPrincipalId, ownerRouteAuthorityHash } from './canonical.js'

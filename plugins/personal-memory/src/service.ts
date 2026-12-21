@@ -25,6 +25,7 @@ import type {
 } from '@dsh-ray/assistant-policy'
 import { MemoryPromotionCancelledError, MemoryProposalManager } from './proposals.js'
 import {
+  isFastLaneFrontAgent,
   RayEpisodicRuntime,
   type RayContinuityHandoff,
   type RayContinuityHandoffInput,
@@ -32,6 +33,10 @@ import {
   type RaySessionToolOutputRecallResult,
   type RaySurfacePruneResult,
 } from './ray-episodic-runtime.js'
+import type {
+  WorkerPreparedCompactionConfig,
+  WorkerPreparedCompactionManager,
+} from './worker-prepared-compaction.js'
 import type { Session, SessionEvent, SessionSeq } from '@deepseek-ai/dsh-session'
 import { MemoryLearningService } from './learning-service.js'
 import { validateMemoryLearningAdoptionGrant } from './learning-adoptions.js'
@@ -97,6 +102,10 @@ export interface Config {
   snapshotLimit?: number
   snapshotMaxBytes?: number
   snapshotMaxTokens?: number
+  /** Compact working-memory caps applied on fast-lane front sessions (Workers keep full snapshot caps). */
+  frontSnapshotLimit?: number
+  frontSnapshotMaxBytes?: number
+  frontSnapshotMaxTokens?: number
   /** Metadata index of original tool results; no automatic long-term knowledge writes. */
   toolEvidence?: boolean
   evidenceMaxSourceBytes?: number
@@ -124,6 +133,8 @@ export interface Config {
   episodicMaxSurfaceNodes?: number
   episodicRetainRecentNodes?: number
   episodicIdleSplitMs?: number
+  /** Background prepared compaction for long Worker sessions (Hermes-style prepare_ahead). */
+  workerPreparedCompaction?: WorkerPreparedCompactionConfig
 }
 
 export interface ServiceSearchRequest {
@@ -181,6 +192,9 @@ const baseConfigSchema = Schema.object({
   snapshotLimit: Schema.number().step(1).min(1).max(100).default(20),
   snapshotMaxBytes: Schema.number().step(1).min(1).default(8_192),
   snapshotMaxTokens: Schema.number().step(1).min(1).default(2_048),
+  frontSnapshotLimit: Schema.number().step(1).min(1).max(100),
+  frontSnapshotMaxBytes: Schema.number().step(1).min(256),
+  frontSnapshotMaxTokens: Schema.number().step(1).min(64),
   toolEvidence: Schema.boolean().default(true),
   evidenceMaxSourceBytes: Schema.number().step(1).min(1).max(4_194_304).default(1_048_576),
   evidenceManifestMaxBytes: Schema.number().step(1).min(1).max(8_192).default(2_048),
@@ -200,6 +214,20 @@ const baseConfigSchema = Schema.object({
   episodicMaxSurfaceNodes: Schema.number().step(1).min(8).max(2_000),
   episodicRetainRecentNodes: Schema.number().step(1).min(2).max(500),
   episodicIdleSplitMs: Schema.number().step(1).min(1).max(86_400_000),
+  workerPreparedCompaction: Schema.object({
+    enabled: Schema.boolean().default(false),
+    prepareRatio: Schema.number().min(0.5).max(0.95).default(0.78),
+    retainTailNodes: Schema.number().step(1).min(2).max(64).default(6),
+    minPrefixNodes: Schema.number().step(1).min(2).max(64).default(4),
+    waitTimeoutMs: Schema.number().step(1).min(100).max(60_000).default(8_000),
+    failureBackoffMs: Schema.number().step(1).min(1_000).max(600_000).default(60_000),
+    maxConcurrentPasses: Schema.number().step(1).min(1).max(8).default(2),
+    summaryStrategy: Schema.union(['structured', 'llm-with-fallback'] as const).default('structured'),
+    summaryProvider: Schema.string().min(1),
+    summaryModel: Schema.string().min(1),
+    summaryMaxTokens: Schema.number().step(1).min(128).max(8_192).default(1_024),
+    summaryTimeoutMs: Schema.number().step(1).min(1_000).max(120_000).default(20_000),
+  }),
 })
 
 const configSchema = Schema.transform(Schema.any(), (value, options) => {
@@ -349,6 +377,7 @@ export class PersonalMemoryService extends Service implements MemoryConsolidatio
           ...(config.episodicIdleSplitMs === undefined ? {} : { idleSplitMs: config.episodicIdleSplitMs }),
           ...(config.episodicMaxSurfaceNodes === undefined ? {} : { maxSurfaceNodes: config.episodicMaxSurfaceNodes }),
           ...(config.episodicRetainRecentNodes === undefined ? {} : { retainRecentNodes: config.episodicRetainRecentNodes }),
+          ...(config.workerPreparedCompaction === undefined ? {} : { workerPreparedCompaction: config.workerPreparedCompaction }),
         })
     this.proposals = new MemoryProposalManager(
       this.memoryStore,
@@ -1259,12 +1288,22 @@ export class PersonalMemoryService extends Service implements MemoryConsolidatio
       } catch {
         standingOnly = false
       }
+      const compactFront = isFastLaneFrontAgent(agent)
+      const effectiveLimit = compactFront
+        ? (this.config.frontSnapshotLimit ?? Math.min(this.config.snapshotLimit, 10))
+        : this.config.snapshotLimit
+      const effectiveMaxBytes = compactFront
+        ? (this.config.frontSnapshotMaxBytes ?? Math.min(this.config.snapshotMaxBytes, 3_072))
+        : this.config.snapshotMaxBytes
+      const effectiveMaxTokens = compactFront
+        ? (this.config.frontSnapshotMaxTokens ?? Math.min(this.config.snapshotMaxTokens, 768))
+        : this.config.snapshotMaxTokens
       const snapshot = () => this.memoryStore.snapshot({
         context, query, ...(task === undefined ? {} : { task }),
         ...(standingOnly ? { standingOnly: true } : {}),
-        limit: this.config.snapshotLimit,
-        maxBytes: this.config.snapshotMaxBytes,
-        maxTokens: this.config.snapshotMaxTokens,
+        limit: effectiveLimit,
+        maxBytes: effectiveMaxBytes,
+        maxTokens: effectiveMaxTokens,
         includeRaySelf: this.includeRaySelfVisibility,
       }).text
       // Automatic facts/experiences need a current task, including for claim
@@ -1538,6 +1577,10 @@ export class PersonalMemoryService extends Service implements MemoryConsolidatio
 
   episodicRuntime(): RayEpisodicRuntime | undefined {
     return this.active ? this.episodic : undefined
+  }
+
+  workerPreparedCompactionManager(): WorkerPreparedCompactionManager | undefined {
+    return this.active ? this.episodic?.workerPreparedCompactionManager() : undefined
   }
 
   isRayEpisodicAuthorized(agent: Agent | undefined): boolean {

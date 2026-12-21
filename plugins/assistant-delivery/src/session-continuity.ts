@@ -10,6 +10,7 @@ export const DEFAULT_CONTINUITY_MAX_BYTES = 8 * 1024 * 1024
 export const DEFAULT_CONTINUITY_MAX_PERSISTED_BYTES = 2 * 1024 * 1024
 export const DEFAULT_CONTINUITY_HANDOFF_MAX_BYTES = 12 * 1024
 export const DEFAULT_CONTINUITY_HANDOFF_MAX_TURNS = 16
+export const DEFAULT_CONTINUITY_PREWARM_RATIO = 0.75
 
 export interface SessionContinuityConfig {
   /** Enable automatic silent continuity rollover (default true). */
@@ -24,6 +25,10 @@ export interface SessionContinuityConfig {
   readonly handoffMaxBytes?: number
   /** Max recent completed messages carried into the continuity handoff seed (default 16). */
   readonly handoffMaxTurns?: number
+  /** Enable background pre-warming of archival + handoff before threshold is reached (default true). */
+  readonly prewarmEnabled?: boolean
+  /** Fraction of rollover threshold (0.5–0.95) at which background pre-warming begins (default 0.75). */
+  readonly prewarmRatio?: number
 }
 
 export interface ResolvedSessionContinuityConfig {
@@ -33,6 +38,8 @@ export interface ResolvedSessionContinuityConfig {
   readonly maxPersistedBytes: number
   readonly handoffMaxBytes: number
   readonly handoffMaxTurns: number
+  readonly prewarmEnabled: boolean
+  readonly prewarmRatio: number
 }
 
 export interface ContinuityHandoffPayload {
@@ -40,6 +47,16 @@ export interface ContinuityHandoffPayload {
   readonly episodeIds: readonly string[]
   readonly hasUntrusted: boolean
   readonly includedTurnCount: number
+}
+
+export interface PreparedContinuityRollover {
+  readonly sessionId: string
+  readonly preparedAt: number
+  readonly lastSeq: number
+  readonly eventCount: number
+  readonly estimatedBytes: number
+  readonly capturedEpisodeIds: readonly string[]
+  readonly handoff: ContinuityHandoffPayload
 }
 
 export type ContinuityRolloverReason =
@@ -59,6 +76,7 @@ export interface ContinuityRolloverOutcome {
   readonly nextGeneration?: number
   readonly handoffTurnCount?: number
   readonly episodeIds?: readonly string[]
+  readonly usedPreparedHandoff?: boolean
 }
 
 export function resolveSessionContinuityConfig(
@@ -71,6 +89,8 @@ export function resolveSessionContinuityConfig(
     maxPersistedBytes: input?.maxPersistedBytes ?? DEFAULT_CONTINUITY_MAX_PERSISTED_BYTES,
     handoffMaxBytes: input?.handoffMaxBytes ?? DEFAULT_CONTINUITY_HANDOFF_MAX_BYTES,
     handoffMaxTurns: input?.handoffMaxTurns ?? DEFAULT_CONTINUITY_HANDOFF_MAX_TURNS,
+    prewarmEnabled: input?.prewarmEnabled !== false,
+    prewarmRatio: Math.max(0.5, Math.min(0.95, input?.prewarmRatio ?? DEFAULT_CONTINUITY_PREWARM_RATIO)),
   })
 }
 
